@@ -53,6 +53,11 @@ class RebacBackend:
     ``authenticate()`` returns ``None`` so this backend never claims
     user identity — it composes with whatever auth backend (model,
     OAuth, SAML, …) the project uses for sign-in.
+
+    It implements the backend protocol itself and does not subclass
+    ``django.contrib.auth.backends.BaseBackend``: that module imports the
+    auth models, and this one is imported with ``rebac.backends`` before the
+    app registry is populated.
     """
 
     def authenticate(self, request: Any, **credentials: Any) -> AbstractBaseUser | None:
@@ -63,10 +68,17 @@ class RebacBackend:
         # keeps callers that inspect the result type-correct.
         return None
 
+    async def aauthenticate(self, request: Any, **credentials: Any) -> AbstractBaseUser | None:
+        # Django's ``aauthenticate()`` awaits this on every listed backend.
+        return None
+
     def get_user(self, user_id: int) -> Any:
         # Identity resolution belongs to whichever backend handled
         # ``authenticate``; returning ``None`` lets the auth pipeline
         # ignore us when reconstituting a session user.
+        return None
+
+    async def aget_user(self, user_id: int) -> Any:
         return None
 
     # ---------- Permission resolution ----------
@@ -109,7 +121,12 @@ class RebacBackend:
         # to a deny — the engine couldn't answer the question, treat
         # that as "no access" rather than 500.
         try:
-            return backend().has_access(subject=subject, action=action, resource=resource)
+            if obj is None:
+                return backend().has_access(subject=subject, action=action, resource=resource)
+            from ..resources import has_row
+
+            # A row is asked about on its own database, as its own check_access() is.
+            return has_row(backend(), obj, subject=subject, action=action, resource=resource)
         except PermissionDepthExceeded:
             return False
 

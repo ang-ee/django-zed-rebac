@@ -11,6 +11,7 @@ python manage.py rebac migrate-storage --to registry   # registry-storage cutove
 python manage.py rebac grant storage/role:viewer auth/user:42
 python manage.py rebac revoke storage/role:viewer auth/user:42
 python manage.py rebac relationships --resource storage/role:viewer
+python manage.py rebac unset-ids                # rows and principals whose id is unset
 """
 
 from __future__ import annotations
@@ -24,8 +25,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from django.apps import apps
+from django.core.exceptions import FieldDoesNotExist
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connections, router
+from django.db import connections, models, router
 from django.db.models import Model, Q
 from django.utils import timezone
 
@@ -60,6 +62,70 @@ def _subject_ref(value: str) -> SubjectRef:
     ):
         raise ValueError(f"Invalid SubjectRef: {value!r} (expected '<type>:<id>[#relation]')")
     return ref
+
+
+# The stored ids an unset id leaves: empty, and the text earlier versions wrote for ``None``.
+_UNSET_IDS = ("", "None")
+
+# Where the operator removes what the finder lists.
+_REMOVE_EXACTLY = (
+    "Remove a listed row by its exact stored values with "
+    'rebac.relationships.delete_relationship(RelationshipTuple(...)), "" and "None" included. '
+    "Never with delete_relationships(RelationshipFilter(...)) and an empty field: an empty "
+    'filter field matches every value, so RelationshipFilter(subject_id="") deletes every row '
+    "the other fields select."
+)
+
+# ``unset-ids --check``: something listed, or nothing listed and something not examined.
+_LISTED, _NOT_EXAMINED = 1, 3
+# ``unset-ids``, whatever the options: the relationship table is not there (migrations not run).
+_NO_TABLE = 4
+
+
+def _principal_models() -> list[tuple[str, type[Model], str | None]]:
+    """The models ``to_subject_ref()`` resolves by an id attribute.
+
+    With each, the attribute a ``@rebac_subject`` registration names, or ``None`` for the
+    user model and Group, whose attribute ``subject_id_attr()`` decides from the settings.
+    Reads no setting: the caller decides the attribute where it reports a setting it cannot
+    read.
+    """
+    from django.contrib.auth import get_user_model
+    from django.contrib.auth.models import Group
+
+    from ...actors import _subject_registry
+
+    found: dict[type[Model], str | None] = {get_user_model(): None, Group: None}
+    for cls, (_type, id_attr) in _subject_registry.items():
+        if isinstance(cls, type) and issubclass(cls, Model) and not cls._meta.abstract:
+            found.setdefault(cls, id_attr)
+    return sorted(
+        ((model._meta.label, model, attr) for model, attr in found.items()),
+        key=lambda entry: entry[0],
+    )
+
+
+def _missing_tables(model: type[Model]) -> list[str]:
+    """The tables ``model`` reads that its database does not have, in the order it reads them."""
+    from ...models import RelationshipRegistry
+
+    alias = router.db_for_read(model)
+    tables = [model._meta.db_table]
+    if model is RelationshipRegistry:
+        tables.append(RebacResource._meta.db_table)
+    present = set(connections[alias].introspection.table_names())
+    return [table for table in tables if table not in present]
+
+
+def _stored_field(model: type[Model], attr: str) -> models.Field[Any, Any] | None:
+    """The concrete field an id attribute reads, or ``None`` for a property or a path."""
+    if attr == "pk":
+        return model._meta.pk
+    try:
+        field = model._meta.get_field(attr)
+    except FieldDoesNotExist:
+        return None
+    return field if isinstance(field, models.Field) and field.concrete else None
 
 
 def _require_known_types(*resource_types: str) -> None:
@@ -325,6 +391,30 @@ class Command(BaseCommand):
         p_rels.add_argument("--relation", help="Exact relation name.")
         p_rels.add_argument("--limit", type=int, help="Maximum rows (default: unlimited).")
 
+        unset_help = (
+            "List relationship rows whose resource or subject id is empty or 'None', and "
+            "users, groups and registered subjects whose id attribute is unset or 'None'. "
+            "Read only, and runs without the system checks."
+        )
+        p_unset = sub.add_parser(
+            "unset-ids", help=unset_help, description=f"{unset_help} {_REMOVE_EXACTLY}"
+        )
+        p_unset.add_argument(
+            "--check",
+            action="store_true",
+            help=(
+                f"Exit {_LISTED} if anything is listed, or {_NOT_EXAMINED} if nothing is "
+                f"listed and something could not be examined. Without the relationship table "
+                f"the command exits {_NO_TABLE}, with or without --check."
+            ),
+        )
+
+    def execute(self, *args: Any, **options: Any) -> Any:
+        if options.get("cmd") == "unset-ids":
+            # The finder is for an upgrade in progress, which a check error can be part of.
+            options["skip_checks"] = True
+        return super().execute(*args, **options)
+
     def handle(self, *args: Any, **options: Any) -> None:
         cmd = options["cmd"]
         if cmd == "sync":
@@ -337,6 +427,8 @@ class Command(BaseCommand):
             self._handle_explain(options)
         elif cmd == "migrate-storage":
             self._handle_migrate_storage(options)
+        elif cmd == "unset-ids":
+            self._handle_unset_ids(options)
         elif cmd in {"grant", "revoke", "relationships"}:
             try:
                 if cmd == "grant":
@@ -431,6 +523,107 @@ class Command(BaseCommand):
             rows = rows[:limit]
         for row in rows.iterator():
             self.stdout.write(str(row))
+
+    # ---------- unset ids ----------
+
+    def _handle_unset_ids(self, options: dict[str, Any]) -> None:
+        """List the rows and principals an unset id leaves behind.
+
+        Rows: a resource or subject id that is empty or the text ``"None"``, which
+        earlier versions stored for a subject resolved from an instance whose id
+        attribute was unset (``str(None)``), and which a direct write to the
+        relationship models can still store. Principals: users, groups and
+        ``@rebac_subject`` models whose id attribute is ``None``, empty or
+        ``"None"``; ``to_subject_ref()`` refuses the first two, and the third holds
+        every row stored under ``"None"``. Read only. What it cannot examine (a
+        setting it needs that has no safe reading, an id attribute that is not a
+        stored field) it says on standard error, and ``--check`` does not pass.
+        """
+        from ..._id import subject_id_attr
+        from ...conf import _WrongSettingType
+        from ...models import RelationshipRegistry, active_relationship_model
+        from ...resources import model_resource_type
+
+        listed = rows_listed = 0
+        not_examined: list[str] = []
+        try:
+            relationship_model = active_relationship_model()
+        except _WrongSettingType as exc:
+            not_examined.append(f"relationship rows: {exc}")
+        else:
+            missing = _missing_tables(relationship_model)
+            if missing:
+                raise CommandError(
+                    f"The relationship table{'s' if len(missing) > 1 else ''} "
+                    f"{', '.join(missing)} {'are' if len(missing) > 1 else 'is'} not there: "
+                    "run manage.py migrate, then run unset-ids again.",
+                    returncode=_NO_TABLE,
+                )
+            rows = cast(
+                "RelationshipQuerySet | RelationshipRegistryQuerySet",
+                relationship_model.objects.filter(
+                    Q(resource_id__in=_UNSET_IDS) | Q(subject_id__in=_UNSET_IDS)
+                ),
+            ).order_by_resource()
+            if relationship_model is RelationshipRegistry:
+                rows = cast("RelationshipRegistryQuerySet", rows).select_related(
+                    "resource_fk", "subject_fk"
+                )
+            for row in rows.iterator():
+                unset = [
+                    f"{side} id is {value!r}"
+                    for side, value in (("resource", row.resource_id), ("subject", row.subject_id))
+                    if value in _UNSET_IDS
+                ]
+                self.stdout.write(f"{row}\t{', '.join(unset)}")
+                rows_listed += 1
+        listed += rows_listed
+        for label, model, registered in _principal_models():
+            try:
+                # A model-owned subject is named by its resource identity, as to_subject_ref does.
+                if registered is None or model_resource_type(model):
+                    attr = subject_id_attr(model)
+                else:
+                    attr = registered
+            except _WrongSettingType as exc:
+                not_examined.append(f"{label}: {exc}")
+                continue
+            missing = _missing_tables(model)
+            if missing:
+                not_examined.append(f"{label}: its table {missing[0]} is not there (migrate)")
+                continue
+            field = _stored_field(model, attr)
+            if field is None:
+                not_examined.append(
+                    f"{label}: {attr} is not a stored field, so no query can select its rows. "
+                    f'Examine them in Python: [obj.pk for obj in apps.get_model("{label}")'
+                    f'._base_manager.iterator() if operator.attrgetter("{attr}")(obj) in '
+                    '(None, "", "None")]'
+                )
+                continue
+            unset_q = Q(**{f"{attr}__isnull": True})
+            if isinstance(field, (models.CharField, models.TextField)):
+                unset_q |= Q(**{f"{attr}__in": _UNSET_IDS})
+            for pk, value in (
+                model._base_manager.filter(unset_q).order_by("pk").values_list("pk", attr)
+            ):
+                self.stdout.write(f"{label} pk={pk!r}\t{attr} is {value!r}")
+                listed += 1
+        for line in not_examined:
+            self.stderr.write(f"Not examined: {line}")
+        if rows_listed:
+            self.stderr.write(_REMOVE_EXACTLY)
+        if not options["check"]:
+            return
+        if listed:
+            raise CommandError(
+                f"{listed} relationship rows and principals have an unset id.", returncode=_LISTED
+            )
+        if not_examined:
+            raise CommandError(
+                f"Nothing listed, but {len(not_examined)} could not be examined (above).",
+                returncode=_NOT_EXAMINED,
+            )
 
     # ---------- sync ----------
 

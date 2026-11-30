@@ -875,7 +875,8 @@ def _constant_witnesses(
                 position = len(signatures)
                 signatures.append(signature)
                 generations = tuple(
-                    _backend_cache_key(operation.backend, type_) for type_ in arm.reads
+                    _backend_cache_key(operation.backend, type_, operation.using)
+                    for type_ in arm.reads
                 )
                 kept = None if fresh or None in generations else generations
                 statements.append((signature, kept))
@@ -927,7 +928,8 @@ def _point_statement(
     verdicts = operation.verdicts(key)
 
     def build() -> models.QuerySet[Any] | bool:
-        at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField()), None, False)
+        # Bound to an ObjectRef's id, which is a string, never None.
+        at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False)
         point = PointRow(at.ref, row_types) if row_types is not None else None
         compiler = operation.compiler(verdicts, point=point)
         if which == "depth":

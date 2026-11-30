@@ -359,7 +359,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         # Compiled before the statement that holds it was checked (its
         # queryset is not a rebac one, no check ran, or it was decided again
         # here): checked now.
-        _check_subquery(self)
+        _check_subquery(self, connection.alias)
         sql = super().as_sql(compiler, connection)
         pending = self._rebac_pending_bypass_audit
         state = _executing_bypass_audits.get()
@@ -380,8 +380,12 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
     # compiled.  Django resolves it again while compiling the enclosing statement
     # (a lookup's left-hand side); for the same decision that changes nothing the
     # check read, for another it is checked again, with the actor decided then.
+    # ``_rebac_checked`` holds the databases it was checked on (``_check_subquery``):
+    # one query object can be compiled into statements on several, and a field
+    # the actor reads on one says nothing of another.  ``True``: an operand of a
+    # set combination, which the combination's own check reads on any database.
     _rebac_check: tuple[RebacQuerySet[Any], SubjectRef | None] | None = None
-    _rebac_checked = False
+    _rebac_checked: bool | frozenset[str] = False
 
     @schema_operation
     def resolve_expression(self, *args: Any, **kwargs: Any) -> Self:
@@ -491,15 +495,20 @@ def _compiling_in(called: Context) -> Context:
     return called
 
 
-def _check_subquery(query: Query) -> None:
-    """Check an actor-scoped subquery once for its decision, as resolved into its statement."""
+def _check_subquery(query: Query, using: str) -> None:
+    """Check an actor-scoped subquery once for its decision, as resolved into its statement.
+
+    ``using`` is the database that statement runs on: a nested queryset that
+    names none runs there, and its field gates are asked there.
+    """
     pending = getattr(query, "_rebac_check", None)
-    if pending is None or getattr(query, "_rebac_checked", False):
+    checked: bool | frozenset[str] = getattr(query, "_rebac_checked", False)
+    if pending is None or checked is True or (checked and using in checked):
         return
     queryset, actor = pending
     with ctes.isolated():
-        queryset._guard_projected_field_reads(actor, False, query=query)
-    cast(Any, query)._rebac_checked = True
+        queryset._guard_projected_field_reads(actor, False, query=query, using=using)
+    cast(Any, query)._rebac_checked = frozenset({*(checked or ()), using})
 
 
 def _nested_queries(expression: Any, *, boolean_operands_only: bool = False) -> Iterator[Query]:
@@ -650,12 +659,16 @@ def _clause_expressions(
 
 
 def _hidden_from(
-    actor: SubjectRef | None, model: type[models.Model], names: Iterable[str]
+    actor: SubjectRef | None,
+    model: type[models.Model],
+    names: Iterable[str],
+    using: str | None,
 ) -> list[str]:
     """The gated fields of ``model`` among ``names`` that some row hides from the actor.
 
     An actor whose ``read__<field>`` holds on every row of the type (a grant
-    that does not depend on the row) reads the field everywhere.
+    that does not depend on the row) reads the field everywhere. ``using`` is
+    the database the rows in question are on: the grant is looked for there.
     """
     from .backends import backend
 
@@ -666,7 +679,7 @@ def _hidden_from(
         if actor is None
         or resource_type is None
         or not backend().grants_all(
-            subject=actor, action=f"read__{name}", resource_type=resource_type
+            subject=actor, action=f"read__{name}", resource_type=resource_type, using=using
         )
     )
 
@@ -1587,9 +1600,14 @@ class RebacQuerySet(models.QuerySet[_M]):
         expressions: dict[str, Any] | None = None,
         query: Query | None = None,
         clears_ordering: bool | None = None,
+        using: str | None = None,
     ) -> None:
+        """``using`` is the statement's database when this queryset is nested in another's."""
         query = self.query if query is None else query
-        self._guard_clause_field_reads(actor, sudo, query=query, clears_ordering=clears_ordering)
+        alias = using or self.db
+        self._guard_clause_field_reads(
+            actor, sudo, query=query, clears_ordering=clears_ordering, using=alias
+        )
         selected = dict(query.annotation_select)
         if expressions:
             selected.update(expressions)
@@ -1605,14 +1623,14 @@ class RebacQuerySet(models.QuerySet[_M]):
             if part is not query:
                 computed = dict(part.annotation_select)
                 columns: Iterable[Any] = part.select
-                literal = _hand_written_selection(part, self.db)
+                literal = _hand_written_selection(part, alias)
             elif query.combinator:
                 # A combination runs its operands; of its own it adds only
                 # the values computed over their rows.
                 computed, columns, literal = dict(expressions or {}), (), False
             else:
                 computed, columns = selected, query.select
-                literal = _hand_written_selection(query, self.db)
+                literal = _hand_written_selection(query, alias)
             if literal or any(_has_opaque_write_expression(v) for v in computed.values()):
                 raise PermissionDenied(
                     f"Cannot select hand-written SQL on {part.model.__name__} under an actor: "
@@ -1647,7 +1665,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 ).items(),
                 key=lambda item: item[0]._meta.label_lower,
             ):
-                hidden = _hidden_from(actor, model, requested)
+                hidden = _hidden_from(actor, model, requested, alias)
                 if not hidden:
                     continue
                 names = ", ".join(f"read__{name}" for name in hidden)
@@ -1665,6 +1683,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         *,
         query: Query | None = None,
         clears_ordering: bool | None = None,
+        using: str | None = None,
     ) -> None:
         """Refuse a query that filters, groups, orders or deduplicates on a gated column.
 
@@ -1676,11 +1695,12 @@ class RebacQuerySet(models.QuerySet[_M]):
         reveal it.  An actor whose permission on the field does not depend on
         the row reads it everywhere and is not refused.
         """
+        alias = using or self.db
         for nested in _nested_queries(self.query if query is None else query):
             # One decided for another decision than the statement makes is checked
             # where the statement compiles, once decided again there.
             if not (isinstance(nested, _RebacQuery) and nested._decided_elsewhere(database=False)):
-                _check_subquery(nested)
+                _check_subquery(nested, alias)
         if actor is None or sudo:
             return
         if runtime_field_deny_mode(self._effective_field_mode()) == "allow":
@@ -1688,7 +1708,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         query = self.query if query is None else query
         if query.model is None:
             return
-        expressions, literal = _clause_expressions(query, self.db, clears_ordering=clears_ordering)
+        expressions, literal = _clause_expressions(query, alias, clears_ordering=clears_ordering)
         if literal:
             raise PermissionDenied(
                 f"Cannot filter or order by hand-written SQL on {query.model.__name__} under an "
@@ -1699,7 +1719,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             _selected_gated(query.model, expressions, query, reader=actor).items(),
             key=lambda item: item[0]._meta.label_lower,
         ):
-            hidden = _hidden_from(actor, model, requested)
+            hidden = _hidden_from(actor, model, requested, alias)
             if hidden:
                 names = ", ".join(f"read__{name}" for name in hidden)
                 raise PermissionDenied(

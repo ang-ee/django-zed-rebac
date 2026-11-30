@@ -750,6 +750,37 @@ def _validate_filters(model: type[models.Model], filters: tuple[tuple[str, Any],
         model._base_manager.filter(Q(**stored_filters(model, filters)))
     except (FieldError, ValueError, TypeError, ValidationError) as exc:
         raise ValueError(f"invalid filters on {model.__name__}: {exc}") from exc
+    for lookup, _value in filters:
+        _refuse_generated_column(model, lookup)
+
+
+def _refuse_generated_column(model: type[models.Model], lookup: str) -> None:
+    """Refuse a lookup that names a database-generated column, on any model along it.
+
+    A generated column's value is not known before its row is written, and
+    no write names it. The gates on the columns a policy reads cannot read
+    it from a new row, and a write to the columns it is computed from is
+    not seen as a change to it. The policy names those columns instead.
+    """
+    current = model
+    for part in lookup.split("__"):
+        try:
+            field: Any = current._meta.pk if part == "pk" else current._meta.get_field(part)
+        except FieldDoesNotExist:
+            return  # a transform or a lookup: the path's columns end before it
+        if getattr(field, "generated", False):
+            raise ValueError(_generated_column(current, field.name))
+        target = getattr(field, "related_model", None)
+        if not getattr(field, "is_relation", False) or not isinstance(target, type):
+            return
+        current = target
+
+
+def _generated_column(model: type[models.Model], name: str) -> str:
+    return (
+        f"{model.__name__}.{name} is a generated column, whose value is not known before "
+        "its row is written; name the columns it is computed from"
+    )
 
 
 def _validate_model_identity(model: type[models.Model], attr: str) -> None:
@@ -908,6 +939,8 @@ def _resolve_attribute_backing(
         raise ValueError(f"missing attribute {backing.field!r} on {target_model.__name__}") from exc
     if not isinstance(field, models.Field) or not field.concrete or field.is_relation:
         raise ValueError("attribute backing requires a concrete scalar subject field")
+    if field.generated:
+        raise ValueError(_generated_column(target_model, field.name))
     _validate_filters(target_model, backing.filters)
     if backing.resource is not None:
         _validate_filters(target_model, ((field.name, backing.value),))

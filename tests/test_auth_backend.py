@@ -338,3 +338,37 @@ def test_depth_exceeded_is_a_deny(user, post, monkeypatch):
 
     monkeypatch.setattr(backend(), "has_access", exceeded)
     assert RebacBackend().has_perm(user, "testapp.change_post", obj=post) is False
+
+
+# ---------- The async entry points Django awaits on every listed backend ----------
+
+_ORDERS = [
+    ["django.contrib.auth.backends.ModelBackend", "rebac.backends.auth.RebacBackend"],
+    ["rebac.backends.auth.RebacBackend", "django.contrib.auth.backends.ModelBackend"],
+]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("backends", _ORDERS, ids=["model first", "rebac first"])
+@pytest.mark.parametrize("password", ["right", "wrong"])
+def test_async_authenticate_passes_through_the_backend(settings, backends, password):
+    """``aauthenticate()`` awaits ``aauthenticate`` on each backend in turn: a failed sign-in
+    reaches this one after ``ModelBackend``, every sign-in reaches it when it is listed first."""
+    from asgiref.sync import async_to_sync
+    from django.contrib.auth import aauthenticate, authenticate
+
+    settings.AUTHENTICATION_BACKENDS = backends
+    user = get_user_model().objects.create_user("async-alice", password="right")
+    expected = user if password == "right" else None
+    assert authenticate(username="async-alice", password=password) == expected
+    assert async_to_sync(aauthenticate)(username="async-alice", password=password) == expected
+
+
+def test_the_backend_claims_no_identity_on_either_path():
+    from asgiref.sync import async_to_sync
+
+    backend_ = RebacBackend()
+    assert backend_.authenticate(None, username="x", password="y") is None
+    assert async_to_sync(backend_.aauthenticate)(None, username="x", password="y") is None
+    assert backend_.get_user(1) is None
+    assert async_to_sync(backend_.aget_user)(1) is None

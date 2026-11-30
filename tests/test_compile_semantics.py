@@ -10,6 +10,7 @@ from django.test import override_settings
 from django.utils import timezone
 
 from rebac import (
+    CheckItem,
     ObjectRef,
     PermissionDepthExceeded,
     RelationshipTuple,
@@ -86,6 +87,7 @@ definition test/doc {
 """
 
 
+@pytest.mark.pg_delta
 @pytest.mark.parametrize("install", STORAGE_TIERS, indirect=True)
 def test_all_set_operations_and_finite_exclusion(install):
     install(BASE)
@@ -237,6 +239,7 @@ def test_arrow_plain_and_caveated_edges_to_same_target_stay_separate(install):
     assert _check(resources[1], "read", user("alice")).conditional_on == ("enabled",)
 
 
+@pytest.mark.pg_delta
 def test_nested_conditional_ban_reaches_the_exclusion(install):
     from tests.testapp.models import Post
 
@@ -433,6 +436,7 @@ def test_conditional_exclusion_hole_is_a_definite_regrant(install, conditional_p
     assert _check(doc(), "read", user("alice")).allowed
 
 
+@pytest.mark.pg_delta
 def test_membership_recursion_through_a_group_cycle(install):
     install(BASE)
     seed(
@@ -476,6 +480,7 @@ def test_grouped_conditional_exclusion_does_not_visit_a_short_circuited_hole(ins
     )
 
 
+@pytest.mark.pg_delta
 def test_wildcard_grant_with_a_ban_travels_through_recursive_data_cycle(install):
     install(BASE)
     seed(
@@ -667,6 +672,7 @@ def test_plain_and_caveated_alternatives_of_one_union(install):
     )
 
 
+@pytest.mark.pg_delta
 def test_relations_not_referenced_as_usersets_are_directly_checkable(install):
     install(BASE)
     seed(
@@ -711,6 +717,7 @@ def test_tuples_written_inside_a_transaction_are_read_after_it(install):
     )
 
 
+@pytest.mark.pg_delta
 def test_separate_groups_grant_separate_documents(install):
     install(BASE)
     seed(
@@ -981,6 +988,7 @@ def test_field_backed_arrow_and_filtered_constant(install):
     )
 
 
+@pytest.mark.pg_delta
 def test_dynamic_and_fixed_attributes_preserve_tuple_precedence(install):
     from django.contrib.auth import get_user_model
 
@@ -1351,6 +1359,91 @@ def test_model_level_check_of_a_type_level_exclusion_ignores_concrete_bans(insta
     assert _check(doc(""), "read", user("alice")).allowed
 
 
+def test_a_none_id_is_the_empty_id(install, settings):
+    """``None`` as an object's id is read as the empty id, by every check and by ``held``.
+
+    A chain longer than the depth limit leaves the recursion unconverged, and
+    the statement at the empty id tests the id for NULL there: bound as NULL,
+    that test made ``recban`` hold for ``None`` and not for the empty id.
+    ``held`` point-checks the candidates of a type that stores no rows, and
+    the empty id is not one; a ``None`` among them was checked at the type.
+    """
+    settings.REBAC_DEPTH_LIMIT = 2
+    install("""
+        definition auth/user {}
+        definition test/doc {
+            relation a: auth/user
+            relation parent: test/doc
+            permission rec = a + parent->rec
+            permission recban = authenticated - rec
+            permission open = authenticated - a
+        }
+    """)
+    seed(
+        ["test/doc:x0#a@auth/user:alice"]
+        + [f"test/doc:x{i + 1}#parent@test/doc:x{i}" for i in range(6)]
+    )
+    alice = user("alice")
+    none = ObjectRef("test/doc", None)  # type: ignore[arg-type]
+    assert none == doc("")
+    assert _check(none, "recban", alice) == _check(doc(""), "recban", alice) == CheckResult.no()
+    assert backend().check_bulk_permissions([CheckItem(alice, "recban", none)]) == [
+        CheckResult.no()
+    ]
+    for nil in (None, ""):
+        ids = [nil, "x0", "other"]
+        assert backend().held(subject=alice, action="open", resource_type="test/doc", ids=ids) == {
+            "other"
+        }
+        assert backend().held_many(
+            subject=alice, actions=["open"], resource_type="test/doc", ids=ids
+        ) == {"open": {"other"}}
+        assert not backend().held(subject=alice, action="open", resource_type="test/doc", ids=[nil])
+
+
+def test_an_empty_subject_id_is_refused_on_write(install):
+    """No writer stores a relationship whose subject id is empty or ``None``.
+
+    Such a row would name the actor with the empty id, and with it every actor
+    whose id is ``None``.
+    """
+    from rebac import memberships, roles, write_relationships
+    from rebac.models import RebacResource, active_relationship_model
+
+    install("""
+        definition auth/user {}
+        definition test/role {
+            relation member: auth/user
+            relation includes: test/role
+        }
+        definition test/doc {
+            relation a: auth/user
+            permission view = a
+        }
+    """)
+    doc_e = doc("e")
+    for nil in (None, ""):
+        user = SubjectRef(ObjectRef("auth/user", nil))  # type: ignore[arg-type]
+        role = ObjectRef("test/role", nil)  # type: ignore[arg-type]
+        tuple_ = RelationshipTuple(doc_e, "a", user)
+        writes = [
+            (backend().write_relationships, ([tuple_],), {}),
+            (write_relationships, ([tuple_],), {}),
+            (memberships.grant, (), {"subject": user, "container": "test/role:r"}),
+            (roles.grant, (), {"actor": user, "role": "test/role:r"}),
+            (roles.imply, (), {"parent": "test/role:r", "child": role}),
+        ]
+        for write, args, kwargs in writes:
+            with pytest.raises(ValueError, match="Subject IDs cannot be empty"):
+                write(*args, **kwargs)
+            assert not active_relationship_model()._base_manager.exists(), write
+    assert not RebacResource.objects.filter(resource_id="").exists()
+    for nil in (None, ""):
+        actor = SubjectRef(ObjectRef("auth/user", nil))  # type: ignore[arg-type]
+        assert _check(doc_e, "view", actor) == CheckResult.no()
+        assert _accessible("view", actor) == []
+
+
 def test_subject_enumeration_lists_named_subjects_and_nobody_by_class(install):
     active = install("""
         definition auth/user {}
@@ -1452,6 +1545,7 @@ def test_timed_tighten_to_nil_denies_until_its_deadline(settings, storage):
             assert _check(doc("one"), "read", user("alice")).allowed is allowed
 
 
+@pytest.mark.pg_delta
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 def test_override_that_the_compiler_refuses_is_rolled_back_when_written(settings, storage):
     from rebac.models import SchemaOverride
@@ -1489,6 +1583,7 @@ def test_override_that_the_compiler_refuses_is_rolled_back_when_written(settings
     assert not _check(doc("two"), "read", user("alice")).allowed
 
 
+@pytest.mark.pg_delta
 def test_userset_relation_used_as_an_exclusion_operand(install):
     install("""
         definition auth/user {}
@@ -1689,6 +1784,7 @@ ANCHOR = """
 """
 
 
+@pytest.mark.pg_delta
 def test_resource_type_whose_model_has_no_table(install):
     from tests.testapp.models import RoleAnchor
 

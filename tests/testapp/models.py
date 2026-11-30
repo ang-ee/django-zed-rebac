@@ -645,3 +645,36 @@ class ScopeProfile(RebacMixin):
 
     class Meta:
         rebac_resource_type = "scope/profile"
+
+
+class MutableDoc(RebacMixin):
+    """A row whose columns hold values that can change in place (the field write gates)."""
+
+    title = models.CharField(max_length=100, default="")
+    data = models.JSONField(default=dict)
+    tags = models.JSONField(default=list)
+
+    class Meta:
+        rebac_resource_type = "blog/mutabledoc"
+
+
+class PublishedDoc(RebacMixin):
+    """A row with a database-generated column, which no policy filter may name."""
+
+    title = models.CharField(max_length=100, default="")
+    kind = models.CharField(max_length=20, default="note")
+    published_at = models.DateTimeField(null=True, blank=True)
+    is_published = models.GeneratedField(
+        expression=models.Case(
+            models.When(published_at__isnull=False, then=models.Value(True)),
+            default=models.Value(False),
+        ),
+        output_field=models.BooleanField(),
+        db_persist=True,
+    )
+    folder = models.ForeignKey(
+        "Folder", null=True, blank=True, on_delete=models.CASCADE, related_name="published_docs"
+    )
+
+    class Meta:
+        rebac_resource_type = "blog/publisheddoc"

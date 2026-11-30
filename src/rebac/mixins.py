@@ -14,11 +14,18 @@ overrides where the captured values land.
 
 from __future__ import annotations
 
+import copy
+import datetime
+import decimal
+import json
+import pickle
+import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import cache
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
@@ -46,6 +53,179 @@ from .types import CheckResult, Consistency, FieldDenyMode, ObjectRef, SubjectRe
 
 _SAVE_VERDICT = "_rebac_save_verdict"
 _SAVE_PENDING = "pending"
+# The types of loaded values that nothing changes in place: the loaded-value
+# snapshot keeps them as they are. Any other value is frozen (``from_db``).
+_UNCHANGEABLE = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        decimal.Decimal,
+        datetime.datetime,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+        uuid.UUID,
+    }
+)
+
+
+def _json_text(value: Any, encoder: Any) -> str:
+    """``value`` as a JSON column stores it, whatever the order of its keys."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), cls=encoder)
+
+
+class _Frozen:
+    """A loaded value that can change in place, as its pickle.
+
+    The instance holds the loaded object itself, so a snapshot that shared it
+    would change with it. Equal to a current value that is still what was
+    loaded: the pickles are compared first, and where they differ (a mapping
+    rebuilt in another order pickles differently) the values are. A JSON
+    column's are compared as the text it stores, so that ``True`` and ``1``,
+    equal in Python and different in the column, count as a change.
+    """
+
+    __slots__ = ("encoder", "json", "pickled")
+
+    def __init__(self, pickled: bytes, *, json: bool, encoder: Any) -> None:
+        self.pickled = pickled
+        self.json = json
+        self.encoder = encoder
+
+    def __eq__(self, current: object) -> bool:
+        try:
+            if pickle.dumps(current, pickle.HIGHEST_PROTOCOL) == self.pickled:
+                return True
+            loaded = pickle.loads(self.pickled)
+            if self.json:
+                return _json_text(loaded, self.encoder) == _json_text(current, self.encoder)
+            return _same(loaded, current)
+        except Exception:
+            # What cannot be compared is not shown to be unchanged.
+            return False
+
+    def __ne__(self, current: object) -> bool:
+        return not self.__eq__(current)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+def _same(loaded: Any, current: Any) -> bool:
+    """Whether two values whose pickles differ are the same value to a column.
+
+    Plain mappings, lists, tuples and sets are compared member by member and
+    type by type: ``1``, ``True`` and ``1.0`` are equal in Python and stored
+    differently, as are ``0.0`` and ``-0.0``, ``Decimal("1.0")`` and
+    ``Decimal("1.00")``. A mapping's keys are told apart the same way, and
+    their order is not a difference. Any other value is compared as its own
+    type compares it.
+    """
+    kind = type(loaded)
+    if kind is not type(current):
+        return False
+    if kind is dict:
+        if len(loaded) != len(current):
+            return False
+        kinds = {key: type(key) for key in current}
+        return all(
+            kinds.get(key) is type(key) and _same(value, current[key])
+            for key, value in loaded.items()
+        )
+    if kind in (list, tuple):
+        return len(loaded) == len(current) and all(map(_same, loaded, current, strict=True))
+    if kind in (set, frozenset):
+        return {(type(member), member) for member in loaded} == {
+            (type(member), member) for member in current
+        }
+    if kind is float:
+        return repr(loaded) == repr(current)
+    if kind is decimal.Decimal:
+        return str(loaded) == str(current)
+    return bool(loaded == current)
+
+
+def _snapshot_covers(sender: type[models.Model], instance: Any, using: str | None) -> bool:
+    """Whether the loaded values describe the row a save to ``using`` writes.
+
+    They were read from one database (``_rebac_loaded_from``) and describe the
+    row stored there, and the same row on the database that one's writes go
+    to: a replica's row saved to its primary, which the snapshot then follows.
+    They say nothing of the row another database stores under the same key,
+    wherever the instance has been saved since: ``_state.db`` follows the
+    last save or refresh, the snapshot does not.
+    """
+    if using is None:
+        return True
+    origin = getattr(instance, "_rebac_loaded_from", None)
+    if origin is None:
+        return False
+    if using == origin:
+        return True
+    if instance._state.db == origin and using == router.db_for_write(sender, instance=instance):
+        instance._rebac_loaded_from = using
+        return True
+    return False
+
+
+class _Unknown:
+    """A loaded value that could not be kept: equal to nothing, so its field counts as changed."""
+
+    __slots__ = ()
+
+    def __eq__(self, current: object) -> bool:
+        return False
+
+    def __ne__(self, current: object) -> bool:
+        return True
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+_UNKNOWN = _Unknown()
+
+
+@cache
+def _json_columns(model: type[models.Model]) -> dict[str, Any]:
+    """The attribute names of ``model``'s JSON columns, with each one's encoder."""
+    return {
+        field.attname: field.encoder
+        for field in model._meta.concrete_fields
+        if isinstance(field, models.JSONField)
+    }
+
+
+def _identity_field(model: type[models.Model]) -> models.Field[Any, Any] | None:
+    """The column ``model``'s rows are identified by, when it is not the primary key."""
+    attr = resource_id_attr(model)
+    if attr == "pk":
+        return None
+    for field in model._meta.concrete_fields:
+        if attr in (field.name, field.attname):
+            return None if field.primary_key else field
+    return None
+
+
+def _loaded_value(value: Any, *, json: bool, encoder: Any) -> Any:
+    """``value`` as the loaded-value snapshot keeps it (``RebacMixin.from_db``)."""
+    if value is None or (type(value) in _UNCHANGEABLE and not json):
+        return value
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if getattr(type(value), "__eq__", None) is object.__eq__:
+        # Compared by identity, as ever: a copy would never be equal to it, and
+        # a change inside such a value cannot be told from none.
+        return value
+    try:
+        return _Frozen(pickle.dumps(value, pickle.HIGHEST_PROTOCOL), json=json, encoder=encoder)
+    except Exception:
+        try:
+            return copy.deepcopy(value)
+        except Exception:
+            return _UNKNOWN
 
 
 REBAC_META_OPTIONS = (
@@ -626,6 +806,8 @@ class RebacMixin(RebacTrackedMixin):
         # row's loaded field values, used for per-field dirty detection
         # in save_base.
         _rebac_loaded_values: dict[str, Any]
+        # The database that snapshot was read from (``_snapshot_covers``).
+        _rebac_loaded_from: str | None
 
     class Meta(RebacTrackedMixin.Meta):
         abstract = True
@@ -798,7 +980,7 @@ class RebacMixin(RebacTrackedMixin):
             return frozenset()
         hidden: set[str] = set()
         for model in (type(self), *self._meta.get_parent_list()):
-            hidden.update(_hidden_from(actor, model, gated_read_fields(model)))
+            hidden.update(_hidden_from(actor, model, gated_read_fields(model), self._state.db))
         return frozenset(hidden)
 
     @staticmethod
@@ -926,18 +1108,35 @@ class RebacMixin(RebacTrackedMixin):
         subsequent ``refresh_from_db`` does NOT update the snapshot — that
         would defeat the audit purpose of "what was on the row when the
         actor first loaded it". Pure in-memory; no extra queries.
+
+        A value that can change in place (a JSON object or list, an array) is
+        kept frozen (``_Frozen``): the instance holds the loaded object itself,
+        and a snapshot that shared it would change with it and report no
+        change. A value that cannot be kept at all is kept as ``_UNKNOWN``,
+        which equals nothing: its field counts as changed.
         """
         from django.db.models import DEFERRED
 
         instance = super().from_db(db, field_names, values, fetch_mode=fetch_mode)
+        json_columns = _json_columns(cls)
         snapshot: dict[str, Any] = {}
         for name, value in zip(field_names, values, strict=False):
             if value is DEFERRED:
                 continue
-            snapshot[name] = value
+            if type(value) in _UNCHANGEABLE and name not in json_columns:
+                snapshot[name] = value
+                continue
+            snapshot[name] = _loaded_value(
+                value, json=name in json_columns, encoder=json_columns.get(name)
+            )
         instance._rebac_loaded_values = snapshot
+        instance._rebac_loaded_from = db
+        # A setting with no safe reading raises here, as it does at every read.
+        # A row whose id cannot be read now (a deferred column, a computed
+        # attribute) is left unstamped, and its id is read when it is needed.
+        attr = resource_id_attr(cls)
         try:
-            instance._rebac_resource_id = str(getattr(instance, resource_id_attr(cls)))
+            instance._rebac_resource_id = str(getattr(instance, attr))
         except Exception:
             pass
         return instance
@@ -948,8 +1147,41 @@ class RebacMixin(RebacTrackedMixin):
         fields: Iterable[str] | None = None,
         from_queryset: models.QuerySet[Any] | None = None,
     ) -> None:
+        if fields is not None:
+            # Read here after Django has read them: an iterator would be spent.
+            fields = list(fields)
         redacted = redacted_fields(self)
+        came_from = self._state.db
+        elsewhere, reader = self._rebac_refresh_elsewhere(using, from_queryset)
+        identity = _identity_field(type(self))
+        if reader is not None and fields is not None and identity is not None:
+            # The row read there is held under its own identity: loaded with the rest.
+            fields = list(dict.fromkeys([*fields, identity.name]))
         super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if elsewhere:
+            if identity is not None and (
+                fields is None or {identity.name, identity.attname} & set(fields)
+            ):
+                # The identity kept from the first read (for when its field is hidden).
+                self._rebac_resource_id = str(getattr(self, identity.attname))
+            # The row now holds another database's values: they are what was loaded.
+            self._rebac_resnapshot(fields)
+        elif came_from is not None and getattr(self, "_rebac_loaded_from", None) == came_from:
+            # Placed by the router (another replica, say): the same row wherever it
+            # was read, and what was loaded goes with it.
+            self._rebac_loaded_from = self._state.db
+        if reader is not None:
+            from .field_visibility import apply_field_visibility, effective_field_deny_mode
+
+            # The fields hidden on that database are hidden, decided before the
+            # fields hidden so far are hidden again: the identity can be one.
+            cast(Any, self)._rebac_visibility_marker = None
+            apply_field_visibility(
+                [self],
+                model=type(self),
+                actor=reader,
+                mode=effective_field_deny_mode(self._rebac_field_deny),
+            )
         if redacted:
             from .field_visibility import mark_denied_fields
 
@@ -957,6 +1189,129 @@ class RebacMixin(RebacTrackedMixin):
                 "omit" if getattr(self, "_rebac_omitted_fields", frozenset()) else "redact"
             )
             mark_denied_fields(self, redacted, mode=mode)
+
+    def _rebac_refresh_elsewhere(
+        self, using: str | None, from_queryset: models.QuerySet[Any] | None
+    ) -> tuple[bool, SubjectRef | None]:
+        """Whether a refresh reads a row no decision covers, and the actor to decide it for.
+
+        A refresh reads through Django's unscoped base manager, on the strength
+        of the decision that loaded the row, taken on the database it was read
+        from. Two refreshes have no such decision behind them: one from a
+        database that holds other data than the row's, and the first read of a
+        row built by hand. Under an actor the row must then be readable where
+        it is read (refused here if not), and its hidden fields are those of
+        that database (applied after the read).
+
+        The database is the one the caller names (``using``) or the one the
+        caller's queryset reads, which is given no hint of the instance: with
+        no router it reads the default database, whichever the row came from.
+        It holds the row's own data when rows read there are written where
+        this one is, as a primary and its replicas are (``_rebac_same_data``).
+        A refresh with neither is placed by the router for this instance, a
+        deferred field's load among them: it reads the same data and is not
+        decided again.
+        """
+        if self.pk is None:
+            # No row is read: the refresh raises Django's ``DoesNotExist``.
+            return False, None
+        came_from = self._state.db
+        if using is not None:
+            target = using
+        elif from_queryset is not None:
+            target = from_queryset.db
+        elif came_from is None:
+            target = router.db_for_read(type(self), instance=self)
+        else:
+            return False, None
+        if came_from is not None and (target == came_from or self._rebac_same_data(target)):
+            return False, None
+        resource_type = model_resource_type(self)
+        if not resource_type or not app_settings.REBAC_ENABLED:
+            return True, None
+        actor, unscoped = self.effective_actor(strict=False)
+        if unscoped or actor is None:
+            return True, None
+        from .backends import backend
+
+        action = str(getattr(type(self)._meta, "rebac_default_action", "read"))
+        found = self._rebac_identity_on(target)
+        if not found or not (
+            backend()
+            ._check_on(
+                target, subject=actor, action=action, resource=ObjectRef(resource_type, found)
+            )
+            .allowed
+        ):
+            # Named as the caller named it: the identity stored under the key is
+            # not the caller's to learn, nor whether the key holds a row.
+            asked = ObjectRef(resource_type, self._rebac_resource_id_for_checks())
+            raise PermissionDenied(f"Denied: {actor} cannot {action} {asked}")
+        return True, actor
+
+    def _rebac_same_data(self, target: str) -> bool:
+        """Whether ``target`` holds this row's own data, by the router's word.
+
+        It does when it is the database this row's writes go to, or when a
+        row read there would be written to that same database: a primary and
+        its replicas. Two databases that each keep their own rows do not.
+        """
+        state = self._state
+        home = router.db_for_write(type(self), instance=self)
+        if target == home:
+            return True
+        came_from, state.db = state.db, target
+        try:
+            return bool(router.db_for_write(type(self), instance=self) == home)
+        finally:
+            state.db = came_from
+
+    def _rebac_identity_on(self, target: str) -> str:
+        """The identity of the row a refresh reads on ``target``; empty when it holds none.
+
+        Django refreshes by primary key. Where the identity is another column
+        (``Meta.rebac_id_attr``), the row stored there under this key is asked
+        about under its own identity, which one statement reads: the instance
+        can hold another (a row of another database) or none (one built by hand).
+        """
+        identity = _identity_field(type(self))
+        if identity is None:
+            return self._rebac_resource_id_for_checks()
+        stored = list(
+            type(self)
+            ._base_manager.using(target)
+            .filter(pk=self.pk)
+            .values_list(identity.name, flat=True)[:1]
+        )
+        return "" if not stored or stored[0] is None else str(stored[0])
+
+    def _rebac_resnapshot(self, fields: Iterable[str] | None) -> None:
+        """The loaded values after a refresh from another database: what that refresh loaded.
+
+        A field the refresh did not load keeps a value of the first database on
+        a row that is now of the second: nothing says what the second stores,
+        and the field counts as changed. It is kept as unknown rather than left
+        out, which would say it was deferred, and a row with hidden fields does
+        not write a deferred field back.
+        """
+        meta = type(self)._meta
+        named = None if fields is None else set(fields)
+        json_columns = _json_columns(type(self))
+        snapshot: dict[str, Any] = {}
+        for field in meta.concrete_fields:
+            attname = field.attname
+            if attname not in self.__dict__:
+                continue
+            if named is not None and not {field.name, attname} & named:
+                snapshot[attname] = _UNKNOWN
+                continue
+            snapshot[attname] = _loaded_value(
+                self.__dict__[attname],
+                json=attname in json_columns,
+                encoder=json_columns.get(attname),
+            )
+        self._rebac_loaded_values = snapshot
+        self._rebac_loaded_from = self._state.db
 
     def __getstate__(self) -> dict[str, Any]:
         """Strip per-instance REBAC binding before pickling.
@@ -974,6 +1329,7 @@ class RebacMixin(RebacTrackedMixin):
             state.pop("_rebac_sudo_reason", None)
             state.pop("_rebac_bypass_entry", None)
             state.pop("_rebac_loaded_values", None)
+            state.pop("_rebac_loaded_from", None)
             state.pop("_rebac_field_deny", None)
             state.pop(_SAVE_VERDICT, None)
         return state
@@ -1114,7 +1470,10 @@ class RebacMixin(RebacTrackedMixin):
              asks the model-level sentinel, which answers for any row of
              the type: its pk may be a stored row's, and its asserted
              relations decide only its creation.
-          5. Otherwise dispatch to the backend.
+          5. Otherwise ask the backend, on the row's database
+             (``rebac.resources.row_alias``): a read question where the row
+             was read, any other where its writes go; for a row no read
+             produced, where the backend routes the question.
         """
         from .backends import backend
 
@@ -1146,7 +1505,11 @@ class RebacMixin(RebacTrackedMixin):
         # sentinel: an unsaved instance's pk and asserted relations are not
         # evidence about a stored row.
         resource_id = "" if self._state.adding else self._rebac_resource_id_for_checks()
-        return backend().check_access(
+        from .resources import check_row
+
+        return check_row(
+            backend(),
+            self,
             subject=actor,
             action=action,
             resource=ObjectRef(rebac_type, resource_id),
@@ -1268,7 +1631,7 @@ class RebacMixin(RebacTrackedMixin):
         scope = self.effective_actor(strict=bool(model_resource_type(self)))
         try:
             with model_write(model=type(self), using=alias):
-                _gate_delete(type(self), self, scope=scope)
+                _gate_delete(type(self), self, scope=scope, using=alias)
                 with deletion_owner(self, alias, *scope):
                     # The tracked base reuses this scope, preserving consumer MRO.
                     return super().delete(using=alias, keep_parents=keep_parents)
@@ -1329,12 +1692,25 @@ class RebacMixin(RebacTrackedMixin):
         if not args and not self._state.adding and kwargs.get("update_fields") is None:
             redacted = redacted_fields(self)
             if redacted:
-                kwargs["update_fields"] = self._rebac_update_fields_excluding(redacted)
+                alias = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+                kwargs["update_fields"] = self._rebac_update_fields_excluding(
+                    redacted, compare=_snapshot_covers(type(self), self, alias)
+                )
         super().save(*args, **kwargs)
 
-    def _rebac_update_fields_excluding(self, excluded: frozenset[str]) -> list[str]:
+    def _rebac_update_fields_excluding(
+        self, excluded: frozenset[str], *, compare: bool = True
+    ) -> list[str]:
+        """The fields a save of a row with hidden fields writes: those that changed.
+
+        ``compare`` is false for a save to another database than the loaded
+        values describe (``_snapshot_covers``): they say nothing of the row
+        stored there, and every field but the hidden ones is written.
+        """
         names: list[str] = []
         loaded: dict[str, Any] | None = getattr(self, "_rebac_loaded_values", None)
+        if not compare:
+            loaded = None
         for field in type(self)._meta.concrete_fields:
             if field.primary_key:
                 continue
@@ -1416,6 +1792,10 @@ def _gate_save(
         return
     if not isinstance(instance, RebacMixin):
         return
+    if using is not None and not instance._state.adding:
+        # Whoever saves it, and whichever fields: the loaded values follow the
+        # row to the database its writes go to, before the save moves it there.
+        _snapshot_covers(sender, instance, using)
     rebac_type = model_resource_type(sender)
     if not rebac_type:
         # An untyped proxy or child of an edge model is no resource of its
@@ -1434,6 +1814,8 @@ def _gate_save(
 
     is_create = instance._state.adding
     action = "create" if is_create else "write"
+    # Every decision of the gate is taken on the alias the save writes to.
+    alias = using or router.db_for_write(sender, instance=instance)
 
     from .backends import backend
 
@@ -1442,14 +1824,14 @@ def _gate_save(
         result = _check_new_model(
             instance,
             subject=actor,
-            using=using,
+            using=alias,
             backend=active_backend,
         )
         resource = ObjectRef(rebac_type, "")
     else:
         resource_id = _resource_id_for_existing_instance(sender=sender, instance=instance)
         resource = ObjectRef(rebac_type, resource_id)
-        result = backend().check_access(subject=actor, action=action, resource=resource)
+        result = backend()._check_on(alias, subject=actor, action=action, resource=resource)
     if not result.allowed:
         _maybe_audit_denial(actor=actor, action=action, resource=resource)
         raise PermissionDenied(f"Denied: {actor} cannot {action} {resource}")
@@ -1459,13 +1841,14 @@ def _gate_save(
     # trivially "dirty"; gating create on per-field permissions makes no
     # sense (use ``permission create = ...`` for that).
     if not is_create:
-        _refuse_moving_edge(sender, instance, using=using or router.db_for_write(sender))
+        _refuse_moving_edge(sender, instance, using=alias)
         _enforce_expression_reads(
             sender=sender,
             instance=instance,
             actor=actor,
             resource=resource,
             update_fields=update_fields,
+            using=alias,
         )
         _enforce_redacted_field_writes(
             sender=sender,
@@ -1479,6 +1862,7 @@ def _gate_save(
             actor=actor,
             resource=resource,
             update_fields=update_fields,
+            using=alias,
         )
 
 
@@ -1519,6 +1903,7 @@ def _gate_delete(
     sender: type[models.Model],
     instance: Any,
     scope: tuple[SubjectRef | None, bool] | None = None,
+    using: str | None = None,
 ) -> None:
     if not isinstance(instance, RebacMixin):
         return
@@ -1537,7 +1922,9 @@ def _gate_delete(
 
     resource_id = str(getattr(instance, resource_id_attr(sender)))
     resource = ObjectRef(rebac_type, resource_id)
-    result = backend().check_access(subject=actor, action="delete", resource=resource)
+    # Decided on the alias the delete runs on.
+    alias = using or router.db_for_write(sender, instance=instance)
+    result = backend()._check_on(alias, subject=actor, action="delete", resource=resource)
     if not result.allowed:
         _maybe_audit_denial(actor=actor, action="delete", resource=resource)
         raise PermissionDenied(f"Denied: {actor} cannot delete {resource}")
@@ -1553,6 +1940,7 @@ def _enforce_expression_reads(
     actor: SubjectRef,
     resource: ObjectRef,
     update_fields: Iterable[str] | None,
+    using: str,
 ) -> None:
     from django.db.models.sql import Query
 
@@ -1608,6 +1996,7 @@ def _enforce_expression_reads(
             subject=actor,
             action=f"read__{field_name}",
             resource=resource,
+            using=using,
         ).allowed:
             raise PermissionDenied(f"Write expression reads denied field read__{field_name}.")
 
@@ -1657,6 +2046,7 @@ def _enforce_per_field_writes(
     actor: SubjectRef,
     resource: ObjectRef,
     update_fields: Iterable[str] | None,
+    using: str,
 ) -> None:
     """Re-run ``check_access`` for any dirty field that has a ``write__<f>``
     permission declared on its resource type.
@@ -1683,7 +2073,9 @@ def _enforce_per_field_writes(
     if not declared:
         return  # No per-field gates declared — common case, cheap exit.
 
-    dirty = _dirty_field_names(sender=sender, instance=instance, update_fields=update_fields)
+    dirty = _dirty_field_names(
+        sender=sender, instance=instance, update_fields=update_fields, using=using
+    )
     if not dirty:
         return
 
@@ -1693,7 +2085,7 @@ def _enforce_per_field_writes(
         action = f"write__{field_name}"
         if action not in declared:
             continue  # Field inherits the resource-level write (already passed).
-        result = backend().check_access(subject=actor, action=action, resource=resource)
+        result = backend()._check_on(using, subject=actor, action=action, resource=resource)
         if not result.allowed:
             _maybe_audit_denial(actor=actor, action=action, resource=resource)
             raise PermissionDenied(
@@ -1707,6 +2099,7 @@ def _dirty_field_names(
     sender: type[models.Model],
     instance: Any,
     update_fields: Iterable[str] | None,
+    using: str | None = None,
 ) -> list[str]:
     """Return the list of (field.name) values that have changed.
 
@@ -1723,6 +2116,10 @@ def _dirty_field_names(
     3. If no snapshot exists at all (e.g. hand-built instance being
        re-saved as an UPDATE — rare), conservatively treat every non-pk
        concrete field as dirty.
+    4. A save to another database than the snapshot describes compares with
+       nothing, and every field it writes counts as changed
+       (``_snapshot_covers``). A replica's row saved to its primary is
+       compared as ever.
     """
     meta = sender._meta
     if update_fields is not None:
@@ -1730,7 +2127,7 @@ def _dirty_field_names(
 
     concrete = [f for f in meta.concrete_fields if not f.primary_key]
     loaded: dict[str, Any] | None = getattr(instance, "_rebac_loaded_values", None)
-    if loaded is None:
+    if loaded is None or not _snapshot_covers(sender, instance, using):
         return [f.name for f in concrete]
 
     dirty: list[str] = []

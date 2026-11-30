@@ -31,6 +31,8 @@ make test                   # the tier 1 selection, serial, for debugging
 make pg-up                  # prints: export REBAC_TEST_POSTGRES_URL=...; run that line
 eval "$(make -s pg-up)"     # the same, exported in one step
 make test-pg                # tests marked postgresql or pg_delta, slow excluded
+REBAC_TEST_POSTGRES_BINDING=server make test-pg   # the same, parameters bound on the server, every
+                            # statement prepared; CI runs tier 2 both ways
 make pg-down                # remove the container
 
 # Tier 3: before a release, never inside a change
@@ -63,13 +65,48 @@ gh run view <run-id> --log-failed               # the log of each failed step
   and prints the same line. The data lives in memory and is gone after
   `make pg-down`.
 - PostgreSQL targets run `PG_WORKERS` workers (default 4), not one per core:
-  one server serves every worker's test database and is the bottleneck, and
-  under 18 workers a cursor fetch on fresh, unanalyzed tables has run for
-  most of an hour. Override with `make test-postgres PG_WORKERS=2`.
+  one server serves every worker's test database and is the bottleneck.
+  Override with `make test-postgres PG_WORKERS=2`.
+- The suite switches autovacuum off for the tables of its PostgreSQL test
+  databases (`tests/conftest.py`). A test's rows are uncommitted or rolled
+  back; autovacuum, due on a table after an earlier test's rows, visits it
+  during a later test and records it as empty, and PostgreSQL then plans
+  every read of it as if it were, whatever the test inserts. That, not
+  unanalyzed tables, is what made a read run for most of an hour under 18
+  workers: a table never vacuumed is estimated from its size. A test that
+  needs statistics runs `ANALYZE` on the tables it filled, by name
+  (`tests/test_scope_plans.py`); a database-wide `ANALYZE` records every
+  other table as empty for the rest of the run.
 - Any other disposable PostgreSQL works: point `REBAC_TEST_POSTGRES_URL` at a
   database whose role may create databases. Pytest-django adds worker-specific
   test database names. `tests.settings_postgres` fails if the URL is absent;
   it never uses SQLite.
+- `REBAC_TEST_POSTGRES_BINDING` picks how psycopg binds parameters for
+  `make test-pg`, `make test-postgres` and the benchmark: `client` (the
+  default, Django's) or `server`, which sets Django's `server_side_binding`
+  and `prepare_threshold = 0`. Under `server` PostgreSQL types each parameter
+  from its context, so a parameter it cannot type fails the statement; that
+  run tests that statements are valid and return the same rows and decisions.
+  The URL cannot carry these options (Django reads typed values), and
+  `tests.settings_postgres` refuses them there. `make test-pg-scale` runs
+  under the default binding whatever the variable says: its frozen plan
+  fingerprints are that binding's plans, and a parameter bound on the server
+  shows its type in a plan's filter (`'1'::smallint` for `1`). The
+  `schema_vendors` contracts start their own containers with each driver's
+  default binding: they test schema ownership, upgrades and MySQL, and the
+  PostgreSQL targets test parameter typing under both bindings.
+- At `prepare_threshold = 0` psycopg prepares every statement on its first
+  execution, and PostgreSQL refuses to prepare a statement of two commands
+  ("cannot insert multiple commands into a prepared statement"). Django's
+  schema editor sends some schema changes that way, adding a foreign key
+  column to an existing table among them, as four migrations of the test app
+  do; `tests/conftest.py` runs those statements unprepared.
+- SQLite types no parameter, so tier 1 alone would not see one that
+  PostgreSQL cannot type. `tests/conftest.py` reads every statement the suite
+  sends, on any vendor, for one such shape, a parameter tested for NULL, and
+  fails the test that sent one (the forms it reads are in
+  `tests/test_untyped_parameter_check.py`). Any other untypable parameter is
+  found by tier 2 under `REBAC_TEST_POSTGRES_BINDING=server`.
 - The PostgreSQL targets need the driver: `uv sync --group postgres`
   (add the extras from `make install-dev` to keep them). The vendor contracts
   need Docker and both drivers: `uv sync --group postgres --group mysql`;
@@ -173,16 +210,22 @@ statement counts and compile time per scope. Written assertions are not results.
 Python 3.14 and Django 6.1, in three workflows:
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, on version
-  tags and on pull requests, as three parallel jobs. `tier 1` runs
+  tags and on pull requests, as parallel jobs. `tier 1` runs
   `make check`: tier 1, and the check branch protection requires.
   `postgres-delta` runs `make test-pg` against a `postgres:16` service
-  container: tier 2. Both run on CPython 3.14.9, whose SQLite is 3.53.
-  `tier 1, SQLite 3.54` runs `make check` on CPython 3.14.10, whose SQLite
-  counts the copies of a common table expression and has wide statements
-  written another way (`docs/ARCHITECTURE.md`, Known limits).
+  container, once per `REBAC_TEST_POSTGRES_BINDING` (`client`, `server`): tier 2,
+  reported as two checks, `postgres-delta (client binding)` and
+  `postgres-delta (server binding)`. The single check `postgres-delta` of 0.37
+  and earlier no longer reports: branch protection on a fork that requires it
+  waits for it and blocks merging, so require the two new names instead (or
+  `tier 1` alone, as this repository does). These run on CPython 3.14.9, whose
+  SQLite is 3.53. `tier 1, SQLite 3.54` runs `make check` on CPython 3.14.10,
+  whose SQLite counts the copies of a common table expression and has wide
+  statements written another way (`docs/ARCHITECTURE.md`, Known limits).
 - **Release** (`.github/workflows/release.yml`) runs tier 3 nightly on `main`
   at 03:17 UTC and on demand, one job per part: `slow` on SQLite, the whole
-  suite on PostgreSQL 16, the reference
+  suite on PostgreSQL 16 under each binding (`whole suite (PostgreSQL 16, client
+  binding)` and `… server binding)`), the reference
   sweep as six jobs split by expression shape, the Docker PostgreSQL/MySQL
   vendor contracts, and the random-order run. Its result on `main` is the
   release evidence; [Commands](#commands) shows how to start and read it with
