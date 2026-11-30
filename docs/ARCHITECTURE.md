@@ -841,10 +841,10 @@ class Relationship(models.Model):
 
 **Swappability.** Not implemented, and no setting names the model: the relationship model is `rebac.Relationship`, or `rebac.RelationshipRegistry` under `REBAC_LOCAL_BACKEND_STORAGE = "registry"`.
 
-**`written_at_xid` (Zookie equivalent).** Populated on save:
-- PostgreSQL: `txid_current()` via a default expression.
-- MySQL: monotonic timestamp (microsecond precision).
-- SQLite: package-global `time.monotonic_ns()` counter (test-mode only — not for production).
+**`written_at_xid` (Zookie equivalent).** Set by the backend on every relationship it writes, on every
+database the same way: a number taken from the process's clock in nanoseconds and never repeated or
+lowered within one backend (`LocalBackend._next_xid`). It is not a database transaction id, and no column
+default computes it: a row written outside the library keeps `0`.
 
 `Zookie` consistency tokens encode `f"{backend_kind}.{xid}"`. `LocalBackend` accepts only local tokens; tokens from a future remote adapter would require translation or draining.
 
@@ -1192,7 +1192,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_USER_TYPE` | `"auth/user"` | `str` | Subject type of the installed user model when that model declares no `rebac_resource_type` of its own; `user_subject_type()` applies `REBAC_TYPE_PREFIX`. |
 | `REBAC_GROUP_TYPE` | `"auth/group"` | `str` | Subject type of `django.contrib.auth.models.Group` instances passed as actors. |
 | `REBAC_ANONYMOUS_TYPE` | `"auth/anonymous"` | `str` | Subject type of the anonymous actor (`anonymous_actor()`, the `anonymous` schema keyword, the `auth/anonymous:*` wildcard). |
-| `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`type:id`) whose members pass every check; opt-in, the engine assumes no consumer namespace. |
+| `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`<namespace>/role:<name>`) that every role definition is expected to admit as a member; `rebac.W004` names a role definition that does not. The setting grants nothing: its members hold what the policy's relations and the role's membership rows give them. Opt-in; the engine assumes no consumer namespace. |
 | `REBAC_RESOURCE_ID_ATTR` | `"pk"` | `str` | Attribute read as a resource's identity when a model sets no `Meta.rebac_id_attr`; consumers with public ids (sqid, slug) flip it globally. |
 | `REBAC_USER_ID_ATTR` | `"pk"` | `str` | The same for the actor side of `to_subject_ref()` on `User` / `Group` instances; `Meta.rebac_id_attr` still wins. |
 | `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied check. Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
@@ -1304,11 +1304,11 @@ System checks (in `rebac/checks.py`):
 
 | ID | Severity | What it validates |
 |---|---|---|
-| `rebac.E001` | Error | `REBAC_BACKEND` is `"local"`. |
+| `rebac.E001` | Error | `REBAC_BACKEND` is not `"local"`, the one backend this release ships. |
 | `rebac.E002` | Retired | Not reused. |
-| `rebac.E003` | Error | A model with `Meta.rebac_resource_type` references a type not declared in any loaded `permissions.zed`. |
-| `rebac.E004` | Error | Permission expressions parse against operator grammar. |
-| `rebac.E005` | Error | `permissions.zed` declared in an `AppConfig` cannot be located on disk. |
+| `rebac.E003` | Error | `rebac.middleware.ActorMiddleware` is in `MIDDLEWARE` and the authentication middleware it reads the user from (`REBAC_AUTHENTICATION_MIDDLEWARE`) is not. |
+| `rebac.E004` | Error | `rebac.middleware.ActorMiddleware` is listed before that authentication middleware, so it would run before the user is known. |
+| `rebac.E005` | Error | `REBAC_UNIVERSAL_ADMIN_ROLE` is not a role reference of the form `<namespace>/role:<name>`. |
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
@@ -1324,10 +1324,10 @@ System checks (in `rebac/checks.py`):
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
-| `rebac.W002` | Warning | A model with `Meta.rebac_resource_type` is missing `RebacMixin`. |
+| `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
-| `rebac.W004` | Warning | Universal-admin role convention lint for role definitions. |
-| `rebac.W005` | Warning | LocalBackend is still on denormalized storage and registry migration is recommended for large tables. |
+| `rebac.W004` | Warning | A role definition (`<namespace>/role`) does not list the members of `REBAC_UNIVERSAL_ADMIN_ROLE` (`<role>#member`) among the subjects of its `member` relation, so a grant of that role does not reach it. Reported only when the setting names a role. |
+| `rebac.W005` | Warning | `LocalBackend` stores relationships in the denormalized layout, and the registry layout is recommended for large tables. The [roadmap](./ROADMAP.md) proposes keeping one layout, the denormalized one, which would retire this warning with the registry: weigh a migration against that, and silence the warning if you stay. |
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
@@ -3851,8 +3851,6 @@ cannot be resolved (including missing, empty, unsaved, and redacted IDs). An obj
 without a REBAC resource type remains outside this permission class's object
 gate and is allowed after actor and action admission.
 
-drf-spectacular OpenAPI emission: optional `rebac.drf.spectacular` integration adds a security requirement to operations that include `RebacPermission`. Activated automatically if `drf_spectacular` is installed.
-
 ### Celery
 
 Automatic Celery propagation is planned; `rebac.celery` and its signal handlers
@@ -3972,7 +3970,7 @@ python manage.py rebac sync --force-overwrite --package=blog
 python manage.py rebac sync --prune-stale --yes    # retire stale package-owned policy
 python manage.py rebac sync --prune-stale --check  # read-only retirement/drift gate
 
-python manage.py rebac check                      # doctor: validate without writes
+python manage.py rebac check                      # doctor: refuses the sources sync would refuse before writing; no writes
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON

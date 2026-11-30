@@ -82,18 +82,17 @@ write_relationships([
 
 ---
 
-## Required headers
+## Source headers
 
-Every `.zed` file must declare three headers. They're parsed as comments by SpiceDB but consumed as metadata by `django-zed-rebac`:
+A `.zed` file may open with three headers. SpiceDB reads them as comments, and so does `django-zed-rebac`: they inform a reader, nothing requires them and nothing reads them.
 
 | Header | Required | Purpose |
 |---|---|---|
-| `// @rebac_package: <name>` | yes | Stable package identity; informational. `PackageManagedRecord.package` is the app's `AppConfig.name`. |
-| `// @rebac_package_version: <semver>` | yes | Track upgrades; informational. |
-| `// @rebac_schema_revision: <int>` | yes | Bump on any schema change; informational. `rebac sync` does not read it: it applies a changed declaration to a row nobody edited and keeps an admin edit, whatever the revision ([ARCHITECTURE.md § `sync` lifecycle](./ARCHITECTURE.md#sync-lifecycle)). |
+| `// @rebac_package: <name>` | no | Stable package identity; informational. `PackageManagedRecord.package` is the app's `AppConfig.name`. |
+| `// @rebac_package_version: <semver>` | no | Track upgrades; informational. |
+| `// @rebac_schema_revision: <int>` | no | Bump on any schema change; informational. `rebac sync` does not read it: it applies a changed declaration to a row nobody edited and keeps an admin edit, whatever the revision ([ARCHITECTURE.md § `sync` lifecycle](./ARCHITECTURE.md#sync-lifecycle)). |
 
-The build refuses to run with missing headers. `rebac.E010` is reserved for
-const-arrow cycle validation, not header validation.
+No command refuses a source without them, and no system check reports one.
 
 ---
 
