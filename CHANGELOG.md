@@ -5,6 +5,126 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.39.1] — 2026-11-30
+
+A patch release. The denial audit records every refused write, `rebac check` refuses what `rebac sync` refuses,
+the errors raised because no actor is in force share one base, five settings nothing read are removed, and a
+`REBAC_*` setting the library does not know is reported. No decision changes: who is allowed and who is
+denied is as in 0.39.0, and no message text changes.
+
+### Fixed
+
+- **The denial audit read the refused action out of the error message.** With `REBAC_AUDIT_DENIALS = True`, the
+  row for a refused save or delete was built from the exception's message, split on the word " cannot ", and
+  from the instance being saved. A refusal worded otherwise left no row, and any `PermissionDenied` whose
+  message contained the word left one. `PermissionDenied` now carries what was refused as optional `actor`,
+  `action` and `resource` attributes, given by keyword; the write gates set them, and the audit reads them and
+  never the message. The exception is constructed, subclassed, copied and pickled as before.
+- **The denial audit missed refused writes, named the wrong row, and wrote each row twice.** With
+  `REBAC_AUDIT_DENIALS = True`: a refused queryset `update()`, `delete()`, `bulk_update()` or `bulk_create()`
+  left no row; nor did a save refused for a hidden field, an expression over one, or an edge that would move,
+  or a refusal inside `get_or_create()` or `update_or_create()`. A delete refused for a row it cascades to was
+  recorded against the row the delete started from, and a save refused inside another write against the outer
+  row. Each row was inserted inside the gate's transaction, rolled back, and inserted again. Every refused
+  write now leaves one row, written once after the outermost write's transaction has rolled back, naming the
+  row that was refused. A refused statement leaves one row however many rows it matched: the first refused row
+  by id, or the type alone (`<type>:`) where no single row was refused. A refusal that leaves a caller's
+  transaction marked for rollback is no longer replaced by `TransactionManagementError`. A write that runs on
+  another thread or asyncio task than the write that started it (work a receiver hands the running context
+  to) records its own refusals. If a row cannot be inserted while no refusal is leaving the write (the
+  refusal was caught inside a write that then succeeded), the failure is logged on `rebac.audit` and the
+  write's own outcome stands; a refused write still raises the database's error in place of the refusal, as
+  in 0.39.0, and the caller's transaction stays usable. Inside a caller's transaction (an atomic block, or a
+  connection with autocommit turned off) a denial row is inserted under a savepoint; in autocommit it is the
+  one insert. A write that a refused write's caller runs on another thread is recorded once only when that
+  thread carries the caller's context (`contextvars.copy_context().run`, or asgiref's `sync_to_async`);
+  started without it, as with `pool.submit(row.save).result()` in a receiver, the refusal may be recorded
+  twice, once by each write, as in 0.39.0, and both rows now name the row that was refused. Still not
+  recorded: a refused save or delete of a model gated only by the library's signal receivers (the User and
+  Group models, a model in `REBAC_TRACKED_MODELS`), which is raised inside Django's own save or delete where
+  no audit owner is open; a refusal inside a reverse foreign-key or generic-relation manager's `set()`, or its
+  `add()`, `remove()` and `clear()` with `bulk=False`, which Django runs in a block without a savepoint; and
+  under `ATOMIC_REQUESTS` a row follows the request's transaction, as before.
+- **`rebac check` refuses what `rebac sync` refuses before it writes.** `check` parsed and validated each
+  installed app's `permissions.zed` alone, and answered `OK` for sources that `sync` and `sync --check` refuse:
+  a definition or a caveat declared twice, by two apps or twice in one source, and a relation whose subject
+  relation (`type#name`) names a permission, or no relation, of a type another app declares. `check`, `sync`
+  and `build-zed` now read the sources through one pass. `check` fails on each of these with the line `sync`
+  prints, and reports every refusal it finds where `sync` stops at the first. `sync` and `build-zed` accept and
+  refuse what they did. One refusal stays with `sync`: a policy the compiler refuses (`rebac.E016`) is refused
+  when the sync's transaction ends, and neither `check` nor `sync --check` reports it.
+
+### Added
+
+- **`rebac.NoActorError`, the base of every error raised because no actor is in force**, so that a caller
+  catches one type. `MissingActorError` (a scoped read or write with no actor) and `NoActorResolvedError` (a
+  value that does not resolve to a subject) derive from it. `rebac_mcp_tool` raises
+  `rebac.errors.NoActorDenied` for a tool call with no actor: a `PermissionDenied` that also derives from
+  `NoActorError`. Names, messages and existing `except` clauses are unchanged: a handler of `PermissionDenied`
+  catches the MCP error as before, and does not catch the other two.
+- **`rebac.W017`, a `REBAC_*` setting the library does not know.** A misspelled setting was ignored without a
+  word and the setting it was meant for kept its default: `REBAC_SUPERUSER_BYPAS = False` left the bypass on.
+  `manage.py check` now warns for every `REBAC_*` name in the project's settings that is not in the settings
+  catalog, and the hint names the closest setting where one is close. A setting of the project's own under
+  the prefix is reported too: give it another prefix, or silence `rebac.W017`.
+
+### Changed
+
+- The handlers around `Model._meta.get_field()` catch `FieldDoesNotExist` instead of `Exception`, and each
+  handler that still catches `Exception` says why. Nothing changes for any field name.
+- Guarded relation loading and the Strawberry-Django optimizer use one helper for the names that keep a
+  resource id loaded; the optimizer's own copy is removed.
+
+### Removed
+
+- **Five settings nothing read.** `REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`,
+  `REBAC_LOOKUP_CACHE_TTL` and `REBAC_GC_INTERVAL_SECONDS` had a default and a row in the settings catalog, and
+  no code read them: setting one changed nothing. They are removed, and `rebac.conf.app_settings` raises
+  `AttributeError` for them. `rebac.W015`, which 0.39.0 reported for a wrongly typed value of one of them, is
+  retired and not reused.
+- **`rebac.default_app_config`.** Django has not read it since 3.2.
+
+### Upgrade
+
+- **With `REBAC_AUDIT_DENIALS = True`, expect more audit rows**: one for each refused bulk write and for the
+  save-path refusals listed above. A `PermissionDenied` that your own code raises from a `pre_save` receiver,
+  or anywhere else outside the library's gates, is recorded only when it carries `actor`, `action` and
+  `resource`; 0.39.0 recorded it when its message happened to contain " cannot ". A plain
+  `PermissionDenied` that your code raises while a gate resolves an expression of yours is recorded under
+  that gate's action and row; a subclass of yours raised there is left as it is, and recorded only when it
+  carries the three values.
+- **A CI job that runs `rebac check`** can now fail on sources `rebac sync` would have refused.
+- **A project that still sets one of the five removed settings** deletes the line; nothing else changes,
+  because it never had an effect. Until then `manage.py check` reports it as `rebac.W017`. Remove `rebac.W015`
+  from `SILENCED_SYSTEM_CHECKS` if it is listed.
+- **`rebac.W017` is a warning**: it fails only `check --fail-level WARNING`.
+- Private helpers of the old audit path are gone (`rebac.mixins._maybe_audit_denial`,
+  `rebac.signals.audit_backed_denials`, `rebac.signals.audit_edge_denial`); none was part of the public API.
+
+### Documentation
+
+- **The check table described four checks by another check's subject.** `rebac.E003` and `rebac.E004` are the
+  position of `ActorMiddleware` in `MIDDLEWARE`, `rebac.E005` a malformed `REBAC_UNIVERSAL_ADMIN_ROLE`, and no
+  check reports `rebac.W002`, which is now marked retired.
+- **`REBAC_UNIVERSAL_ADMIN_ROLE` grants nothing by itself.** Its catalog row said its members pass every
+  check. The setting names the role every role definition is expected to admit (`rebac.W004`); its members
+  hold what the policy's relations and the role's membership rows give them.
+- **Mechanisms that do not exist are no longer described**: `written_at_xid` is a number from the process's
+  clock, not `txid_current()`; there is no `rebac.drf.spectacular` module; the three `// @rebac_…` source
+  headers are optional and nothing reads them, where `docs/ZED.md` called them required; `AGENTS.md` no longer
+  points at `swapper`. The `chain_resolvers` docstring said `ActorMiddleware` raises `NoActorResolvedError`;
+  it installs no actor, and the first scoped read raises `MissingActorError`.
+- **The `rebac.W005` row names the roadmap's proposal** (one storage layout, the denormalized one) beside its
+  recommendation of the registry layout.
+- **Deletes of third-party tracked models.** The writes section said they are not gated. The row's own
+  delete is not; the delete is refused for what it reaches: each resource row deleted with it is checked for
+  `delete`, and each row whose watched foreign key it sets to NULL is gated as a write of that column.
+
+### Tests
+
+- The eight tests that migrate a second database have a 60-second timeout: one of them passed the 10-second
+  limit of tier 1 on a slow CI runner after the 0.39.0 merge.
+
 ## [0.39.0] — 2026-11-30
 
 Security fixes, the settings and identity changes that were waiting for a minor, and two fixes for upgrades.

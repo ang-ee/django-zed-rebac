@@ -625,6 +625,8 @@ def test_builtin_intersection_enumeration_and_scope_agree(backend):
     assert list(Folder.objects.with_actor(ACTOR)) == [folder]
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.django_db
 @pytest.mark.parametrize("kind", ["const", "field"])
 def test_candidate_and_stored_backing_use_requested_database(
