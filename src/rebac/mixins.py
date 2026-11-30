@@ -564,8 +564,12 @@ def delete_collected(
         denied = sorted(set(identities) - granted)
         if denied:
             resource = ObjectRef(resource_type, denied[0])
-            _maybe_audit_denial(actor=scope.actor, action="delete", resource=resource)
-            raise PermissionDenied(f"Denied: {scope.actor} cannot delete {resource}")
+            raise PermissionDenied(
+                f"Denied: {scope.actor} cannot delete {resource}",
+                actor=scope.actor,
+                action="delete",
+                resource=resource,
+            )
         covered.update(identities.values())
     result = collector.delete()
     if isinstance(rows, models.QuerySet):
@@ -610,9 +614,8 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
         using: str | None = None,
         update_fields: Iterable[str] | None = None,
     ) -> None:
-        from .audit import save_check
+        from .audit import audit_denials, save_check
         from .errors import PermissionDenied
-        from .signals import audit_backed_denials
         from .watch import model_write
 
         alias = using or router.db_for_write(type(self), instance=self)
@@ -621,7 +624,7 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
         check = save_check.get()
         try:
             with (
-                audit_backed_denials(),
+                audit_denials(),
                 model_write(model=type(self), using=alias, names=update_fields),
             ):
                 from .signals import _gate_backed_field_change
@@ -720,7 +723,7 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
         self, using: str | None = None, keep_parents: bool = False
     ) -> tuple[int, dict[str, int]]:
         from .actors import resolve
-        from .signals import audit_backed_denials
+        from .audit import audit_denials
         from .watch import model_write
 
         alias = using or router.db_for_write(type(self), instance=self)
@@ -729,7 +732,7 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
                 return delete_collected(self, origin=self, using=alias, keep_parents=keep_parents)
             return super().delete(using=alias, keep_parents=keep_parents)
         actor, unscoped = resolve(mode="ambient", strict=False, subject_label=type(self).__name__)
-        with audit_backed_denials(), model_write(model=type(self), using=alias):
+        with audit_denials(), model_write(model=type(self), using=alias):
             from .signals import _gate_backed_field_change
 
             _gate_backed_field_change(type(self), self, alias, None, deleting=True)
@@ -1604,6 +1607,7 @@ class RebacMixin(RebacTrackedMixin):
         using: str | None = None,
         update_fields: Iterable[str] | None = None,
     ) -> None:
+        from .audit import audit_denials, save_check
         from .errors import PermissionDenied
         from .watch import model_write
 
@@ -1611,62 +1615,33 @@ class RebacMixin(RebacTrackedMixin):
         if raw:
             return super().save_base(raw, force_insert, force_update, alias, update_fields)
         try:
-            with model_write(model=type(self), using=alias, names=update_fields):
+            # A refusal is audited by the outermost owner, once its own
+            # transaction (model_write always opens one) has unwound.
+            with (
+                audit_denials(),
+                model_write(model=type(self), using=alias, names=update_fields),
+            ):
                 _gate_save(type(self), self, using=alias, update_fields=update_fields)
                 super().save_base(raw, force_insert, force_update, alias, update_fields)
         except PermissionDenied as exc:
-            from .audit import save_check
-
             check = save_check.get()
             if check is not None and check.target is self:
                 check.denied = exc
-            # The gate's audit write was inside the rolled-back owner block
-            # (model_write always opens one). Re-emit it after the rollback,
-            # preserving any caller transaction and the exact field action.
-            self._audit_denial_after_rollback(exc, default_action="write")
             raise
 
     def delete(
         self, using: str | None = None, keep_parents: bool = False
     ) -> tuple[int, dict[str, int]]:
-        from .errors import PermissionDenied
+        from .audit import audit_denials
         from .watch import model_write
 
         alias = using or router.db_for_write(type(self), instance=self)
         scope = self.effective_actor(strict=bool(model_resource_type(self)))
-        try:
-            with model_write(model=type(self), using=alias):
-                _gate_delete(type(self), self, scope=scope, using=alias)
-                with deletion_owner(self, alias, *scope):
-                    # The tracked base reuses this scope, preserving consumer MRO.
-                    return super().delete(using=alias, keep_parents=keep_parents)
-        except PermissionDenied as exc:
-            self._audit_denial_after_rollback(exc, default_action="delete")
-            raise
-
-    def _audit_denial_after_rollback(self, exc: Exception, *, default_action: str) -> None:
-        from .conf import app_settings
-        from .signals import BackedEdgeDenied, audit_edge_denial
-
-        if isinstance(exc, BackedEdgeDenied):
-            audit_edge_denial(exc)
-            return
-
-        if not app_settings.REBAC_AUDIT_DENIALS or " cannot " not in str(exc):
-            return
-        resource_type = model_resource_type(type(self))
-        if resource_type is None:
-            return
-        actor, unscoped = self.effective_actor(strict=False)
-        if unscoped:
-            return
-        action = str(exc).split(" cannot ", 1)[1].split(" ", 1)[0] or default_action
-        resource_id = "" if self._state.adding else str(getattr(self, resource_id_attr(type(self))))
-        _maybe_audit_denial(
-            actor=actor,
-            action=action,
-            resource=ObjectRef(resource_type, resource_id),
-        )
+        with audit_denials(), model_write(model=type(self), using=alias):
+            _gate_delete(type(self), self, scope=scope, using=alias)
+            with deletion_owner(self, alias, *scope):
+                # The tracked base reuses this scope, preserving consumer MRO.
+                return super().delete(using=alias, keep_parents=keep_parents)
 
     def _rebac_save(self, *args: Any, **kwargs: Any) -> None:
         """Keep new resource instances insert-only and exclude redacted update fields.
@@ -1752,39 +1727,6 @@ class _SaveChecked(BaseException):
     """Raised to roll back ``check_save``'s transaction once the gates passed."""
 
 
-def _maybe_audit_denial(*, actor: SubjectRef | None, action: str, resource: ObjectRef) -> None:
-    """Emit a denial audit row when REBAC_AUDIT_DENIALS is enabled.
-
-    Owners call this after their failed atomic block unwinds. The row follows
-    any still-open caller transaction and is durable when that transaction commits.
-
-    Audit kind reuses the relevant grant / revoke kind (a denied write is a
-    grant that didn't happen; a denied delete is a revoke that didn't
-    happen). The reason text carries the ``denied:`` prefix so consumers
-    can distinguish denial from successful writes when querying the trail.
-    """
-    from .audit import save_check
-
-    if not app_settings.REBAC_AUDIT_DENIALS or save_check.get() is not None:
-        # A denial inside check_save is an answer, not an attempt.
-        return
-    from .audit import emit as emit_audit
-    from .models import PermissionAuditEvent
-
-    if action == "delete":
-        kind = PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE
-    else:
-        kind = PermissionAuditEvent.KIND_RELATIONSHIP_GRANT
-    emit_audit(
-        kind,
-        actor=actor,
-        origin=actor,
-        target_repr=f"{resource}#{action}",
-        reason=f"denied: {actor} cannot {action} {resource}",
-        defer_to_commit=False,
-    )
-
-
 def _gate_save(
     sender: type[models.Model],
     instance: Any,
@@ -1838,37 +1780,47 @@ def _gate_save(
         resource = ObjectRef(rebac_type, resource_id)
         result = backend()._check_on(alias, subject=actor, action=action, resource=resource)
     if not result.allowed:
-        _maybe_audit_denial(actor=actor, action=action, resource=resource)
-        raise PermissionDenied(f"Denied: {actor} cannot {action} {resource}")
+        raise PermissionDenied(
+            f"Denied: {actor} cannot {action} {resource}",
+            actor=actor,
+            action=action,
+            resource=resource,
+        )
 
     # Per-field ``write__<f>`` enforcement — only on UPDATE. On INSERT the
     # row didn't exist, so "loaded values" is empty and every field is
     # trivially "dirty"; gating create on per-field permissions makes no
     # sense (use ``permission create = ...`` for that).
     if not is_create:
-        _refuse_moving_edge(sender, instance, using=alias)
-        _enforce_expression_reads(
-            sender=sender,
-            instance=instance,
-            actor=actor,
-            resource=resource,
-            update_fields=update_fields,
-            using=alias,
-        )
-        _enforce_redacted_field_writes(
-            sender=sender,
-            instance=instance,
-            resource=resource,
-            update_fields=update_fields,
-        )
-        _enforce_per_field_writes(
-            sender=sender,
-            instance=instance,
-            actor=actor,
-            resource=resource,
-            update_fields=update_fields,
-            using=alias,
-        )
+        from .audit import naming_denial
+
+        # A refusal by a guard that names no write (the moving edge, a read
+        # guard met while an expression resolves) is this save's.
+        with naming_denial(actor, "write", resource):
+            _refuse_moving_edge(sender, instance, using=alias)
+            _enforce_expression_reads(
+                sender=sender,
+                instance=instance,
+                actor=actor,
+                resource=resource,
+                update_fields=update_fields,
+                using=alias,
+            )
+            _enforce_redacted_field_writes(
+                sender=sender,
+                instance=instance,
+                actor=actor,
+                resource=resource,
+                update_fields=update_fields,
+            )
+            _enforce_per_field_writes(
+                sender=sender,
+                instance=instance,
+                actor=actor,
+                resource=resource,
+                update_fields=update_fields,
+                using=alias,
+            )
 
 
 def _refuse_moving_edge(sender: type[models.Model], instance: Any, *, using: str) -> None:
@@ -1931,8 +1883,12 @@ def _gate_delete(
     alias = using or router.db_for_write(sender, instance=instance)
     result = backend()._check_on(alias, subject=actor, action="delete", resource=resource)
     if not result.allowed:
-        _maybe_audit_denial(actor=actor, action="delete", resource=resource)
-        raise PermissionDenied(f"Denied: {actor} cannot delete {resource}")
+        raise PermissionDenied(
+            f"Denied: {actor} cannot delete {resource}",
+            actor=actor,
+            action="delete",
+            resource=resource,
+        )
 
 
 # ---------- Per-field write helpers ----------
@@ -1980,7 +1936,10 @@ def _enforce_expression_reads(
             continue
         if gated and _has_opaque_write_expression(value):
             raise PermissionDenied(
-                "Write expression has opaque SQL over a model with gated fields."
+                "Write expression has opaque SQL over a model with gated fields.",
+                actor=actor,
+                action="write",
+                resource=resource,
             )
         if (
             runtime_field_deny_mode(effective_field_deny_mode(instance._rebac_field_deny))
@@ -1989,7 +1948,12 @@ def _enforce_expression_reads(
             continue
         resolved = resolver(query)
         if _has_gated_subquery(resolved):
-            raise PermissionDenied("Write expression reads a subquery over gated fields.")
+            raise PermissionDenied(
+                "Write expression reads a subquery over gated fields.",
+                actor=actor,
+                action="write",
+                resource=resource,
+            )
         required.update(
             column.target.name
             for column in _expression_columns(resolved)
@@ -2003,13 +1967,19 @@ def _enforce_expression_reads(
             resource=resource,
             using=using,
         ).allowed:
-            raise PermissionDenied(f"Write expression reads denied field read__{field_name}.")
+            raise PermissionDenied(
+                f"Write expression reads denied field read__{field_name}.",
+                actor=actor,
+                action=f"read__{field_name}",
+                resource=resource,
+            )
 
 
 def _enforce_redacted_field_writes(
     *,
     sender: type[models.Model],
     instance: Any,
+    actor: SubjectRef,
     resource: ObjectRef,
     update_fields: Iterable[str] | None,
 ) -> None:
@@ -2022,7 +1992,10 @@ def _enforce_redacted_field_writes(
         names = ", ".join(sorted(bad))
         raise PermissionDenied(
             f"Cannot write redacted field(s) {names} on {resource}: "
-            "read__<field> denied on the loaded instance."
+            "read__<field> denied on the loaded instance.",
+            actor=actor,
+            action="write",
+            resource=resource,
         )
 
 
@@ -2092,10 +2065,12 @@ def _enforce_per_field_writes(
             continue  # Field inherits the resource-level write (already passed).
         result = backend()._check_on(using, subject=actor, action=action, resource=resource)
         if not result.allowed:
-            _maybe_audit_denial(actor=actor, action=action, resource=resource)
             raise PermissionDenied(
                 f"Denied: {actor} cannot {action} {resource} "
-                f"(field {field_name!r} requires {action})"
+                f"(field {field_name!r} requires {action})",
+                actor=actor,
+                action=action,
+                resource=resource,
             )
 
 

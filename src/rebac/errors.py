@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+
+if TYPE_CHECKING:
+    from .types import ObjectRef, SubjectRef
 
 
 class RebacError(Exception):
@@ -25,7 +30,37 @@ class PermissionDenied(DjangoPermissionDenied, RebacError):
 
     Subclasses Django's `PermissionDenied` so view-layer 403 handlers continue
     to work without rebac-specific wiring.
+
+    A write gate that refuses says what it refused as data, beside the message:
+    ``actor`` is the subject it decided for, ``action`` the permission it asked
+    (``write__title`` for a field's) and ``resource`` the row, or the type with
+    the empty id when it refused no single row. Each is ``None`` when the
+    raiser did not give it. The denial audit reads these, never the message.
     """
+
+    actor: SubjectRef | None = None
+    action: str | None = None
+    resource: ObjectRef | None = None
+
+    def __init__(
+        self,
+        *args: object,
+        actor: SubjectRef | None = None,
+        action: str | None = None,
+        resource: ObjectRef | None = None,
+        **kwargs: object,
+    ) -> None:
+        # Any other keyword is the next base's, as before this class had a
+        # constructor (a subclass may mix in a base that takes keywords).
+        super().__init__(*args, **kwargs)
+        # Set only when given: a refusal that names nothing is the exception it
+        # always was, and a subclass may define these names itself.
+        if actor is not None:
+            self.actor = actor
+        if action is not None:
+            self.action = action
+        if resource is not None:
+            self.resource = resource
 
 
 class MissingActorError(NoActorError):

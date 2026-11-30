@@ -1167,6 +1167,68 @@ execution hook.
 Engine-internal captures use a private non-audited path. An audit row is durable
 only when its enclosing transaction commits. Append-only.
 
+**Denied writes.** With `REBAC_AUDIT_DENIALS = True`, a write that a gate
+refuses also leaves one row: a save (the one `get_or_create()` or
+`update_or_create()` makes too), a delete, a queryset `update()`, `delete()`,
+`bulk_update()` or `bulk_create()`, and a many-to-many manager's `add()`,
+`remove()`, `clear()` or `set()`. The row is built from what the refusal
+carries, never from its message: `PermissionDenied.actor`, `.action` and
+`.resource`, which the write gates set. `kind` is `rel.revoke` for a refused
+`delete` and `rel.grant` for any other action, `target_repr` is
+`<resource>#<action>`, and `reason` is
+`denied: <actor> cannot <action> <resource>`. The action is the permission
+that was asked: `write__title` for a field's gate, `read__body` for a write
+whose expression reads a hidden field. The resource is the row that was
+refused: the row a cascade stopped at, not the row the delete started from;
+the declaring resource of a backed edge; and for a queryset write that refuses
+several rows, the first of them by id (compared as text). Where no single row
+was refused it is the type with the empty id (`blog/post:`): a create, and a
+statement refused for its filter, its expression or an edge it would move. A
+refused statement leaves one row however many rows it matched, and the audit
+reads and writes nothing per row.
+
+The row is written once, by the outermost write in progress, after that
+write's own transaction has rolled back, so it is not lost with the rollback;
+a write refused inside another (a receiver's save, a batch of `bulk_update()`)
+is recorded against its own row, there. The row follows any transaction the
+caller still holds open, and a caller's transaction that the refusal has
+already marked for rollback receives none. A write is inside another only on
+the thread that started it (and, where an asyncio task started it, in that
+task): work a receiver hands to another thread or task writes its own rows.
+Writes that follow each other, or run side by side, each leave their row,
+also when the application raises one `PermissionDenied` instance for all of
+them. A refusal that passes a write on its way out of a write inside it, or
+of a worker that write started, adds no row there. Neither does the same
+instance raised again by that outer write after the caller caught it: the
+two cannot be told apart.
+That holds for a write run on another thread only when the thread carries
+the caller's context (`contextvars.copy_context().run`, or asgiref's
+`sync_to_async`). A thread started without it has no link to the write that
+waits for it: a refusal which that write re-raises, as a receiver calling
+`pool.submit(row.save).result()` does, may be recorded twice, once by each.
+Inside a transaction the caller holds open (an atomic block, or autocommit
+off), the row is inserted under a savepoint, so an insert that fails (the
+audit table is missing, the connection is lost) leaves that transaction
+usable. The failure replaces the refusal that is leaving the write with the
+database's error. Where no refusal is leaving, because the write was applied
+or is failing for another reason, it is logged on `rebac.audit` and nothing
+is raised. Not audited:
+
+- a `PermissionDenied` that does not carry all three values (one the
+  application raises without them), and a denial inside `check_save()`;
+- a refused read;
+- a statement-level refusal on a model that is no resource (a tracked backing
+  model's bulk write whose value cannot be resolved): there is no type to
+  name;
+- a refusal inside a reverse foreign-key or generic-relation manager's
+  `set()`, or its `add()`, `remove()` or `clear()` with `bulk=False`: Django
+  runs these in a block of its own that takes no savepoint, and the row is
+  rolled back with it;
+- a refused save or delete of a model that only the library's signal
+  receivers gate (the configured User and Group models, a model in
+  `REBAC_TRACKED_MODELS`): the refusal is raised inside Django's own save or
+  delete, which no owner of the library wraps.
+
 ---
 
 ## Settings catalog
@@ -1195,7 +1257,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`<namespace>/role:<name>`) that every role definition is expected to admit as a member; `rebac.W004` names a role definition that does not. The setting grants nothing: its members hold what the policy's relations and the role's membership rows give them. Opt-in; the engine assumes no consumer namespace. |
 | `REBAC_RESOURCE_ID_ATTR` | `"pk"` | `str` | Attribute read as a resource's identity when a model sets no `Meta.rebac_id_attr`; consumers with public ids (sqid, slug) flip it globally. |
 | `REBAC_USER_ID_ATTR` | `"pk"` | `str` | The same for the actor side of `to_subject_ref()` on `User` / `Group` instances; `Meta.rebac_id_attr` still wins. |
-| `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied check. Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
+| `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
@@ -2687,10 +2749,14 @@ related-manager wrappers and the explicit-sender receivers.
   either end, so a reused identity does not inherit a grant.
 - **Third-party models** listed in `REBAC_TRACKED_MODELS`, and the configured
   User and Group models, are gated on instance saves by an explicit-sender
-  `pre_save` receiver. Their deletes and their queryset `update()`,
-  `bulk_create()` and `bulk_update()` are not gated. The library opens no
-  transaction around their saves; the gate locks the row only when the
-  caller is in one.
+  `pre_save` receiver. Their queryset `update()`, `bulk_create()` and
+  `bulk_update()` are not gated, and neither is the delete of the row itself,
+  by instance or by queryset: the edges its own columns back go with it
+  unchecked. A delete is still refused for what it reaches: each resource row
+  the collector deletes with it is checked for `delete`, and each row whose
+  watched foreign key the collector sets to NULL is gated as a write of that
+  column, both under the ambient actor. The library opens no transaction
+  around their saves; the gate locks the row only when the caller is in one.
 
 **Policy writes.** The five policy models (definitions, relations,
 permissions, caveats and overrides), `rebac sync` and

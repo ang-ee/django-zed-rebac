@@ -17,7 +17,8 @@ import copy
 import re
 import weakref
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from contextvars import Context, ContextVar, copy_context
 from enum import Enum, auto
 from itertools import islice
@@ -60,7 +61,7 @@ from .field_visibility import (
 )
 from .resources import model_resource_type
 from .schema.cache import schema_operation
-from .types import FieldDenyMode, SubjectRef
+from .types import FieldDenyMode, ObjectRef, SubjectRef
 
 _M = TypeVar("_M", bound=models.Model)
 
@@ -2182,6 +2183,35 @@ class RebacQuerySet(models.QuerySet[_M]):
             obj.save(force_insert=True, using=self.db)
         return obj
 
+    def get_or_create(
+        self, defaults: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> tuple[_M, bool]:
+        """Django's, owning the denial audit of the save it makes.
+
+        Django creates the row in a transaction of its own, which a refusal
+        rolls back: the refusal is recorded once that has unwound.
+        """
+        from .audit import audit_denials
+
+        with audit_denials():
+            return super().get_or_create(defaults, **kwargs)
+
+    get_or_create.alters_data = True  # type: ignore[attr-defined]
+
+    def update_or_create(
+        self,
+        defaults: Mapping[str, Any] | None = None,
+        create_defaults: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[_M, bool]:
+        """Django's, owning the denial audit of the save it makes (see ``get_or_create``)."""
+        from .audit import audit_denials
+
+        with audit_denials():
+            return super().update_or_create(defaults, create_defaults, **kwargs)
+
+    update_or_create.alters_data = True  # type: ignore[attr-defined]
+
     def bulk_create(
         self,
         objs: Iterable[_M],
@@ -2191,11 +2221,11 @@ class RebacQuerySet(models.QuerySet[_M]):
         update_fields: Collection[str] | None = None,
         unique_fields: Collection[str] | None = None,
     ) -> list[_M]:
-        from .signals import audit_backed_denials
+        from .audit import audit_denials
         from .watch import model_write
 
         self._for_write = True
-        with audit_backed_denials(), model_write(model=self.model, using=self.db):
+        with audit_denials(), model_write(model=self.model, using=self.db):
             return self._rebac_bulk_create(
                 list(objs),
                 batch_size,
@@ -2240,12 +2270,18 @@ class RebacQuerySet(models.QuerySet[_M]):
                 result = _check_new_model(candidate, subject=actor, using=self.db)
                 if not result.allowed:
                     raise PermissionDenied(
-                        f"Denied: {actor} cannot create a proposed {rebac_type} row."
+                        f"Denied: {actor} cannot create a proposed {rebac_type} row.",
+                        actor=actor,
+                        action="create",
+                        resource=ObjectRef(rebac_type, ""),
                     )
-        if update_conflicts and not unscoped and model_resource_type(self.model):
+        if update_conflicts and not unscoped and rebac_type:
             raise PermissionDenied(
                 "Actor-scoped bulk_create(update_conflicts=True) cannot check write "
-                "permissions on conflicting rows. Use checked saves or explicit sudo."
+                "permissions on conflicting rows. Use checked saves or explicit sudo.",
+                actor=actor,
+                action="write",
+                resource=ObjectRef(rebac_type, ""),
             )
         rows = super().bulk_create(
             candidates,
@@ -2262,7 +2298,8 @@ class RebacQuerySet(models.QuerySet[_M]):
         return rows
 
     def update(self, **kwargs: Any) -> int:
-        from .signals import _gate_backed_rows, audit_backed_denials
+        from .audit import audit_denials
+        from .signals import _gate_backed_rows
         from .watch import by_key, model_write, statement_keys
 
         if self.query.combinator or self.query.is_sliced:
@@ -2270,7 +2307,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             return super().update(**kwargs)
         self._for_write = True
         with (
-            audit_backed_denials(),
+            audit_denials(),
             model_write(model=self.model, using=self.db, names=kwargs) as watched,
         ):
             actor, bypass = self.effective_actor(strict=True)
@@ -2283,7 +2320,8 @@ class RebacQuerySet(models.QuerySet[_M]):
                 # rows written.  Django refuses it for delete() as well.
                 raise TypeError("Cannot call update() after .distinct(*fields) under an actor.")
             # Before any row is selected: a refusal must not depend on a match.
-            self._guard_clause_field_reads(actor, bypass, query=self._update_query())
+            with self._refusing(actor, "write"):
+                self._guard_clause_field_reads(actor, bypass, query=self._update_query())
             # The statement acts on the rows the actor's scope admits: exactly
             # those are gated and written, by key.
             keys = statement_keys(
@@ -2306,7 +2344,7 @@ class RebacQuerySet(models.QuerySet[_M]):
     def bulk_update(
         self, objs: Iterable[_M], fields: Iterable[str], batch_size: int | None = None
     ) -> int:
-        from .signals import audit_backed_denials
+        from .audit import audit_denials
         from .watch import model_write
 
         self._for_write = True
@@ -2314,7 +2352,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         # all batches in one transaction.
         field_names = tuple(fields)
         with (
-            audit_backed_denials(),
+            audit_denials(),
             model_write(model=self.model, using=self.db, names=field_names),
         ):
             return super().bulk_update(objs, field_names, batch_size=batch_size)
@@ -2334,20 +2372,22 @@ class RebacQuerySet(models.QuerySet[_M]):
         self._audit_bypass_once()
         if sudo:
             return super().update(**kwargs)
-        refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
-        self._guard_clause_field_reads(actor, sudo, query=self._update_query())
-        rebac_type = model_resource_type(self.model)
-        if rebac_type:
-            self._guard_bulk_action(actor, "write")  # type: ignore[arg-type]
-            # Per-field write gates — same all-or-nothing semantics as the
-            # resource-level write check above. For each kwarg whose field
-            # has a ``write__<f>`` permission declared, every affected row
-            # must also pass that check.
-            self._guard_bulk_field_writes(actor, kwargs)  # type: ignore[arg-type]
-            self._guard_bulk_expression_reads(actor, kwargs)  # type: ignore[arg-type]
+        with self._refusing(actor, "write"):
+            refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
+            self._guard_clause_field_reads(actor, sudo, query=self._update_query())
+            rebac_type = model_resource_type(self.model)
+            if rebac_type:
+                self._guard_bulk_action(actor, "write")  # type: ignore[arg-type]
+                # Per-field write gates — same all-or-nothing semantics as the
+                # resource-level write check above. For each kwarg whose field
+                # has a ``write__<f>`` permission declared, every affected row
+                # must also pass that check.
+                self._guard_bulk_field_writes(actor, kwargs)  # type: ignore[arg-type]
+                self._guard_bulk_expression_reads(actor, kwargs)  # type: ignore[arg-type]
         return super().update(**kwargs)
 
     def delete(self) -> tuple[int, dict[str, int]]:
+        from .audit import audit_denials
         from .watch import by_key, model_write, statement_keys
 
         if (
@@ -2359,12 +2399,13 @@ class RebacQuerySet(models.QuerySet[_M]):
             # Django refuses these before it reads a row.
             return super().delete()
         self._for_write = True
-        with model_write(model=self.model, using=self.db):
+        with audit_denials(), model_write(model=self.model, using=self.db):
             from .mixins import delete_collected, deletion_owner
 
             actor, unscoped = self.effective_actor(strict=True)
             self._audit_bypass_once()
-            self._guard_clause_field_reads(actor, unscoped, clears_ordering=True)
+            with self._refusing(actor, "delete"):
+                self._guard_clause_field_reads(actor, unscoped, clears_ordering=True)
             if unscoped or not model_resource_type(self.model):
                 with deletion_owner(self, self.db, actor, unscoped):
                     return delete_collected(self, origin=self, using=self.db)
@@ -2406,8 +2447,22 @@ class RebacQuerySet(models.QuerySet[_M]):
         denied = affected - allowed
         if denied:
             raise PermissionDenied(
-                f"Bulk {action}: row outside actor scope. Bulk operations are all-or-nothing."
+                f"Bulk {action}: row outside actor scope. Bulk operations are all-or-nothing.",
+                actor=actor,
+                action=action,
+                resource=ObjectRef(rebac_type, min(denied)),
             )
+
+    def _refusing(self, actor: SubjectRef | None, action: str) -> AbstractContextManager[None]:
+        """Names a refusal of this statement by a guard that names none.
+
+        The statement is refused for ``actor`` as a whole, on no single row:
+        the resource is the model's type with the empty id.
+        """
+        from .audit import naming_denial
+
+        rebac_type = model_resource_type(self.model)
+        return naming_denial(actor, action, ObjectRef(rebac_type, "") if rebac_type else None)
 
     def _guard_bulk_field_writes(self, actor: SubjectRef, kwargs: dict[str, Any]) -> None:
         """Per-field write enforcement for bulk ``QuerySet.update()``.
@@ -2460,14 +2515,22 @@ class RebacQuerySet(models.QuerySet[_M]):
             denied = affected - allowed
             if denied:
                 raise PermissionDenied(
-                    f"Bulk {action}: row outside actor scope. Bulk operations are all-or-nothing."
+                    f"Bulk {action}: row outside actor scope. Bulk operations are all-or-nothing.",
+                    actor=actor,
+                    action=action,
+                    resource=ObjectRef(rebac_type, min(denied)),
                 )
 
     def _guard_bulk_expression_reads(self, actor: SubjectRef, kwargs: dict[str, Any]) -> None:
         gated = gated_read_fields(self.model)
+        rebac_type = model_resource_type(self.model)
+        assert rebac_type is not None
         if gated and any(_has_opaque_write_expression(value) for value in kwargs.values()):
             raise PermissionDenied(
-                "Write expression has opaque SQL over a model with gated fields."
+                "Write expression has opaque SQL over a model with gated fields.",
+                actor=actor,
+                action="write",
+                resource=ObjectRef(rebac_type, ""),
             )
         if runtime_field_deny_mode(self._effective_field_mode()) == "allow":
             return
@@ -2481,7 +2544,12 @@ class RebacQuerySet(models.QuerySet[_M]):
                 continue
             resolved = resolver(query)
             if _has_gated_subquery(resolved):
-                raise PermissionDenied("Write expression reads a subquery over gated fields.")
+                raise PermissionDenied(
+                    "Write expression reads a subquery over gated fields.",
+                    actor=actor,
+                    action="write",
+                    resource=ObjectRef(rebac_type, ""),
+                )
             required.update(
                 column.target.name
                 for column in _expression_columns(resolved)
@@ -2490,8 +2558,6 @@ class RebacQuerySet(models.QuerySet[_M]):
         if not required:
             return
         affected = self._affected_resource_ids_for_guard()
-        rebac_type = model_resource_type(self.model)
-        assert rebac_type is not None
         for field_name in sorted(required):
             allowed = set(
                 held_ids(
@@ -2503,9 +2569,13 @@ class RebacQuerySet(models.QuerySet[_M]):
                     using=self.db,
                 )
             )
-            if affected - allowed:
+            denied = affected - allowed
+            if denied:
                 raise PermissionDenied(
-                    f"Bulk write expression reads denied field read__{field_name}."
+                    f"Bulk write expression reads denied field read__{field_name}.",
+                    actor=actor,
+                    action=f"read__{field_name}",
+                    resource=ObjectRef(rebac_type, min(denied)),
                 )
 
     def _rows_in_scope(self, actor: SubjectRef, *, reason: str) -> RebacQuerySet[_M]:
@@ -2635,19 +2705,29 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
 
     def update(self, **kwargs: Any) -> int:
         from .actors import bypassing, current_actor
+        from .audit import audit_denials, naming_denial
         from .mixins import RebacMixin
-        from .signals import _edge_actor, _gate_backed_rows, audit_backed_denials
+        from .signals import _edge_actor, _gate_backed_rows
         from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
         self._for_write = True
         with (
-            audit_backed_denials(),
+            audit_denials(),
             model_write(model=self.model, using=self.db, names=kwargs) as watched,
         ):
             related_owner = cast(Any, self)._hints.get("instance")
             if not bypassing() and (related_owner is not None or current_actor() is not None):
-                # A generic related manager re-points edges through here.
-                refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
+                # A generic related manager re-points edges through here. The
+                # refusal is the statement's, for the actor the edge gate
+                # would decide for: the owner's pin, else the ambient actor.
+                pinned = related_owner.actor() if isinstance(related_owner, RebacMixin) else None
+                edge_type = model_resource_type(self.model)
+                with naming_denial(
+                    pinned or current_actor(),
+                    "write",
+                    ObjectRef(edge_type, "") if edge_type else None,
+                ):
+                    refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
             related_fk_write = any(
                 isinstance(field, (models.ForeignKey, models.OneToOneField))
                 and {field.name, field.attname} & kwargs.keys()
@@ -2681,8 +2761,9 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
 
     def delete(self) -> tuple[int, dict[str, int]]:
         from .actors import bypassing
+        from .audit import audit_denials
         from .mixins import RebacMixin, delete_collected, deletion_owner
-        from .signals import _gate_backed_rows, audit_backed_denials
+        from .signals import _gate_backed_rows
         from .watch import by_key, model_write, statement_keys
 
         self._for_write = True
@@ -2692,7 +2773,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         # Resource base-manager writes are intentionally unscoped infrastructure
         # operations. Plain tracked roots retain ambient scope for resource cascades.
         unscoped = issubclass(self.model, RebacMixin) or ambient_unscoped
-        with audit_backed_denials(), model_write(model=self.model, using=self.db) as watched:
+        with audit_denials(), model_write(model=self.model, using=self.db) as watched:
             if (
                 not watched
                 or issubclass(self.model, RebacMixin)
@@ -2711,6 +2792,35 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
             self._result_cache = None
             return sum(deleted.values()), dict(deleted)
 
+    def get_or_create(
+        self, defaults: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> tuple[T, bool]:
+        """Django's, owning the denial audit of the save it makes.
+
+        Django creates the row in a transaction of its own, which a refusal
+        rolls back: the refusal is recorded once that has unwound.
+        """
+        from .audit import audit_denials
+
+        with audit_denials():
+            return super().get_or_create(defaults, **kwargs)
+
+    get_or_create.alters_data = True  # type: ignore[attr-defined]
+
+    def update_or_create(
+        self,
+        defaults: Mapping[str, Any] | None = None,
+        create_defaults: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[T, bool]:
+        """Django's, owning the denial audit of the save it makes (see ``get_or_create``)."""
+        from .audit import audit_denials
+
+        with audit_denials():
+            return super().update_or_create(defaults, create_defaults, **kwargs)
+
+    update_or_create.alters_data = True  # type: ignore[attr-defined]
+
     def bulk_create(
         self,
         objs: Iterable[T],
@@ -2721,13 +2831,14 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         unique_fields: Collection[str] | None = None,
     ) -> list[T]:
         from .actors import bypassing
+        from .audit import audit_denials
         from .mixins import RebacMixin
-        from .signals import _gate_backed_rows, audit_backed_denials
+        from .signals import _gate_backed_rows
         from .watch import gate_policy, model_write
 
         self._for_write = True
         candidates = list(objs)
-        with audit_backed_denials(), model_write(model=self.model, using=self.db) as watched:
+        with audit_denials(), model_write(model=self.model, using=self.db) as watched:
             if not issubclass(self.model, RebacMixin):
                 policy = gate_policy(self.db) if watched else None
                 if update_conflicts and update_fields and not bypassing() and policy is not None:
@@ -2753,13 +2864,13 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
     def bulk_update(
         self, objs: Iterable[T], fields: Iterable[str], batch_size: int | None = None
     ) -> int:
-        from .signals import audit_backed_denials
+        from .audit import audit_denials
         from .watch import model_write
 
         self._for_write = True
         field_names = tuple(fields)
         with (
-            audit_backed_denials(),
+            audit_denials(),
             model_write(model=self.model, using=self.db, names=field_names),
         ):
             return super().bulk_update(objs, field_names, batch_size=batch_size)

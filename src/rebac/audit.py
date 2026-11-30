@@ -11,6 +11,10 @@ exactly when the surrounding business transaction does. `defer_to_commit=False`
 writes immediately on the current connection; the row remains subject to any
 enclosing transaction's commit or rollback.
 
+A refused write is audited by its owner: every gated write runs inside
+`audit_denials()`, which writes the refusal's row (`emit_denial()`) once the
+write's own transaction has unwound.
+
 Sync vs async paths
 -------------------
 
@@ -36,15 +40,23 @@ from __future__ import annotations
 import asyncio
 import atexit
 import logging
-from collections.abc import Callable
+import threading
+import weakref
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from asgiref.sync import sync_to_async
-from django.db import transaction
+from django.db import DatabaseError, InterfaceError, router, transaction
 
-from .types import SubjectRef
+from .conf import app_settings
+from .errors import PermissionDenied
+from .types import ObjectRef, SubjectRef
+
+if TYPE_CHECKING:
+    from django.db.backends.base.base import BaseDatabaseWrapper
 
 
 class SaveCheck:
@@ -246,6 +258,265 @@ def emit_bypass(reason: str, *, actor: SubjectRef | None) -> None:
         actor=actor,
         origin=actor,
         reason=reason,
+        defer_to_commit=False,
+    )
+
+
+def _running() -> tuple[int, int | None]:
+    """What the code here runs in: its thread, and its asyncio task if it is in one."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        # No event loop runs in this thread.
+        task = None
+    return threading.get_ident(), None if task is None else id(task)
+
+
+class _Owned:
+    """One outermost write owner: the refusals kept for it, in the order met,
+    each with the write that kept it, and what opened it."""
+
+    __slots__ = ("open", "opener", "refusals")
+
+    def __init__(self) -> None:
+        self.open = True
+        self.opener = _running()
+        self.refusals: list[tuple[PermissionDenied, _Write]] = []
+
+    def holds_this_write(self) -> bool:
+        """Whether a write entered now runs where this owner's write does.
+
+        It does on the thread that opened this owner and, where a task opened
+        it, in that task: code that opened it outside any task is still on
+        the stack under whatever that thread runs meanwhile. A write that
+        only inherited the context (a worker thread, another task) runs on
+        its own, on its own connection, and is its own owner. A write is
+        never entered under one that has ended (``audit_denials``).
+        """
+        thread, task = self.opener
+        now_thread, now_task = _running()
+        return now_thread == thread and task in (None, now_task)
+
+
+class _Write:
+    """One write in progress: an ``audit_denials()`` entered and not yet left.
+
+    ``parent`` is the write still in progress where this one was entered: this
+    write was started within it, on its thread and task (it then shares the
+    parent's owner) or with a copy of its context (a worker thread, a task: it
+    then has an owner of its own). ``recorded`` are the refusals this write
+    must not keep again: those kept by a write inside it that shares its
+    owner, and those whose row an owner started within it has written. They
+    are held weakly, and nothing is left on the refusal: the same instance
+    raised by another write is another refusal.
+    """
+
+    __slots__ = ("open", "owned", "parent", "recorded")
+
+    def __init__(self, parent: _Write | None) -> None:
+        outer: _Owned | None = None if parent is None else parent.owned
+        self.open = True
+        self.parent = parent
+        self.owned: _Owned = outer if outer is not None and outer.holds_this_write() else _Owned()
+        self.recorded: list[weakref.ref[PermissionDenied]] = []
+
+    def keep(self, denied: PermissionDenied) -> None:
+        """Keep a refusal for this write's owner to record when it ends.
+
+        The writes around this one that share the owner are told now: the
+        refusal is on its way out through them.
+        """
+        if not self.owned.open:
+            # The owner ended while this write was suspended inside it (a
+            # generator holding it open): this write records its own refusal.
+            self.owned = _Owned()
+        self.owned.refusals.append((denied, self))
+        self._tell(denied, sharing=True)
+
+    def wrote(self, denied: PermissionDenied) -> None:
+        """The row of a refusal this write kept is written: tell the writes of
+        other owners that this one was started within."""
+        self._tell(denied, sharing=False)
+
+    def _tell(self, denied: PermissionDenied, *, sharing: bool) -> None:
+        kept = weakref.ref(denied)
+        write: _Write | None = self
+        while write is not None:
+            if write.open and (write.owned is self.owned) is sharing:
+                write.recorded.append(kept)
+            write = write.parent
+
+    def has_recorded(self, denied: PermissionDenied) -> bool:
+        """Whether this is a refusal on its way out of a write inside this one."""
+        return any(kept() is denied for kept in self.recorded)
+
+
+_writing: ContextVar[_Write | None] = ContextVar("rebac_denial_write", default=None)
+
+
+@contextmanager
+def audit_denials() -> Iterator[None]:
+    """Own the denial audit of the write inside: one row per refusal, written once.
+
+    A write owner enters this before its transaction. A refusal that passes
+    through is kept, and the outermost owner writes its row once its own
+    transaction has unwound: no row is written inside a transaction the
+    refusal rolls back, and an owner inside another (a save a receiver makes
+    during a save, the batches of ``bulk_update``) writes none itself. A
+    refusal the caller swallows inside the write is written the same way,
+    when the outermost owner ends. The row follows any transaction the caller
+    still holds open, and is durable when that commits.
+
+    What is recorded is what the refusal carries (``PermissionDenied.actor``,
+    ``action`` and ``resource``), never its message. A refusal that does not
+    name all three, as a subject, an action name and an object, is not
+    audited: a subclass may use those names for values of its own. Nothing is
+    kept inside ``check_save``: a denial there is an answer, not an attempt.
+
+    A refusal is kept once on its way out: a write does not keep one that a
+    write inside it has kept, or one whose row a worker it started has
+    written. Any other write that raises it records it: writes that follow
+    each other or run side by side each leave their row, also when the
+    application raises one instance every time. A write that raises again,
+    on its own, the instance a write inside it raised cannot be told from
+    that refusal passing through, and adds no row.
+
+    A row that cannot be written fails the write only where a refusal is
+    already leaving it, as it always has. Where the write was applied, or is
+    failing for another reason, the failure is logged and not raised.
+    """
+    parent = _writing.get()
+    while parent is not None and not parent.open:
+        # A write that has ended is told nothing more. Linked past, it is not
+        # kept by the writes entered in a context that was copied inside it.
+        parent = parent.parent
+    write = _Write(parent)
+    token = _writing.set(write)
+    refused = False
+    try:
+        yield
+    except PermissionDenied as denied:
+        refused = True
+        if (
+            app_settings.REBAC_AUDIT_DENIALS
+            and save_check.get() is None
+            and isinstance(denied.actor, SubjectRef)
+            and isinstance(denied.action, str)
+            and isinstance(denied.resource, ObjectRef)
+            and not write.has_recorded(denied)
+        ):
+            write.keep(denied)
+        raise
+    finally:
+        # Closed before the context is restored: whatever the restore does, no
+        # write entered later joins this one.
+        write.open = False
+        write.recorded.clear()
+        outermost = parent is None or write.owned is not parent.owned
+        if outermost:
+            write.owned.open = False
+        _writing.reset(token)
+        if outermost and write.owned.refusals:
+            _write_kept(write.owned.refusals, refused=refused)
+
+
+def _in_transaction(connection: BaseDatabaseWrapper) -> bool:
+    """Whether a transaction is open on the connection: it is inside an atomic
+    block, or its autocommit is off (the ``AUTOCOMMIT`` setting,
+    ``transaction.set_autocommit(False)``).
+
+    Read from the connection as it is. One that was never opened holds no
+    transaction, and is not opened to ask: until it is opened its autocommit
+    reads as off, and opening it is refused on a thread that runs an event
+    loop.
+    """
+    return connection.in_atomic_block or (
+        connection.connection is not None and not connection.autocommit
+    )
+
+
+def _write_kept(kept: list[tuple[PermissionDenied, _Write]], *, refused: bool) -> None:
+    """Write the rows of an owner that has ended; ``refused`` when a refusal is leaving it.
+
+    Nothing is written into a transaction already marked for rollback (the
+    refusal left one of Django's own blocks that take no savepoint, inside
+    the caller's transaction): no statement runs there, and the row would be
+    discarded with it. Where a transaction is open, the caller's, the row is
+    inserted under a savepoint, so that an insert that fails leaves that
+    transaction usable; in autocommit a failed insert leaves nothing behind,
+    and no transaction is opened for it. An insert that fails is raised where
+    a refusal is leaving the write, and logged where none is.
+    """
+    from .models import PermissionAuditEvent
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    connection = transaction.get_connection(alias)
+    # Popped, not iterated: a refusal's traceback holds its owner's frame.
+    while kept:
+        denied, write = kept.pop(0)
+        if connection.in_atomic_block and connection.needs_rollback:
+            continue
+        try:
+            with transaction.atomic(using=alias) if _in_transaction(connection) else nullcontext():
+                emit_denial(denied)
+        except DatabaseError, InterfaceError:
+            if refused:
+                raise
+            logger.exception(
+                "Denial audit row not written: %s cannot %s %s",
+                denied.actor,
+                denied.action,
+                denied.resource,
+            )
+        else:
+            write.wrote(denied)
+
+
+@contextmanager
+def naming_denial(
+    actor: SubjectRef | None, action: str, resource: ObjectRef | None
+) -> Iterator[None]:
+    """Name a refusal raised inside by a guard that names none.
+
+    A guard shared with reads, or one that refuses a statement for what it
+    would write, does not know the write it stops; the write's own gate does.
+    Only the library's own refusal is named: a subclass raised from inside a
+    guard (by an expression of the application's) is left as it was raised.
+    """
+    try:
+        yield
+    except PermissionDenied as denied:
+        if (
+            type(denied) is PermissionDenied
+            and resource is not None
+            and denied.action is None
+            and denied.resource is None
+        ):
+            denied.actor, denied.action, denied.resource = actor, action, resource
+        raise
+
+
+def emit_denial(denied: PermissionDenied) -> None:
+    """Write the audit row of a refused write, now.
+
+    Audit kind reuses the relevant grant / revoke kind (a denied write is a
+    grant that didn't happen; a denied delete is a revoke that didn't
+    happen). The reason text carries the ``denied:`` prefix so consumers
+    can distinguish denial from successful writes when querying the trail.
+    """
+    from .models import PermissionAuditEvent
+
+    actor, action, resource = denied.actor, denied.action, denied.resource
+    if action == "delete":
+        kind = PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE
+    else:
+        kind = PermissionAuditEvent.KIND_RELATIONSHIP_GRANT
+    emit(
+        kind,
+        actor=actor,
+        origin=actor,
+        target_repr=f"{resource}#{action}",
+        reason=f"denied: {actor} cannot {action} {resource}",
         defer_to_commit=False,
     )
 
