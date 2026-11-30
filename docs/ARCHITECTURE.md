@@ -386,7 +386,8 @@ The additive object form restricts the edge to matching source rows:
 stores these predicates. Filters use the existing scalar backing grammar
 (including false and null), and refer only to the declaring model’s local
 concrete fields, with Django transforms/lookups. Inherited MTI columns requiring
-a parent join and related-row traversals are rejected by `rebac.E009`. The
+a parent join and related-row traversals are rejected by `rebac.E009`, and so
+is a filter on a database-generated column (below). The
 `pk` alias resolves through `_meta.pk`, including MTI parent-link primary keys;
 FK attnames may address their stored scalar values. Empty filters
 are equivalent to a bare ID and retain its existing serialized and rendered form.
@@ -1283,7 +1284,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
-| `rebac.E009` | Error | A field-, attribute- or const-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; or a const-backed relation whose target type has no schema definition. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
+| `rebac.E009` | Error | A field-, attribute- or const-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); or a const-backed relation whose target type has no schema definition. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
 | `rebac.E011` | Error | `Meta.rebac_subject_relation` names a relation the model's effective schema definition does not declare. |
 | `rebac.E014` | Error (database) | The identity of a resource model, a field-backed target or a dynamic attribute container column cannot be compared with stored tuples: it has no canonical wire/column codec (supported: integer/auto, char/text/slug, UUID). Custom encoded field conversions that SQL cannot reproduce are refused. Fixed Boolean attribute anchors do not require a Boolean codec. |

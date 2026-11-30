@@ -166,6 +166,14 @@ Filter values are JSON scalars; Django validates the complete lookup paths.
 A `null` compared with a whole column means SQL NULL, on a `JSONField` too
 (the stored lookup is spelled `isnull`); a `null` compared with a key inside
 a `JSONField` (`"data__flag": null`) matches the JSON scalar `null` at that key.
+
+No filter, and no `rebac:attribute` field, names a database-generated column
+(`GeneratedField`), on the source model or on a model the lookup crosses:
+`rebac.E009` refuses it. A generated column's value is not known before its
+row is written and no write names it, so the gates on the columns a policy
+reads could neither read it from a new row nor see the write that changes
+it. Name the columns it is computed from: where `is_published` is generated
+from `published_at IS NOT NULL`, the filter is `{"published_at__isnull": false}`.
 Both direct checks and lazy queryset scopes read these columns in the
 statement that evaluates the permission, so every write to them is visible to
 the next read: instance saves, queryset and M2M writes, bulk writes and
