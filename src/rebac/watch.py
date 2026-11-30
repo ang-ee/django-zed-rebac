@@ -313,19 +313,43 @@ def published_revision(using: str, backend: LocalBackend) -> str | None:
     Before the first ``sync`` there is none: a write proceeds and reads stay
     closed.  While migrations run, the library's own tables can be missing or
     lack a column; the revision cannot be read then, and the answer is the
-    same.  Inside a transaction the read has its own savepoint, so a failure
-    leaves the caller's transaction usable.  A manual schema is always
-    published.
+    same.  Any other failure of the read (a cancelled statement, a timeout, a
+    lost connection, a refused privilege) is raised: it says nothing about the
+    policy, and a write that could not ask must not go ungated.  Inside a
+    transaction the read has its own savepoint, so a failure leaves the
+    caller's transaction usable.  A manual schema is always published.
     """
     from .models.generation import SchemaGeneration
 
     if backend._schema_is_manual:
         return backend._manual_schema_revision()
-    guard = transaction.atomic(using=using) if connections[using].in_atomic_block else nullcontext()
+    connection = connections[using]
+
+    def guard() -> Any:
+        return transaction.atomic(using=using) if connection.in_atomic_block else nullcontext()
+
     try:
-        with guard:
+        with guard():
             return SchemaGeneration.objects.revision(using)
-    except DatabaseError:
+    except DatabaseError as failure:
+        # The catalog decides, not the error's class or text: both differ by vendor.
+        table = SchemaGeneration._meta.db_table
+        column = next(
+            field.column
+            for field in SchemaGeneration._meta.concrete_fields
+            if field.name == "revision"
+        )
+        try:
+            with guard(), connection.cursor() as cursor:
+                migrated = table in connection.introspection.table_names(cursor) and any(
+                    found.name == column
+                    for found in connection.introspection.get_table_description(cursor, table)
+                )
+        except DatabaseError:
+            # The catalog cannot be read either: nothing shows an unmigrated alias.
+            raise failure from None
+        if migrated:
+            raise
         return None
 
 

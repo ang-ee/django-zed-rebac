@@ -8,9 +8,10 @@
 
 PYTEST := uv run --no-sync pytest -q
 PG := --ds=tests.settings_postgres
-# One PostgreSQL server serves every worker's test database. Beyond a few
-# workers it is the bottleneck, and fresh, unanalyzed tables under that load
-# have produced cursor fetches that ran for the better part of an hour.
+# One PostgreSQL server serves every worker's test database; beyond a few
+# workers it is the bottleneck. (The reads that once ran for the better part
+# of an hour under more workers were autovacuum recording a test's tables as
+# empty; tests/conftest.py now keeps it away from them.)
 PG_WORKERS ?= 4
 # Extra pytest arguments for any test target: make test-pg ARGS=tests/test_read_contract.py
 ARGS ?=

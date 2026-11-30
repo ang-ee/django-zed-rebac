@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -136,6 +138,10 @@ def _every_id(resource_type: str, using: str) -> list[str]:
         named.filter(resource_type=resource_type).order_by().values_list("resource_id", flat=True)
     )
     return sorted({str(value) for value in rows})
+
+
+# The alias a public check is decided on while it is asked for a row (``_check_on``).
+_asked_on: ContextVar[str | None] = ContextVar("rebac_check_asked_on", default=None)
 
 
 class LocalBackend:
@@ -411,7 +417,9 @@ class LocalBackend:
 
         return SchemaGeneration.objects.revision(connection.alias)
 
-    def _cache_generation(self, resource_type: str) -> tuple[Any, ...] | None:
+    def _cache_generation(
+        self, resource_type: str, using: str | None = None
+    ) -> tuple[Any, ...] | None:
         """Return a decision generation for ``resource_type``, or ``None`` to bypass caching.
 
         Decisions are not cached inside a transaction (a rollback would leave
@@ -419,15 +427,22 @@ class LocalBackend:
         a decision about the resource type reads a model column
         (``live_backed_resource_types``). Expired schema snapshots refresh
         before a cache key is reused; warm scope hits perform no SQL.
+
+        ``using`` is the alias a decision was taken on, when it is not the
+        routed one: a transaction open there forbids keeping it as well.
+        Asked while a check is asked for a row (``_asking_on``), the routed
+        alias is that row's.
         """
         from django.db import connections
 
-        from ..models import SchemaDefinition, active_relationship_model
+        from ..models import SchemaDefinition
 
-        candidates = (
-            connections[active_relationship_model().objects.db],
+        candidates = [
+            connections[self._check_alias()],
             connections[SchemaDefinition.objects.db],
-        )
+        ]
+        if using is not None:
+            candidates.append(connections[using])
         from ..snapshot import covers
 
         for candidate in candidates:
@@ -603,11 +618,79 @@ class LocalBackend:
         consistency: Consistency | None = None,
         at_zookie: Zookie | None = None,
     ) -> CheckResult:
+        return self._decide_on(
+            self._check_alias(),
+            subject=subject,
+            action=action,
+            resource=resource,
+            context=context,
+            consistency=consistency,
+            at_zookie=at_zookie,
+        )
+
+    def _check_on(self, using: str, **question: Any) -> CheckResult:
+        """``check_access`` decided on ``using``.
+
+        The public check names no alias and is decided where the relationship
+        model's reads are routed. A decision about rows of one alias (the rows a
+        queryset read, the row a gated write writes) is taken on that alias.
+        Where that is the routed alias, the question is the public one.
+        """
+        from ..models import active_relationship_model
+
+        if using == active_relationship_model().objects.db:
+            with self._asking_on(using):
+                return self.check_access(**question)
+        return self._decide_on(using, **question)
+
+    def _has_on(self, using: str, **question: Any) -> bool:
+        """``has_access`` decided on ``using`` (``_check_on``)."""
+        from ..models import active_relationship_model
+
+        if using == active_relationship_model().objects.db:
+            with self._asking_on(using):
+                return self.has_access(**question)
+        return self._decide_on(using, **question).allowed
+
+    def _check_alias(self) -> str:
+        """The alias a public check is decided on now.
+
+        The one it is being asked on for a row (``_asking_on``), else where the
+        relationship model's reads are routed.
+        """
+        from ..models import active_relationship_model
+
+        return _asked_on.get() or active_relationship_model().objects.db
+
+    @contextmanager
+    def _asking_on(self, using: str) -> Iterator[None]:
+        """Decide the public checks made inside on ``using``.
+
+        A router can pick a database for each call. A question about a row of
+        ``using`` that has been compared with the routed alias is not routed a
+        second time, to another database.
+        """
+        token = _asked_on.set(using)
+        try:
+            yield
+        finally:
+            _asked_on.reset(token)
+
+    def _decide_on(
+        self,
+        using: str,
+        *,
+        subject: SubjectRef,
+        action: str,
+        resource: ObjectRef,
+        context: dict[str, Any] | None = None,
+        consistency: Consistency | None = None,
+        at_zookie: Zookie | None = None,
+    ) -> CheckResult:
         if not _enforcing():
             return CheckResult.has(reason=_UNENFORCED)
         self._validate_consistency(consistency, at_zookie)
         from ..compile.read import check
-        from ..models import active_relationship_model
 
         return check(
             backend=self,
@@ -615,7 +698,7 @@ class LocalBackend:
             action=action,
             actor=subject,
             context=context,
-            using=active_relationship_model().objects.db,
+            using=using,
             fresh=consistency is not None or at_zookie is not None,
         )
 
@@ -814,8 +897,13 @@ class LocalBackend:
         action: str,
         resource_type: str,
         context: dict[str, Any] | None = None,
+        using: str | None = None,
     ) -> bool:
-        """Whether the actor holds the action on every object of the type."""
+        """Whether the actor holds the action on every object of the type.
+
+        ``using`` is the database whose rows are asked about; without one the
+        question goes where the relationship model's reads are routed.
+        """
         if not _enforcing():
             return True
         from ..compile.read import grants_all
@@ -826,7 +914,7 @@ class LocalBackend:
             resource_type=resource_type,
             action=action,
             actor=subject,
-            using=active_relationship_model().objects.db,
+            using=using or active_relationship_model().objects.db,
             context=context,
         )
 

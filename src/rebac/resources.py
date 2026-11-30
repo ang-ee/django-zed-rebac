@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from ._id import resource_id_attr, subject_id_attr, type_with_prefix
 from .conf import app_settings
-from .types import ObjectRef
+from .types import CheckResult, ObjectRef, SubjectRef
 
 
 def user_subject_type() -> str:
@@ -130,6 +130,75 @@ def rebac_resource(*, type: str, id_attr: str = "pk") -> Callable[[type], type]:
         return cls
 
     return _decorator
+
+
+def row_alias(obj: Any, action: str | None = None) -> str | None:
+    """The database a stored row is asked about.
+
+    A question about reading it (the model's read action, a ``read__<field>``
+    gate) is about the values in hand, and is asked where they were read. Any
+    other question is about what a write may do, and is asked where the row's
+    writes go: its own database, unless a router sends its model's writes
+    elsewhere (a replica's row is then asked about on the primary). ``action``
+    of ``None`` asks for the write side.
+
+    An object no read or save produced, and one that is no model instance, has
+    no database: the question goes where the backend routes a point check.
+    """
+    from django.db import models, router
+
+    if not isinstance(obj, models.Model) or obj._state.db is None:
+        return None
+    # Through the instance: a lazy wrapper (``request.user``) is a model
+    # instance to ``isinstance`` and its own class to ``type``.
+    meta = obj._meta
+    if action is not None and (
+        action.startswith("read__")
+        or action == getattr(meta, "rebac_default_action", "read")
+        or action == "read"
+    ):
+        return obj._state.db
+    return router.db_for_write(meta.model, instance=obj)
+
+
+def check_row(
+    active: Any,
+    obj: Any,
+    *,
+    subject: SubjectRef,
+    action: str,
+    resource: ObjectRef,
+    **options: Any,
+) -> CheckResult:
+    """A point check of ``active`` (the caller's backend) about ``obj``, on the row's database.
+
+    ``resource`` is the object's reference and ``options`` the check's other
+    arguments (``context``, ``consistency``), passed as the caller gave them.
+    An object with no database of its own, and a backend that names none, are
+    asked the public question.
+    """
+    alias = row_alias(obj, action)
+    decide_on = getattr(active, "_check_on", None)
+    question: dict[str, Any] = {
+        "subject": subject,
+        "action": action,
+        "resource": resource,
+        **options,
+    }
+    if alias is None or decide_on is None:
+        return cast(CheckResult, active.check_access(**question))
+    return cast(CheckResult, decide_on(alias, **question))
+
+
+def has_row(
+    active: Any, obj: Any, *, subject: SubjectRef, action: str, resource: ObjectRef
+) -> bool:
+    """``check_row`` as a Boolean, through the backend's ``has_access``."""
+    alias = row_alias(obj, action)
+    decide_on = getattr(active, "_has_on", None)
+    if alias is None or decide_on is None:
+        return bool(active.has_access(subject=subject, action=action, resource=resource))
+    return bool(decide_on(alias, subject=subject, action=action, resource=resource))
 
 
 def to_object_ref(obj: Any) -> ObjectRef:

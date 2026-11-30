@@ -5,6 +5,167 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+Security fixes. They close four ways a decision was taken on something other than what it decided
+about, or not taken at all: a row decided on a database other than the one it was read from or is written to,
+a column value changed in place and not seen as changed, a write left ungated when the policy revision could
+not be read, and permission projections that compared equal. It also fixes async sign-in with `RebacBackend`
+listed. Each entry under Fixed names the releases it was found in (earlier ones were not examined) and what
+exposure needs. An application that uses one database is not exposed to the first two entries, with one
+exception (a `refresh_from_db()` of a row built by hand, under an actor), and otherwise sends the statements
+it sent with 0.38.1. The fixes change behaviour in the places listed under Upgrade.
+
+### Fixed
+
+- **A row is decided on the database it was read from** (0.31.0 and later). A queryset's statement is scoped
+  on the database it reads. The decisions taken beside that statement were not: which `read__<field>` columns
+  the reader sees on a fetched row, whether the reader holds the rows a `rebac_select_related()` joined, and
+  whether a gated field may be selected as a value (`values()`, `values_list()`), filtered on or ordered by.
+  All asked on the model's read alias from the router, or where the relationship model's reads are routed,
+  whatever database the queryset was routed to (`.using()`, or a router that reads an instance hint).
+  Exposure needs the same model read from two databases that hold different grants: a reader then saw on one
+  a field they hold only on the other, and a joined row they may read only on the other; in the other
+  direction a field or a joined row they hold was withheld. Each row is now decided on the alias it was read
+  from (`_state.db`), the conditional-grant lookup of `REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL = False`
+  included, and a queryset's field gates on the queryset's alias; a queryset nested in another runs in
+  that statement, and its field gates are asked on that statement's database, each time the statement
+  runs on another one.
+  `refresh_from_db()` reads through Django's unscoped manager on the strength of the decision that loaded
+  the row. Two refreshes have no such decision behind them: one from a database that holds other data
+  (`using=`, or a `from_queryset` of the caller's, which is given no hint of the instance and with no
+  router reads the default database), which showed that database's values under the first one's
+  decision, and the first read of a row built by hand (`Model(pk=…).refresh_from_db()`), which no
+  decision covered on any number of databases. Under an actor each is now refused unless the row is
+  readable where it is read, and the fields hidden there are hidden. A database holds the row's own data
+  when the router writes rows read there where it writes this one, as a primary and its replicas: a
+  refresh between those is not decided again. The row asked about is the one stored under the
+  instance's primary key, which is what Django reads: where rows are identified by another column
+  (`Meta.rebac_id_attr`), by the identity stored there, not the one the instance holds.
+- **An instance's write gates are decided on the database the write goes to** (0.24.0 and later; the save and
+  delete gates since 0.1.3). A queryset `update()` or `delete()` was decided on the queryset's database. An
+  instance was not: the `write` and `delete` gates of `save()` and `delete()`, the `write__<field>` gates, the
+  `read__<field>` check of a write expression, the `write` check on the rows a many-to-many or backed-column
+  change reaches, and the stored parents a new row is created under were all asked where the relationship
+  model's reads are routed. Exposure needs two databases with different grants, as above: a writer of a row on
+  one could save and delete the row of the same id on the other, where they may only read it; in the other
+  direction a write they hold was refused. The gates now decide on the alias the write runs on.
+  A related manager's `add()`, `remove()`, `set()` and `clear()` were preflighted on the manager's read alias,
+  which takes no hint from the instance; they are preflighted on the alias Django writes the rows to.
+  `save(using=)` to another database than the row's writes go to compared the row with the values loaded
+  from its own, so a `write__<field>` gate was not asked for a field that differs on the second; every
+  field such a save writes now counts as changed, in that save and in the saves that follow it there. So
+  does every field a refresh from another database did not load. A replica's row saved to its primary is
+  compared with what was loaded, as before.
+- **What is asked about a row is asked on the row's database.** `instance.check_access()`, `has_access()`
+  and `denied_read_fields()`, and the entry points that are handed a row (`RebacBackend.has_perm(user, perm,
+  obj)`, the DRF permission's `has_object_permission`, `check_permission(action, instance)` and
+  `@require_permission(resource_arg=…)`), asked where the relationship model's reads are routed. A question
+  about reading the row (the model's read action, a `read__<field>` gate) is now asked on the database it
+  was read from; any other, an application's own action included, on the database its writes go to, which
+  is its own unless a router sends its model's writes elsewhere.
+- **A value changed in place is a changed field** (0.1.3 and later). A `write__<field>` gate is asked for the
+  fields a save changes, found by comparing the instance with the values it was loaded with. The comparison
+  held the loaded objects themselves, so a JSON object or list changed in place (`row.data["k"] = v`,
+  `row.tags.append(v)`) reported no change: the gate was not asked and the value was stored, by a writer who
+  holds `write` and not `write__<field>`. Assigning a new value was refused as intended. Exposure needs a
+  `write__<field>` gate on a column whose value can change in place (`JSONField`, an array or hstore column,
+  a custom field with such a value). A loaded value that can change in place is now kept frozen, and a JSON
+  column's value is compared as the text the column stores: `1` changed to `true` or to `1.0`, equal in
+  Python, is a change. Inside the lists, tuples, sets and mappings of any other column the same three are
+  told apart, a mapping's keys included. The same comparison chooses the columns written back for a row
+  loaded with a hidden field, where an in-place change was silently not stored; it is stored now.
+- **A write whose policy-revision read fails is not an ungated write** (0.25.3 and later). A model write asks
+  once which policy is published on its database; with none (before the first `sync`, or while a migration has
+  not yet created the library's tables) there is nothing to gate. Any `DatabaseError` from that read was taken
+  for that state, so a cancelled statement, a statement timeout or a refused privilege left the write that
+  followed without the gates on the columns the policy reads: a change to a many-to-many or foreign key that
+  grants access through a relation, which no model's own `write` check covers. Now an alias has no policy only
+  when its catalog shows no revision column; any other failure of the read is raised to the writer, and the
+  write does not run.
+- **Two permission projections are equal only when they project the same permission** (0.31.0 and later).
+  `permission_expression()` kept the row's identity column in an attribute named `identity`, the name Django's
+  `Expression` compares and hashes by, so every projection on a model was equal to every other, whatever its
+  action and actor. A grouped query naming two of them (`.values("can_read", "can_write").annotate(...)`)
+  grouped by one: on SQLite a row the actor may not read was counted under `can_read = True`; PostgreSQL
+  refused the statement. The projections of one query, selected per row, were right.
+- **No decision is kept inside a transaction on the database it was decided on.** Inside an evaluator scope
+  a field-visibility decision and a constant-arm witness are kept for the request, outside a transaction. The
+  transaction looked at was one on the databases the backend routes to, so a decision taken on another
+  database inside a transaction there was kept across its rollback.
+- **A question about a row is sent to its database once.** Under a router that picks a database for each
+  call, a check that had compared the row's database with the routed one asked the router again and could
+  be decided on another; and inside an evaluator scope a point check's answer, kept for the request, could
+  be returned for a question the router had just sent elsewhere. The check is now decided on the database
+  it compared, and an answer is kept under the database it was decided on.
+- **Async sign-in works with `RebacBackend` listed.** The backend defined no `aauthenticate`, which Django
+  6.1's `aauthenticate()` awaits on every listed backend: a failed async sign-in raised `AttributeError` when
+  `ModelBackend` was listed first, and every async sign-in raised when `RebacBackend` was. It now has
+  `aauthenticate` and `aget_user`, which claim no identity, as their sync forms do.
+
+### Upgrade
+
+- **An application with several databases that hold different grants** gets the decisions of the database in
+  question, in both directions: what was wrongly shown or written is refused, and what was wrongly withheld or
+  refused is allowed. A row is asked about reading on the database it was read from, and about anything
+  else on the database its writes go to. A row read from a database that holds none of the library's
+  tables cannot be asked about there: `instance.has_access()` raises that database's error, where it was
+  answered from another database's grants. Ask the backend, whose question names no database:
+  `backend().has_access(subject=…, action=…, resource=to_object_ref(row))`.
+- **An action of the application's own** (`export`, `download`) is not a read to the library: with a
+  router that sends a model's writes to another database than its rows are read from, it is asked about
+  on the write database. Between a primary and its replicas the answer is the same.
+- **A queryset nested in a statement on another database** (`Outer.objects.using(alias).filter(x__in=
+  Inner.objects.with_actor(a))`) has its field gates asked on the statement's database. Its row scope is
+  still built for the database its own router gives: inside an evaluator scope that can leave out rows the
+  actor holds on the statement's database, and never shows more. Name the database on the nested queryset
+  as well (`Inner.objects.using(alias)`), and it is scoped there.
+- **Under a router that rotates over several replicas**, an answer kept for a request inside an evaluator
+  scope is kept for each replica it was decided on: a repeated question is asked once on each replica the
+  router picks in that request, where it was asked once.
+- **With a primary and read replicas**, an instance's write gates, and what is asked about writing a row,
+  are read on the write alias: the answers are those of the primary. What is asked about reading a row is
+  read where the row was read, a replica included.
+- **A `refresh_from_db()` under an actor from a database that holds other data (`using=…`, or a
+  `from_queryset` that reads another database than the row's), or of a row built by hand,**
+  sends one or two more statements (the row's read check, and its field visibility; one more where rows
+  are identified by another column than the primary key), raises `PermissionDenied` when the actor may
+  not read the row there, and hides the fields hidden there. A key no row holds is refused the same way
+  for an actor who could not read such a row, where it raised `DoesNotExist`. A refresh of some fields
+  also loads the row's identity. Under `sudo()`, for a row a queryset loaded and refreshed where the
+  router places it, and between a primary and its replicas, a refresh reads as before. A refresh that
+  names a database, or reads through a queryset of the caller's, asks the router where the row's writes
+  go (`db_for_write`), with or without an actor.
+- **A row saved to another database than its own** (`save(using=…)`, not a replica's row to its primary)
+  is compared with nothing from then on: each later save of that instance writes every field and asks
+  every `write__<field>` gate, until the row is read again.
+- **A `write__<field>` gate on a column whose value changes in place** is now asked when it does. A writer
+  without that gate who changed such a value in place is refused, as they were when assigning a new one.
+  For a JSON column, a value equal in Python and different in the column (`1` and `true`) is a change.
+- **A custom field's value with no equality of its own** (its class defines no `__eq__`) is compared by
+  identity, as before: replacing it is a change, and a change made inside it is not seen. Nor is a change
+  to state a value's own pickling leaves out (`__getstate__`, `__reduce__`). A value of a type of the
+  application's own is compared as that type compares it. **A value that can be neither
+  pickled nor copied** has nothing to compare against, and its field counts as changed at every save: its
+  `write__<field>` gate, if it has one, is asked each time.
+- **A write on a database whose policy revision cannot be read** raises that database error. Before, it ran
+  without the gates on the policy's columns.
+- **Reading a row costs a little more where it has a JSON, array or other in-place value:** the value is
+  pickled once when the row loads. Measured: under half a microsecond for a small value, 5 for a 2 KB one,
+  155 for a 142 KB one.
+
+### Documentation
+
+- **What a write gate locks.** `docs/ARCHITECTURE.md` said a gate locks the rows it decides on. Only the gate
+  on a column the policy reads does. A write that changes no such column (`save(update_fields=…)`, a save of
+  a row loaded with a hidden field, a queryset `update()`, `bulk_update()`, a delete) takes no lock, and can
+  run after another connection has committed a change to what its check read. The document now says so, and
+  that a rule which must hold against concurrent writers ("a published row never changes") needs the model's
+  own lock or a database constraint.
+- **Why a PostgreSQL test read can run for minutes.** `CONTRIBUTING.md` and the `Makefile` blamed "fresh,
+  unanalyzed tables under load". The cause is autovacuum: due on a table after an earlier test's rolled-back
+  rows, it visits it during a later test and records it as empty, and PostgreSQL then plans every read of it
+  as if it were. The suite now switches autovacuum off for the tables of its PostgreSQL test databases
+  (`tests/conftest.py`); an application's own test suite is exposed the same way.
+
 ## [0.38.1] — 2026-11-25
 
 Partial support for SQLite 3.54, which uv's CPython 3.14.10 bundles. SQLite 3.54 refuses the statements a wide

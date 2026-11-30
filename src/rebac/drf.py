@@ -105,7 +105,10 @@ class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-pa
                 or any(isinstance(obj, cls) for cls in _resource_registry)
             )
             return not declared
-        return backend().has_access(subject=subject, action=rebac_action, resource=resource)
+        from .resources import has_row
+
+        # A row is asked about on its own database, as its own check_access() is.
+        return has_row(backend(), obj, subject=subject, action=rebac_action, resource=resource)
 
 
 class RebacFilterBackend(BaseFilterBackend):  # type: ignore[misc]  # untyped third-party base

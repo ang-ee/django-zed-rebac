@@ -20,7 +20,9 @@ from rebac.clock import application_now
 from rebac.compile import read
 from rebac.errors import MissingActorError
 from rebac.evaluator import evaluator_scope
+from rebac.models import active_relationship_model
 from rebac.models.generation import SchemaGeneration
+from rebac.models.resource import RebacResource
 from rebac.schema import parse_zed
 from rebac.types import PermissionResult, RelationshipFilter
 from tests import reference_harness
@@ -677,9 +679,12 @@ def test_context_accessible_enumerates_more_ids_than_the_sqlite_parameter_limit(
     )
     if connection.vendor == "postgresql":
         # A bulk load inside the test's transaction leaves the planner without
-        # statistics, and it then nests loops over the whole load.
+        # statistics, and it then nests loops over the whole load. The tables
+        # this test filled, by name: the others hold only rolled-back rows,
+        # and analyzed now they would be recorded as empty (tests/conftest.py).
         with connection.cursor() as cursor:
-            cursor.execute("ANALYZE")
+            for model in (Post, active_relationship_model(), RebacResource):
+                cursor.execute(f"ANALYZE {connection.ops.quote_name(model._meta.db_table)}")
     args = dict(
         backend=active, resource_type="blog/post", action="read", actor=ALICE, using="default"
     )

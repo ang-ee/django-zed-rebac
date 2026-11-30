@@ -875,7 +875,8 @@ def _constant_witnesses(
                 position = len(signatures)
                 signatures.append(signature)
                 generations = tuple(
-                    _backend_cache_key(operation.backend, type_) for type_ in arm.reads
+                    _backend_cache_key(operation.backend, type_, operation.using)
+                    for type_ in arm.reads
                 )
                 kept = None if fresh or None in generations else generations
                 statements.append((signature, kept))

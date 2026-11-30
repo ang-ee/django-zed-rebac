@@ -108,15 +108,30 @@ def guard_selected_related_instances(
         action = str(getattr(model._meta, "rebac_default_action", "read"))
         # Django creates a separate related instance for each joined root row.
         # IDs are checked once; every in-memory copy of that ID is stamped and redacted.
-        held_by_model[model] = set(
-            held_ids(
-                active_backend,
-                subject=actor,
-                action=action,
-                model=model,
-                resource_ids=rows_by_id,
+        # They are checked on the alias the joined rows were read from: the
+        # statement that read them ran there.
+        read_on: dict[str | None, list[str]] = {}
+        for key, copies in rows_by_id.items():
+            for alias in {row._state.db for row in copies.values()}:
+                read_on.setdefault(alias, []).append(key)
+        held_on = {
+            alias: set(
+                held_ids(
+                    active_backend,
+                    subject=actor,
+                    action=action,
+                    model=model,
+                    resource_ids=keys,
+                    using=alias,
+                )
             )
-        )
+            for alias, keys in read_on.items()
+        }
+        held_by_model[model] = {
+            key
+            for key, copies in rows_by_id.items()
+            if all(key in held_on[row._state.db] for row in copies.values())
+        }
     if showing == "fallback":
         # A row the actor does not hold, of a model with display fields, is shown with them.
         delivered = False

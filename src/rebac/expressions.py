@@ -48,15 +48,16 @@ class _Permission(models.Expression):
         self.model = model
         self.action = action
         self.actor = actor
-        self.identity: Any = models.F(resource_id_attr(model))
+        # Not ``identity``: Django's ``Expression`` compares and hashes by that name.
+        self.row_identity: Any = models.F(resource_id_attr(model))
         self.owner_lookup = "pk"
         self.row_model: type[models.Model] | None = None
 
     def get_source_expressions(self) -> list[Any]:
-        return [self.identity]
+        return [self.row_identity]
 
     def set_source_expressions(self, exprs: Any) -> None:
-        [self.identity] = exprs
+        [self.row_identity] = exprs
 
     def resolve_expression(
         self,
@@ -82,7 +83,7 @@ class _Permission(models.Expression):
         clone = self.copy()
         clone.row_model = row_model
         clone.owner_lookup = "__".join([*path, "pk"])
-        clone.identity = models.F("__".join([*path, resource_id_attr(self.model)]))
+        clone.row_identity = models.F("__".join([*path, resource_id_attr(self.model)]))
         return super(_Permission, clone).resolve_expression(
             query, allow_joins, reuse, summarize, for_save
         )
@@ -103,7 +104,7 @@ class _Permission(models.Expression):
                     subject=self.actor,
                     action=self.action,
                     using=using,
-                    identity=self.identity,
+                    identity=self.row_identity,
                 )
             if condition is None:
                 rows = self.model._default_manager.all().using(using)

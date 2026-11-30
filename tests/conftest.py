@@ -13,6 +13,34 @@ def pytest_configure() -> None:
     django.setup()
 
 
+@pytest.fixture(scope="session")
+def django_db_setup(django_db_setup, django_db_blocker):
+    """Keep autovacuum away from the test database's tables on PostgreSQL.
+
+    A test's rows are uncommitted or rolled back. Autovacuum becomes due on a
+    table after an earlier test's rolled-back rows, visits it during a later
+    test, and records it as empty (``reltuples = 0`` over the pages in use).
+    PostgreSQL then takes the table to be empty whatever that test inserts and
+    nests loops over it: a read of milliseconds runs for minutes, more often the
+    slower the machine. A table never vacuumed is estimated from its size.
+
+    A test that needs statistics analyzes the tables it filled, by name: a
+    database-wide ``ANALYZE`` records every other table the same way, and
+    nothing vacuums them afterwards.
+    """
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return
+    with django_db_blocker.unblock(), connection.cursor() as cursor:
+        cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+        for (table,) in cursor.fetchall():
+            cursor.execute(
+                f"ALTER TABLE {connection.ops.quote_name(table)} "
+                "SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
+            )
+
+
 @pytest.fixture(autouse=True)
 def isolated_process_state():
     """Keep each worker's test order independent without touching test DB policy.

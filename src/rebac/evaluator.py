@@ -32,8 +32,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from .schema.cache import SchemaScope, schema_operation
@@ -80,12 +81,16 @@ class _BackendKey:
 
 
 def _backend_cache_key(
-    backend: LocalBackend, resource_type: str
+    backend: LocalBackend, resource_type: str, using: str | None = None
 ) -> tuple[_BackendKey, Hashable | None] | None:
     # LocalBackend refreshes expired or invalidated schema snapshots before
     # a cached permission answer can be reused, and declines caching for
     # resource types whose evaluation reads live ORM facts.
-    value = backend._cache_generation(resource_type)
+    value = (
+        backend._cache_generation(resource_type)
+        if using is None
+        else backend._cache_generation(resource_type, using)
+    )
     if value is None:
         return None
     return _BackendKey(backend), value
@@ -151,31 +156,34 @@ class PermissionEvaluator:
         a stale-tolerant read and a freshness-pinned read against the
         same key are different operations.
         """
+        # The alias the answer is decided on is part of what it is kept under,
+        # and the backend is asked on that alias: a router that picks a database
+        # for each call would otherwise answer from another than the key names.
+        asking = getattr(backend, "_asking_on", None)
+        alias: str | None = backend._check_alias() if asking is not None else None
+        on_alias: Callable[[], AbstractContextManager[None]] = (
+            partial(asking, alias) if asking is not None else nullcontext
+        )
+
+        def ask(**options: Any) -> CheckResult:
+            with on_alias():
+                return backend.check_access(
+                    subject=subject, action=action, resource=resource, context=context, **options
+                )
+
         context_key = _ctx_key(context)
         if consistency is not None or at_zookie is not None or context_key is None:
-            return backend.check_access(
-                subject=subject,
-                action=action,
-                resource=resource,
-                context=context,
-                consistency=consistency,
-                at_zookie=at_zookie,
-            )
-        backend_key = _backend_cache_key(backend, resource.resource_type)
+            return ask(consistency=consistency, at_zookie=at_zookie)
+        with on_alias():
+            # Whether an answer may be kept depends on that alias's transaction.
+            backend_key = _backend_cache_key(backend, resource.resource_type)
         if backend_key is None:
-            return backend.check_access(
-                subject=subject, action=action, resource=resource, context=context
-            )
-        key = (*backend_key, str(subject), action, str(resource), context_key)
+            return ask()
+        key = (*backend_key, alias, str(subject), action, str(resource), context_key)
         if key in self._check_cache:
             self._check_cache.move_to_end(key)
             return self._check_cache[key]
-        result = backend.check_access(
-            subject=subject,
-            action=action,
-            resource=resource,
-            context=context,
-        )
+        result = ask()
         if result.result is not PermissionResult.CONDITIONAL_PERMISSION:
             self._store_check(key, result)
         return result
@@ -216,8 +224,9 @@ class PermissionEvaluator:
             return {}
         if not candidates:
             return {name: set() for name in names}
+        # Eligibility is the transaction state of the alias decided on.
         backend_key = (
-            _backend_cache_key(backend, resource_type)
+            _backend_cache_key(backend, resource_type, using)
             if len(candidates) <= self._max_size
             else None
         )

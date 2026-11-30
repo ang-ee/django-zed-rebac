@@ -63,9 +63,18 @@ gh run view <run-id> --log-failed               # the log of each failed step
   and prints the same line. The data lives in memory and is gone after
   `make pg-down`.
 - PostgreSQL targets run `PG_WORKERS` workers (default 4), not one per core:
-  one server serves every worker's test database and is the bottleneck, and
-  under 18 workers a cursor fetch on fresh, unanalyzed tables has run for
-  most of an hour. Override with `make test-postgres PG_WORKERS=2`.
+  one server serves every worker's test database and is the bottleneck.
+  Override with `make test-postgres PG_WORKERS=2`.
+- The suite switches autovacuum off for the tables of its PostgreSQL test
+  databases (`tests/conftest.py`). A test's rows are uncommitted or rolled
+  back; autovacuum, due on a table after an earlier test's rows, visits it
+  during a later test and records it as empty, and PostgreSQL then plans
+  every read of it as if it were, whatever the test inserts. That, not
+  unanalyzed tables, is what made a read run for most of an hour under 18
+  workers: a table never vacuumed is estimated from its size. A test that
+  needs statistics runs `ANALYZE` on the tables it filled, by name
+  (`tests/test_scope_plans.py`); a database-wide `ANALYZE` records every
+  other table as empty for the rest of the run.
 - Any other disposable PostgreSQL works: point `REBAC_TEST_POSTGRES_URL` at a
   database whose role may create databases. Pytest-django adds worker-specific
   test database names. `tests.settings_postgres` fails if the URL is absent;

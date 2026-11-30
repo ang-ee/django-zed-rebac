@@ -645,3 +645,14 @@ class ScopeProfile(RebacMixin):
 
     class Meta:
         rebac_resource_type = "scope/profile"
+
+
+class MutableDoc(RebacMixin):
+    """A row whose columns hold values that can change in place (the field write gates)."""
+
+    title = models.CharField(max_length=100, default="")
+    data = models.JSONField(default=dict)
+    tags = models.JSONField(default=list)
+
+    class Meta:
+        rebac_resource_type = "blog/mutabledoc"

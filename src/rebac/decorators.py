@@ -9,8 +9,8 @@ from typing import Any
 
 from .actors import current_actor, enforcing, is_sudo
 from .errors import NoActorResolvedError, PermissionDenied
+from .resources import check_row, to_object_ref
 from .resources import rebac_resource as _rebac_resource_register
-from .resources import to_object_ref
 from .types import CheckResult, ObjectRef, SubjectRef
 
 rebac_resource = _rebac_resource_register
@@ -51,8 +51,19 @@ def check_permission(
         subject = to_subject_ref(actor) if actor is not None else current_actor()
     if subject is None:
         raise NoActorResolvedError(f"check_permission({action!r}) called with no actor in scope")
-    ref = resource if isinstance(resource, ObjectRef) else to_object_ref(resource)
-    return backend().check_access(subject=subject, action=action, resource=ref, context=context)
+    if isinstance(resource, ObjectRef):
+        return backend().check_access(
+            subject=subject, action=action, resource=resource, context=context
+        )
+    # A row is asked about on its own database, as its own check_access() is.
+    return check_row(
+        backend(),
+        resource,
+        subject=subject,
+        action=action,
+        resource=to_object_ref(resource),
+        context=context,
+    )
 
 
 def require_permission(
@@ -120,19 +131,22 @@ def require_permission(
                 )
 
             # Resolve resource.
+            asked: Any
             if resource_arg is not None:
                 obj = bound.arguments[resource_arg]
                 if obj is None:
                     raise ValueError(f"resource_arg {resource_arg!r} produced no value")
                 resource = to_object_ref(obj)
+                # The object itself: a stored row is asked about on its own database.
+                asked = obj
             elif resource_type is not None:
-                resource = ObjectRef(resource_type, resource_id or "")
+                resource = asked = ObjectRef(resource_type, resource_id or "")
             else:
                 raise ValueError(
                     "@require_permission requires either resource_type=... or resource_arg=..."
                 )
 
-            result = check_permission(action, resource, actor=actor_ref)
+            result = check_permission(action, asked, actor=actor_ref)
             if not result.allowed:
                 raise PermissionDenied(f"Denied: {actor_ref} cannot {action} {resource}")
             return fn(*args, **kwargs)

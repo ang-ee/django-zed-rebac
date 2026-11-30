@@ -2603,12 +2603,26 @@ policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
 repaired while it disagrees with the models.
 
-**What a gate does not lock.** A gate locks the rows it decides on. It does
-not lock the tuples or the other rows its decision reads, and writers of
-different rows share no lock. A grant revoked concurrently is not serialized
-with a write that was authorized before the revocation committed. An
-application that needs a stronger order uses a stronger transaction protocol
-of its own.
+**What a gate locks, and what it does not.** One gate takes a lock: the gate
+on a column the policy reads locks the rows whose stored values it compares
+(above). The write check itself reads the row and does not lock it. A write
+that changes no column the policy reads therefore sends no locking statement,
+and is not serialized with another transaction's change to the same row:
+`save(update_fields=…)`, a `save()` of a row loaded with a hidden field (it
+names only the changed columns), a queryset `update()`, `bulk_update()` and an
+instance or queryset `delete()` can each run after another connection has
+committed a change to what their check read, inside the caller's own
+transaction as well. A full `save()` writes the policy's columns back and so
+passes the locking gate. No gate locks the tuples or the other rows its
+decision reads, and writers of different rows share no lock. A grant revoked
+concurrently is not serialized with a write that was authorized before the
+revocation committed.
+
+A rule that must hold against concurrent writers, such as "a published row
+never changes", is the model's to enforce: lock the row before the check
+(`select_for_update()` in the caller's transaction) or state it as a database
+constraint. A permission cannot close that window. An application that needs
+a stronger order uses a stronger transaction protocol of its own.
 
 #### What a consumer must know
 
@@ -3459,7 +3473,21 @@ and aliases beyond the destination row, so a destination-row check cannot
 establish source access.
 `refresh_from_db()` preserves fields already redacted on that instance, even
 when the refresh explicitly names one of them; refresh never reveals a hidden
-database value through Django's unscoped base manager.
+database value through Django's unscoped base manager. Two refreshes have no
+such decision behind them, and under an actor are decided where they read: a
+refresh from a database that holds other data than the row's (`using=`, or a
+`from_queryset` of the caller's, which is given no hint of the instance and
+with no router reads the default database), and the first read of a row built
+by hand (`Model(pk=…).refresh_from_db()`). The row must be readable there, and
+the fields hidden there are hidden as well. A database holds the row's own
+data when the router writes rows read there where it writes this one, as a
+primary and its replicas; a refresh between those, and one the router places
+for the instance, is not decided again. Django refreshes by
+primary key, so the row asked about is the one stored under that key: where
+`Meta.rebac_id_attr` names another column, one statement reads the identity
+stored there first, and a refresh of some fields loads it with them. After a
+refresh from another database the values it loaded are the row's loaded
+values; a field it did not load counts as changed at the next save.
 
 When the goal is to load a row *in order to mutate it* (resolve an
 update/delete target, then write a different column), redaction would hide
@@ -4344,9 +4372,31 @@ stable across patch releases. `rebac._internal.*` is private.
 8. **Multi-database relationship resolution.** Relationship rows, scoped
 models and backing-path models must share the operation's database alias,
 because one statement joins them; `rebac.E015` rejects cross-database routing.
-Querysets carry their alias into compiled reads; write owners use their write
-alias throughout a gated write. The public
-`check_access()` / `accessible()` signatures remain alias-free and use backend
+Querysets carry their alias into compiled reads, and what is decided after
+their rows are fetched (the fields a reader sees, the rows a
+`rebac_select_related()` joined) is decided on the alias each row was read
+from. A queryset nested in another names no alias of its own: its field
+gates are asked on the alias of the statement that holds it. Write owners
+use their write alias throughout a gated write: an instance's save and
+delete gates, their field gates, the gate on the rows a related change
+reaches and the stored parents a new row is created under are all asked
+there. What is asked about a stored row (`instance.check_access()`, the auth
+backend's and the DRF permission's object checks, `check_permission` with an
+instance) depends on the question. One about reading it (the model's read
+action, a `read__<field>` gate) is about the values in hand and is asked on
+the alias they were read from; any other is about what a write may do and is
+asked on the alias the row's writes go to, which is its own unless a router
+sends its model's writes elsewhere (a replica's row is asked about writing on
+the primary). The values a row was loaded with describe it on the alias they
+were read from and on the alias that one's writes go to; a save to any other
+compares with nothing, as does every later save of that instance. A refresh
+from an alias that holds other data is decided there. Which aliases hold one
+row's data is the router's word: `db_for_write` for the row as read from each.
+A router that sends one instance to two aliases with different data, a tenant
+switched between a load and a save, has its row compared across them. The
+public
+`check_access()` / `accessible()` / `check_new()` signatures name no alias
+and use backend
 routing. Candidate projection uses the write alias. Arbitrary cross-database
 authorization remains unsupported; explicit alias handling is not a distributed
 transaction or permission join.
@@ -4357,7 +4407,7 @@ transaction or permission join.
 
 11. **The write gates.** With nothing to maintain after a write, the gates are the only reason to intercept writes. Two positions are open (proposal 0015 § 13): keep invariant 5d and finish proposal 0011 on top of the compiled predicate, or narrow the rule to the row that holds the changed column, which would let the tracked mixin, `REBAC_TRACKED_MODELS` and the Python emulation of ORM expressions go. The second is a policy change and the owner's decision, with `tests/test_security_*.py` as the bar.
 
-12. **Ordering of grant changes and gated writes.** A gate locks the rows it decides on, not the tuples or parent rows its decision reads. Whether the library should offer a stronger ordering than the database's isolation level gives is open; lean: no, document the contract.
+12. **Ordering of grant changes and gated writes.** The gate on a column the policy reads locks the rows it compares; no gate locks the tuples or parent rows its decision reads, and a write that changes no such column takes no lock at all. Whether the library should offer a stronger ordering than the database's isolation level gives is open; lean: no, document the contract.
 
 13. **Budgets.** There is no scale suite at the moment. Statement counts per save, SQL size and compile time per scope are quantities to measure before budgets are set.
 

@@ -41,6 +41,7 @@ Limitations (v0.4):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from .conf import app_settings
@@ -113,15 +114,27 @@ def _check_new_model(
             if name not in required_relations:
                 continue
             relationships[name] = tuple(to_subject_ref(candidate) for candidate in proposed[name])
-    return check_new(
-        subject=subject,
-        action="create",
-        resource_type=resource_type,
-        relationships=relationships,
-        backend=active_backend,
-        context=context,
-    )
+    # The candidate's stored parents are asked about on the alias it would be
+    # written to; check_new() itself names no alias.
+    token = _candidate_alias.set(using)
+    try:
+        return check_new(
+            subject=subject,
+            action="create",
+            resource_type=resource_type,
+            relationships=relationships,
+            backend=active_backend,
+            context=context,
+        )
+    finally:
+        _candidate_alias.reset(token)
 
+
+# The alias a model candidate would be written to, while the create gate asks
+# check_new() about it: the stored rows its relations reach are asked about
+# there. A direct call names no alias, and they are asked about where the
+# backend routes a point check.
+_candidate_alias: ContextVar[str | None] = ContextVar("rebac_candidate_alias", default=None)
 
 # The new row doesn't exist yet — eval_expr threads a resource_id through
 # its dispatcher but the preflight callbacks never query it (relations are
@@ -227,6 +240,7 @@ def check_new(
     missing: set[str] = set()
     ctx = _build_ctx(
         backend=active_backend,
+        using=_candidate_alias.get(),
         schema=schema,
         subject=subject,
         context=context,
@@ -287,9 +301,17 @@ def _merge_const_backed_relationships(
     return merged
 
 
+def _stored_row_check(backend: LocalBackend, using: str | None, **question: Any) -> CheckResult:
+    """A point check about a stored row the candidate reaches, on the write's alias if named."""
+    if using is None:
+        return backend.check_access(**question)
+    return backend._check_on(using, **question)
+
+
 def _build_ctx(
     *,
     backend: LocalBackend,
+    using: str | None,
     schema: Schema,
     subject: SubjectRef,
     context: dict[str, object] | None,
@@ -322,6 +344,7 @@ def _build_ctx(
         return _virtual_membership(
             ctx=ctx,
             backend=backend,
+            using=using,
             candidates=candidates,
             depth=depth,
         )
@@ -351,7 +374,9 @@ def _build_ctx(
             raise PermissionDepthExceeded(f"Depth limit {ctx.depth_limit} exceeded")
         saw_conditional = False
         for target_subject in candidates:
-            result = backend.check_access(
+            result = _stored_row_check(
+                backend,
+                using,
                 subject=ctx.subject,
                 action=target,
                 resource=ObjectRef(target_subject.subject_type, target_subject.subject_id),
@@ -382,6 +407,7 @@ def _virtual_membership(
     *,
     ctx: WalkContext,
     backend: LocalBackend,
+    using: str | None,
     candidates: Sequence[SubjectRef],
     depth: int,
 ) -> bool | None:
@@ -401,7 +427,9 @@ def _virtual_membership(
     """
     saw_conditional = False
     for candidate in candidates:
-        verdict = _candidate_matches(ctx=ctx, backend=backend, candidate=candidate, depth=depth)
+        verdict = _candidate_matches(
+            ctx=ctx, backend=backend, using=using, candidate=candidate, depth=depth
+        )
         if verdict is True:
             return True
         if verdict is None:
@@ -415,6 +443,7 @@ def _candidate_matches(
     *,
     ctx: WalkContext,
     backend: LocalBackend,
+    using: str | None,
     candidate: SubjectRef,
     depth: int,
 ) -> bool | None:
@@ -444,7 +473,9 @@ def _candidate_matches(
     new_depth = depth + 1
     if new_depth > ctx.depth_limit:
         raise PermissionDepthExceeded(f"Depth limit {ctx.depth_limit} exceeded")
-    result = backend.check_access(
+    result = _stored_row_check(
+        backend,
+        using,
         subject=subject,
         action=candidate.optional_relation,
         resource=ObjectRef(candidate.subject_type, candidate.subject_id),

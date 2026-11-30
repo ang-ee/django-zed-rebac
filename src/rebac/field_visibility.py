@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Iterable
+from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import ImproperlyConfigured
@@ -115,25 +117,49 @@ def check_field_access(
     action: str,
     resource: ObjectRef,
     context: dict[str, Any] | None = None,
+    using: str | None = None,
 ) -> CheckResult:
-    """Route ``check_access`` through the ambient evaluator when one exists."""
+    """Route ``check_access`` through the ambient evaluator when one exists.
+
+    ``using`` is the alias the row in question was read from. The public point
+    check names no alias and decides where the backend routes it; a row read
+    from another alias is decided there, by the backend itself. A row of the
+    routed alias is asked the public question, through the evaluator, on that
+    alias: the router is not asked again.
+    """
     from .evaluator import current_evaluator
 
+    decide_on = getattr(active_backend, "_check_on", None)
+    asking: Any = nullcontext
+    if using is not None and decide_on is not None:
+        from .models import active_relationship_model
+
+        if using != active_relationship_model().objects.db:
+            return cast(
+                CheckResult,
+                decide_on(
+                    using, subject=subject, action=action, resource=resource, context=context
+                ),
+            )
+        pinned = getattr(active_backend, "_asking_on", None)
+        if pinned is not None:
+            asking = partial(pinned, using)
     evaluator = current_evaluator()
-    if evaluator is None:
-        return active_backend.check_access(
+    with asking():
+        if evaluator is None:
+            return active_backend.check_access(
+                subject=subject,
+                action=action,
+                resource=resource,
+                context=context,
+            )
+        return evaluator.check(
+            active_backend,
             subject=subject,
             action=action,
             resource=resource,
             context=context,
         )
-    return evaluator.check(
-        active_backend,
-        subject=subject,
-        action=action,
-        resource=resource,
-        context=context,
-    )
 
 
 def gated_read_fields(model: type[models.Model]) -> frozenset[str]:
@@ -160,11 +186,14 @@ def visible_id_sets(
     fields: frozenset[str],
     resource_ids: Iterable[str],
     active_backend: LocalBackend | None = None,
+    using: str | None = None,
 ) -> dict[str, frozenset[str]]:
     """Map each gated field to its visible subset of the supplied row ids.
 
     Every field of the batch is decided together: one statement per distinct
     permission, memoised in the ambient evaluator scope when eligible.
+    ``using`` is the alias the rows were read from; without one the decision
+    is taken on the model's read alias.
     """
     rebac_type = model_resource_type(model)
     if not rebac_type or not fields:
@@ -177,7 +206,7 @@ def visible_id_sets(
 
     candidates = tuple(dict.fromkeys(resource_ids))
     actions = tuple(f"read__{name}" for name in sorted(fields))
-    using = router.db_for_read(model)
+    using = using or router.db_for_read(model)
     evaluator = current_evaluator()
     if evaluator is None:
         answers = active_backend.held_many(
@@ -207,7 +236,12 @@ def apply_field_visibility(
     actor: SubjectRef,
     mode: FieldDenyMode,
 ) -> None:
-    """Redact/omit denied ``read__<field>`` values on a fetched batch."""
+    """Redact/omit denied ``read__<field>`` values on a fetched batch.
+
+    Each row is decided on the alias it was read from (``_state.db``): the
+    statement that read it was scoped there, and a grant held on another
+    database says nothing about this row.
+    """
     runtime_mode = runtime_field_deny_mode(validate_field_deny_mode(mode))
     if runtime_mode == "allow":
         return
@@ -230,30 +264,40 @@ def apply_field_visibility(
     rebac_type = model_resource_type(model)
     if not rebac_type:
         return
-    resource_ids = [_instance_resource_id(inst) for inst in batch]
-    visible = visible_id_sets(
-        model=model,
-        actor=actor,
-        fields=fields,
-        resource_ids=resource_ids,
-        active_backend=active_backend,
-    )
+    for alias, rows in _by_read_alias(batch).items():
+        resource_ids = [_instance_resource_id(inst) for inst in rows]
+        visible = visible_id_sets(
+            model=model,
+            actor=actor,
+            fields=fields,
+            resource_ids=resource_ids,
+            active_backend=active_backend,
+            using=alias,
+        )
+        for inst, resource_id in zip(rows, resource_ids, strict=True):
+            denied: set[str] = set()
+            for field_name in fields:
+                if resource_id in visible[field_name]:
+                    continue
+                if _conditional_field_is_visible(
+                    active_backend,
+                    actor=actor,
+                    action=f"read__{field_name}",
+                    resource=ObjectRef(rebac_type, resource_id),
+                    using=alias,
+                ):
+                    continue
+                denied.add(field_name)
+            mark_denied_fields(inst, denied, mode=runtime_mode)
+            cast(Any, inst)._rebac_visibility_marker = marker
 
-    for inst, resource_id in zip(batch, resource_ids, strict=True):
-        denied: set[str] = set()
-        for field_name in fields:
-            if resource_id in visible[field_name]:
-                continue
-            if _conditional_field_is_visible(
-                active_backend,
-                actor=actor,
-                action=f"read__{field_name}",
-                resource=ObjectRef(rebac_type, resource_id),
-            ):
-                continue
-            denied.add(field_name)
-        mark_denied_fields(inst, denied, mode=runtime_mode)
-        cast(Any, inst)._rebac_visibility_marker = marker
+
+def _by_read_alias[M: models.Model](rows: Iterable[M]) -> dict[str | None, list[M]]:
+    """``rows`` by the alias each was read from; ``None`` for a row no read produced."""
+    grouped: dict[str | None, list[M]] = {}
+    for row in rows:
+        grouped.setdefault(row._state.db, []).append(row)
+    return grouped
 
 
 def redacted_fields(instance: models.Model) -> frozenset[str]:
@@ -360,6 +404,7 @@ def _conditional_field_is_visible(
     actor: SubjectRef,
     action: str,
     resource: ObjectRef,
+    using: str | None = None,
 ) -> bool:
     if app_settings.REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL:
         return False
@@ -368,5 +413,6 @@ def _conditional_field_is_visible(
         subject=actor,
         action=action,
         resource=resource,
+        using=using,
     )
     return result.allowed or result.result is PermissionResult.CONDITIONAL_PERMISSION
