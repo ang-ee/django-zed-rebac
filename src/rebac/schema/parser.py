@@ -574,6 +574,8 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     except CaveatUnsupportedError as exc:
         return [f"caveat {caveat_name}: {exc}"]
     except Exception as exc:
+        # Broad on purpose: cel-python decides what its parser raises, and
+        # validation reports an expression it rejects as an error of the schema.
         return [f"caveat {caveat_name}: invalid CEL expression: {exc}"]
 
     builtins = {

@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E028`, `rebac.W001` … `rebac.W015` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E028`, `rebac.W001` … `rebac.W017` (with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -464,9 +464,9 @@ access via `rebac.backend()`.
 - `Relationship` indexes ship in `0001_initial.py` — never as a
   documentation step.
 - Every `RunSQL` operation has `reverse_sql`.
-- Use `swapper` if `REBAC_RELATIONSHIP_MODEL` is genuinely swappable;
-  otherwise mark `class Meta: managed = True` (default) and ship the
-  standard migration.
+- The relationship model is not swappable: its tables are managed
+  (`class Meta: managed = True`, the default) and ship as standard
+  migrations.
 - Migrations must run on PostgreSQL 15+, MySQL 8.4+, SQLite (test only).
   Data migrations use the Django ORM in bounded batches (`0008` fills
   `caveat_key` 1,000 rows at a time). No raw SQL, triggers or database

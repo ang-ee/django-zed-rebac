@@ -91,15 +91,6 @@ REFUSED_BY_READERS = {
     "REBAC_FIELD_READ_MODE": "rebac.E008",
     "REBAC_ZOOKIE_TRANSPORT": "rebac.E007",
 }
-# Documented, never read: a wrong type is a warning (W015).
-INERT = {
-    "REBAC_RELATIONSHIP_MODEL": "a str",
-    "REBAC_DEFAULT_CONSISTENCY": "a str",
-    "REBAC_CACHE_ALIAS": "a str",
-    "REBAC_LOOKUP_CACHE_TTL": "an int",
-    "REBAC_GC_INTERVAL_SECONDS": "an int",
-}
-
 BOOL_WRONG = ["False", "True", "false", "true", "0", "1", "", 0, 1, None]
 SWITCH_WRONG = ["False", "True", "unknown", 0, 1, None]
 WRONG = {
@@ -131,18 +122,12 @@ def _raising_cases():
             yield pytest.param(name, value, expected, id=f"{name}={value!r}")
 
 
-def _inert_cases():
-    for name, expected in sorted(INERT.items()):
-        for value in WRONG[expected]:
-            yield pytest.param(name, value, expected, id=f"{name}={value!r}")
-
-
 def _e028(name):
     return [issue for issue in check_setting_types() if issue.msg.startswith(f"{name} is ")]
 
 
 def test_every_setting_is_classified():
-    groups = [CLOSED, RAISES, RAISES_OWN, REFUSED_BY_READERS, INERT]
+    groups = [CLOSED, RAISES, RAISES_OWN, REFUSED_BY_READERS]
     assert set().union(*groups) == set(_DEFAULTS) == set(_TYPES)
     assert sum(map(len, groups)) == len(_DEFAULTS)
 
@@ -177,19 +162,6 @@ def test_a_wrongly_typed_value_without_a_safe_reading_raises_and_is_reported(nam
     assert issue.msg == (
         f"{name} is {type(value).__name__} {value!r}, not {expected}: "
         "every read of it raises ImproperlyConfigured."
-    )
-
-
-@pytest.mark.parametrize(("name", "value", "expected"), _inert_cases())
-def test_a_wrongly_typed_unread_setting_is_a_warning_that_says_it_is_unread(name, value, expected):
-    with override_settings(**{name: value}):
-        assert getattr(app_settings, name) == value
-        [issue] = [i for i in check_setting_types() if i.msg.startswith(f"{name} is ")]
-    assert issue.id == "rebac.W015"
-    assert issue.level == checks.WARNING
-    assert issue.msg == (
-        f"{name} is {type(value).__name__} {value!r}, not {expected}: "
-        "the library does not read it, so it has no effect."
     )
 
 

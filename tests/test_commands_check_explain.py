@@ -32,7 +32,7 @@ def _replace_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str)
         path.write_text(text, encoding="utf-8")
         return path
 
-    monkeypatch.setattr("rebac.management.commands.rebac.resolve_schema_path", resolve)
+    monkeypatch.setattr("rebac.schema.sources.resolve_schema_path", resolve)
 
 
 def _run(*args: str) -> tuple[str, str]:

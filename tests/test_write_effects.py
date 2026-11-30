@@ -575,6 +575,8 @@ def test_conflict_bulk_create_preserves_refusal_and_sudo_writes_take_effect(acti
     assert not allowed(ALICE, post) and allowed(BOB, post)
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("active", STORAGE_TIERS, indirect=True)
 def test_tuple_writes_and_reads_use_the_routed_alias(active, tmp_path, django_db_blocker):
     alias = "routed_write_target"

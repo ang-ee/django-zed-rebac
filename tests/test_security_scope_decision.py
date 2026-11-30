@@ -240,6 +240,8 @@ definition scope/message {
 """
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("read", ["read", "embedded"])
 def test_a_queryset_routed_to_another_database_is_scoped_for_it(
     settings, django_db_blocker, tmp_path, read

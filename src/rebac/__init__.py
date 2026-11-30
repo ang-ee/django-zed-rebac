@@ -19,9 +19,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("django-zed-rebac")
 except PackageNotFoundError:
-    __version__ = "0.39.0"
-
-default_app_config = "rebac.apps.RebacConfig"
+    __version__ = "0.39.1"
 
 from ._id import resource_id_attr, subject_id_attr
 from .actors import (
@@ -53,6 +51,7 @@ from .consistency import (
 from .errors import (
     CaveatUnsupportedError,
     MissingActorError,
+    NoActorError,
     NoActorResolvedError,
     PermissionDenied,
     PermissionDepthExceeded,
@@ -211,6 +210,7 @@ __all__ = [
     "MissingActorError",
     "CaveatUnsupportedError",
     "PermissionDepthExceeded",
+    "NoActorError",
     "NoActorResolvedError",
     "RelationshipReadError",
     "SchemaError",

@@ -446,6 +446,8 @@ def test_queryset_insert_factory_runs_once_and_keeps_companion_write_atomic(
     assert Folder.objects.sudo(reason="test.verify").count() == int(allowed)
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.django_db
 @pytest.mark.parametrize("bound_to_alias", [False, True])
 def test_manager_insert_uses_db_manager_alias(

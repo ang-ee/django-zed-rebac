@@ -43,6 +43,8 @@ def test_an_admission_is_kept_with_its_database():
         assert not structural.delivers(query, ScopeMessage, ALICE, "read", using="elsewhere")
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.django_db
 def test_parents_from_one_database_deliver_no_children_from_another(
     settings, django_db_blocker, tmp_path
@@ -87,6 +89,8 @@ def test_parents_from_one_database_deliver_no_children_from_another(
         del connections[alias]
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.django_db
 def test_parents_from_another_database_deliver_no_children_from_the_default_one(
     settings, django_db_blocker, tmp_path

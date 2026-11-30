@@ -471,6 +471,7 @@ from rebac import (
     # Errors
     PermissionDenied, MissingActorError, CaveatUnsupportedError,
     PermissionDepthExceeded, NoActorResolvedError, RelationshipReadError,
+    NoActorError,                       # the base of every "no actor" error; catch this one
 
     # Actor types & resolution
     ActorLike,                          # SubjectRef | User | Group | AnonymousUser | <@rebac_subject-registered>
@@ -553,6 +554,22 @@ from rebac.testing import install_schema, assert_decisions   # test helpers: a c
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
 `sudo()` or `system_context()` is active; it does not account for pinned actor
 precedence on a queryset or instance.
+
+`NoActorError` is the base of every error raised because no actor is in force,
+so that a caller catches one type whichever surface reports it. It is never
+raised itself. Its subclasses keep their names, their messages and their other
+bases:
+
+| Error | Raised by | Also caught as |
+|---|---|---|
+| `MissingActorError` | a scoped read or write that has no actor: querysets, instance checks and saves, cascaded deletes, guarded relation loading, backed-edge writes ([§ Three actor-resolution paths](#three-actor-resolution-paths)) | `RebacError` |
+| `NoActorResolvedError` | `to_subject_ref()` for a value that is not a subject, and `check_permission()` / `@require_permission` with no actor in scope | `RebacError` |
+| `rebac.errors.NoActorDenied` | `rebac_mcp_tool`, for a tool call with no actor | `PermissionDenied` (Django's too), `RebacError` |
+
+The surfaces that answer "no actor" without raising are unchanged: the DRF
+classes refuse the request or return no rows, and the middleware and the
+Channels mixin install no actor, so that in strict mode the first scoped read
+raises `MissingActorError`.
 
 `rebac.testing.install_schema(schema, *, backend=None, using=None)` is the
 supported way for a dependent project's tests to run against a schema of
@@ -822,12 +839,12 @@ class Relationship(models.Model):
 
 **`caveat_key`.** A library-owned digest of the caveat name and the pinned context, empty for a tuple without a caveat. It is not part of the wire shape. Every supported write path writes it with the tuple, and statements select caveated tuples by it (see [Caveats](#caveats)).
 
-**Swappability.** Not implemented. `REBAC_RELATIONSHIP_MODEL` is reserved and not read: the relationship model is `rebac.Relationship`, or `rebac.RelationshipRegistry` under `REBAC_LOCAL_BACKEND_STORAGE = "registry"`.
+**Swappability.** Not implemented, and no setting names the model: the relationship model is `rebac.Relationship`, or `rebac.RelationshipRegistry` under `REBAC_LOCAL_BACKEND_STORAGE = "registry"`.
 
-**`written_at_xid` (Zookie equivalent).** Populated on save:
-- PostgreSQL: `txid_current()` via a default expression.
-- MySQL: monotonic timestamp (microsecond precision).
-- SQLite: package-global `time.monotonic_ns()` counter (test-mode only — not for production).
+**`written_at_xid` (Zookie equivalent).** Set by the backend on every relationship it writes, on every
+database the same way: a number taken from the process's clock in nanoseconds and never repeated or
+lowered within one backend (`LocalBackend._next_xid`). It is not a database transaction id, and no column
+default computes it: a row written outside the library keeps `0`.
 
 `Zookie` consistency tokens encode `f"{backend_kind}.{xid}"`. `LocalBackend` accepts only local tokens; tokens from a future remote adapter would require translation or draining.
 
@@ -1150,6 +1167,68 @@ execution hook.
 Engine-internal captures use a private non-audited path. An audit row is durable
 only when its enclosing transaction commits. Append-only.
 
+**Denied writes.** With `REBAC_AUDIT_DENIALS = True`, a write that a gate
+refuses also leaves one row: a save (the one `get_or_create()` or
+`update_or_create()` makes too), a delete, a queryset `update()`, `delete()`,
+`bulk_update()` or `bulk_create()`, and a many-to-many manager's `add()`,
+`remove()`, `clear()` or `set()`. The row is built from what the refusal
+carries, never from its message: `PermissionDenied.actor`, `.action` and
+`.resource`, which the write gates set. `kind` is `rel.revoke` for a refused
+`delete` and `rel.grant` for any other action, `target_repr` is
+`<resource>#<action>`, and `reason` is
+`denied: <actor> cannot <action> <resource>`. The action is the permission
+that was asked: `write__title` for a field's gate, `read__body` for a write
+whose expression reads a hidden field. The resource is the row that was
+refused: the row a cascade stopped at, not the row the delete started from;
+the declaring resource of a backed edge; and for a queryset write that refuses
+several rows, the first of them by id (compared as text). Where no single row
+was refused it is the type with the empty id (`blog/post:`): a create, and a
+statement refused for its filter, its expression or an edge it would move. A
+refused statement leaves one row however many rows it matched, and the audit
+reads and writes nothing per row.
+
+The row is written once, by the outermost write in progress, after that
+write's own transaction has rolled back, so it is not lost with the rollback;
+a write refused inside another (a receiver's save, a batch of `bulk_update()`)
+is recorded against its own row, there. The row follows any transaction the
+caller still holds open, and a caller's transaction that the refusal has
+already marked for rollback receives none. A write is inside another only on
+the thread that started it (and, where an asyncio task started it, in that
+task): work a receiver hands to another thread or task writes its own rows.
+Writes that follow each other, or run side by side, each leave their row,
+also when the application raises one `PermissionDenied` instance for all of
+them. A refusal that passes a write on its way out of a write inside it, or
+of a worker that write started, adds no row there. Neither does the same
+instance raised again by that outer write after the caller caught it: the
+two cannot be told apart.
+That holds for a write run on another thread only when the thread carries
+the caller's context (`contextvars.copy_context().run`, or asgiref's
+`sync_to_async`). A thread started without it has no link to the write that
+waits for it: a refusal which that write re-raises, as a receiver calling
+`pool.submit(row.save).result()` does, may be recorded twice, once by each.
+Inside a transaction the caller holds open (an atomic block, or autocommit
+off), the row is inserted under a savepoint, so an insert that fails (the
+audit table is missing, the connection is lost) leaves that transaction
+usable. The failure replaces the refusal that is leaving the write with the
+database's error. Where no refusal is leaving, because the write was applied
+or is failing for another reason, it is logged on `rebac.audit` and nothing
+is raised. Not audited:
+
+- a `PermissionDenied` that does not carry all three values (one the
+  application raises without them), and a denial inside `check_save()`;
+- a refused read;
+- a statement-level refusal on a model that is no resource (a tracked backing
+  model's bulk write whose value cannot be resolved): there is no type to
+  name;
+- a refusal inside a reverse foreign-key or generic-relation manager's
+  `set()`, or its `add()`, `remove()` or `clear()` with `bulk=False`: Django
+  runs these in a block of its own that takes no savepoint, and the row is
+  rolled back with it;
+- a refused save or delete of a model that only the library's signal
+  receivers gate (the configured User and Group models, a model in
+  `REBAC_TRACKED_MODELS`): the refusal is raised inside Django's own save or
+  delete, which no owner of the library wraps.
+
 ---
 
 ## Settings catalog
@@ -1159,19 +1238,14 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | Setting | Default | Type | Purpose |
 |---|---|---|---|
 | `REBAC_BACKEND` | `"local"` | `"local"` | Select the local runtime; other values fail the system check. |
-| `REBAC_RELATIONSHIP_MODEL` | `"rebac.Relationship"` | `str` | Reserved: the library does not read it, and setting it has no effect. The relationship model is chosen by `REBAC_LOCAL_BACKEND_STORAGE`. |
 | `REBAC_LOCAL_BACKEND_STORAGE` | `"denormalized"` | `"denormalized"` \| `"registry"` | LocalBackend relationship storage shape. Registry mode is opt-in and uses `RelationshipRegistry` + `RebacResource`. Exactly one of the two strings: any other value raises `ImproperlyConfigured` at every query, since after a cutover the other table is a stale copy (`rebac.E006`). |
 | `REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE` | `5000` | `int` | Batch size for `python manage.py rebac migrate-storage`. |
 | `REBAC_SCHEMA_DIR` | `BASE_DIR / "rebac"` | `Path` \| `str` \| `None` | Where `build-zed` writes `effective.zed`. |
 | `REBAC_DEPTH_LIMIT` | `8` | `int` | Bound on a recursive permission other than stored subject-set membership (nested groups, followed to a fixed point), and the cap on the permission walker (`check_new`). Within the bound a point check answers; one that cannot be decided within it raises `PermissionDepthExceeded`; a queryset scope includes only rows provable within it. Choose it to cover the deepest recursive chain in the data. A finite recursive CTE carries the depth as a column; where recursion falls back to nested SQL, statement size grows linearly with the bound. See [Recursion](#recursion). |
 | `REBAC_TRACKED_MODELS` | `[]` | `list[str]` \| `tuple[str, ...]` | Third-party backing models (`"app_label.ModelName"`), gated by explicit-sender receivers. User and Group are automatically tracked. |
-| `REBAC_DEFAULT_CONSISTENCY` | `"minimize_latency"` | `str` | Reserved: the library does not read it, and setting it has no effect. |
-| `REBAC_CACHE_ALIAS` | `"default"` | `str` | Reserved: the library does not read it, and setting it has no effect; there is no `accessible()` cache. |
-| `REBAC_LOOKUP_CACHE_TTL` | `60` (s) | `int` | Reserved: the library does not read it, and setting it has no effect. |
 | `REBAC_STRICT_MODE` | `True` | `bool` | If `True`, queryset construction without an actor (and not in `sudo()`) raises `MissingActorError`. **Production default.** |
 | `REBAC_REQUIRE_SUDO_REASON` | `True` | `bool` | If `True`, `sudo()` calls without a `reason=...` raise. |
 | `REBAC_ALLOW_SUDO` | `True` | `bool` | Globally disable the request-path `sudo()` bypass. Strict tenants set `False`. **Does NOT gate `system_context()`** — framework-owned jobs (migrations, fixture seeders, asset loaders) must still be able to bypass even on strict tenants; the two surfaces are deliberately split. Every block-scoped `system_context()` entry still emits a `KIND_SUDO_BYPASS` audit row, same as block-scoped `sudo()`. |
-| `REBAC_GC_INTERVAL_SECONDS` | `300` | `int` | Reserved: the library does not read it, and setting it has no effect; no expiration task is shipped (`gc-expired` is planned). |
 | `REBAC_AUTHENTICATION_MIDDLEWARE` | `"django.contrib.auth.middleware.AuthenticationMiddleware"` | `str` | Middleware path that populates `request.user`. `rebac.middleware.ActorMiddleware` must appear after this path. Frameworks that replace Django's stock auth middleware set this to their canonical middleware. |
 | `REBAC_ACTOR_RESOLVER` | `"rebac.actors.default_resolver"` | `str` | Dotted-path callable that resolves `request → SubjectRef`. Override for custom identity layers (e.g., agent grants). |
 | `REBAC_MCP_ACTOR_RESOLVER` | `"rebac.mcp.default_actor_resolver"` | `str` | Dotted-path callable resolving an MCP request `Context → SubjectRef`, consulted before ambient `current_actor()`. The default reads a canonical `SubjectRef` string from trusted server-populated `ctx.request_context.meta["actor_subject"]`. Invalid explicit identity fails closed. |
@@ -1180,10 +1254,10 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_USER_TYPE` | `"auth/user"` | `str` | Subject type of the installed user model when that model declares no `rebac_resource_type` of its own; `user_subject_type()` applies `REBAC_TYPE_PREFIX`. |
 | `REBAC_GROUP_TYPE` | `"auth/group"` | `str` | Subject type of `django.contrib.auth.models.Group` instances passed as actors. |
 | `REBAC_ANONYMOUS_TYPE` | `"auth/anonymous"` | `str` | Subject type of the anonymous actor (`anonymous_actor()`, the `anonymous` schema keyword, the `auth/anonymous:*` wildcard). |
-| `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`type:id`) whose members pass every check; opt-in, the engine assumes no consumer namespace. |
+| `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`<namespace>/role:<name>`) that every role definition is expected to admit as a member; `rebac.W004` names a role definition that does not. The setting grants nothing: its members hold what the policy's relations and the role's membership rows give them. Opt-in; the engine assumes no consumer namespace. |
 | `REBAC_RESOURCE_ID_ATTR` | `"pk"` | `str` | Attribute read as a resource's identity when a model sets no `Meta.rebac_id_attr`; consumers with public ids (sqid, slug) flip it globally. |
 | `REBAC_USER_ID_ATTR` | `"pk"` | `str` | The same for the actor side of `to_subject_ref()` on `User` / `Group` instances; `Meta.rebac_id_attr` still wins. |
-| `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied check. Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
+| `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
@@ -1207,7 +1281,7 @@ spelling of a boolean or a number, since Django's settings are Python values
 and conversion belongs in the settings module. A boolean accepts `True` and
 `False` only (`REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK` and `REBAC_DISPLAY_FIELDS`
 their documented strings as well), and an int an `int` that is not a `bool`. A
-value it does not accept is read in one of four ways:
+value it does not accept is read in one of three ways:
 
 - **Closed** (a boolean): the reading that widens nothing. On for a protection,
   auditing or the lint (`REBAC_ENABLED`, `REBAC_STRICT_MODE`,
@@ -1233,9 +1307,16 @@ value it does not accept is read in one of four ways:
   field read gate raises `ValueError` for an unknown `REBAC_FIELD_READ_MODE`
   (`rebac.E008`), and an unknown `REBAC_ZOOKIE_TRANSPORT` carries no Zookie,
   which affects freshness across requests and no permission (`rebac.E007`).
-- **No effect**: the reserved settings the library does not read
-  (`REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`,
-  `REBAC_LOOKUP_CACHE_TTL`, `REBAC_GC_INTERVAL_SECONDS`). `rebac.W015`.
+
+The table is every setting the library reads. A `REBAC_*` name in the project's
+settings that is not in it has no effect: a misspelled setting is not read, and
+the setting it was meant for keeps its default. `rebac.W017` names each such
+name, with the setting it is closest to where one is close. It reports a
+setting of the project's own under the prefix too; give that another prefix, or
+silence the check. `REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`,
+`REBAC_CACHE_ALIAS`, `REBAC_LOOKUP_CACHE_TTL` and `REBAC_GC_INTERVAL_SECONDS`
+were in the table up to 0.39.0 and were never read; `rebac.W017` says so for one
+that is still set.
 
 A server runs no system checks, so `AppConfig.ready()` logs each setting it
 does not accept once per process on the `rebac` logger, with what it is read
@@ -1285,11 +1366,11 @@ System checks (in `rebac/checks.py`):
 
 | ID | Severity | What it validates |
 |---|---|---|
-| `rebac.E001` | Error | `REBAC_BACKEND` is `"local"`. |
+| `rebac.E001` | Error | `REBAC_BACKEND` is not `"local"`, the one backend this release ships. |
 | `rebac.E002` | Retired | Not reused. |
-| `rebac.E003` | Error | A model with `Meta.rebac_resource_type` references a type not declared in any loaded `permissions.zed`. |
-| `rebac.E004` | Error | Permission expressions parse against operator grammar. |
-| `rebac.E005` | Error | `permissions.zed` declared in an `AppConfig` cannot be located on disk. |
+| `rebac.E003` | Error | `rebac.middleware.ActorMiddleware` is in `MIDDLEWARE` and the authentication middleware it reads the user from (`REBAC_AUTHENTICATION_MIDDLEWARE`) is not. |
+| `rebac.E004` | Error | `rebac.middleware.ActorMiddleware` is listed before that authentication middleware, so it would run before the user is known. |
+| `rebac.E005` | Error | `REBAC_UNIVERSAL_ADMIN_ROLE` is not a role reference of the form `<namespace>/role:<name>`. |
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
@@ -1303,19 +1384,20 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
-| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`, and the reserved settings by `W015`. (`E025` to `E027` are reserved.) |
+| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
-| `rebac.W002` | Warning | A model with `Meta.rebac_resource_type` is missing `RebacMixin`. |
+| `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
-| `rebac.W004` | Warning | Universal-admin role convention lint for role definitions. |
-| `rebac.W005` | Warning | LocalBackend is still on denormalized storage and registry migration is recommended for large tables. |
+| `rebac.W004` | Warning | A role definition (`<namespace>/role`) does not list the members of `REBAC_UNIVERSAL_ADMIN_ROLE` (`<role>#member`) among the subjects of its `member` relation, so a grant of that role does not reach it. Reported only when the setting names a role. |
+| `rebac.W005` | Warning | `LocalBackend` stores relationships in the denormalized layout, and the registry layout is recommended for large tables. The [roadmap](./ROADMAP.md) proposes keeping one layout, the denormalized one, which would retire this warning with the registry: weigh a migration against that, and silence the warning if you stay. |
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
 | `rebac.W010` | Warning | A stored override references a relation or permission removed from the current baseline; that override is ignored until updated or deleted. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
-| `rebac.W015` | Warning | A reserved setting the library does not read (`REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`, `REBAC_LOOKUP_CACHE_TTL`, `REBAC_GC_INTERVAL_SECONDS`) has a value of another type than documented. It has no effect either way. |
+| `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
+| `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -2667,10 +2749,14 @@ related-manager wrappers and the explicit-sender receivers.
   either end, so a reused identity does not inherit a grant.
 - **Third-party models** listed in `REBAC_TRACKED_MODELS`, and the configured
   User and Group models, are gated on instance saves by an explicit-sender
-  `pre_save` receiver. Their deletes and their queryset `update()`,
-  `bulk_create()` and `bulk_update()` are not gated. The library opens no
-  transaction around their saves; the gate locks the row only when the
-  caller is in one.
+  `pre_save` receiver. Their queryset `update()`, `bulk_create()` and
+  `bulk_update()` are not gated, and neither is the delete of the row itself,
+  by instance or by queryset: the edges its own columns back go with it
+  unchecked. A delete is still refused for what it reaches: each resource row
+  the collector deletes with it is checked for `delete`, and each row whose
+  watched foreign key the collector sets to NULL is gated as a write of that
+  column, both under the ambient actor. The library opens no transaction
+  around their saves; the gate locks the row only when the caller is in one.
 
 **Policy writes.** The five policy models (definitions, relations,
 permissions, caveats and overrides), `rebac sync` and
@@ -3831,8 +3917,6 @@ cannot be resolved (including missing, empty, unsaved, and redacted IDs). An obj
 without a REBAC resource type remains outside this permission class's object
 gate and is allowed after actor and action admission.
 
-drf-spectacular OpenAPI emission: optional `rebac.drf.spectacular` integration adds a security requirement to operations that include `RebacPermission`. Activated automatically if `drf_spectacular` is installed.
-
 ### Celery
 
 Automatic Celery propagation is planned; `rebac.celery` and its signal handlers
@@ -3872,7 +3956,8 @@ field is present. An invalid explicit identity denies even if the ambient actor
 has permission. The decorator checks the permission, then runs the body inside
 `actor_context`. Streaming tools scope each iterator advancement and cleanup,
 restoring the consumer's actor before yielding each chunk. No
-actor resolved → `PermissionDenied` (fail closed). `action="create"` routes
+actor resolved → `PermissionDenied` (fail closed): the `NoActorDenied`
+subclass, which is also a `NoActorError`. `action="create"` routes
 through `check_new` for not-yet-persisted resources. The MCP server remains
 responsible for minting and validating identity — the decorator only resolves
 and authorises an actor an upstream boundary already established. The default
@@ -3951,7 +4036,7 @@ python manage.py rebac sync --force-overwrite --package=blog
 python manage.py rebac sync --prune-stale --yes    # retire stale package-owned policy
 python manage.py rebac sync --prune-stale --check  # read-only retirement/drift gate
 
-python manage.py rebac check                      # doctor: validate without writes
+python manage.py rebac check                      # doctor: refuses the sources sync would refuse before writing; no writes
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON

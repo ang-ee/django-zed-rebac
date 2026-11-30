@@ -23,7 +23,7 @@ from strawberry_django.optimizer import (
 )
 from strawberry_django.resolvers import django_fetch
 
-from .._id import resource_id_attr
+from .._id import resource_id_attr, resource_id_field_names
 from ..relation_loading import related_model_for_lookup, selected_related_paths
 from ..resources import model_resource_type
 
@@ -182,7 +182,7 @@ def _ensure_resource_id_selected[M: models.Model](qs: QuerySet[M]) -> QuerySet[M
     if "." in attr:
         return qs
     wanted = set(fields)
-    wanted.update(_resource_id_field_names(qs.model, attr))
+    wanted.update(resource_id_field_names(qs.model, attr))
     for path in selected_related_paths(qs.model, qs.query.select_related):
         target = related_model_for_lookup(qs.model, path)
         if target is None or not model_resource_type(target):
@@ -190,25 +190,9 @@ def _ensure_resource_id_selected[M: models.Model](qs: QuerySet[M]) -> QuerySet[M
         related_attr = resource_id_attr(target)
         if "." in related_attr:
             continue
-        for name in _resource_id_field_names(target, related_attr):
+        for name in resource_id_field_names(target, related_attr):
             wanted.add(f"{path}__{name}")
     return qs.only(*wanted)
-
-
-def _resource_id_field_names(model: type[models.Model], attr: str) -> set[str]:
-    if attr == "pk":
-        pk = model._meta.pk
-        if pk is None:
-            return set()
-        return {pk.name, pk.attname}
-    names = {attr}
-    try:
-        field = model._meta.get_field(attr)
-    except Exception:
-        return names
-    names.add(field.name)
-    names.add(getattr(field, "attname", field.name))
-    return names
 
 
 __all__ = ["RebacDjangoOptimizerExtension", "optimize"]

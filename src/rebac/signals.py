@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from itertools import batched
 from typing import Any, cast
@@ -22,7 +22,8 @@ from django.db.models.signals import (
 )
 from django.dispatch import receiver
 
-from .actors import model_can_resolve_subject, model_identities
+from .actors import current_actor, model_can_resolve_subject, model_identities
+from .audit import audit_denials
 from .conf import app_settings
 from .errors import PermissionDenied
 from .resources import model_resource_type, to_object_ref
@@ -285,7 +286,7 @@ def _wrap_related_m2m_writes() -> None:
                         _operation: str = operation,
                         **kwargs: Any,
                     ) -> Any:
-                        with audit_backed_denials():
+                        with audit_denials():
                             gated_pairs: set[tuple[Any, Any]] = set()
                             # Where Django's own call will write the through
                             # rows: the manager's ``db`` is a read alias, and
@@ -722,28 +723,25 @@ def _edge_actor(instance: Any, *, relation: bool = False) -> tuple[SubjectRef | 
 
 
 class BackedEdgeDenied(PermissionDenied):
-    """Carry the denied declaring resource across an owner's rollback."""
+    """``write`` refused on the declaring resource of a backed edge."""
 
     def __init__(self, message: str, actor: SubjectRef, resource: ObjectRef) -> None:
-        super().__init__(message)
-        self.actor = actor
-        self.resource = resource
+        super().__init__(message, actor=actor, action="write", resource=resource)
 
 
-def audit_edge_denial(exc: BaseException) -> None:
-    if isinstance(exc, BackedEdgeDenied):
-        from .mixins import _maybe_audit_denial
+def _unresolved_backed_write(row: Model, actor: SubjectRef | None) -> PermissionDenied:
+    """The refusal of a bulk write whose value for a watched column the gate cannot read.
 
-        _maybe_audit_denial(actor=exc.actor, action="write", resource=exc.resource)
-
-
-@contextmanager
-def audit_backed_denials() -> Iterator[None]:
-    try:
-        yield
-    except BackedEdgeDenied as exc:
-        audit_edge_denial(exc)
-        raise
+    No row is decided: it names the written model's type with the empty id,
+    for the statement's actor (the ambient one when the owner pinned none).
+    """
+    resource_type = model_resource_type(type(row))
+    return PermissionDenied(
+        "Bulk write cannot resolve a backed field expression; use checked saves or sudo.",
+        actor=actor if actor is not None else current_actor(),
+        action="write",
+        resource=ObjectRef(resource_type, "") if resource_type else None,
+    )
 
 
 def _check_edge_writes(
@@ -799,8 +797,6 @@ def _gate_backed_rows(
     deleting: bool = False,
 ) -> None:
     """Batch the backed-edge gate for signal-free queryset writes."""
-    from .errors import PermissionDenied
-
     if bypass:
         return
     changed_names = set(names) if names is not None else None
@@ -874,10 +870,7 @@ def _gate_backed_rows(
                         and when.condition.children[0][0] == "pk"
                     ]
                     if len(literal_arms) != len(value.cases):
-                        raise PermissionDenied(
-                            "Bulk write cannot resolve a backed field expression; "
-                            "use checked saves or sudo."
-                        )
+                        raise _unresolved_backed_write(row, actor)
                     matched = [
                         when.result.value
                         for when in literal_arms
@@ -893,16 +886,10 @@ def _gate_backed_rows(
                         not (isinstance(default, models.Value) and default.value is None)
                         or len(matched) != 1
                     ):
-                        raise PermissionDenied(
-                            "Bulk write cannot resolve a backed field expression; "
-                            "use checked saves or sudo."
-                        )
+                        raise _unresolved_backed_write(row, actor)
                     value = matched[0]
                 if callable(getattr(value, "resolve_expression", None)):
-                    raise PermissionDenied(
-                        "Bulk write cannot resolve a backed field expression; "
-                        "use checked saves or sudo."
-                    )
+                    raise _unresolved_backed_write(row, actor)
                 if isinstance(value, Model):
                     setattr(row, field.name, value)
                 else:

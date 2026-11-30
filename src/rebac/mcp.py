@@ -25,7 +25,8 @@ The per-call ctx actor is the explicit identity the transport established for
 rule that explicit local scope beats ambient context (CLAUDE.md § 5) and
 avoiding privilege confusion from a leaked ambient actor.
 
-No actor resolved → fail closed (:class:`rebac.PermissionDenied`). An explicit
+No actor resolved → fail closed (:class:`rebac.errors.NoActorDenied`, a
+:class:`rebac.PermissionDenied` that is also a :class:`rebac.NoActorError`). An explicit
 but invalid ``actor_subject`` also denies instead of inheriting an ambient actor.
 The default metadata field must be written by trusted authentication code; a
 client-provided ``_meta.actor_subject`` is not proof of identity.
@@ -57,7 +58,7 @@ from .actors import actor_context, current_actor, enforcing
 from .backends import backend
 from .codec import identity_codec
 from .conf import app_settings
-from .errors import PermissionDenied
+from .errors import NoActorDenied, PermissionDenied
 from .preflight import check_new
 from .resources import model_for_resource_type
 from .types import CheckResult, ObjectRef, PermissionResult, SubjectRef
@@ -287,7 +288,8 @@ def _authorize(
     kwargs: dict[str, Any],
 ) -> SubjectRef | None:
     """Resolve the actor and run the permission check. Raises
-    :class:`PermissionDenied` on no-actor or deny; returns the actor on allow.
+    :class:`PermissionDenied` on no-actor (its :class:`NoActorDenied` subclass)
+    or deny; returns the actor on allow.
 
     Shared by the sync and async wrappers so the authorization contract lives
     in exactly one place. With ``REBAC_ENABLED = False`` nothing is
@@ -300,7 +302,7 @@ def _authorize(
     if not enforcing():
         return actor
     if actor is None:
-        raise PermissionDenied(
+        raise NoActorDenied(
             f"{func.__name__}: no actor resolved for MCP tool call "
             f"(set request meta 'actor_subject' or populate current_actor())."
         )

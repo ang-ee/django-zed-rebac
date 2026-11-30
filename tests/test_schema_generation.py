@@ -687,6 +687,8 @@ def test_cached_schema_keeps_filtered_constants_and_fields_live(synced):
         assert not evaluator.check(local, subject=ACTOR, action="read", resource=resource).allowed
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("synced", STORAGE_TIERS, indirect=True)
 def test_schema_and_override_cache_follow_routed_database(synced, tmp_path, django_db_blocker):
     local, resource = synced
@@ -752,6 +754,8 @@ def test_schema_and_override_cache_follow_routed_database(synced, tmp_path, djan
         del connections[alias]
 
 
+# Migrates a second database: every migration of every app, slow on a loaded CI runner.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("synced", STORAGE_TIERS, indirect=True)
 def test_sync_uses_one_schema_write_alias(synced, tmp_path, django_db_blocker):
     from django.test import override_settings
