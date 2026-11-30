@@ -53,6 +53,7 @@ from .consistency import (
 from .errors import (
     CaveatUnsupportedError,
     MissingActorError,
+    NoActorError,
     NoActorResolvedError,
     PermissionDenied,
     PermissionDepthExceeded,
@@ -211,6 +212,7 @@ __all__ = [
     "MissingActorError",
     "CaveatUnsupportedError",
     "PermissionDepthExceeded",
+    "NoActorError",
     "NoActorResolvedError",
     "RelationshipReadError",
     "SchemaError",

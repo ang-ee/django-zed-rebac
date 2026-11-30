@@ -9,6 +9,17 @@ class RebacError(Exception):
     """Base for all rebac errors."""
 
 
+class NoActorError(RebacError):
+    """Base for every error raised because no actor is in force.
+
+    Catch it to handle "no actor" whichever surface reports it. It is not
+    raised itself; each surface raises its own subclass:
+    ``MissingActorError`` (a scoped read or write with no actor),
+    ``NoActorResolvedError`` (a value that does not resolve to a subject) and
+    ``NoActorDenied`` (a surface that answers with a denial).
+    """
+
+
 class PermissionDenied(DjangoPermissionDenied, RebacError):
     """Raised when an actor is denied access to a resource.
 
@@ -17,15 +28,24 @@ class PermissionDenied(DjangoPermissionDenied, RebacError):
     """
 
 
-class MissingActorError(RebacError):
+class MissingActorError(NoActorError):
     """Raised when a queryset materialises with no actor and strict mode is on.
 
     Strict-by-default: REBAC_STRICT_MODE = True (production default).
     """
 
 
-class NoActorResolvedError(RebacError):
+class NoActorResolvedError(NoActorError):
     """Resolution chain produced no SubjectRef for the request."""
+
+
+class NoActorDenied(PermissionDenied, NoActorError):
+    """A denial whose cause is that no actor resolved.
+
+    Raised where a surface answers "no actor" by denying: ``rebac_mcp_tool``,
+    for a tool call with no actor. It is a ``PermissionDenied``, so whatever
+    handles a denial handles it.
+    """
 
 
 class CaveatUnsupportedError(RebacError):

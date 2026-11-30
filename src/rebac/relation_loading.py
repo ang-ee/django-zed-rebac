@@ -10,6 +10,7 @@ from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 from django.db.models import Prefetch, QuerySet
 
+from ._id import resource_id_field_names
 from .actors import resolve
 from .backends import backend
 from .errors import MissingActorError, PermissionDenied
@@ -389,24 +390,8 @@ def _ensure_resource_id_loaded[M: models.Model](
     if "." in attr:
         return queryset
     wanted = set(fields)
-    wanted.update(_resource_id_field_names(model, attr))
+    wanted.update(resource_id_field_names(model, attr))
     return queryset.only(*wanted)
-
-
-def _resource_id_field_names(model: type[models.Model], attr: str) -> set[str]:
-    if attr == "pk":
-        pk = model._meta.pk
-        if pk is None:
-            return set()
-        return {pk.name, pk.attname}
-    names = {attr}
-    try:
-        field = model._meta.get_field(attr)
-    except Exception:
-        return names
-    names.add(field.name)
-    names.add(getattr(field, "attname", field.name))
-    return names
 
 
 def _collect_select_dict_paths(

@@ -666,9 +666,10 @@ def chain_resolvers(
     :class:`SubjectRef`. If every supplied resolver declines, falls
     through to `terminal` (default: :func:`default_resolver`). Pass
     ``terminal=None`` to disable the fallback — the composed resolver
-    then returns ``None`` when every supplied resolver declines, which
-    :class:`~rebac.middleware.ActorMiddleware` surfaces as
-    :class:`~rebac.errors.NoActorResolvedError`.
+    then returns ``None`` when every supplied resolver declines.
+    :class:`~rebac.middleware.ActorMiddleware` then installs no actor, and
+    in strict mode the request's first scoped read raises
+    :class:`~rebac.errors.MissingActorError`.
 
     Typical use: a downstream addon stacks alternative credential paths
     (bearer-token → API key, service-token header → service account,

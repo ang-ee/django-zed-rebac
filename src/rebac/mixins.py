@@ -28,7 +28,12 @@ from dataclasses import field as dataclass_field
 from functools import cache
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
-from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
+from django.core.exceptions import (
+    FieldDoesNotExist,
+    ImproperlyConfigured,
+    ObjectDoesNotExist,
+    ValidationError,
+)
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.db import models, router, transaction
 from django.db.models.base import ModelBase
@@ -1731,7 +1736,7 @@ class RebacMixin(RebacTrackedMixin):
         field_names = {attr}
         try:
             field = type(self)._meta.get_field(attr)
-        except Exception:
+        except FieldDoesNotExist:
             field = None
         if field is not None:
             field_names.add(field.name)
@@ -2027,7 +2032,7 @@ def _resource_id_for_existing_instance(*, sender: type[models.Model], instance: 
     field_names = {attr}
     try:
         field = sender._meta.get_field(attr)
-    except Exception:
+    except FieldDoesNotExist:
         field = None
     if field is not None:
         field_names.add(field.name)
@@ -2152,7 +2157,7 @@ def _normalise_update_field_names(
     for tok in update_fields:
         try:
             field = meta.get_field(tok)
-        except Exception:
+        except FieldDoesNotExist:
             # Unknown field tag — leave it; Django will reject the save.
             names.append(tok)
             continue

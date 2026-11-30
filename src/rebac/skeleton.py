@@ -23,6 +23,7 @@ from typing import Any
 
 from django.apps import apps
 from django.conf import settings
+from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 
 from ._id import resource_id_attr
@@ -102,7 +103,7 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                 return
             try:
                 field: Any = current._meta.get_field(part)
-            except Exception:
+            except FieldDoesNotExist:
                 return  # a lookup suffix or a key inside a JSON column
             want(current, getattr(field, "name", part))
             if isinstance(field, GenericForeignKey):
@@ -159,6 +160,9 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                     for lookup in attribute.filters:
                         walk(attribute.target_model, lookup)
             except Exception as error:
+                # Broad on purpose: the export describes what it can. A backing it
+                # cannot describe is noted with the error's type, and the other
+                # relations are still exported.
                 notes.append(f"{where}: {type(error).__name__}: {error}")
 
     # The parents of a multi-table child, so its key resolves.

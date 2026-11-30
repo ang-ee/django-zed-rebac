@@ -342,6 +342,9 @@ def _parse_expr(text: str, perm_name: str) -> PermExpr:
     try:
         return parse_permission_expression(text)
     except Exception as exc:
+        # Broad on purpose: the parser fails with more than its ParseError (an
+        # assertion on a non-ASCII letter, RecursionError on deep nesting), and
+        # a stored override's text always fails as a SchemaError naming it.
         raise SchemaError(
             f"Override on permission {perm_name!r} has invalid expression {text!r}: {exc}"
         ) from exc

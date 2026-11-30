@@ -24,6 +24,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar, cast, overload
 
 from asgiref.sync import sync_to_async
+from django.core.exceptions import FieldDoesNotExist
 from django.db import connections, models, router, transaction
 from django.db.models.expressions import Col, RawSQL
 from django.db.models.sql import Query
@@ -2441,7 +2442,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             try:
                 field = meta.get_field(raw_name)
                 field_name = field.name
-            except Exception:
+            except FieldDoesNotExist:
                 field_name = raw_name
             action = f"write__{field_name}"
             if action not in declared:

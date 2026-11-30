@@ -471,6 +471,7 @@ from rebac import (
     # Errors
     PermissionDenied, MissingActorError, CaveatUnsupportedError,
     PermissionDepthExceeded, NoActorResolvedError, RelationshipReadError,
+    NoActorError,                       # the base of every "no actor" error; catch this one
 
     # Actor types & resolution
     ActorLike,                          # SubjectRef | User | Group | AnonymousUser | <@rebac_subject-registered>
@@ -553,6 +554,22 @@ from rebac.testing import install_schema, assert_decisions   # test helpers: a c
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
 `sudo()` or `system_context()` is active; it does not account for pinned actor
 precedence on a queryset or instance.
+
+`NoActorError` is the base of every error raised because no actor is in force,
+so that a caller catches one type whichever surface reports it. It is never
+raised itself. Its subclasses keep their names, their messages and their other
+bases:
+
+| Error | Raised by | Also caught as |
+|---|---|---|
+| `MissingActorError` | a scoped read or write that has no actor: querysets, instance checks and saves, cascaded deletes, guarded relation loading, backed-edge writes ([§ Three actor-resolution paths](#three-actor-resolution-paths)) | `RebacError` |
+| `NoActorResolvedError` | `to_subject_ref()` for a value that is not a subject, and `check_permission()` / `@require_permission` with no actor in scope | `RebacError` |
+| `rebac.errors.NoActorDenied` | `rebac_mcp_tool`, for a tool call with no actor | `PermissionDenied` (Django's too), `RebacError` |
+
+The surfaces that answer "no actor" without raising are unchanged: the DRF
+classes refuse the request or return no rows, and the middleware and the
+Channels mixin install no actor, so that in strict mode the first scoped read
+raises `MissingActorError`.
 
 `rebac.testing.install_schema(schema, *, backend=None, using=None)` is the
 supported way for a dependent project's tests to run against a schema of
@@ -3872,7 +3889,8 @@ field is present. An invalid explicit identity denies even if the ambient actor
 has permission. The decorator checks the permission, then runs the body inside
 `actor_context`. Streaming tools scope each iterator advancement and cleanup,
 restoring the consumer's actor before yielding each chunk. No
-actor resolved → `PermissionDenied` (fail closed). `action="create"` routes
+actor resolved → `PermissionDenied` (fail closed): the `NoActorDenied`
+subclass, which is also a `NoActorError`. `action="create"` routes
 through `check_new` for not-yet-persisted resources. The MCP server remains
 responsible for minting and validating identity — the decorator only resolves
 and authorises an actor an upstream boundary already established. The default

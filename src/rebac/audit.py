@@ -125,6 +125,8 @@ def _close_worker_connections() -> None:
         try:
             conn.close()
         except Exception:
+            # Broad on purpose, here and below: at interpreter exit whatever a
+            # driver raises on close is logged, and the rest is still closed.
             logger.warning(
                 "rebac audit fallback: connection close failed",
                 exc_info=True,

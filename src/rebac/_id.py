@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldDoesNotExist, ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 from django.db.models import Q
 
@@ -88,6 +88,29 @@ def subject_relation(model_or_instance: Any) -> str:
 
     relation = getattr(model_or_instance._meta, "rebac_subject_relation", "")
     return str(relation or "")
+
+
+def resource_id_field_names(model: type[models.Model], attr: str) -> set[str]:
+    """The names under which a queryset's ``only()`` keeps a resource id loaded.
+
+    ``attr`` is the model's id attribute (:func:`resource_id_attr`): ``"pk"``
+    gives the primary key's name and column attribute, a field's name or
+    column attribute gives both, and a name that is no field of the model (a
+    property) is returned alone.
+    """
+    if attr == "pk":
+        pk = model._meta.pk
+        if pk is None:
+            return set()
+        return {pk.name, pk.attname}
+    names = {attr}
+    try:
+        field = model._meta.get_field(attr)
+    except FieldDoesNotExist:
+        return names
+    names.add(field.name)
+    names.add(getattr(field, "attname", field.name))
+    return names
 
 
 def model_identity_fields(

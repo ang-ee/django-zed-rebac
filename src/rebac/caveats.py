@@ -117,7 +117,9 @@ def compile_caveat(caveat: Caveat) -> Any:
         env = cel.Environment()
         try:
             ast = env.compile(caveat.expression)
-        except Exception as exc:  # CEL parse error
+        except Exception as exc:
+            # Broad on purpose: cel-python decides what its parser raises, and a
+            # caveat that does not compile is always this one error to a check.
             raise CaveatUnsupportedError(
                 f"Failed to compile caveat {caveat.name!r}: {exc}"
             ) from exc
@@ -211,6 +213,9 @@ def evaluate(
         except CaveatUnsupportedError:
             failure = f"Caveat {caveat.name!r} requires a boolean value for parameter {name!r}"
         except Exception:
+            # Broad on purpose: the value is the caller's or the stored row's,
+            # and whatever converting it raises is this one error, raised below
+            # outside the handler so that the value is not chained to it.
             failure = (
                 f"Caveat {caveat.name!r} has an invalid value for parameter {name!r}; "
                 "context value redacted"

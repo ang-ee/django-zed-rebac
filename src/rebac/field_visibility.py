@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
 from django.db import models, router
 
 from ._id import resource_id_attr
@@ -337,7 +337,7 @@ def _model_field_name(model: type[models.Model], name: str) -> str | None:
         return pk.name if pk is not None else None
     try:
         field = model._meta.get_field(name)
-    except Exception:
+    except FieldDoesNotExist:
         for candidate in model._meta.concrete_fields:
             if getattr(candidate, "attname", None) == name:
                 return candidate.name
@@ -382,7 +382,7 @@ def _remember_resource_id(instance: models.Model) -> None:
         return
     try:
         instance._rebac_resource_id = _instance_resource_id(instance)  # type: ignore[attr-defined]
-    except Exception:
+    except Exception:  # an id that cannot be read now is read when it is needed, as in from_db
         return
 
 
@@ -393,7 +393,7 @@ def _scrub_loaded_value(instance: models.Model, field_name: str) -> None:
     loaded.pop(field_name, None)
     try:
         field = type(instance)._meta.get_field(field_name)
-    except Exception:
+    except FieldDoesNotExist:
         return
     loaded.pop(getattr(field, "attname", field_name), None)
 
