@@ -1073,6 +1073,15 @@ and reads are closed (see
 Apply migrations and run `rebac sync` before serving. Migration `0009`
 creates the generation row with an empty revision.
 
+An upgrade that renames or retires a type, or moves a column a relation is
+backed by, leaves the stored policy behind the installed code until that
+sync. The system checks do not stop the upgrade in between: a backed
+relation the last sync wrote, which the apps no longer declare as it is
+stored, is reported as the warning `rebac.W016`, and what the apps declare
+in its place is checked instead, so `makemigrations` and `migrate` run before
+the sync. Evaluation stays strict meanwhile: the stored policy is the one in
+force, and a read that reaches such a relation raises `SchemaError`.
+
 Every explicit sync publishes a fresh revision, an unchanged sync included.
 `sync --check` is read-only.
 
@@ -1306,6 +1315,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W010` | Warning | A stored override references a relation or permission removed from the current baseline; that override is ignored until updated or deleted. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
 | `rebac.W015` | Warning | A reserved setting the library does not read (`REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`, `REBAC_LOOKUP_CACHE_TTL`, `REBAC_GC_INTERVAL_SECONDS`) has a value of another type than documented. It has no effect either way. |
+| `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.

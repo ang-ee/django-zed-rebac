@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from django.core import checks
@@ -14,6 +14,8 @@ from .conf import _wrongly_typed_settings, _WronglyTyped, _WrongSettingType, app
 from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
+from .schema.ast import Definition
+from .schema.sources import declared_relations
 
 if TYPE_CHECKING:
     from .schema.ast import Schema
@@ -368,7 +370,7 @@ def check_field_read_mode_setting(
     return issues
 
 
-@_register(ids=("rebac.E009", "rebac.E010", "rebac.E011", "rebac.W009"))
+@_register(ids=("rebac.E009", "rebac.E010", "rebac.E011", "rebac.W009", "rebac.W016"))
 def check_field_backed_relations(
     app_configs: Any = None,
     **kwargs: Any,
@@ -388,15 +390,32 @@ def check_field_backed_relations(
     if schema is None:
         return []
 
+    def backing_errors(definition: Any, relation: Any) -> list[str]:
+        return [
+            *field_backing_model_errors(definition, relation),
+            *attribute_backing_model_errors(definition, relation),
+            *const_backing_model_errors(definition, relation),
+        ]
+
     issues: list[checks.CheckMessage] = []
-    for definition in schema.definitions:
-        for relation in definition.relations:
-            for error in field_backing_model_errors(definition, relation):
-                issues.append(checks.Error(error, id="rebac.E009"))
-            for error in attribute_backing_model_errors(definition, relation):
-                issues.append(checks.Error(error, id="rebac.E009"))
-            for error in const_backing_model_errors(definition, relation):
-                issues.append(checks.Error(error, id="rebac.E009"))
+    unresolved = {
+        (definition.resource_type, relation.name): errors
+        for definition in schema.definitions
+        for relation in definition.relations
+        if (errors := backing_errors(definition, relation))
+    }
+    # A relation an earlier sync wrote, which the installed apps no longer
+    # declare as it is stored, is the previous release's: sync replaces or
+    # retires it. What the code declares in its place is checked instead.
+    behind = _behind_the_code(schema, unresolved)
+    for key, errors in unresolved.items():
+        if key in behind:
+            declared = behind[key]
+            if declared is not None:
+                errors = backing_errors(Definition(key[0], (declared,), ()), declared)
+            else:
+                errors = []
+        issues.extend(checks.Error(error, id="rebac.E009") for error in errors)
     # Schema-level const checks (no Django model needed): a const arrow's target
     # type must resolve to a definition. Keep the public E010 const-arrow
     # restriction unchanged for compatibility and bounded proposed-object
@@ -412,6 +431,7 @@ def check_field_backed_relations(
     # public owner used by to_object_ref; do not maintain a second registry.
     from django.apps import apps
 
+    declared_now: dict[tuple[str, str], Any] | None = None
     for model in apps.get_models():
         relation_name = subject_relation(model)
         if not relation_name:
@@ -424,6 +444,21 @@ def check_field_backed_relations(
             else set()
         )
         if relation_name not in relation_names:
+            if declared_now is None:
+                declared_now = (declared_relations() if _policy_is_stored() else None) or {}
+            if resource_type and (resource_type, relation_name) in declared_now:
+                # The code declares it and the stored policy does not hold it yet:
+                # the sync will write it, so it is checked as the code declares it.
+                declared = declared_now[resource_type, relation_name]
+                if (resource_type, relation_name) not in behind:
+                    issues.extend(
+                        checks.Error(error, id="rebac.E009")
+                        for error in backing_errors(
+                            Definition(resource_type, (declared,), ()), declared
+                        )
+                    )
+                behind[resource_type, relation_name] = declared
+                continue
             issues.append(
                 checks.Error(
                     f"{model._meta.label}: Meta.rebac_subject_relation "
@@ -432,7 +467,96 @@ def check_field_backed_relations(
                     id="rebac.E011",
                 )
             )
+    if behind:
+        names = sorted(f"{resource_type}#{name}" for resource_type, name in behind)
+        shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+        issues.append(
+            checks.Warning(
+                f"The stored policy is behind the installed apps in {len(names)} relation(s): "
+                f"{shown}. An earlier sync wrote what is stored, and the apps no longer declare "
+                "it so. Until the policy is synced, what is stored does not fit the models, "
+                "and a read that reaches one of these relations raises SchemaError.",
+                hint=(
+                    "Run `manage.py rebac sync` (with --prune-stale to retire what no app "
+                    "declares any more). The checks of these relations are made on what the "
+                    "apps declare until then."
+                ),
+                id="rebac.W016",
+            )
+        )
     return issues
+
+
+def _policy_is_stored() -> bool:
+    """Whether the policy in force is the one stored in the database, which sync writes.
+
+    A policy set in the process (``set_schema``) is no stored policy: no sync
+    replaces it, and it is checked as it is.
+    """
+    from .backends import backend
+
+    return not getattr(backend(), "_schema_is_manual", False)
+
+
+def _behind_the_code(
+    schema: Schema, unresolved: Mapping[tuple[str, str], Any]
+) -> dict[tuple[str, str], Any]:
+    """The stored relations of ``unresolved`` that predate the installed code.
+
+    By resource type and name, each with the relation the apps declare in
+    its place, or ``None`` where they declare none. A stored relation
+    predates the code when a sync wrote it (a managed record names this very
+    row, and the row still holds what that sync wrote) and the apps' sources
+    no longer declare it as stored. A relation an administrator edited or
+    created is not behind anything, one deleted and written again by hand
+    included, nor is one the code declares as it is stored: these are
+    checked as they are. Nothing is read when nothing is unresolved.
+    """
+    if not unresolved or not _policy_is_stored():
+        return {}
+    declared = declared_relations()
+    if declared is None:
+        return {}
+    from django.contrib.contenttypes.models import ContentType
+
+    from .management.commands.rebac import Command, _external_id
+    from .models import PackageManagedRecord, SchemaRelation
+
+    behind: dict[tuple[str, str], Any] = {}
+    try:
+        # A record names the row it was written for: one left behind by a
+        # deleted row, or by another package, says nothing of this one.
+        written_for: dict[tuple[str, int], set[str]] = {}
+        for external_id, target_pk, content_hash in PackageManagedRecord.objects.filter(
+            external_id__in=[_external_id("relation", *key) for key in unresolved],
+            target_ct=ContentType.objects.get_for_model(SchemaRelation),
+        ).values_list("external_id", "target_pk", "content_hash"):
+            written_for.setdefault((external_id, target_pk), set()).add(content_hash)
+        rows = SchemaRelation.objects.filter(
+            definition__resource_type__in={resource_type for resource_type, _name in unresolved}
+        ).select_related("definition")
+        for row in rows:
+            key = (row.definition.resource_type, row.name)
+            if key not in unresolved:
+                continue
+            written = written_for.get((_external_id("relation", *key), row.pk), set())
+            if written != {Command._row_hash(row)}:
+                continue  # an administrator's row, or one two packages claim: as it is
+            definition = schema.get_definition(key[0])
+            stored = (
+                next(
+                    (found for found in definition.relations if found.name == key[1]),
+                    None,
+                )
+                if definition is not None
+                else None
+            )
+            if declared.get(key) != stored:
+                behind[key] = declared.get(key)
+    except (DatabaseError, RuntimeError) as exc:
+        logging.getLogger("rebac.checks").debug("Managed records unavailable (%s)", exc)
+        return {}
+    return behind
 
 
 def _attribute_collation_warnings(schema: Any) -> list[checks.CheckMessage]:
