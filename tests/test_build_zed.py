@@ -341,7 +341,7 @@ def _call_build(
             path.write_text(text, encoding="utf-8")
             return path
 
-        monkeypatch.setattr("rebac.management.commands.rebac.resolve_schema_path", resolve)
+        monkeypatch.setattr("rebac.schema.sources.resolve_schema_path", resolve)
     out = tmp_path / "effective.zed"
     stdout = io.StringIO()
     call_command("rebac", "build-zed", "--out", str(out), stdout=stdout)

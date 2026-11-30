@@ -8,16 +8,18 @@ one place that reads them. A value a setting does not accept never widens what
 the library allows: a boolean reads its closed reading (a protection on, a
 loosening or a mechanism that skips or shortens a permission statement off); a
 number, a name, a path, the storage layout and the tracked models raise
-``ImproperlyConfigured`` when read; the backend, the field read mode and the
-Zookie transport pass to readers that refuse any value they do not know; and the
-reserved settings the library does not read have no effect. A string is a
-string: ``"False"`` is not ``False``. System checks name each such setting
-(``rebac.E028``, ``W015``, or the setting's own check), and ``AppConfig.ready()``
-logs each once, for a process that runs no checks.
+``ImproperlyConfigured`` when read; and the backend, the field read mode and the
+Zookie transport pass to readers that refuse any value they do not know. A
+string is a string: ``"False"`` is not ``False``. System checks name each such
+setting (``rebac.E028``, or the setting's own check), and ``AppConfig.ready()``
+logs each once, for a process that runs no checks. A ``REBAC_*`` name in the
+project's settings that is none of these settings is read by nothing, and
+``rebac.W017`` names it.
 """
 
 from __future__ import annotations
 
+import difflib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,7 +32,6 @@ from django.core.signals import setting_changed
 _DEFAULTS: dict[str, Any] = {
     "REBAC_BACKEND": "local",
     "REBAC_TRACKED_MODELS": [],
-    "REBAC_RELATIONSHIP_MODEL": "rebac.Relationship",
     "REBAC_SCHEMA_DIR": None,  # resolves to <cwd>/rebac at use site
     "REBAC_DEPTH_LIMIT": 8,
     # Compile an evaluator scope's statements for the stored grants its actor can hold (proposal 0019).
@@ -58,9 +59,6 @@ _DEFAULTS: dict[str, Any] = {
     # is not then makes PostgreSQL raise on the statement, and SQLite read it by its numeric
     # value ("01" as 1).
     "REBAC_TRUSTED_IDS": False,
-    "REBAC_DEFAULT_CONSISTENCY": "minimize_latency",
-    "REBAC_CACHE_ALIAS": "default",
-    "REBAC_LOOKUP_CACHE_TTL": 60,
     "REBAC_STRICT_MODE": True,
     # False: no permission is checked. Every caller, with an actor or without, reads and writes
     # every row; no scope, guard or field gate is applied and no permission statement is issued.
@@ -69,7 +67,6 @@ _DEFAULTS: dict[str, Any] = {
     "REBAC_ENABLED": True,
     "REBAC_REQUIRE_SUDO_REASON": True,
     "REBAC_ALLOW_SUDO": True,
-    "REBAC_GC_INTERVAL_SECONDS": 300,
     "REBAC_AUTHENTICATION_MIDDLEWARE": "django.contrib.auth.middleware.AuthenticationMiddleware",
     "REBAC_ACTOR_RESOLVER": "rebac.actors.default_resolver",
     # Dotted-path callable resolving an MCP request Context → SubjectRef, used
@@ -182,8 +179,7 @@ class _Type:
     not accept, or ``_RAISE`` where no reading is safe. ``report`` is the system
     check that names such a value. ``passes`` hands the value to its readers as
     written, with ``reads_as`` saying what they do with it: a setting whose
-    readers refuse or ignore any value they do not know, and one the library does
-    not read at all (``inert``).
+    readers refuse or ignore any value they do not know.
     """
 
     expected: str
@@ -192,7 +188,6 @@ class _Type:
     report: str = "rebac.E028"
     passes: bool = False
     reads_as: str = ""
-    inert: bool = False
 
 
 def _is_bool(value: Any) -> bool:
@@ -235,17 +230,6 @@ def _labels(value: Any) -> bool:
     return isinstance(value, (list, tuple)) and all(isinstance(label, str) for label in value)
 
 
-def _inert(kind: _Type) -> _Type:
-    return _Type(
-        kind.expected,
-        kind.accepts,
-        report="rebac.W015",
-        passes=True,
-        reads_as="the library does not read it, so it has no effect",
-        inert=True,
-    )
-
-
 _INT = _Type("an int", _is_int)
 _STR = _Type("a str", _is_str)
 _OPTIONAL_STR = _Type("a str or None", lambda value: value is None or isinstance(value, str))
@@ -266,7 +250,6 @@ _TYPES: dict[str, _Type] = {
         "local", report="rebac.E001", passes=True, reads_as="backend() raises ValueError"
     ),
     "REBAC_TRACKED_MODELS": _Type("a list or tuple of str", _labels, report="rebac.E018"),
-    "REBAC_RELATIONSHIP_MODEL": _inert(_STR),
     "REBAC_SCHEMA_DIR": _PATH,
     "REBAC_DEPTH_LIMIT": _INT,
     "REBAC_ACTOR_PROFILES": _bool(closed=False),
@@ -275,14 +258,10 @@ _TYPES: dict[str, _Type] = {
     "REBAC_ROW_SCOPE": _switch("named", also=("always",)),
     "REBAC_DISPLAY_FIELDS": _switch("fallback", also=("always",)),
     "REBAC_TRUSTED_IDS": _bool(closed=False),
-    "REBAC_DEFAULT_CONSISTENCY": _inert(_STR),
-    "REBAC_CACHE_ALIAS": _inert(_STR),
-    "REBAC_LOOKUP_CACHE_TTL": _inert(_INT),
     "REBAC_STRICT_MODE": _bool(closed=True),
     "REBAC_ENABLED": _bool(closed=True),
     "REBAC_REQUIRE_SUDO_REASON": _bool(closed=True),
     "REBAC_ALLOW_SUDO": _bool(closed=False),
-    "REBAC_GC_INTERVAL_SECONDS": _inert(_INT),
     "REBAC_AUTHENTICATION_MIDDLEWARE": _STR,
     "REBAC_ACTOR_RESOLVER": _STR,
     "REBAC_MCP_ACTOR_RESOLVER": _STR,
@@ -399,6 +378,41 @@ def _wrongly_typed_settings() -> list[_WronglyTyped]:
     """Every setting whose configured value is not one it accepts, by name."""
     found = (_wrongly_typed(name, _configured(name)) for name in sorted(_TYPES))
     return [entry for entry in found if entry is not None]
+
+
+_PREFIX = "REBAC_"
+
+# Settings an earlier release had and this one does not, with the release that removed each.
+# None was ever read. ``rebac.W017`` says so for one a project still sets.
+_REMOVED: dict[str, str] = {
+    "REBAC_RELATIONSHIP_MODEL": "0.39.1",
+    "REBAC_DEFAULT_CONSISTENCY": "0.39.1",
+    "REBAC_CACHE_ALIAS": "0.39.1",
+    "REBAC_LOOKUP_CACHE_TTL": "0.39.1",
+    "REBAC_GC_INTERVAL_SECONDS": "0.39.1",
+}
+
+
+def _unknown_settings() -> list[str]:
+    """Every ``REBAC_*`` name the project's settings hold that is no setting of the library.
+
+    By name. The library reads the settings in ``_DEFAULTS`` and no other, so a name
+    outside it (a misspelling, a setting of another release) has no effect.
+    """
+    return sorted(
+        name for name in dir(settings) if name.startswith(_PREFIX) and name not in _DEFAULTS
+    )
+
+
+def _closest_setting(name: str) -> str | None:
+    """The setting ``name`` is most likely a misspelling of, or ``None`` where none is close.
+
+    Compared without the prefix, which every name shares and which would make any two
+    short names look alike.
+    """
+    known = [setting.removeprefix(_PREFIX) for setting in _DEFAULTS]
+    close = difflib.get_close_matches(name.removeprefix(_PREFIX), known, n=1)
+    return _PREFIX + close[0] if close else None
 
 
 class _AppSettings:

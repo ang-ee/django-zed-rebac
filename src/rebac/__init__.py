@@ -21,8 +21,6 @@ try:
 except PackageNotFoundError:
     __version__ = "0.39.0"
 
-default_app_config = "rebac.apps.RebacConfig"
-
 from ._id import resource_id_attr, subject_id_attr
 from .actors import (
     ANONYMOUS_ACTOR,

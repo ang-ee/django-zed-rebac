@@ -839,7 +839,7 @@ class Relationship(models.Model):
 
 **`caveat_key`.** A library-owned digest of the caveat name and the pinned context, empty for a tuple without a caveat. It is not part of the wire shape. Every supported write path writes it with the tuple, and statements select caveated tuples by it (see [Caveats](#caveats)).
 
-**Swappability.** Not implemented. `REBAC_RELATIONSHIP_MODEL` is reserved and not read: the relationship model is `rebac.Relationship`, or `rebac.RelationshipRegistry` under `REBAC_LOCAL_BACKEND_STORAGE = "registry"`.
+**Swappability.** Not implemented, and no setting names the model: the relationship model is `rebac.Relationship`, or `rebac.RelationshipRegistry` under `REBAC_LOCAL_BACKEND_STORAGE = "registry"`.
 
 **`written_at_xid` (Zookie equivalent).** Populated on save:
 - PostgreSQL: `txid_current()` via a default expression.
@@ -1176,19 +1176,14 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | Setting | Default | Type | Purpose |
 |---|---|---|---|
 | `REBAC_BACKEND` | `"local"` | `"local"` | Select the local runtime; other values fail the system check. |
-| `REBAC_RELATIONSHIP_MODEL` | `"rebac.Relationship"` | `str` | Reserved: the library does not read it, and setting it has no effect. The relationship model is chosen by `REBAC_LOCAL_BACKEND_STORAGE`. |
 | `REBAC_LOCAL_BACKEND_STORAGE` | `"denormalized"` | `"denormalized"` \| `"registry"` | LocalBackend relationship storage shape. Registry mode is opt-in and uses `RelationshipRegistry` + `RebacResource`. Exactly one of the two strings: any other value raises `ImproperlyConfigured` at every query, since after a cutover the other table is a stale copy (`rebac.E006`). |
 | `REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE` | `5000` | `int` | Batch size for `python manage.py rebac migrate-storage`. |
 | `REBAC_SCHEMA_DIR` | `BASE_DIR / "rebac"` | `Path` \| `str` \| `None` | Where `build-zed` writes `effective.zed`. |
 | `REBAC_DEPTH_LIMIT` | `8` | `int` | Bound on a recursive permission other than stored subject-set membership (nested groups, followed to a fixed point), and the cap on the permission walker (`check_new`). Within the bound a point check answers; one that cannot be decided within it raises `PermissionDepthExceeded`; a queryset scope includes only rows provable within it. Choose it to cover the deepest recursive chain in the data. A finite recursive CTE carries the depth as a column; where recursion falls back to nested SQL, statement size grows linearly with the bound. See [Recursion](#recursion). |
 | `REBAC_TRACKED_MODELS` | `[]` | `list[str]` \| `tuple[str, ...]` | Third-party backing models (`"app_label.ModelName"`), gated by explicit-sender receivers. User and Group are automatically tracked. |
-| `REBAC_DEFAULT_CONSISTENCY` | `"minimize_latency"` | `str` | Reserved: the library does not read it, and setting it has no effect. |
-| `REBAC_CACHE_ALIAS` | `"default"` | `str` | Reserved: the library does not read it, and setting it has no effect; there is no `accessible()` cache. |
-| `REBAC_LOOKUP_CACHE_TTL` | `60` (s) | `int` | Reserved: the library does not read it, and setting it has no effect. |
 | `REBAC_STRICT_MODE` | `True` | `bool` | If `True`, queryset construction without an actor (and not in `sudo()`) raises `MissingActorError`. **Production default.** |
 | `REBAC_REQUIRE_SUDO_REASON` | `True` | `bool` | If `True`, `sudo()` calls without a `reason=...` raise. |
 | `REBAC_ALLOW_SUDO` | `True` | `bool` | Globally disable the request-path `sudo()` bypass. Strict tenants set `False`. **Does NOT gate `system_context()`** — framework-owned jobs (migrations, fixture seeders, asset loaders) must still be able to bypass even on strict tenants; the two surfaces are deliberately split. Every block-scoped `system_context()` entry still emits a `KIND_SUDO_BYPASS` audit row, same as block-scoped `sudo()`. |
-| `REBAC_GC_INTERVAL_SECONDS` | `300` | `int` | Reserved: the library does not read it, and setting it has no effect; no expiration task is shipped (`gc-expired` is planned). |
 | `REBAC_AUTHENTICATION_MIDDLEWARE` | `"django.contrib.auth.middleware.AuthenticationMiddleware"` | `str` | Middleware path that populates `request.user`. `rebac.middleware.ActorMiddleware` must appear after this path. Frameworks that replace Django's stock auth middleware set this to their canonical middleware. |
 | `REBAC_ACTOR_RESOLVER` | `"rebac.actors.default_resolver"` | `str` | Dotted-path callable that resolves `request → SubjectRef`. Override for custom identity layers (e.g., agent grants). |
 | `REBAC_MCP_ACTOR_RESOLVER` | `"rebac.mcp.default_actor_resolver"` | `str` | Dotted-path callable resolving an MCP request `Context → SubjectRef`, consulted before ambient `current_actor()`. The default reads a canonical `SubjectRef` string from trusted server-populated `ctx.request_context.meta["actor_subject"]`. Invalid explicit identity fails closed. |
@@ -1224,7 +1219,7 @@ spelling of a boolean or a number, since Django's settings are Python values
 and conversion belongs in the settings module. A boolean accepts `True` and
 `False` only (`REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK` and `REBAC_DISPLAY_FIELDS`
 their documented strings as well), and an int an `int` that is not a `bool`. A
-value it does not accept is read in one of four ways:
+value it does not accept is read in one of three ways:
 
 - **Closed** (a boolean): the reading that widens nothing. On for a protection,
   auditing or the lint (`REBAC_ENABLED`, `REBAC_STRICT_MODE`,
@@ -1250,9 +1245,16 @@ value it does not accept is read in one of four ways:
   field read gate raises `ValueError` for an unknown `REBAC_FIELD_READ_MODE`
   (`rebac.E008`), and an unknown `REBAC_ZOOKIE_TRANSPORT` carries no Zookie,
   which affects freshness across requests and no permission (`rebac.E007`).
-- **No effect**: the reserved settings the library does not read
-  (`REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`,
-  `REBAC_LOOKUP_CACHE_TTL`, `REBAC_GC_INTERVAL_SECONDS`). `rebac.W015`.
+
+The table is every setting the library reads. A `REBAC_*` name in the project's
+settings that is not in it has no effect: a misspelled setting is not read, and
+the setting it was meant for keeps its default. `rebac.W017` names each such
+name, with the setting it is closest to where one is close. It reports a
+setting of the project's own under the prefix too; give that another prefix, or
+silence the check. `REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`,
+`REBAC_CACHE_ALIAS`, `REBAC_LOOKUP_CACHE_TTL` and `REBAC_GC_INTERVAL_SECONDS`
+were in the table up to 0.39.0 and were never read; `rebac.W017` says so for one
+that is still set.
 
 A server runs no system checks, so `AppConfig.ready()` logs each setting it
 does not accept once per process on the `rebac` logger, with what it is read
@@ -1320,7 +1322,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
-| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`, and the reserved settings by `W015`. (`E025` to `E027` are reserved.) |
+| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Warning | A model with `Meta.rebac_resource_type` is missing `RebacMixin`. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -1331,8 +1333,9 @@ System checks (in `rebac/checks.py`):
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
 | `rebac.W010` | Warning | A stored override references a relation or permission removed from the current baseline; that override is ignored until updated or deleted. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
-| `rebac.W015` | Warning | A reserved setting the library does not read (`REBAC_RELATIONSHIP_MODEL`, `REBAC_DEFAULT_CONSISTENCY`, `REBAC_CACHE_ALIAS`, `REBAC_LOOKUP_CACHE_TTL`, `REBAC_GC_INTERVAL_SECONDS`) has a value of another type than documented. It has no effect either way. |
+| `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
+| `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.

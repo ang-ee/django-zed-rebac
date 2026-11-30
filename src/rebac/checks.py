@@ -10,7 +10,15 @@ from typing import TYPE_CHECKING, Any
 from django.core import checks
 from django.db.utils import DatabaseError
 
-from .conf import _wrongly_typed_settings, _WronglyTyped, _WrongSettingType, app_settings
+from .conf import (
+    _REMOVED,
+    _closest_setting,
+    _unknown_settings,
+    _wrongly_typed_settings,
+    _WronglyTyped,
+    _WrongSettingType,
+    app_settings,
+)
 from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
@@ -73,9 +81,9 @@ def _type_hint(entry: _WronglyTyped) -> str:
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
 
 
-@_register(ids=("rebac.E028", "rebac.W015"))
+@_register(ids=("rebac.E028",))
 def check_setting_types(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
-    """E028: a setting whose value is not one it accepts. W015: the same, for an unread setting.
+    """E028: a setting whose value is not one it accepts.
 
     Settings with a check of their own (E001, E006, E007, E008, E018) are reported there.
     """
@@ -89,14 +97,42 @@ def check_setting_types(app_configs: Any = None, **kwargs: Any) -> list[checks.C
                     id="rebac.E028",
                 )
             )
-        elif entry.report == "rebac.W015":
+    return issues
+
+
+@_register(ids=("rebac.W017",))
+def check_unknown_settings(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """W017: a ``REBAC_*`` setting the library does not know, and so does not read.
+
+    A misspelled name is otherwise ignored in silence, and the setting it was meant
+    for keeps its default. A setting an earlier release removed is named as that.
+    """
+    issues: list[checks.CheckMessage] = []
+    for name in _unknown_settings():
+        if name in _REMOVED:
             issues.append(
                 checks.Warning(
-                    f"{entry.problem()}: {entry.reading()}.",
-                    hint=(f"{entry.name} is reserved. Remove it, or write it as {entry.expected}."),
-                    id="rebac.W015",
+                    f"{name} was removed in {_REMOVED[name]} and never had an effect: "
+                    "the library did not read it.",
+                    hint=f"Remove {name} from the settings.",
+                    id="rebac.W017",
                 )
             )
+            continue
+        closest = _closest_setting(name)
+        meant = f"Did you mean {closest}? " if closest else ""
+        issues.append(
+            checks.Warning(
+                f"{name} is not a setting of django-zed-rebac: the library reads no setting "
+                "of that name, so it has no effect.",
+                hint=(
+                    f"{meant}Correct the name, or remove the setting. A setting of the "
+                    "project's own under the REBAC_ prefix is reported too: give it another "
+                    "prefix, or silence rebac.W017."
+                ),
+                id="rebac.W017",
+            )
+        )
     return issues
 
 

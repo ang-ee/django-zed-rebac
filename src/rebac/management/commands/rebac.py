@@ -34,9 +34,9 @@ from django.utils import timezone
 from ...conf import app_settings
 from ...errors import SchemaError
 from ...models.resource import RebacResource
-from ...schema import Schema, render_zed, resolve_schema_path
+from ...schema import Schema, render_zed
 from ...schema.ast import backing_to_dict
-from ...schema.parser import parse_zed, subject_relation_errors, validate_schema
+from ...schema.sources import InstalledSources, SchemaSource, SourceRefusal
 from ...types import ObjectRef, SubjectRef
 
 if TYPE_CHECKING:
@@ -172,6 +172,29 @@ def _schema_external_ids(schema: Schema) -> set[str]:
             for permission in definition.permissions
         ),
     }
+
+
+def _worded(refusal: SourceRefusal) -> tuple[list[str], str]:
+    """One refusal of the sources as ``sync`` and ``check`` word it.
+
+    The errors behind it, one to a line, and its summary. ``sync`` writes the
+    errors and raises the summary (for a source that does not parse, what the
+    parser raised); ``check`` writes the errors, or the summary of a refusal
+    that has none.
+    """
+    if refusal.kind == "unparsable":
+        return [], f"{refusal.package}: {refusal.cause}"
+    if refusal.kind == "invalid":
+        return (
+            [f"  {refusal.package}: {error}" for error in refusal.errors],
+            f"Schema validation failed for {refusal.package}",
+        )
+    if refusal.kind == "duplicate":
+        return [], f"Duplicate {refusal.name} found in {refusal.previous} and {refusal.package}"
+    return (
+        [f"  effective schema: {error}" for error in refusal.errors],
+        "Effective schema validation failed",
+    )
 
 
 def _spelled(value: Any) -> Any:
@@ -650,60 +673,28 @@ class Command(BaseCommand):
             if answer != "yes":
                 raise CommandError(f"{flag} cancelled; no changes made.")
 
-        sources: list[tuple[Any, Path, Any]] = []
-        installed_schemas: list[Schema] = []
-        source_owners: dict[str, str] | None = {} if prune_stale else None
-        seen_definitions: dict[str, str] = {}
-        seen_caveats: dict[str, str] = {}
-        for app_config in apps.get_app_configs():
-            schema_path = resolve_schema_path(app_config)
-            if schema_path is None:
-                continue
-            package_name = app_config.name
-            selected = not only_package or only_package == package_name
-
-            text = schema_path.read_text(encoding="utf-8")
-            schema = parse_zed(text)
-            installed_schemas.append(schema)
-            errors = validate_schema(schema)
-            if errors:
-                for e in errors:
-                    self.stderr.write(self.style.ERROR(f"  {package_name}: {e}"))
-                raise CommandError(f"Schema validation failed for {package_name}")
-            for definition in schema.definitions:
-                previous = seen_definitions.get(definition.resource_type)
-                if previous is not None:
-                    raise CommandError(
-                        f"Duplicate definition {definition.resource_type!r} found in "
-                        f"{previous} and {package_name}"
-                    )
-                seen_definitions[definition.resource_type] = package_name
-            for caveat in schema.caveats:
-                previous = seen_caveats.get(caveat.name)
-                if previous is not None:
-                    raise CommandError(
-                        f"Duplicate caveat {caveat.name!r} found in {previous} and {package_name}"
-                    )
-                seen_caveats[caveat.name] = package_name
-            if source_owners is not None:
-                source_owners.update(
-                    (external_id, package_name)
-                    for external_id in sorted(_schema_external_ids(schema))
-                )
-            if selected:
-                sources.append((app_config, schema_path, schema))
-
-        effective = Schema(
-            definitions=[
-                definition for schema in installed_schemas for definition in schema.definitions
-            ],
-            caveats=[caveat for schema in installed_schemas for caveat in schema.caveats],
-        )
-        effective_errors = subject_relation_errors(effective)
-        if effective_errors:
-            for error in effective_errors:
-                self.stderr.write(self.style.ERROR(f"  effective schema: {error}"))
-            raise CommandError("Effective schema validation failed")
+        installed = InstalledSources()
+        # The first refusal stops the sync, before any source after it is read.
+        refusal = next(installed.refusals(), None)
+        if refusal is not None:
+            if refusal.cause is not None:
+                raise refusal.cause
+            errors, summary = _worded(refusal)
+            for error in errors:
+                self.stderr.write(self.style.ERROR(error))
+            raise CommandError(summary)
+        sources = [
+            source
+            for source in installed.sources
+            if not only_package or only_package == source.app_config.name
+        ]
+        source_owners: dict[str, str] | None = None
+        if prune_stale:
+            source_owners = {
+                external_id: source.app_config.name
+                for source in installed.sources
+                for external_id in sorted(_schema_external_ids(source.schema))
+            }
 
         alias = options.get("database") or router.db_for_write(SchemaDefinition)
         if check_only:
@@ -735,7 +726,7 @@ class Command(BaseCommand):
 
     def _apply_schema_sources(
         self,
-        sources: list[tuple[Any, Path, Any]],
+        sources: list[SchemaSource],
         *,
         check_only: bool,
         force: bool,
@@ -768,7 +759,7 @@ class Command(BaseCommand):
 
                 # Caveats first (definitions reference them).
                 for caveat in schema.caveats:
-                    payload = {
+                    payload: dict[str, Any] = {
                         "params": [{"name": p.name, "type": p.type} for p in caveat.params],
                         "expression": caveat.expression,
                     }
@@ -1343,24 +1334,14 @@ class Command(BaseCommand):
     # ---------- check ----------
 
     def _handle_check(self) -> None:
-        any_errors = False
-        for app_config in apps.get_app_configs():
-            path = resolve_schema_path(app_config)
-            if path is None:
-                continue
-            text = path.read_text(encoding="utf-8")
-            try:
-                schema = parse_zed(text)
-            except Exception as exc:
-                self.stderr.write(self.style.ERROR(f"{app_config.name}: {exc}"))
-                any_errors = True
-                continue
-            errors = validate_schema(schema)
-            for e in errors:
-                self.stderr.write(self.style.ERROR(f"  {app_config.name}: {e}"))
-            if errors:
-                any_errors = True
-        if any_errors:
+        """Refuse what ``sync`` refuses before it writes, and report every refusal, not the first."""
+        refused = False
+        for refusal in InstalledSources().refusals():
+            refused = True
+            errors, summary = _worded(refusal)
+            for error in errors or [summary]:
+                self.stderr.write(self.style.ERROR(error))
+        if refused:
             raise CommandError("Schema check failed.")
         self.stdout.write(self.style.SUCCESS("OK"))
 
@@ -1393,33 +1374,27 @@ class Command(BaseCommand):
             out_path = Path(out_path)
 
         # Collect AST from every package, dropping per-source comments / headers.
-        all_definitions: list[Any] = []
-        all_caveats: list[Any] = []
-        has_expiration = False
-        seen_definition_types: set[str] = set()
-        seen_caveat_names: set[str] = set()
-        for app_config in sorted(apps.get_app_configs(), key=lambda a: a.name):
-            path = resolve_schema_path(app_config)
-            if path is None:
-                continue
-            schema = parse_zed(path.read_text(encoding="utf-8"))
-            has_expiration |= "use expiration" in schema.directives or any(
+        # The sources are parsed and their duplicates refused; they are not validated.
+        installed = InstalledSources(
+            sorted(apps.get_app_configs(), key=lambda a: a.name), validate=False
+        )
+        refusal = next(installed.refusals(), None)
+        if refusal is not None:
+            if refusal.cause is not None:
+                raise refusal.cause
+            raise CommandError(f"Duplicate {refusal.name} found in {refusal.package}")
+        schemas = [source.schema for source in installed.sources]
+        all_definitions = [definition for schema in schemas for definition in schema.definitions]
+        all_caveats = [caveat for schema in schemas for caveat in schema.caveats]
+        has_expiration = any(
+            "use expiration" in schema.directives
+            or any(
                 relation.with_expiration
                 for definition in schema.definitions
                 for relation in definition.relations
             )
-            for d in schema.definitions:
-                if d.resource_type in seen_definition_types:
-                    raise CommandError(
-                        f"Duplicate definition {d.resource_type!r} found in {app_config.name}"
-                    )
-                seen_definition_types.add(d.resource_type)
-                all_definitions.append(d)
-            for c in schema.caveats:
-                if c.name in seen_caveat_names:
-                    raise CommandError(f"Duplicate caveat {c.name!r} found in {app_config.name}")
-                seen_caveat_names.add(c.name)
-                all_caveats.append(c)
+            for schema in schemas
+        )
 
         expiration_directive = "use expiration\n" if has_expiration else ""
         body = (
