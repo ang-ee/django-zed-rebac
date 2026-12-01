@@ -2,11 +2,13 @@ name: CI
 
 # Tier 1 and tier 2 (docs/ARCHITECTURE.md § Test tiers) as parallel jobs.
 # Tier 1 is the gate for merging and for publishing: Publish to PyPI reads the
-# result of the `tier 1` job, not of this whole run. Tier 3 runs in
-# release.yml.
+# result of the `tier 1` job of the pull request merged as the tagged commit,
+# not of this whole run. Tier 3 runs in release.yml.
 
-# Pushes to lane branches don't run CI; their commits run it on main or in a
-# pull request, so one commit is tested once.
+# CI runs once per change, in its pull request. main requires the `tier 1`
+# check and branches up to date before merging, so the tree a pull request
+# tested is the tree that lands: pushes to main and tags run no CI. Run it by
+# hand on main when a commit lands without a pull request.
 # Tier 1 and tier 2 run on Python 3.14.9, whose bundled SQLite is 3.53.1.
 # SQLite 3.54 counts a copy of a common table expression at every reference to
 # it and refuses a statement at 1,000 cursors. The library writes such a
@@ -17,10 +19,8 @@ name: CI
 # The `tier 1, SQLite 3.54` job runs the same gate on Python 3.14.10 (SQLite 3.54.1).
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
