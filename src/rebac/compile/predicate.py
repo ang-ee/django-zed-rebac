@@ -402,6 +402,7 @@ class Compiler:
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
         profile: frozenset[Key] | None = None,
+        arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
         self.actor = actor
@@ -443,6 +444,10 @@ class Compiler:
         # The constant arms compiled as false at the lower bound, by identity:
         # the policy's own expression nodes.
         self._constant_arm_memo: dict[Key, tuple[PermExpr, ...]] = {}
+        # The same, kept by the caller for every compiler of one policy and one
+        # actor shape (``_Operation.compiler``): finding them compiles the whole
+        # permission, and reads neither the actor's profile nor its id.
+        self._arm_memo = arm_memo
         self._folded = frozenset(map(id, self.constant_arms(fold))) if fold else frozenset()
 
     def _cte_name(self, name: str) -> str:
@@ -574,9 +579,22 @@ class Compiler:
         alone. Empty when ``key`` has no other disjunct, whose statement is
         these arms already, or holds outright for this actor's shape.
         """
-        if key not in self._constant_arm_memo:
-            self._constant_arm_memo[key] = self._find_constant_arms(key)
-        return self._constant_arm_memo[key]
+        found = self._constant_arm_memo.get(key)
+        if found is None:
+            # Kept beyond this compiler only where no caveat verdict is in reach:
+            # the permission compiled to find them reads the verdicts.
+            shared = (
+                self._arm_memo
+                if self.verdicts is not None and getattr(self.verdicts, "empty", False)
+                else None
+            )
+            found = shared.get(key) if shared is not None else None
+            if found is None:
+                found = self._find_constant_arms(key)
+                if shared is not None:
+                    shared[key] = found
+            self._constant_arm_memo[key] = found
+        return found
 
     def _find_constant_arms(self, key: Key) -> tuple[PermExpr, ...]:
         definition = self.schema.get_definition(key[0])

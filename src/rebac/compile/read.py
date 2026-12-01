@@ -206,6 +206,9 @@ class _Policy:
     caveat_deadlines: tuple[datetime, ...]
     inherited: dict[tuple[Any, ...], tuple[Key, ...]] = field(default_factory=dict)
     caveated: dict[Key, frozenset[Key]] = field(default_factory=dict)
+    # Each key's constant arms (``Compiler.constant_arms``), by what an operation
+    # compiles for apart from the actor's profile (``_Operation.unprofiled``).
+    constant_arms: dict[tuple[Any, ...], dict[Key, tuple[Any, ...]]] = field(default_factory=dict)
     # What a grant profile needs of the schema (``_profile_facts``), derived once.
     profiled: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = field(
         default_factory=list
@@ -363,6 +366,8 @@ class _Operation:
     _verdicts: dict[Key, CaveatVerdicts] = field(default_factory=dict)
     # The stored relation keys the actor can hold, or None when undecided.
     profile: frozenset[Key] | None = None
+    # ``shape`` without the profile: what every actor of this shape shares.
+    unprofiled: tuple[Any, ...] = ()
 
     @classmethod
     def begin(
@@ -377,26 +382,27 @@ class _Operation:
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
         profile = _actor_profile(backend, actor, using, fresh=fresh, policy=policy)
+        unprofiled = (
+            policy.key,
+            # A statement's fence carries the policy's deadlines: a policy
+            # selected on the other side of one compiles its own statement.
+            policy.fence,
+            actor_shape(policy.program, actor, using),
+            using,
+            connections[using].vendor,
+            app_settings.REBAC_DEPTH_LIMIT,
+            active_relationship_model()._meta.label_lower,
+        )
         return cls(
             backend,
             policy,
             actor,
             using,
             context,
-            (
-                policy.key,
-                # A statement's fence carries the policy's deadlines: a policy
-                # selected on the other side of one compiles its own statement.
-                policy.fence,
-                actor_shape(policy.program, actor, using),
-                using,
-                connections[using].vendor,
-                app_settings.REBAC_DEPTH_LIMIT,
-                active_relationship_model()._meta.label_lower,
-                # A statement compiled for a profile serves every actor with it.
-                profile,
-            ),
+            # A statement compiled for a profile serves every actor with it.
+            (*unprofiled, profile),
             profile=profile,
+            unprofiled=unprofiled,
         )
 
     def verdicts(self, key: Key) -> CaveatVerdicts:
@@ -435,6 +441,7 @@ class _Operation:
             fold=fold,
             witnessed=witnessed,
             profile=self.profile,
+            arm_memo=self.policy.constant_arms.setdefault((self.unprofiled, parametric), {}),
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
