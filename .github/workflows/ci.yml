@@ -2,8 +2,8 @@ name: CI
 
 # Tier 1 and tier 2 (docs/ARCHITECTURE.md § Test tiers) as parallel jobs.
 # Tier 1 is the gate for merging and for publishing: Publish to PyPI reads the
-# result of the `tier 1` job, not of this whole run. Tier 3 runs in
-# release.yml.
+# result of the `tier 1` job of main's run on the tagged commit, not of this
+# whole run. A tag runs no CI of its own. Tier 3 runs in release.yml.
 
 # Pushes to lane branches don't run CI; their commits run it on main or in a
 # pull request, so one commit is tested once.
@@ -19,7 +19,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 concurrency:

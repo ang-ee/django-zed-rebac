@@ -1,13 +1,13 @@
 name: Publish to PyPI
 
-# Publishes a version tag once tier 1 has passed on it in CI. The tests already
-# ran in CI on the same commit, so this workflow only verifies the version,
-# builds and uploads. A manual run publishes a given tag.
+# Publishes a version tag once tier 1 has passed on its commit in CI on main.
+# A tag runs no CI of its own: it names a commit main has already tested, so
+# this workflow waits for that run's tier 1, then verifies the version, builds
+# and uploads. A manual run publishes a given tag without waiting.
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,32 +22,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A tag publishes on tier 1 alone. The CI run also holds the postgres-delta
-  # job, and workflow_run.conclusion covers the whole run, so this job reads
-  # the result of the tier 1 job by its name instead.
+  # A tag publishes on tier 1 alone, read by the job's name in the latest CI
+  # run that main's push started for the tagged commit. It waits while that
+  # run is queued or in progress. A tag whose commit main has not run CI on
+  # (not merged, or its run cancelled by a later push) is not published: run
+  # CI on main or publish it by hand.
   tier1:
-    name: Tier 1 passed on the tag
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.event == 'push' &&
-      startsWith(github.event.workflow_run.head_branch, 'v')
+    name: Tier 1 passed on main
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
     permissions:
       actions: read
     outputs:
       conclusion: ${{ steps.job.outputs.conclusion }}
     steps:
-      - name: Read the result of tier 1
+      - name: Wait for tier 1 of main's CI run on the tagged commit
         id: job
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" \
-            --jq '.jobs[] | select(.name == "tier 1") | .conclusion')"
-          echo "tier 1: ${conclusion:-not found}"
-          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
+          for attempt in $(seq 1 80); do
+            run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')"
+            if [ -n "$run_id" ]; then
+              # A queued run has no jobs yet: read nothing, and wait.
+              read -r status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+                --jq '.jobs[] | select(.name == "tier 1") | "\(.status) \(.conclusion // "")"') || status=""
+              if [ "$status" = "completed" ]; then
+                echo "tier 1 of run $run_id on main: $conclusion"
+                echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            elif [ "$attempt" -ge 10 ]; then
+              echo "main has no CI run for $GITHUB_SHA: merge the commit to main before tagging it."
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "tier 1 on main did not finish in time."
+          exit 1
 
   publish:
     name: Build and publish
@@ -59,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Checkout the tag
         uses: actions/checkout@v5

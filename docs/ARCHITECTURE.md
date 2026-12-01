@@ -4420,8 +4420,9 @@ and with `REBAC_TEST_POSTGRES_BINDING=server`, reported as the checks
 run on CPython 3.14.9, whose SQLite is 3.53; a further job, `tier 1, SQLite
 3.54`, runs `make check` on CPython 3.14.10, whose SQLite counts the copies of
 a CTE (see [Known limits](#known-limits)). Publish to PyPI reads the result of
-the `tier 1` job, not of the whole CI run, so a tag publishes on tier
-1 alone. Tier 3 is `.github/workflows/release.yml`, nightly on `main` and on
+the `tier 1` job of `main`'s CI run on the tagged commit, not of the whole run,
+so a tag publishes on tier 1 alone and runs no CI of its own. Tier 3 is
+`.github/workflows/release.yml`, nightly on `main` and on
 demand, with one job per part, the whole PostgreSQL suite once per binding;
 the reference sweep is split across six jobs by
 expression shape. `make test-release` runs the same parts locally in sequence,
