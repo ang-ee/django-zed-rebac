@@ -1,9 +1,10 @@
 name: Publish to PyPI
 
-# Publishes a version tag once tier 1 has passed on its commit in CI on main.
-# A tag runs no CI of its own: it names a commit main has already tested, so
-# this workflow waits for that run's tier 1, then verifies the version, builds
-# and uploads. A manual run publishes a given tag without waiting.
+# Publishes a version tag once tier 1 has passed on its commit. CI runs once
+# per change, in its pull request; main requires that check and branches up to
+# date before merging, so the tree the pull request tested is the tree the tag
+# names. This workflow reads that run's tier 1, then verifies the version,
+# builds and uploads. A manual run publishes a given tag without the check.
 
 on:
   push:
@@ -23,45 +24,40 @@ concurrency:
 
 jobs:
   # A tag publishes on tier 1 alone, read by the job's name in the latest CI
-  # run that main's push started for the tagged commit. It waits while that
-  # run is queued or in progress. A tag whose commit main has not run CI on
-  # (not merged, or its run cancelled by a later push) is not published: run
-  # CI on main or publish it by hand.
+  # run of the pull request merged as the tagged commit. A tag on any other
+  # commit is not published: publish it by hand.
   tier1:
-    name: Tier 1 passed on main
+    name: Tier 1 passed in the pull request
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
+      pull-requests: read
     outputs:
       conclusion: ${{ steps.job.outputs.conclusion }}
     steps:
-      - name: Wait for tier 1 of main's CI run on the tagged commit
+      - name: Read tier 1 of the pull request merged as the tagged commit
         id: job
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for attempt in $(seq 1 80); do
-            run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=1" \
-              --jq '.workflow_runs[0].id // empty')"
-            if [ -n "$run_id" ]; then
-              # A queued run has no jobs yet: read nothing, and wait.
-              read -r status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
-                --jq '.jobs[] | select(.name == "tier 1") | "\(.status) \(.conclusion // "")"') || status=""
-              if [ "$status" = "completed" ]; then
-                echo "tier 1 of run $run_id on main: $conclusion"
-                echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            elif [ "$attempt" -ge 10 ]; then
-              echo "main has no CI run for $GITHUB_SHA: merge the commit to main before tagging it."
-              exit 1
-            fi
-            sleep 30
-          done
-          echo "tier 1 on main did not finish in time."
-          exit 1
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq "[.[] | select(.merge_commit_sha == \"$GITHUB_SHA\")][0].head.sha // empty")"
+          if [ -z "$head" ]; then
+            echo "No pull request was merged as $GITHUB_SHA: tag a pull request's merge commit, or publish by hand."
+            exit 1
+          fi
+          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')"
+          conclusion=""
+          if [ -n "$run_id" ]; then
+            conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+              --jq '.jobs[] | select(.name == "tier 1") | .conclusion // ""')"
+          fi
+          echo "tier 1 of run ${run_id:-none} on $head: ${conclusion:-not found}"
+          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Build and publish

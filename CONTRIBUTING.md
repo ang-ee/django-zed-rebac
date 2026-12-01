@@ -230,14 +230,19 @@ Python 3.14 and Django 6.1, in three workflows:
   vendor contracts, and the random-order run. Its result on `main` is the
   release evidence; [Commands](#commands) shows how to start and read it with
   `gh`.
-- **Publish to PyPI** runs when a `v*` tag is pushed. A tag runs no CI of its
-  own: the workflow waits for the `tier 1` job of the CI run that the push to
-  `main` started for the tagged commit, and publishes when it passed. It reads
-  that job's result, because the conclusion of the CI run also covers
-  `postgres-delta`; neither tier 2 nor Release holds a tag back. A tag on a
-  commit `main` has not run CI on is not published. It does not run the tests
-  again: it verifies that the tag, `pyproject.toml` and the installed package
-  agree, builds, checks and uploads. Run it by hand with a tag to publish again.
+- **CI** runs once per change, in its pull request: `main` requires the `tier 1`
+  check and branches up to date before merging, so the tree a pull request
+  tested is the tree that lands. Pushes to `main` and tags run no CI; run it by
+  hand (`gh workflow run ci.yml`) for a commit that lands without a pull
+  request.
+- **Publish to PyPI** runs when a `v*` tag is pushed. It reads the `tier 1` job
+  of the CI run of the pull request merged as the tagged commit, and publishes
+  when it passed. It reads that job's result, because the conclusion of the CI
+  run also covers `postgres-delta`; neither tier 2 nor Release holds a tag back.
+  A tag on a commit no pull request was merged as is not published. It does not
+  run the tests again: it verifies that the tag, `pyproject.toml` and the
+  installed package agree, builds, checks and uploads. Run it by hand with a tag
+  to publish again.
 
 A SpiceDB conformance job (`-m spicedb` against a pinned `serve-testing`
 container) is planned.
