@@ -1722,8 +1722,8 @@ class _CorrelatedScope(Expression):
     def get_source_expressions(self) -> list[Expression]:
         return [self.resource, self.subject_operand]
 
-    def set_source_expressions(self, expressions: Any) -> None:
-        self.resource, self.subject_operand = expressions
+    def set_source_expressions(self, exprs: Any) -> None:
+        self.resource, self.subject_operand = exprs
 
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
         subject = model_for_subject_type(self.operation.actor.subject_type)
