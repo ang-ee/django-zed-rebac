@@ -1473,7 +1473,7 @@ def _scope_statement(
         if carrying_aliases is not None:
             local = set(selected.query.alias_map)
             names = local | carrying_aliases
-            aliases = {
+            aliases: dict[str | None, str] = {
                 alias: safe_name(f"rebac_projected_resource_{index}", names)
                 for index, alias in enumerate(sorted(local & carrying_aliases))
             }

@@ -28,7 +28,7 @@ from typing import Any, Final, Protocol, cast
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
 from django.db.models import Exists, Expression, F, OuterRef, Q, QuerySet, Value
-from django.db.models.expressions import Col
+from django.db.models.expressions import BaseExpression, Col
 from django.db.models.fields.related_lookups import RelatedExact, RelatedIn
 from django.db.models.lookups import Exact, In, IntegerFieldExact, IsNull, LessThan
 from django_cte import CTE, with_cte
@@ -373,8 +373,8 @@ def _fixed(relation: Relation | None) -> bool:
 class ActorOperands:
     """Native and wire projections of a checked correlated subject identity."""
 
-    native: Expression
-    wire: Expression
+    native: BaseExpression
+    wire: BaseExpression
 
 
 class Compiler:
