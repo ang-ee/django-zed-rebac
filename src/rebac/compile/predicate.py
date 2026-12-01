@@ -20,7 +20,7 @@ Three rules shape every statement:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final, Protocol, cast
@@ -369,6 +369,14 @@ def _fixed(relation: Relation | None) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ActorOperands:
+    """Native and wire projections of a checked correlated subject identity."""
+
+    native: Expression
+    wire: Expression
+
+
 class Compiler:
     """One predicate compiler for scopes and point membership.
 
@@ -403,6 +411,7 @@ class Compiler:
         witnessed: frozenset[Key] = frozenset(),
         profile: frozenset[Key] | None = None,
         arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
+        actor_identity: ActorOperands | None = None,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
         self.actor = actor
@@ -434,6 +443,10 @@ class Compiler:
         # This compiler without the profile, built when first asked (``_left_out``).
         self._unprofiled: Compiler | None = None
         self.shape = actor_shape(self.program, actor, using)
+        self.actor_identity = actor_identity
+        if actor_identity is not None:
+            # Named ids have separate concrete branches outside this compiler.
+            self.shape = replace(self.shape, canonical=True, authenticated=True, named_id=None)
         self._memo: dict[tuple[Any, ...], Q] = {}
         self._relevant: dict[Key, frozenset[Key]] = {}
         self._own_identity = model_for_subject_type(actor.subject_type)
@@ -520,11 +533,15 @@ class Compiler:
     # ---------- The actor's id, as a value or as a placeholder ----------
 
     def _wire(self) -> Any:
+        if self.actor_identity is not None:
+            return self.actor_identity.wire
         if self.parametric:
             return _Param(ACTOR_WIRE, models.TextField())
         return self.actor.subject_id
 
     def _native(self, model: type[models.Model], attr: str) -> Any:
+        if self.actor_identity is not None:
+            return self.actor_identity.native
         if self.parametric:
             _, field = model_identity_fields(model, attr)
             return _Param(ActorNative(field), field)
@@ -533,6 +550,8 @@ class Compiler:
     def _canonical(self, model: type[models.Model], attr: str) -> bool:
         if self._own_identity is not None and self._own_identity == (model, attr):
             return self.shape.canonical
+        if self.actor_identity is not None:
+            return False
         return identity_codec(model, attr).is_canonical(self.actor.subject_id, using=self.using)
 
     # ---------- Expression structure ----------

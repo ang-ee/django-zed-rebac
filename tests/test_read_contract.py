@@ -8,13 +8,23 @@ also compare the result with the frozen walker and the reference model.
 from datetime import timedelta
 
 import pytest
-from django.db import connection
+from django.contrib.auth import get_user_model
+from django.db import connection, models
 from django.db.models import Exists, OuterRef, Prefetch, Subquery
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from rebac import ObjectRef, RelationshipTuple, SubjectRef, backend, sudo
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    SubjectIdentity,
+    SubjectRef,
+    backend,
+    permission_expression,
+    share_id_sets,
+    sudo,
+)
 from rebac.actors import anonymous_actor
 from rebac.clock import application_now
 from rebac.compile import read
@@ -27,7 +37,7 @@ from rebac.schema import parse_zed
 from rebac.types import PermissionResult, RelationshipFilter
 from tests import reference_harness
 from tests.backend_setup import install_schema
-from tests.testapp.models import Folder, Post
+from tests.testapp.models import AuthoredPost, Folder, Post
 
 pytestmark = pytest.mark.django_db
 
@@ -1141,3 +1151,123 @@ def test_permission_expression_keeps_mti_ancestor_and_custom_identity(active):
         .get()
         is False
     )
+
+
+@pytest.mark.pg_delta
+def test_correlated_permission_follows_nested_groups_and_live_revocation(active):
+    with sudo(reason="tests.correlated.fixture"):
+        first = Post.objects.create(title="allowed")
+        second = Post.objects.create(title="denied")
+    named = f"auth/user:{first.pk}"
+    active.write_relationships(
+        [
+            row("auth/group:inner", "member", named),
+            row("auth/group:outer", "member", "auth/group:inner#member"),
+            row(f"blog/post:{first.pk}", "viewer", "auth/group:outer#member"),
+            row(f"blog/post:{second.pk}", "viewer", f"auth/user:{second.pk}", caveat_name="first"),
+        ]
+    )
+    annotation = permission_expression(
+        Post, "read", actor=SubjectIdentity("auth/user", models.F("pk"))
+    )
+    query = share_id_sets(Post._base_manager.annotate(allowed=annotation)).order_by("pk")
+    with sudo(reason="tests.correlated.no_bypass"):
+        assert list(query.values_list("pk", "allowed")) == [(first.pk, True), (second.pk, False)]
+
+    active.write_relationships(
+        [
+            row(f"blog/post:{first.pk}", "blocked", "auth/group:outer#member"),
+        ]
+    )
+    assert list(query.values_list("pk", "allowed")) == [(first.pk, False), (second.pk, False)]
+    active.delete_relationships(RelationshipFilter(resource_type="auth/group", resource_id="inner"))
+    assert list(query.values_list("pk", "allowed")) == [(first.pk, False), (second.pk, False)]
+
+
+@pytest.mark.pg_delta
+def test_correlated_permission_relabels_both_lookups_in_subqueries(active):
+    with sudo(reason="tests.correlated.fixture"):
+        subject = Post.objects.create(title="subject")
+        denied = Post.objects.create(title="another subject")
+        target = Post.objects.create(title="target")
+    active.write_relationships(
+        [
+            row(f"blog/post:{target.pk}", "viewer", f"auth/user:{subject.pk}"),
+        ]
+    )
+    permission = permission_expression(
+        Post, "read", actor=SubjectIdentity("auth/user", OuterRef("pk"))
+    )
+    inner = Post._base_manager.filter(pk=target.pk).annotate(held=permission).values("held")[:1]
+    results = (
+        share_id_sets(Post._base_manager.filter(pk__in=(subject.pk, denied.pk)))
+        .annotate(held=Subquery(inner))
+        .order_by("pk")
+        .values_list("pk", "held")
+    )
+    assert list(results) == [(subject.pk, True), (denied.pk, False)]
+
+
+@pytest.mark.pg_delta
+@override_settings(REBAC_USER_ID_ATTR="username")
+def test_correlated_permission_keeps_named_deny_and_invalid_ids_disjoint(active):
+    with sudo(reason="tests.correlated.fixture"):
+        posts = [Post.objects.create(title=title) for title in ("blocked", "allowed", "", "*")]
+    install_schema(
+        active,
+        parse_zed(
+            SCHEMA.replace(
+                "relation blocked: auth/user | auth/group#member",
+                "relation blocked: auth/user:blocked",
+            )
+        ),
+    )
+    active.write_relationships(
+        [row(f"blog/post:{post.pk}", "viewer", "auth/user:*") for post in posts]
+        + [row(f"blog/post:{posts[0].pk}", "blocked", "auth/user:blocked")]
+    )
+    expression = permission_expression(
+        Post, "read", actor=SubjectIdentity("auth/user", models.F("title"))
+    )
+    null_actor = permission_expression(
+        Post,
+        "read",
+        actor=SubjectIdentity("auth/user", models.Value(None, output_field=models.CharField())),
+    )
+    rows = Post._base_manager.annotate(held=expression, null_held=null_actor).order_by("pk")
+    assert list(rows.values_list("held", "null_held")) == [
+        (False, False),
+        (True, False),
+        (False, False),
+        (False, False),
+    ]
+    with override_settings(REBAC_ENABLED=False):
+        assert list(rows.values_list("held", "null_held")) == [(True, True)] * 4
+
+
+@pytest.mark.pg_delta
+def test_correlated_permission_compares_native_foreign_keys_with_a_field_backing(active):
+    install_schema(
+        active,
+        parse_zed("""
+        definition auth/user {}
+        definition blog/authoredpost {
+            relation author: auth/user // rebac:field=author
+            permission read = author
+        }
+    """),
+    )
+    author = get_user_model().objects.create_user(username="bound-author")
+    other = get_user_model().objects.create_user(username="other-author")
+    with sudo(reason="tests.correlated.fixture"):
+        target = AuthoredPost.objects.create(title="target", author=author)
+        different = AuthoredPost.objects.create(title="different", author=other)
+
+    permission = permission_expression(
+        AuthoredPost, "read", actor=SubjectIdentity("auth/user", OuterRef("author_id"))
+    )
+    query = (
+        AuthoredPost._base_manager.filter(pk=target.pk).annotate(held=permission).values("held")[:1]
+    )
+    results = AuthoredPost._base_manager.annotate(held=Subquery(query)).order_by("pk")
+    assert list(results.values_list("pk", "held")) == [(target.pk, True), (different.pk, False)]
