@@ -5,6 +5,26 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.39.2] — 2026-12-01
+
+A patch release: the first read of a process, or of a new grant profile, by an actor who holds a constant arm
+(an administrator) compiles much less.
+
+### Fixed
+
+- **A permission's constant arms are found once per policy and actor shape.** Inside an evaluator scope a read
+  witnesses the constant arms of its permission (`admin->member` over a `rebac:const` relation) with one
+  statement for each key it reaches and one for each of their arms. Finding a key's constant arms compiles the
+  whole permission, to learn whether it holds outright for the actor's shape; the answer was kept on the
+  compiler, and each of those statements made a compiler of its own. An administrator's first read in a
+  process therefore compiled the whole permission once per statement, and again for every administrator whose
+  grant profile differed by one kind of grant: measured on an application's people list, 20 compiles and about
+  3 s for 10 statements on a loaded machine. The answer reads neither the actor's profile nor its id; it is now
+  kept on the policy for each actor shape and reused by every statement, profile and actor of that shape (3.2 s
+  to 0.14 s for the first administrator there, 1.1 s to 0.03 s for the next one with another profile). Where a
+  caveat verdict is in reach the permission compiled reads it, and the answer is kept on the compiler, as
+  before. No statement and no decision changes.
+
 ## [0.39.1] — 2026-11-30
 
 A patch release. The denial audit records every refused write, `rebac check` refuses what `rebac sync` refuses,
