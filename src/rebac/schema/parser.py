@@ -110,7 +110,7 @@ def _tokenize(text: str) -> list[Token]:
             i = j + 2
             continue
         # Identifiers / type names / keywords
-        if c.isalpha() or c == "_":
+        if (c.isascii() and c.isalpha()) or c == "_":
             m = _TYPE_NAME_RE.match(text, i)
             assert m
             value = m.group(0)

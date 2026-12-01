@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
+from ..compile.program import program_errors
 from .ast import Relation, Schema
 from .parser import parse_zed, subject_relation_errors, validate_schema
 
@@ -128,6 +129,9 @@ class InstalledSources:
             errors = [
                 error for error in subject_relation_errors(effective) if error not in reported
             ]
+            if not errors:
+                # What the compiler refuses (rebac.E016), which sync refuses when it writes.
+                errors = [str(issue.msg) for issue in program_errors(effective)]
             if errors:
                 yield SourceRefusal("effective", errors=tuple(errors))
 

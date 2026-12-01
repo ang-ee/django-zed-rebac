@@ -324,7 +324,7 @@ wheels = [
 
 [[package]]
 name = "django-zed-rebac"
-version = "0.39.3"
+version = "0.39.4"
 source = { editable = "." }
 dependencies = [
     { name = "django" },
