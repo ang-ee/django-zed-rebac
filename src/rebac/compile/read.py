@@ -1805,7 +1805,7 @@ def correlated_scope_expression(
     wire = codec.to_wire(identity)
     verdicts = generic.verdicts(key)
     named = []
-    for wire_id in sorted(policy.program.named_ids(subject_type)):
+    for wire_id in sorted(policy.program.named_ids(subject_type, root=key)):
         if not codec.is_canonical(wire_id, using=using):
             continue
         actor = SubjectRef.of(subject_type, wire_id)

@@ -1232,7 +1232,7 @@ def test_correlated_permission_keeps_named_deny_and_invalid_ids_disjoint(active)
     null_actor = permission_expression(
         Post,
         "read",
-        actor=SubjectIdentity("auth/user", models.Value(None, output_field=models.CharField())),
+        actor=SubjectIdentity("auth/user", models.F("folder__name")),
     )
     rows = Post._base_manager.annotate(held=expression, null_held=null_actor).order_by("pk")
     assert list(rows.values_list("held", "null_held")) == [
@@ -1271,3 +1271,54 @@ def test_correlated_permission_compares_native_foreign_keys_with_a_field_backing
     )
     results = AuthoredPost._base_manager.annotate(held=Subquery(query)).order_by("pk")
     assert list(results.values_list("pk", "held")) == [(target.pk, True), (different.pk, False)]
+
+
+@pytest.mark.pg_delta
+def test_correlated_permission_requires_a_stable_column(active):
+    from django.db.models.functions import Random
+
+    with pytest.raises(TypeError, match="F or OuterRef"):
+        permission_expression(Post, "read", actor=SubjectIdentity("auth/user", Random()))  # type: ignore[arg-type]
+    variable = Post._base_manager.annotate(candidate=Random()).annotate(
+        allowed=permission_expression(
+            Post, "read", actor=SubjectIdentity("auth/user", models.F("candidate"))
+        )
+    )
+    with pytest.raises(TypeError, match="database column"):
+        variable.query.sql_with_params()
+    inner_candidate = Post._base_manager.values("pk")[:1]
+    scope = Post._base_manager.annotate(
+        allowed=permission_expression(
+            Post, "read", actor=SubjectIdentity("auth/user", OuterRef("candidate"))
+        )
+    ).values("allowed")[:1]
+    nested = Post._base_manager.annotate(candidate=Subquery(inner_candidate), held=Subquery(scope))
+    with pytest.raises(TypeError, match="database column"):
+        nested.query.sql_with_params()
+
+
+@override_settings(REBAC_USER_ID_ATTR="username")
+@pytest.mark.pg_delta
+def test_correlated_permission_ignores_unreachable_named_identities(active):
+    query = Post._base_manager.annotate(
+        held=permission_expression(
+            Post, "read", actor=SubjectIdentity("auth/user", models.F("title"))
+        )
+    )
+    sql, params = query.query.sql_with_params()
+    install_schema(
+        active,
+        parse_zed(
+            SCHEMA
+            + """
+        definition named/off_path {
+            relation pinned: auth/user:off_path_actor
+            permission read = pinned
+        }
+    """
+        ),
+    )
+    updated_sql, updated_params = query.query.sql_with_params()
+    assert sql == updated_sql
+    assert len(params) == len(updated_params)
+    assert "off_path_actor" not in updated_params

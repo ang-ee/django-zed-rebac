@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from django.db import models
-from django.db.models.expressions import BaseExpression
+from django.db.models.expressions import BaseExpression, Col
 from django.utils.functional import cached_property
 
 from ._id import model_identity_fields, resource_id_attr
@@ -21,7 +21,7 @@ class SubjectIdentity:
     """An explicit registered subject type with a native Django identity operand."""
 
     subject_type: str
-    identity: models.F | BaseExpression
+    identity: models.F
 
 
 def permission_expression(
@@ -50,8 +50,8 @@ def permission_expression(
             SubjectRef.of(actor.subject_type, "*")
         ):
             raise ValueError("SubjectIdentity requires a registered concrete subject type")
-        if not hasattr(actor.identity, "resolve_expression"):
-            raise TypeError("SubjectIdentity requires a Django identity expression")
+        if type(actor.identity) not in (models.F, models.OuterRef):
+            raise TypeError("SubjectIdentity requires an F or OuterRef identity column")
         return _Permission(model, action, SubjectRef.of(actor.subject_type, ""), actor.identity)
     return _Permission(model, action, to_subject_ref(actor))
 
@@ -124,6 +124,8 @@ class _Permission(models.Expression):
         if self.row_model is None:
             raise ValueError("Resolve a permission expression into its model query first")
         if self.actor_identity is not None:
+            if type(self.actor_identity) is not Col:
+                raise TypeError("SubjectIdentity must resolve to a database column")
             if not enforcing():
                 return compiler.compile(models.Value(True, output_field=models.BooleanField()))
             from .compile.read import correlated_scope_expression
