@@ -5,6 +5,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.39.4] — 2026-12-01
+
+A patch release: two refusals reported as they should be.
+
+### Fixed
+
+- **A name that starts with a letter outside ASCII is a `ParseError`.** `parse_zed("definition éclair {}")`
+  raised `AssertionError`, which a caller catching `ParseError` did not catch. Names stay ASCII.
+- **`rebac check` refuses a policy the compiler refuses (`rebac.E016`).** A recursive permission with its
+  recursion on the excluded side of `-`, or used twice in one expression, passed `rebac check`; `rebac sync`
+  refused it only when it wrote, rolling the write back. Both now refuse it before writing, as "Effective schema
+  validation failed", with the compiler's message.
+
 ## [0.39.3] — 2026-12-01
 
 A patch release: a subject lookup builds no program for a policy already in use.

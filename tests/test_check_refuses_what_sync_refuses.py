@@ -75,6 +75,14 @@ PASSED_BY_CHECK = {
         "  effective schema: docs/document#viewer: subject relation auth/group#nobody "
         "does not name a declared relation; relationship subjects may reference",
     ),
+    "a recursion the compiler refuses (rebac.E016)": (
+        {
+            "app.docs": "definition auth/user {}\ndefinition docs/folder {\n relation parent: docs/folder\n"
+            " relation viewer: auth/user\n permission read = viewer - parent->read\n}\n"
+        },
+        EFFECTIVE,
+        "  effective schema: Recursive permission component",
+    ),
 }
 
 

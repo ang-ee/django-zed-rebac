@@ -654,3 +654,9 @@ def test_specific_id_rejects_namespace_separator():
             }
             """
         )
+
+
+def test_a_name_that_starts_with_a_letter_outside_ascii_is_a_parse_error():
+    """It raised AssertionError, which a caller catching ParseError did not catch."""
+    with pytest.raises(ParseError, match="Unexpected character 'é'"):
+        parse_zed("definition éclair {}")
