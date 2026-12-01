@@ -18,11 +18,18 @@ from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
-from django.db.models import Count, Exists, Expression, F, Q, Value
+from django.db.models import Case, Count, Exists, Expression, F, Q, Subquery, Value, When
 from django.db.models.expressions import Col, ColPairs
 from django.db.models.fields.related_lookups import RelatedExact
 from django.db.models.fields.tuple_lookups import TupleIn
-from django.db.models.lookups import Exact, GreaterThanOrEqual, In, IntegerFieldExact, LessThan
+from django.db.models.lookups import (
+    Exact,
+    GreaterThanOrEqual,
+    In,
+    IntegerFieldExact,
+    IsNull,
+    LessThan,
+)
 from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 from django_cte import CTE, with_cte
@@ -62,6 +69,7 @@ from .ctes import Marker, safe_name, table_names
 from .evaluate import named_subjects, residual
 from .predicate import (
     PROFILE_ANY,
+    ActorOperands,
     PointRow,
     _and,
     _Param,
@@ -393,9 +401,14 @@ class _Operation:
         policy: _Policy | None = None,
         *,
         fresh: bool = False,
+        use_profile: bool = True,
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
-        profile = _actor_profile(backend, actor, using, fresh=fresh, policy=policy)
+        profile = (
+            _actor_profile(backend, actor, using, fresh=fresh, policy=policy)
+            if use_profile
+            else None
+        )
         unprofiled = (
             policy.key,
             # A statement's fence carries the policy's deadlines: a policy
@@ -442,6 +455,7 @@ class _Operation:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        actor_identity: ActorOperands | None = None,
     ) -> Compiler:
         return Compiler(
             self.policy.schema,
@@ -456,6 +470,7 @@ class _Operation:
             witnessed=witnessed,
             profile=self.profile,
             arm_memo=self.policy.constant_arms.setdefault((self.unprofiled, parametric), {}),
+            actor_identity=actor_identity,
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
@@ -473,6 +488,8 @@ class _Operation:
             | tuple[models.QuerySet[Any], bool, tuple[str, ...]]
             | tuple[models.QuerySet[Any], bool, tuple[str, ...], int],
         ],
+        *,
+        allow_keep: bool = True,
     ) -> _Kept | bool:
         """Compile SQL, kept when its only varying values are bound parameters.
 
@@ -481,7 +498,7 @@ class _Operation:
         # A statement can be kept when nothing in it varies but the actor's
         # id, the clock and its candidate identities: that is, when it
         # carries no caveat verdict list.
-        keep = verdicts.empty
+        keep = allow_keep and verdicts.empty
         full = (*self.shape, *key)
         if keep:
             with _lock:
@@ -1410,6 +1427,9 @@ def _scope_statement(
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
+    actor_identity: ActorOperands | None = None,
+    carrying_aliases: set[str] | None = None,
+    allow_keep: bool = True,
 ) -> _Kept | bool:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -1429,7 +1449,9 @@ def _scope_statement(
     fold = key if witness is False else None
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
-        compiler = operation.compiler(verdicts, fold=fold, witnessed=frozenset(inherited))
+        compiler = operation.compiler(
+            verdicts, fold=fold, witnessed=frozenset(inherited), actor_identity=actor_identity
+        )
         predicate = compiler.holds(key, _model_at(model), Bound.LOWER)
         if is_false(predicate):
             return False
@@ -1445,11 +1467,24 @@ def _scope_statement(
                 In(F(identity), [_Param(slot, scalar) for slot in _CANDIDATES[:slots]])
             )
         # The row predicate goes last: it holds the nested subqueries.
-        rows = rows.filter(Q(Exists(gate)) & predicate)
-        return compiler.statement(rows.order_by().values(resource_id_attr(model))), False
+        selected = (
+            rows.filter(Q(Exists(gate)) & predicate).order_by().values(resource_id_attr(model))
+        )
+        if carrying_aliases is not None:
+            local = set(selected.query.alias_map)
+            names = local | carrying_aliases
+            aliases: dict[str | None, str] = {
+                alias: safe_name(f"rebac_projected_resource_{index}", names)
+                for index, alias in enumerate(sorted(local & carrying_aliases))
+            }
+            selected.query.change_aliases(aliases)
+        return compiler.statement(selected), False
 
     return operation.statement(
-        ("scope", label, key, fold is not None, inherited, slots), verdicts, build
+        ("scope", label, key, fold is not None, inherited, slots),
+        verdicts,
+        build,
+        allow_keep=allow_keep,
     )
 
 
@@ -1553,6 +1588,7 @@ class _Scope(Expression):
         self.verdicts = verdicts
         self.witness = witness
         self.inherited = inherited
+        self.operation: _Operation | None = None
         self.lhs: Any = F(resource_id_attr(model))
 
     def get_source_expressions(self) -> list[Any]:
@@ -1566,11 +1602,17 @@ class _Scope(Expression):
         if resource_type is None:
             return "(1 = 0)", ()
         key = (resource_type, self.action)
-        operation = _Operation.begin(self.backend, self.actor, self.using, policy=self.policy)
+        operation = self.operation or _Operation.begin(
+            self.backend, self.actor, self.using, policy=self.policy
+        )
         operation.adopt(key, self.verdicts)
         # A query that names the identities it reads proves access over
         # exactly those rows; every other shape uses the general scope.
-        identities = _known_identities(self.model, self.lhs, compiler.query.where, self.using)
+        identities = (
+            _known_identities(self.model, self.lhs, compiler.query.where, self.using)
+            if self.operation is None
+            else None
+        )
         compiled = _scope_statement(
             operation,
             self.model,
@@ -1578,6 +1620,7 @@ class _Scope(Expression):
             slots=None if identities is None else _candidate_slots(len(identities)),
             witness=self.witness,
             inherited=self.inherited,
+            allow_keep=self.operation is None,
         )
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
@@ -1656,6 +1699,128 @@ def scope_expression(
     if identity is not None:
         expression.set_source_expressions([identity])
     return expression
+
+
+class _CorrelatedScope(Expression):
+    """One native lower-bound scope with a row-dependent subject operand."""
+
+    def __init__(
+        self,
+        operation: _Operation,
+        model: type[models.Model],
+        key: Key,
+        resource: Expression,
+        identity: Expression,
+    ) -> None:
+        super().__init__(output_field=models.BooleanField())
+        self.operation = operation
+        self.model = model
+        self.key = key
+        self.resource = resource
+        self.subject_operand = identity
+
+    def get_source_expressions(self) -> list[Expression]:
+        return [self.resource, self.subject_operand]
+
+    def set_source_expressions(self, exprs: Any) -> None:
+        self.resource, self.subject_operand = exprs
+
+    def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
+        subject = model_for_subject_type(self.operation.actor.subject_type)
+        assert subject is not None
+        _, field = model_identity_fields(*subject)
+        actual = self.subject_operand.output_field
+        if type(actual) is not type(field) and not (
+            type(actual) in _NATIVE_INTEGER_FIELDS and type(field) in _NATIVE_INTEGER_FIELDS
+        ):
+            raise TypeError(
+                "SubjectIdentity expression must have the subject's native identity type"
+            )
+
+        # Bind the outer operand once before entering any of the compiler's
+        # nested predicates. Relabel the seed's own table before placing the
+        # external expression on it, so it cannot shadow a carrying alias.
+        seed = SchemaGeneration.objects.using(self.operation.using).filter(pk=1).order_by()
+        seed.query.bump_prefix(compiler.query)
+        binding_rows = seed.annotate(
+            rebac_subject=self.subject_operand,
+            rebac_subject_wire=identity_codec(*subject).to_wire(self.subject_operand),
+        ).values("rebac_subject", "rebac_subject_wire")
+        occupied = (
+            table_names() | set(compiler.query.alias_map) | set(compiler.query.external_aliases)
+        )
+        name = safe_name("rebac_subject_operand", occupied)
+        binding = CTE(binding_rows, name=name)
+        operand = ActorOperands(
+            native=Subquery(binding.queryset().values("rebac_subject")[:1], output_field=field),
+            wire=Subquery(
+                binding.queryset().values("rebac_subject_wire")[:1], output_field=models.TextField()
+            ),
+        )
+
+        compiled = _scope_statement(
+            self.operation,
+            self.model,
+            self.key,
+            actor_identity=operand,
+            carrying_aliases=occupied,
+            allow_keep=False,
+        )
+        if isinstance(compiled, bool):
+            return "(1 = 0)", ()
+        values = self.operation.bound(compiled.params)
+        definitions, body = compiled._bind(tuple(values))
+        seed_sql, seed_params = binding_rows.query.get_compiler(connection=connection).as_sql()
+        # As an application definition, the local binding retains its name
+        # even when SQLite writes the dependent id sets in place.
+        local = ctes.Definition(name, seed_sql, tuple(seed_params), b"")
+        sql, params = compiled._alone((local, *definitions), body, second=ctes.embedded())
+        if compiled.every:
+            return f"EXISTS {sql}", params
+        lhs, lhs_params = compiler.compile(self.resource)
+        return f"({lhs} IN {sql})", (*lhs_params, *params)
+
+
+@schema_operation
+def correlated_scope_expression(
+    *,
+    backend: LocalBackend,
+    model: type[models.Model],
+    action: str,
+    using: str,
+    subject_type: str,
+    resource: Expression,
+    identity: Expression,
+) -> Expression:
+    """Project the native lower bound on the operation's registered row subject."""
+    resource_type = model_resource_type(model)
+    subject = model_for_subject_type(subject_type)
+    assert resource_type is not None and subject is not None
+    key = (resource_type, action)
+    policy = _policy(backend)
+    generic = _Operation.begin(
+        backend, SubjectRef.of(subject_type, ""), using, policy=policy, use_profile=False
+    )
+    codec = identity_codec(*subject)
+    wire = codec.to_wire(identity)
+    verdicts = generic.verdicts(key)
+    named = []
+    for wire_id in sorted(policy.program.named_ids(subject_type, root=key)):
+        if not codec.is_canonical(wire_id, using=using):
+            continue
+        actor = SubjectRef.of(subject_type, wire_id)
+        operation = _Operation.begin(backend, actor, using, policy=policy, use_profile=False)
+        operation.adopt(key, verdicts)
+        scope = _Scope(backend, model, action, actor, using, policy, verdicts)
+        scope.lhs = resource
+        scope.operation = operation
+        named.append(When(Exact(wire, Value(wire_id)), then=scope))
+    return Case(
+        When(Q(IsNull(wire, True)) | Q(IsNull(resource, True)), then=Value(False)),
+        *named,
+        default=_CorrelatedScope(generic, model, key, resource, identity),
+        output_field=models.BooleanField(),
+    )
 
 
 # ---------- Enumeration ----------

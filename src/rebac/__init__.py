@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("django-zed-rebac")
 except PackageNotFoundError:
-    __version__ = "0.39.4"
+    __version__ = "0.40.0"
 
 from ._id import resource_id_attr, subject_id_attr
 from .actors import (
@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     from .backends import LocalBackend, backend
     from .compile.ctes import share_id_sets
     from .decorators import check_permission, rebac_resource, require_permission
-    from .expressions import permission_expression
+    from .expressions import SubjectIdentity, permission_expression
     from .field_backing import GenericTarget, generic_target, proposed_forward_relationships
     from .managers import RebacManager, RebacQuerySet, TrackedManager, TrackedQuerySet
     from .mcp import default_actor_resolver, get_mcp_actor_resolver, rebac_mcp_tool
@@ -99,6 +99,7 @@ if TYPE_CHECKING:
 _LAZY = {
     "share_id_sets": ("rebac.compile.ctes", "share_id_sets"),
     "permission_expression": ("rebac.expressions", "permission_expression"),
+    "SubjectIdentity": ("rebac.expressions", "SubjectIdentity"),
     "RebacTrackedMixin": ("rebac.mixins", "RebacTrackedMixin"),
     "RebacMixin": ("rebac.mixins", "RebacMixin"),
     "RebacManager": ("rebac.managers", "RebacManager"),
@@ -217,6 +218,7 @@ __all__ = [
     "RebacError",
     # helpers
     "permission_expression",
+    "SubjectIdentity",
     "share_id_sets",
     "write_relationships",
     "delete_relationship",

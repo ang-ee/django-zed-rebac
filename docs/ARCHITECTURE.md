@@ -487,7 +487,7 @@ from rebac import (
 
     # Convenience helpers
     write_relationships, delete_relationships, delete_relationship, backend,
-    permission_expression,             # lazy explicit-actor Boolean Django projection
+    permission_expression, SubjectIdentity,  # lazy explicit-actor Boolean Django projection
 
     # One transaction and one validation for a block of stored-schema writes
     schema_changes,
@@ -3421,6 +3421,28 @@ predicate on the resolved identity, with no join. An ancestor, or a backend
 without the hook, uses an actor-scoped correlated queryset. Denied and
 conditional answers and SQL NULL project false. The policy fence and every
 fact remain predicates of the executing statement; no answer is remembered.
+
+
+A row may supply its own actor with `SubjectIdentity(subject_type, identity)`
+as the explicit `actor` argument. The type names a registered, concrete
+subject model. Supply an `F` or `OuterRef` resolving to a stable database
+column in that model's native identity column type. An annotation is accepted
+only when it resolves to a column. Computations, constants, and subqueries
+are rejected as identity operands. This form supports the permission owner's
+own model and its proxy equivalents. Using it on a multi-table descendant
+with an ancestor as owner raises `ValueError`; a subquery over the ancestor
+can carry an explicit correlated reference.
+
+This is the same lower-bound decision for a varying subject. At compile time
+the policy and caveat verdicts bind through the existing read operation.
+Actor-specific profiles, witness shortcuts and kept decision statements
+cannot specialize the row-dependent operand. The native and wire identity
+operands and their dependent id sets are kept inside the embedding's own
+query boundary. Identities named by the permission's reachable relations receive disjoint specializations so
+a denial by a fixed identity can never fall through to the general branch.
+Null, empty and wildcard concrete identities fail closed; unresolved caveats
+remain false. Disabled enforcement still projects true. Neither case reads
+authority from an ambient actor, superuser or sudo.
 
 ### Field-level read gates (`read__<field>`)
 

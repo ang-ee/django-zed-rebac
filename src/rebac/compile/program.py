@@ -128,17 +128,23 @@ class CompileProgram:
         result = self._inherited[root] = tuple(sorted(found))
         return result
 
-    def named_ids(self, type_: str) -> frozenset[str]:
+    def named_ids(self, type_: str, *, root: Key | None = None) -> frozenset[str]:
         """The ids of ``type_`` the policy names, derived once per program/type.
 
         An allowed subject with an id, or a constant binding's target.
         """
-        found = self._named_ids.get(type_)
+        reachable = None if root is None else self.reachable(root)
+        found = self._named_ids.get(type_) if reachable is None else None
         if found is not None:
             return found
         names: set[str] = set()
         for definition in self.schema.definitions:
             for relation in definition.relations:
+                if (
+                    reachable is not None
+                    and (definition.resource_type, relation.name) not in reachable
+                ):
+                    continue
                 for allowed in relation.allowed_subjects:
                     if allowed.type != type_:
                         continue
@@ -146,7 +152,9 @@ class CompileProgram:
                         names.add(allowed.id)
                     if isinstance(relation.backing, ConstBinding):
                         names.add(relation.backing.target_id)
-        found = self._named_ids[type_] = frozenset(names)
+        found = frozenset(names)
+        if reachable is None:
+            self._named_ids[type_] = found
         return found
 
     def reachable(self, root: Key) -> frozenset[Key]:

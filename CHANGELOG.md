@@ -5,6 +5,15 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-01
+
+### Added
+
+- `permission_expression` accepts an explicit `SubjectIdentity` with a native Django
+  identity expression. A queryset can check a different subject for each row
+  using the same lower-bound permission compiler, including nested subject sets
+  and revocations in the executing statement.
+
 ## [0.39.4] — 2026-12-01
 
 A patch release: two refusals reported as they should be.

@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, cast
 
 from django.db import models
-from django.db.models.expressions import BaseExpression
+from django.db.models.expressions import BaseExpression, Col
 from django.utils.functional import cached_property
 
 from ._id import model_identity_fields, resource_id_attr
-from .actors import ActorLike, to_subject_ref
+from .actors import ActorLike, enforcing, is_anonymous_actor, to_subject_ref
 from .compile import ctes
-from .resources import model_resource_type
+from .resources import model_for_subject_type, model_resource_type
 from .types import SubjectRef
 
 
+@dataclass(frozen=True, slots=True)
+class SubjectIdentity:
+    """An explicit registered subject type with a native Django identity operand."""
+
+    subject_type: str
+    identity: models.F
+
+
 def permission_expression(
-    model: type[models.Model], action: str, *, actor: ActorLike
+    model: type[models.Model], action: str, *, actor: ActorLike | SubjectIdentity
 ) -> models.Expression:
     """Project whether ``actor`` definitely holds ``action`` on each row, as a Boolean.
 
@@ -27,14 +36,23 @@ def permission_expression(
     permission's caveat-verdict rows, and inside an evaluator scope decides
     whether the actor holds the permission's constant arms (docs/ARCHITECTURE.md
     § Inline permission scopes). The owner must be the query's model, its
-    proxy equivalent or a multi-table ancestor. Denied, conditional and SQL
-    NULL answers project false.
+    proxy equivalent or a multi-table ancestor. A ``SubjectIdentity`` supplies a
+    row's native subject operand and requires a query of the owner or its proxy.
+    Denied, conditional and SQL NULL answers project false.
     """
     if not action:
         raise ValueError("permission_expression() requires an action")
     if model_resource_type(model) is None:
         raise ValueError("permission_expression() requires a REBAC resource model")
     model_identity_fields(model, resource_id_attr(model))
+    if isinstance(actor, SubjectIdentity):
+        if model_for_subject_type(actor.subject_type) is None or is_anonymous_actor(
+            SubjectRef.of(actor.subject_type, "*")
+        ):
+            raise ValueError("SubjectIdentity requires a registered concrete subject type")
+        if type(actor.identity) not in (models.F, models.OuterRef):
+            raise TypeError("SubjectIdentity requires an F or OuterRef identity column")
+        return _Permission(model, action, SubjectRef.of(actor.subject_type, ""), actor.identity)
     return _Permission(model, action, to_subject_ref(actor))
 
 
@@ -43,21 +61,28 @@ class _Permission(models.Expression):
     def contains_subquery(self) -> bool:
         return True
 
-    def __init__(self, model: type[models.Model], action: str, actor: SubjectRef) -> None:
+    def __init__(
+        self,
+        model: type[models.Model],
+        action: str,
+        actor: SubjectRef,
+        actor_identity: models.F | BaseExpression | None = None,
+    ) -> None:
         super().__init__(output_field=models.BooleanField())
         self.model = model
         self.action = action
         self.actor = actor
+        self.actor_identity = actor_identity
         # Not ``identity``: Django's ``Expression`` compares and hashes by that name.
         self.row_identity: Any = models.F(resource_id_attr(model))
         self.owner_lookup = "pk"
         self.row_model: type[models.Model] | None = None
 
     def get_source_expressions(self) -> list[Any]:
-        return [self.row_identity]
+        return [self.row_identity, self.actor_identity]
 
     def set_source_expressions(self, exprs: Any) -> None:
-        [self.row_identity] = exprs
+        self.row_identity, self.actor_identity = exprs
 
     def resolve_expression(
         self,
@@ -75,6 +100,10 @@ class _Permission(models.Expression):
         if row_model._meta.concrete_model is self.model._meta.concrete_model:
             path: list[str] = []
         elif self.model in row_model._meta.get_parent_list():
+            if self.actor_identity is not None:
+                raise ValueError(
+                    "SubjectIdentity requires the permission owner's query, not a multi-table child"
+                )
             path = [part.join_field.name for part in row_model._meta.get_path_to_parent(self.model)]
         else:
             raise ValueError(
@@ -94,6 +123,24 @@ class _Permission(models.Expression):
 
         if self.row_model is None:
             raise ValueError("Resolve a permission expression into its model query first")
+        if self.actor_identity is not None:
+            if type(self.actor_identity) is not Col:
+                raise TypeError("SubjectIdentity must resolve to a database column")
+            if not enforcing():
+                return compiler.compile(models.Value(True, output_field=models.BooleanField()))
+            from .compile.read import correlated_scope_expression
+
+            return compiler.compile(
+                correlated_scope_expression(
+                    backend=backend(),
+                    model=self.model,
+                    action=self.action,
+                    using=connection.alias,
+                    subject_type=self.actor.subject_type,
+                    resource=self.row_identity,
+                    identity=cast(models.Expression, self.actor_identity),
+                ).resolve_expression(compiler.query)
+            )
         with ctes.isolated():
             using = connection.alias
             active = backend()
