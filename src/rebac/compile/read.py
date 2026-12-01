@@ -209,6 +209,9 @@ class _Policy:
     # Each key's constant arms (``Compiler.constant_arms``), by what an operation
     # compiles for apart from the actor's profile (``_Operation.unprofiled``).
     constant_arms: dict[tuple[Any, ...], dict[Key, tuple[Any, ...]]] = field(default_factory=dict)
+    # The program of the effective schema, untagged, that ``lookup_subjects`` walks
+    # (``_subjects_program``), built once.
+    subjects: list[CompileProgram] = field(default_factory=list)
     # What a grant profile needs of the schema (``_profile_facts``), derived once.
     profiled: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = field(
         default_factory=list
@@ -222,6 +225,17 @@ class _Policy:
     def fence(self) -> tuple[tuple[datetime, bool], ...]:
         """Each deadline the statement witnesses, and whether it lies ahead."""
         return tuple((deadline, self.selected_at < deadline) for deadline in self.caveat_deadlines)
+
+
+def _subjects_program(policy: _Policy) -> CompileProgram:
+    """The program of the policy's effective schema, as ``lookup_subjects`` walks it.
+
+    It is the policy's schema without the override tags its read program carries,
+    built on first use and kept with the policy.
+    """
+    if not policy.subjects:
+        policy.subjects.append(CompileProgram.build(policy.snapshot.schema))
+    return policy.subjects[0]
 
 
 def _schema(backend: LocalBackend) -> tuple[Schema, SchemaSnapshot]:
@@ -2074,22 +2088,21 @@ def lookup_subjects(
     Candidates are the subjects that tuples, backed columns and constants
     name on a path from the resource; each is then tested by the lower bound.
     """
-    schema, _snapshot = _schema(backend)
+    policy = _policy(backend)
     candidates = list(
         named_subjects(
-            schema=schema,
+            schema=policy.snapshot.schema,
             resource=resource,
             action=action,
             subject_type=subject_type,
             using=using,
+            program=_subjects_program(policy),
         )
     )
     if not candidates:
         return []
     # One read of the resource's content types serves every candidate.
-    types = _key_types(
-        _policy(backend), using, (resource.resource_type, action), (resource.resource_id,)
-    )
+    types = _key_types(policy, using, (resource.resource_type, action), (resource.resource_id,))
     return [
         candidate
         for candidate in candidates

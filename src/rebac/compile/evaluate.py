@@ -150,6 +150,7 @@ class _Evaluator:
         context: Mapping[str, Any] | None,
         using: str,
         now: datetime,
+        program: CompileProgram | None = None,
     ) -> None:
         self.schema = schema
         self.actor = actor
@@ -161,7 +162,9 @@ class _Evaluator:
         self.missing: dict[int, frozenset[str]] = {}
         self.depth: set[int] = set()
         self.depth_limit = app_settings.REBAC_DEPTH_LIMIT
-        self.program = CompileProgram.build(schema)
+        # The caller's program of this schema, when it keeps one: building it walks the
+        # whole schema.
+        self.program = program if program is not None else CompileProgram.build(schema)
         self.rows_cache: dict[tuple[ObjectRef, str], tuple[_Edge, ...]] = {}
 
     def _variable(
@@ -565,6 +568,7 @@ def named_subjects(
     action: str,
     subject_type: str,
     using: str,
+    program: CompileProgram | None = None,
 ) -> list[SubjectRef]:
     """The subjects of a type that a source path from ``resource`` names.
 
@@ -572,5 +576,7 @@ def named_subjects(
     resource are read; no table is enumerated.
     """
 
-    evaluator = _Evaluator(schema, SubjectRef.of("rebac/internal", ""), None, using, timezone.now())
+    evaluator = _Evaluator(
+        schema, SubjectRef.of("rebac/internal", ""), None, using, timezone.now(), program=program
+    )
     return sorted(evaluator.subjects(resource, action, subject_type), key=str)

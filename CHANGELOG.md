@@ -5,6 +5,23 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.39.3] — 2026-12-01
+
+A patch release: a subject lookup builds no program for a policy already in use.
+
+### Fixed
+
+- **`lookup_subjects` walks a program kept with the policy.** It names its candidates by walking the policy from
+  the resource (`named_subjects`), which needs to know which permissions are recursive, from the schema's
+  compiled program. That program was built from the whole schema at every call. It is now built once per
+  policy, from the same effective schema, and kept with it. No answer changes.
+
+### Documentation
+
+- **Proposal 0022, fewer statements per request** (`docs/proposals/0022-fewer-statements-per-request.md`), not
+  accepted: a batched create check, the grant profile read once per scope on a denial, and batched candidate
+  checks in `lookup_subjects`, with the trade-off the second one needs decided first.
+
 ## [0.39.2] — 2026-12-01
 
 A patch release: the first read of a process, or of a new grant profile, by an actor who holds a constant arm
