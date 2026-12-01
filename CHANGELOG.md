@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-01
+
 ### Added
 
 - `permission_expression` accepts an explicit `SubjectIdentity` with a native Django
