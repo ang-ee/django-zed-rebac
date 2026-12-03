@@ -415,6 +415,7 @@ class Compiler:
         true_unions: dict[int, bool] | None = None,
         fence: tuple[tuple[datetime, bool], ...] = (),
         actor_identity: ActorOperands | None = None,
+        even_exclusion_facts: bool = False,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
         self.actor = actor
@@ -453,9 +454,12 @@ class Compiler:
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
         self._decidable_sets: dict[Key, bool] = {}
-        # How many negations enclose what is being compiled. The profile leaves
-        # an arm out only at zero: under a subtraction a missing arm would admit.
+        self.even_exclusion_facts = even_exclusion_facts
+        # Legacy fact placement; De Morgan and diagnostics also increment it,
+        # so this counter's parity is not the policy's polarity.
         self._negated = 0
+        # Non-monotone UPPER flat convergence inputs accept no advisory facts.
+        self._converging = 0
         # This compiler without the profile, built when first asked (``_left_out``).
         self._unprofiled: Compiler | None = None
         self.shape = actor_shape(self.program, actor, using)
@@ -597,6 +601,7 @@ class Compiler:
     # ---------- Entry points ----------
 
     def holds(self, key: Key, at: At, bound: Bound = Bound.LOWER) -> Q:
+        assert not self.even_exclusion_facts or bound is Bound.LOWER
         if key[0] != at.resource_type:
             raise ValueError(f"{key!r} cannot be evaluated at {at.resource_type!r}")
         return self._holds(key, at, bound, {}, depth_possible=True)
@@ -761,7 +766,15 @@ class Compiler:
     ) -> Q:
         if key not in self.program.dependencies:
             return _FALSE
-        memo = (key, at, bound, self._path(key, visits), depth_possible, self._negated > 0)
+        memo = (
+            key,
+            at,
+            bound,
+            self._path(key, visits),
+            depth_possible,
+            self._negated > 0,
+            self._converging > 0,
+        )
         found = self._memo.get(memo)
         if found is None:
             # A positive inherited witness selects the same denial-only
@@ -769,7 +782,7 @@ class Compiler:
             # Live-target membership remains owned by _subject_rows/the relation.
             found = self._memo[memo] = (
                 self.constant(key)
-                if bound is Bound.LOWER and key in self.witnessed
+                if bound is Bound.LOWER and not self._converging and key in self.witnessed
                 else self._node(key, at, bound, visits, depth_possible=depth_possible)
             )
         return found
@@ -830,7 +843,18 @@ class Compiler:
                 self._flat_self_path,
                 self._flat_self_tuple,
             ):
-                flattened = flatten(key, at, bound, depth_possible=depth_possible)
+                # Only these UPPER forms test convergence. Narrowing their
+                # base can remove the all-rows fallback, widening a negation.
+                converging = (
+                    bound is Bound.UPPER
+                    and depth_possible
+                    and flatten in (self._flat_self_path, self._flat_self_tuple)
+                )
+                self._converging += converging
+                try:
+                    flattened = flatten(key, at, bound, depth_possible=depth_possible)
+                finally:
+                    self._converging -= converging
                 if flattened is not None:
                     return flattened
         updated = dict(visits)
@@ -1499,7 +1523,7 @@ class Compiler:
         depth_possible: bool,
     ) -> Q:
         type_ = definition.resource_type
-        if bound is Bound.LOWER and id(expr) in self._folded:
+        if bound is Bound.LOWER and not self._converging and id(expr) in self._folded:
             # A constant arm known not to hold: it would hold on every object
             # or none, so it holds on none.
             return _FALSE
@@ -1543,7 +1567,12 @@ class Compiler:
                 if len(arms) == 1:
                     # A tagged union: its own tag applies below, its operands here.
                     arms = [expr.left, expr.right]
-                if bound is Bound.LOWER and self._negated == 0 and True in self.answers.values():
+                if (
+                    bound is Bound.LOWER
+                    and not self._converging
+                    and (self._negated == 0 or self.even_exclusion_facts)
+                    and True in self.answers.values()
+                ):
                     # Disjuncts as in _find_constant_arms, restricted to untagged
                     # nonrecursive aliases; never across & or - boundaries.
                     # Keep the alias visits for the target-path proof, since
@@ -1768,7 +1797,7 @@ class Compiler:
             positive = self._expression(
                 definition, expr, at, bound, visits, depth_possible=depth_possible
             )
-            if positive is _TRUE or positive is _FALSE:
+            if positive is _TRUE or positive is _FALSE or positive is _BOUND:
                 return _not(positive)
             rows = (
                 model._base_manager.using(self.using)
@@ -1787,7 +1816,7 @@ class Compiler:
                 visits,
                 depth_possible=depth_possible,
             )
-            if positive is _TRUE or positive is _FALSE:
+            if positive is _TRUE or positive is _FALSE or positive is _BOUND:
                 return _not(positive)
             rows = SchemaGeneration.objects.using(self.using).filter(pk=1).filter(positive)
         return ~Q(Exists(rows))
@@ -1980,7 +2009,8 @@ class Compiler:
         if (
             target is not None
             and bound is Bound.LOWER
-            and self._negated == 0
+            and not self._converging
+            and (self._negated == 0 or self.even_exclusion_facts)
             and self.answers.get((allowed.type, target, resolved.target_id)) is False
         ):
             # This whole arrow is absent, including a filtered occurrence.
@@ -2049,7 +2079,16 @@ class Compiler:
         scans the id set once for each row of a statement that embeds the scope
         twice (``_PlannerBound``). A check of one object sizes no id set.
         """
-        if self.profile is None or self._negated or _one_object(at.ref):
+        if (
+            self.profile is None
+            or _one_object(at.ref)
+            or (
+                self._negated
+                and not (
+                    self.even_exclusion_facts and bound is Bound.LOWER and not self._converging
+                )
+            )
+        ):
             return False
         if connections[self.using].vendor != "postgresql":
             return False
@@ -2174,9 +2213,14 @@ class Compiler:
         admitted = _FALSE
         # The actor holds no row of this relation, itself or through a stored
         # subject set: the groups that end at the actor cannot match.
+        # The legacy unnegated branch also serves non-authorizing UPPER point
+        # roots. Only the additional uses need the convergence guard.
         absent = (
             self.profile is not None
-            and not self._negated
+            and (
+                not self._negated
+                or (self.even_exclusion_facts and bound is Bound.LOWER and not self._converging)
+            )
             and (definition.resource_type, relation.name) not in self.profile
             and (PROFILE_ANY, relation.name) not in self.profile
         )

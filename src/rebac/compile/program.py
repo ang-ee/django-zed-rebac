@@ -8,6 +8,7 @@ together.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from django.core import checks
@@ -42,9 +43,10 @@ class CompileProgram:
     tagged: TaggedComposition | None = None
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
-    _questions: dict[Key, tuple[tuple[str, str, str], ...]] = field(
-        default_factory=dict, compare=False
-    )
+    _questions: dict[
+        tuple[Key, tuple[tuple[Key, tuple[PermExpr, ...]], ...], bool],
+        tuple[tuple[str, str, str], ...],
+    ] = field(default_factory=dict, compare=False)
 
     @classmethod
     def build(cls, schema: Schema, *, tagged: TaggedComposition | None = None) -> CompileProgram:
@@ -131,41 +133,59 @@ class CompileProgram:
         result = self._inherited[root] = tuple(sorted(found))
         return result
 
-    def constant_questions(self, root: Key) -> tuple[tuple[str, str, str], ...]:
-        """Fixed-target arrow questions in granting reach, derived once per root.
+    def constant_questions(
+        self,
+        root: Key,
+        *,
+        decided: Mapping[Key, tuple[PermExpr, ...]] | None = None,
+        even_exclusion_facts: bool = False,
+    ) -> tuple[tuple[str, str, str], ...]:
+        """Fixed-target arrow questions in granting reach, per root and choices.
 
         Follow aliases, arrows and subject sets, including tags and recursion,
-        but never enter an exclusion's right operand (even a double exclusion).
+        normally stopping at every exclusion's right operand. In the even mode,
+        follow both polarities but collect questions only at positive occurrences.
+        ``decided`` supplies the actual constant arms of keys this scope will
+        dispatch to ``Compiler.constant`` at lower bounds outside convergence. Walk those arms,
+        including their targets, without visiting their omitted siblings. A
+        sibling reached by another path still receives its ordinary walk.
         Filters belong to each occurrence, not the question. Bare constant
         references are deferred. Invalid backings remain the compiler's to report.
         """
-        if root in self._questions:
-            return self._questions[root]
+        decided = decided if decided is not None else {}
+        memo = (root, tuple(sorted(decided.items())), even_exclusion_facts)
+        if memo in self._questions:
+            return self._questions[memo]
         found: set[tuple[str, str, str]] = set()
-        seen: set[Key] = set()
-        pending = [root]
+        seen: set[tuple[Key, bool]] = set()
+        pending = [(root, True)]
         while pending:
-            key = pending.pop()
-            if key in seen:
+            key, positive = pending.pop()
+            if (key, positive) in seen:
                 continue
-            seen.add(key)
+            seen.add((key, positive))
             definition = self.schema.get_definition(key[0])
             if definition is None:
                 continue
             permission = self.schema.get_permission(*key)
             if permission is None:
                 # A relation dispatches to its allowed subject sets.
-                pending.extend(dep.target for dep in self.dependencies.get(key, ()))
+                pending.extend((dep.target, positive) for dep in self.dependencies.get(key, ()))
                 continue
-            expressions = [permission.expression]
+            # Missing arms are not proof that this key's ordinary expression
+            # can be omitted. Only the caller's actual positive choice prunes.
+            arms = decided.get(key) if positive else None
+            expressions = [(expr, positive) for expr in arms or (permission.expression,)]
             while expressions:
-                expr = expressions.pop()
+                expr, polarity = expressions.pop()
                 if isinstance(expr, PermBinOp):
-                    expressions.append(expr.left)
-                    if expr.op != "-":
-                        expressions.append(expr.right)
+                    expressions.append((expr.left, polarity))
+                    if expr.op != "-" or even_exclusion_facts:
+                        expressions.append(
+                            (expr.right, not polarity if expr.op == "-" else polarity)
+                        )
                 elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
-                    pending.append((key[0], expr.name))
+                    pending.append(((key[0], expr.name), polarity))
                 elif isinstance(expr, PermArrow):
                     relation = next((r for r in definition.relations if r.name == expr.via), None)
                     if relation is None:
@@ -181,13 +201,14 @@ class CompileProgram:
                             and not any(r.name == allowed.relation for r in target.relations)
                         ):
                             continue
-                        if (allowed.type, expr.target) in self.dependencies:
+                        if polarity and (allowed.type, expr.target) in self.dependencies:
                             found.add((allowed.type, expr.target, resolved.target_id))
-                    pending.append((key[0], expr.via))
+                    pending.append(((key[0], expr.via), polarity))
                     pending.extend(
-                        (allowed.type, expr.target) for allowed in relation.allowed_subjects
+                        ((allowed.type, expr.target), polarity)
+                        for allowed in relation.allowed_subjects
                     )
-        result = self._questions[root] = tuple(sorted(found))
+        result = self._questions[memo] = tuple(sorted(found))
         return result
 
     def named_ids(self, type_: str, *, root: Key | None = None) -> frozenset[str]:

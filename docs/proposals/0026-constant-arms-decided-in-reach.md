@@ -52,13 +52,31 @@ No public method or `CheckResult` state is added.
 ### Questions and probes
 
 A question is `(target_type, target_name, fixed_id)` for a `PermArrow` through a valid `ConstBinding`.
-`CompileProgram` discovers and keeps the distinct sorted questions per scoped permission root. Discovery
+`CompileProgram` discovers and keeps the distinct sorted questions per scoped permission root and decided
+inherited constant arms. Discovery
 never enters an exclusion's right operand, even under double subtraction. A question found in granting
 reach can also occur in an excluded position, so the compiler still guards every occurrence. There are
 no site paths or ancestor-dependent eligibility rules, and `inherited_targets()` is unchanged.
 
 Discovery follows named permissions, arrow targets and subject-set dispatch, including recursive and
-tagged expressions, and is independent of the actor's answers. Invalid backings still raise at their
+tagged expressions. After the own/inherited witness batch, a positive inherited choice restricts
+the walk of that key to the actual expressions returned by `Compiler.constant_arms(key)`. These are what
+`Compiler._holds` dispatches to `self.constant(key)` at lower bounds outside the convergence barrier
+specified by [proposal 0027](./0027-actor-facts-under-even-exclusions.md). Questions inside
+those arms' targets are still discovered. A descendant omitted on this path is not marked visited: when
+another path reaches it without passing through the witnessed key, its ordinary expression is walked.
+The memo includes the root and the decided keys with their arms, so a pruned answer cannot serve a
+different set of choices. No query or second constant-arm recognizer is added to `CompileProgram`.
+
+Only the inherited decisions actually carried by the scope count. Negative or unknown decisions leave
+discovery unchanged. There is no separate usability or full-permission check: `_holds` compiles every
+lower-bound occurrence of a witnessed key outside that barrier as its constant arms, at any negation
+depth. Inside the barrier its full permission compiles even at LOWER, and reach answers cannot affect
+that convergence input. It also compiles in full at UPPER or in compilers without the inherited choice,
+such as ordinary probes and exploratory proofs. The exclusion discovery boundary above remains the
+default; proposal 0027's optional mode follows polarity under exclusions. Use decisions returned
+under the existing inherited keeping rule, including its advisory retention, rather than inspecting raw
+cached answers or imposing a new freshness rule. When in doubt, keep the question. Invalid backings still raise at their
 ordinary relation owner, including `rebac.E009`: during preparation when a target probe compiles the
 backing, or at rendering when discovery skips an invalid source backing. Bare constant references can ask the same
 fixed-target question in `_const_relation`, but their new reach lowering is **deferred**: the new rule
@@ -89,7 +107,27 @@ Its key and data statement are the switch-off ones, and so is every issued state
 preparation, given the same evaluator contents: a reach answer remembered from an earlier read in the
 scope can supply a current own answer, which issues fewer statements and returns the same rows.
 
-Only when the own witness is not positive does preparation ask the reach questions. Pending distinct
+Only when the own witness is not positive does preparation answer the reach questions, using the
+positive inherited choices already returned by the first batch. `_constant_witnesses` supplies those
+keys' actual constant arms; `scope_expression` pins the same positive keys on `_Scope`. Discovery moves
+after that decision, but the order of SQL batches and all keeping/sharing rules stay unchanged. If
+discovery finds nothing, no reach batch runs and no answers are pinned: the statements are the
+setting-off statements. If only equivalent current witness signatures remain, they can supply the
+answers without another statement; questions in retained constant targets can still need probes.
+
+This addresses a supplied 0.41.2 measurement on a composed application policy (PostgreSQL 18): two
+`read = parent->read` scopes for a role holder each issued a 1.8 KB data statement after an 81–88 KB reach
+batch using 24–26 MiB of planner memory (26 questions, 20 yes). Total SQL per read was 24.5 KB off and
+112.8 KB on. The positive inherited witness already omitted the parent's fallback arms; questions
+confined to those arms could not affect the data statement. These are supplied measurements, not a
+reproduction or a scale guarantee. The pruning is expected to remove that cause of overhead on the
+composed policy; it has not been measured there after the change. A reach batch still runs when a
+question left in the parent's constant arms needs a probe without a current matching witness answer:
+an override tag on the arm can change its signature, a live-backed type requires a fresh probe, and a
+library write in the scope can leave only an advisory inherited answer that reach cannot reuse.
+Questions inside the constant arms that still compile are not skipped.
+
+Pending distinct
 signatures share a second SELECT, one EXISTS per signature, through `_probe_root` and its isolated
 statement owner. A member with pending reach questions pays this extra statement. An equivalent current
 witness answer can supply a reach answer under the existing reuse rules, so a second statement is needed
@@ -517,16 +555,24 @@ test-tier policy is unchanged.
 ## Known limits
 
 - The second reach batch is not always necessary. When a permission has no own constant arms, or a
-  first-batch answer cannot be kept, the reach questions could have been decided with the first batch;
-  they cost one more statement on the first read instead. Not taken in 0.41.1.
-- No cost guarantee for a non-positive own witness: pending reach questions cost a second batch, and
+  first-batch answer cannot be kept, remaining reach questions could have been decided with the first batch;
+  they cost one more statement on the first read instead. Not taken in 0.41.1. Discovery now depends on
+  that batch's inherited decisions, so deciding reach questions with it would give up this pruning.
+- No cost guarantee for a non-positive own witness with no positive inherited choice: pending reach
+  questions cost a second batch, and
   probes and more template variants can offset savings. Actors whose profiles already remove the arms
   can gain nothing while paying for remaining questions. Live-backed targets and this thread's
   uncommitted writes require fresh probes at each preparation. A positive own witness has no reach cost.
+  Positive inherited choices now omit questions confined to the fallback arms they discard. An empty
+  pruned result pins no answers and costs no reach batch; retained constant targets can still need a
+  batch when no equivalent current witness supplies their answers.
+- Pruned questions are not probed or remembered by that read. A later read in the same scope that needs
+  one pays its own probe unless another current answer supplies it.
 - The library benchmark's planner memory and the scale matrix were not measured. The bound removes role
   closures but retains a conservative planning estimate. The 512-entry template cache has no byte budget;
   fixed-target probe templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
-  remain. The supplied composed-policy measurement covers 0.41.0, not a scale guarantee for this order.
+  remain. The supplied composed-policy measurements cover 0.41.0 and 0.41.2, not a scale guarantee for
+  this order or pruning.
 - Review finding 6's positive-witness template duplication is removed: that witness now has no reach
   map and returns the existing constant statement. Its shared-refresh costs remain deferred: an
   own-only refresh drops reach metadata, and an own consumer holding an older preserved entry does

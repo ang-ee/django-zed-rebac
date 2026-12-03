@@ -1263,6 +1263,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
 | `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A qualifying yes selects its live union arm. See [Constant arms in reach](#constant-arms-in-reach). |
+| `REBAC_EVEN_EXCLUSION_FACTS` | `False` | `bool` | Experimental. Apply existing profile and reach facts at lower-bound occurrences under even policy exclusions, outside convergence calculations. See [Actor facts under even exclusions](#actor-facts-under-even-exclusions). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
@@ -1290,7 +1291,7 @@ value it does not accept is read in one of three ways:
   `REBAC_AUDIT_DENIALS`, `REBAC_LINT_BARE_PREFETCH`); off for a loosening or a
   mechanism that skips or shortens a permission statement (`REBAC_ALLOW_SUDO`,
   `REBAC_SUPERUSER_BYPASS`, `REBAC_TRUSTED_IDS`, `REBAC_STRUCTURAL_PREFETCH`,
-  `REBAC_ACTOR_PROFILES`, `REBAC_CONSTANT_ARM_REACH`, `REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK`,
+  `REBAC_ACTOR_PROFILES`, `REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK`,
   `REBAC_DISPLAY_FIELDS`). `rebac.E028`.
 - **Raises** `ImproperlyConfigured` where it is read: a number, a name, a
   dotted path, a subject type or a directory has no safe reading (a default
@@ -2361,7 +2362,8 @@ intended choice, and position guards preserve the subset property under
 composition. Existing own/inherited witness behavior is unchanged.
 
 **Questions.** `CompileProgram` keeps the distinct sorted
-`(target_type, target_name, fixed_id)` questions per scoped permission root,
+`(target_type, target_name, fixed_id)` questions per scoped permission root and
+decided inherited constant arms,
 for arrows through valid constant backings. Discovery follows named
 permissions, arrow targets and subject sets, including tags and recursion,
 but never enters an exclusion's right operand, even under double subtraction.
@@ -2372,6 +2374,22 @@ their existing own/inherited handling remains. Invalid backings still raise
 at the ordinary relation owner (`rebac.E009`). A backing compiled by a target
 probe fails during preparation; an invalid source backing that discovery
 skips still fails when the data statement renders.
+
+Discovery runs after the own/inherited witness decisions. For each
+positive inherited choice, it walks the actual `Compiler.constant_arms(key)`
+expressions instead of the key's full permission: `_holds` compiles that key
+as `self.constant(key)` at lower-bound dispatches outside the convergence barrier. Questions
+inside those arms' targets remain. A descendant cut off by that choice is
+still walked normally if another path reaches it directly; pruning one path
+does not mark its omitted descendants as visited. The discovery memo includes
+the decided keys and their arms. Negative or unknown decisions do not prune.
+Outside the convergence barrier below, `_holds` compiles every lower-bound
+occurrence of a witnessed key as its constant arms, at any negation depth.
+Its full permission compiles inside that barrier, including at LOWER, or at an
+upper bound, where reach answers are not read, or in compilers without the
+inherited choice, such as ordinary probes and exploratory proofs. Inherited advisory retention is
+unchanged: use the choices returned under that rule, not a raw cached reach
+answer or a new freshness test.
 
 `Compiler.constant_target()` compiles a fixed target's ordinary lower bound
 at `At(type, Value(id), None, False)` with empty visits, no reach choices and
@@ -2388,7 +2406,12 @@ probe and pins an empty answer map: its key and data statement are the
 setting-off ones, and so is every issued statement given the same evaluator
 contents. A reach answer remembered from an earlier read in the scope can
 supply a current own answer, which issues fewer statements and returns the
-same rows. Otherwise pending reach questions are
+same rows. Otherwise discovery follows those inherited choices. If no
+questions remain, there is no reach batch and the scope pins no answers,
+preserving the setting-off statements. This removes probes for fallback arms
+that the inherited constant recheck cannot enter. Questions in the constant
+arms themselves remain eligible; an equivalent current witness can supply
+their answers without another statement. Remaining pending reach questions are
 decided in a second batch, one SELECT with one EXISTS per distinct
 SQL/parameter/actor/database signature. A current equivalent witness answer
 can supply a reach answer under the existing reuse rules; only pending
@@ -2416,16 +2439,18 @@ choice. Existing own-witness and 0018 advisory-inherited retention rules
 remain unchanged, even when their raw probe result is shared with reach.
 
 **Implemented lowering.** A no applies in `_const_relation` only to an arrow
-(`target is not None`), where `bound is Bound.LOWER` and `_negated == 0`.
-Every excluded context is left alone, double subtraction included. Recursive
+(`target is not None`), where `bound is Bound.LOWER` and `_negated == 0`,
+outside convergence. With `REBAC_EVEN_EXCLUSION_FACTS=False`, every excluded
+context is left alone, double subtraction included. The optional extension
+below admits other LOWER occurrences outside convergence. Recursive
 interiors and tagged expressions are covered. No TRUE-for-shape proof is
 needed; the ordinary Boolean algebra absorbs false beside TRUE. Source
 filters and other relation conditions remain on every arm that is kept.
 The memo already distinguishes bounds, the relevant visit path, depth probes
 and negated context; the answer map is fixed for its compiler.
 
-**Yes selection.** In `_expression`'s unions, the same LOWER/non-negated
-guard permits selecting one unfiltered, uncaveated constant arrow answered
+**Yes selection.** In `_expression`'s unions, the same placement and convergence
+guards permit selecting one unfiltered, uncaveated constant arrow answered
 true, unless an own negative witness has already folded that candidate.
 Its target's `_path(target_key, visits)` must be empty, so the target has the
 probe's recursion context. That proof covers only recursion: the data compile
@@ -2472,8 +2497,9 @@ a current answer, but its live recheck never admits a revoked grant.
 source is not one object, under the lowering guard. This uses `_left_out`'s
 vendor/object conditions without requiring a profile or an exploratory
 unprofiled compile. Existing one-bound algebra and relation propagation keep
-one bound per id set. There is no new bound in a witness, one-object predicate,
-upper bound or excluded context, and none on other vendors. Compile-time false
+one bound per id set. There is no new bound in a witness, one-object predicate
+or upper bound, and none on other vendors. Excluded contexts require the optional
+even-exclusion mode and its LOWER/convergence guards. Compile-time false
 targets stay unknown rather than introducing a reach bound.
 
 **Preparation and surfaces.** The map is pinned on `_Scope` beside `witness`
@@ -2499,6 +2525,81 @@ both storage layouts. The proposal records the guard mutations and the
 coordinator's phase-gate and benchmark evidence. Yes tests also require
 changed statements, test G5 and inherited-choice equality, and cover stale
 yes, aliases, recursive paths, shape-TRUE unions and dangling foreign keys.
+
+##### Actor facts under even exclusions
+
+[Proposal 0027](./proposals/0027-actor-facts-under-even-exclusions.md) adds
+`REBAC_EVEN_EXCLUSION_FACTS`, default `False`, validated with `_bool(closed=False)`
+and `rebac.E028`. It neither acquires new kinds of facts nor enables their
+settings. Profiles still require `REBAC_ACTOR_PROFILES`; reach preparation
+still requires `REBAC_CONSTANT_ARM_REACH`. Off preserves the previous scope
+keys and fact placement, apart from the own/inherited witness gating inside
+convergence below. Point checks retain their legacy profile omissions and statements.
+
+With the mode on, profile omissions, reach no folds and guarded yes selection
+can apply at `Bound.LOWER` beneath policy exclusions, outside convergence.
+The bound carries polarity: only a subtraction's right operand swaps it.
+The legacy `_negated` counter also counts De Morgan wrappers and diagnostics;
+its numerical parity is not logical polarity. Every 0026 yes guard remains.
+For `read = target_read - evidence->hidden` and
+`hidden = (authenticated + anonymous) - record_read`, narrowing `record_read`
+can only hide results. Zero links satisfy this every-link condition; a
+readable link cannot compensate for an unreadable one.
+
+**One convergence barrier, in both modes.** `_node` raises `_converging` around
+`_flat_self_tuple` and `_flat_self_path` attempts only at UPPER with
+`depth_possible`, restoring it even when the attempt declines. Their convergence
+test is non-monotone in its seed and base: narrowing a LOWER operand inside
+the base can enlarge the seed, make the closure converge, remove the all-rows
+UPPER fallback and admit a row through an outer exclusion. In a LOWER-root
+row read, profile, reach no/yes, own `_folded` nodes and inherited `witnessed`
+choices cannot change these inputs. Suppressing witnesses corrects released
+behavior independently of the new setting. The profile sites retain their
+legacy `not self._negated` branch exactly; only the additional branch requires
+`even_exclusion_facts and bound is Bound.LOWER and not self._converging`.
+Consequently an UPPER point root still uses its legacy profile omissions:
+that root can deny or require further depth work, never authorize a row.
+Keeping rules and witness acquisition are unchanged.
+
+Every LOWER flat form is monotone in its base and receives eligible facts.
+UPPER `_flat_self_fk` has a monotone depth fallback, not a convergence test;
+it and `_flat_self_userset` need no barrier. No new barrier is added to
+`depth_unknown`: point compilers never receive this mode. A mode-on compiler
+asserts that its public `holds` root is LOWER. The `_holds` memo includes both
+`_negated > 0` and `_converging > 0` so a fact-dependent predicate cannot escape
+into convergence through memo reuse.
+
+Discovery walks `(key, polarity)` states, including odd occurrences to reach
+even descendants, and collects only positive fixed-arrow questions. At a
+positive decided key it follows the constant arms selected by pass 3.3; at
+an odd occurrence it walks the full permission. Its memo includes the mode
+and decided arms. It may collect questions inside a convergence calculation
+that the compiler must ignore. The own-first batches and answer retention
+are unchanged. If all questions were previously hidden under exclusions,
+enabling this mode can cost one extra preparation statement.
+
+`_Scope` pins the mode alongside its facts; `_scope_statement` appends an
+explicit discriminator when on, even for an empty map. `_Operation.shape`
+does not include it. Probes and proof compilers remain in the old mode.
+The surfaces are concrete-actor model-row scopes and embeddings, concrete
+permission expressions, `held`, `held_many` and model-row `accessible`.
+Point checks, correlated subjects, tuple-only enumeration and supplied-context
+enumeration keep their paths; enforcement off prepares nothing.
+
+`_negation` treats a bare positive `_BOUND` as `_not` does: its negation is
+TRUE, without a correlated `NOT EXISTS` carrying a marker that sizes no id
+set. Markers inside uncorrelated id sets retain the existing algebra. Smaller
+SQL does not establish an outer row estimate, join strategy or planner-memory
+bound; those remain benchmark questions.
+
+Correct facts preserve rows against the corrected setting-off engine. Stale
+no/profile facts can miss grants; stale yes or inherited positive choices can
+lose fallback grants, never add rows. Odd occurrences and convergence inputs
+retain the ordinary decision. Prepared facts can remain stale after writes,
+expiry or rollback under their existing rules. More questions and statement
+variants can offset smaller data SQL. The nullable-column `_flat_self_fk`
+defect remains; neither a larger ideal-policy result nor caller negation of
+an entire ORM scope is covered by this subset contract.
 
 #### Kept statements and the policy fence
 
@@ -2650,6 +2751,7 @@ selects one live union arm under the equality guards above.
 | Setting | What it does | What keeps the compiled statement |
 |---|---|---|
 | `REBAC_CONSTANT_ARM_REACH` | Fixed-target no answers fold granting constant arrows; qualifying yes answers select a live union arm; see [Constant arms in reach](#constant-arms-in-reach) | Unknown answers, every negated context (double subtraction included), upper bounds, bare references and deferred surfaces; yes also requires the path, TRUE, source-deadline and inherited-choice guards above |
+| `REBAC_EVEN_EXCLUSION_FACTS` | Existing profile and reach facts also apply at lower-bound occurrences under exclusions | UPPER occurrences, convergence inputs, unknown facts, deferred surfaces and every existing yes-selection guard |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
@@ -3050,8 +3152,14 @@ a stronger order uses a stronger transaction protocol of its own.
   statements and answer-map variants can offset smaller data statements;
   probe templates share the 512-entry cache. A positive own witness skips
   reach preparation and pays the switch-off cost, or less when an earlier
-  read's reach answer supplies it. Otherwise pending
-  questions cost a second batch after the own/inherited batch. Ineligible yes
+  read's reach answer supplies it. Positive inherited choices remove questions
+  confined to their omitted fallback arms; an empty result pins no answers
+  and costs no reach batch. Questions inside retained constant targets can
+  still cost a batch unless equivalent current witnesses supply them. Pruned
+  questions are not probed or remembered by that read; a later read that needs
+  one pays its own probe unless another current answer supplies it. A
+  non-positive own witness with no positive inherited choice still pays for
+  pending questions after the own/inherited batch. Ineligible yes
   arms retain their unions and may pay for no reduction. See proposal 0026
   for supplied composed-policy measurements and the remaining scale limits.
 - Yes selection never opens source-tagged alias references or recursive aliases.

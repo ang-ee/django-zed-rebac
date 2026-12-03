@@ -1,0 +1,860 @@
+{
+  "models": {
+    "sample.Evidence": {
+      "auto_created": false,
+      "db_table": "sample_evidence",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "result_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "result",
+          "null": false,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "evidence",
+          "related_query_name": "evidence",
+          "to": "sample.Result",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_0_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_0",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record0",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_1_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_1",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record1",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_2_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_2",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record2",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_3_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_3",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record3",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_4_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_4",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record4",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_5_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_5",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record5",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_6_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_6",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record6",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_7_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_7",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record7",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_8_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_8",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record8",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_9_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_9",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record9",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_10_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_10",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record10",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_11_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_11",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record11",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_12_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_12",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record12",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_13_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_13",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record13",
+          "to_field": "id",
+          "unique": false
+        },
+        {
+          "column": "record_14_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "record_14",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record14",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/evidence",
+      "subject_relation": null
+    },
+    "sample.Group": {
+      "auto_created": false,
+      "db_table": "sample_group",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "auth/group",
+      "subject_relation": null
+    },
+    "sample.Record0": {
+      "auto_created": false,
+      "db_table": "sample_record0",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record0",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_0",
+      "subject_relation": null
+    },
+    "sample.Record1": {
+      "auto_created": false,
+      "db_table": "sample_record1",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record1",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_1",
+      "subject_relation": null
+    },
+    "sample.Record10": {
+      "auto_created": false,
+      "db_table": "sample_record10",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record10",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_10",
+      "subject_relation": null
+    },
+    "sample.Record11": {
+      "auto_created": false,
+      "db_table": "sample_record11",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record11",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_11",
+      "subject_relation": null
+    },
+    "sample.Record12": {
+      "auto_created": false,
+      "db_table": "sample_record12",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record12",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_12",
+      "subject_relation": null
+    },
+    "sample.Record13": {
+      "auto_created": false,
+      "db_table": "sample_record13",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record13",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_13",
+      "subject_relation": null
+    },
+    "sample.Record14": {
+      "auto_created": false,
+      "db_table": "sample_record14",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record14",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_14",
+      "subject_relation": null
+    },
+    "sample.Record2": {
+      "auto_created": false,
+      "db_table": "sample_record2",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record2",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_2",
+      "subject_relation": null
+    },
+    "sample.Record3": {
+      "auto_created": false,
+      "db_table": "sample_record3",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record3",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_3",
+      "subject_relation": null
+    },
+    "sample.Record4": {
+      "auto_created": false,
+      "db_table": "sample_record4",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record4",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_4",
+      "subject_relation": null
+    },
+    "sample.Record5": {
+      "auto_created": false,
+      "db_table": "sample_record5",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record5",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_5",
+      "subject_relation": null
+    },
+    "sample.Record6": {
+      "auto_created": false,
+      "db_table": "sample_record6",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record6",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_6",
+      "subject_relation": null
+    },
+    "sample.Record7": {
+      "auto_created": false,
+      "db_table": "sample_record7",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record7",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_7",
+      "subject_relation": null
+    },
+    "sample.Record8": {
+      "auto_created": false,
+      "db_table": "sample_record8",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record8",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_8",
+      "subject_relation": null
+    },
+    "sample.Record9": {
+      "auto_created": false,
+      "db_table": "sample_record9",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        },
+        {
+          "column": "parent_id",
+          "db_constraint": true,
+          "kind": "foreign_key",
+          "name": "parent",
+          "null": true,
+          "parent_link": false,
+          "pk": false,
+          "related_name": "+",
+          "related_query_name": "+",
+          "to": "sample.Record9",
+          "to_field": "id",
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/record_9",
+      "subject_relation": null
+    },
+    "sample.Result": {
+      "auto_created": false,
+      "db_table": "sample_result",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": false,
+      "managed": true,
+      "parents": [],
+      "resource_type": "sample/result",
+      "subject_relation": null
+    },
+    "sample.User": {
+      "auto_created": false,
+      "db_table": "sample_user",
+      "default_action": "read",
+      "fields": [
+        {
+          "column": "id",
+          "kind": "int",
+          "max_length": null,
+          "name": "id",
+          "null": false,
+          "pk": true,
+          "unique": false
+        }
+      ],
+      "id_attr": "pk",
+      "is_user": true,
+      "managed": true,
+      "parents": [],
+      "resource_type": "auth/user",
+      "subject_relation": null
+    }
+  },
+  "source": {
+    "description": "Proposal 0027: universal evidence visibility, fifteen record alternatives, dominant two-hop recursive record target and recursive roles.",
+    "kind": "synthetic"
+  }
+}
