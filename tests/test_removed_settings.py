@@ -92,6 +92,20 @@ def test_the_settings_catalog_lists_the_settings_of_the_library_and_no_other():
     assert sorted(rows) == sorted(_DEFAULTS)
 
 
+def test_constant_arm_reach_is_registered_but_has_no_runtime_reader():
+    """Proposal 0026 deliberately registers an inert switch before implementing its readers."""
+    name = "REBAC_CONSTANT_ARM_REACH"
+    assert _DEFAULTS[name] is False
+    assert name not in _REMOVED
+    package = Path(rebac.__file__).parent
+    readers = [
+        path.relative_to(package).as_posix()
+        for path in sorted(package.rglob("*.py"))
+        if path != package / "conf.py" and name in path.read_text(encoding="utf-8")
+    ]
+    assert readers == []
+
+
 def test_the_check_table_retires_w015_and_lists_every_id_a_check_reports():
     """An id that is no longer reported is retired, not reused: its row says so."""
     text = ARCHITECTURE.read_text(encoding="utf-8")
