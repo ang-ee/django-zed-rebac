@@ -221,21 +221,41 @@ def held_messages(bench: Any, actor: Any) -> Any:
     )
 
 
-def point(bench: Any, actor: Any) -> Any:
-    """Two single checks: a message the actor may read, and one it may not."""
-    from rebac import ObjectRef
+def point(bench: Any, actor: Any, *, held: bool | None = None) -> Any:
+    """First and repeated complete single-check results, inside the runner's scope."""
+    from dataclasses import asdict
+
+    from rebac import ObjectRef, PermissionDepthExceeded
     from rebac.backends import backend
 
-    readable = bench.readable("messaging.Message", actor)
-    hidden = bench.unreadable("messaging.Message", actor)
     local = backend()
-    return [
-        local.check_access(
-            subject=actor, action="read", resource=ObjectRef("messaging/message", str(pk))
-        ).allowed
-        for pk in (readable, hidden)
-        if pk is not None
-    ]
+    result = {}
+    for kind in (True, False) if held is None else (held,):
+        pk = (
+            bench.readable("messaging.Message", actor)
+            if kind
+            else bench.unreadable("messaging.Message", actor)
+        )
+        label = "held" if kind else "denied"
+        if pk is None:
+            result[label] = "unavailable"
+            continue
+        decisions = []
+        for _ in range(2):
+            try:
+                decisions.append(
+                    asdict(
+                        local.check_access(
+                            subject=actor,
+                            action="read",
+                            resource=ObjectRef("messaging/message", str(pk)),
+                        )
+                    )
+                )
+            except PermissionDepthExceeded as error:
+                decisions.append({"error": type(error).__name__, "message": str(error)})
+        result[label] = decisions
+    return result
 
 
 SCENARIOS = {
@@ -250,4 +270,6 @@ SCENARIOS = {
     "held_files": held_files,
     "held_messages": held_messages,
     "point": point,
+    "point_held": lambda bench, actor: point(bench, actor, held=True),
+    "point_denied": lambda bench, actor: point(bench, actor, held=False),
 }

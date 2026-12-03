@@ -55,6 +55,7 @@ from rebac.schema.ast import (
     AttributeBinding,
     ConstBinding,
     FieldBinding,
+    PermArrow,
     PermBinOp,
     PermExpr,
     PermRef,
@@ -1336,6 +1337,56 @@ def _point_result(
     return False, True, deep, operation.policy
 
 
+def _row_scope_yes(
+    *,
+    backend: LocalBackend,
+    resource: ObjectRef,
+    action: str,
+    actor: SubjectRef,
+    using: str,
+) -> _Policy | None:
+    """An own witness or an advised row scope may authorize; every miss stays a point check."""
+    model = model_for_resource_type(resource.resource_type)
+    if model is None or not stores_rows(model):
+        return None
+    identity = resource_id_attr(model)
+    codec = identity_codec(model, identity)
+    if not codec.is_canonical(resource.resource_id, using=using):
+        return None
+    operation = _Operation.begin(backend, actor, using)
+    key = resource.resource_type, action
+    if _constant_witness(operation, key, recheck=True):
+        return operation.policy
+    expression = scope_expression(
+        backend=backend, model=model, action=action, actor=actor, using=using
+    )
+    if not isinstance(expression, _Scope):
+        return None
+    definition = operation.policy.schema.get_definition(key[0])
+    compiler = operation.compiler(operation.verdicts(key))
+    # Map the existing own-arm enumeration, not its targets' transitive reach.
+    own = {
+        (relation.allowed_subjects[0].type, arm.target, relation.backing.target_id)
+        for arm in compiler.constant_arms(key)
+        if isinstance(arm, PermArrow)
+        and definition is not None
+        and (relation := find_relation(definition, arm.via)) is not None
+        and isinstance(relation.backing, ConstBinding)
+        and len(relation.allowed_subjects) == 1
+    }
+    if not (expression.inherited or expression.answers.keys() - own):
+        return None
+    _, field = model_identity_fields(model, identity)
+    candidate = field.to_python(resource.resource_id)
+    native = {candidate: resource.resource_id}
+    if any(
+        value == candidate and allowed
+        for value, allowed in _row_verdicts(model, identity, native, Q(expression), using)
+    ):
+        return operation.policy
+    return None
+
+
 @schema_operation
 def check(
     *,
@@ -1384,16 +1435,33 @@ def check(
         )
         return CheckResult.has() if ids.exists() else CheckResult.no()
 
-    lower, upper, deep, policy = _point_result(
-        backend=backend,
-        resource=resource,
-        action=action,
-        actor=actor,
-        context=context,
-        using=using,
-        witness=True,
-        fresh=fresh,
-    )
+    from rebac.backends.local import uncommitted_relationship_writes
+
+    policy = None
+    if (
+        app_settings.REBAC_CHECK_ROW_SCOPE
+        and current_evaluator() is not None
+        and context is None
+        and not fresh
+        and not uncommitted_relationship_writes(using)
+    ):
+        policy = _row_scope_yes(
+            backend=backend, resource=resource, action=action, actor=actor, using=using
+        )
+    if policy is not None:
+        lower, upper, deep = True, True, False
+    else:
+        # A scope miss (including an absent row) is never a point denial.
+        lower, upper, deep, policy = _point_result(
+            backend=backend,
+            resource=resource,
+            action=action,
+            actor=actor,
+            context=context,
+            using=using,
+            witness=True,
+            fresh=fresh,
+        )
     return _answer(
         lower,
         upper,
@@ -2372,6 +2440,26 @@ def held_many(
     return answers
 
 
+def _row_verdicts(
+    model: type[models.Model],
+    identity: str,
+    native: Mapping[Any, str],
+    scope: Q,
+    using: str,
+) -> Iterator[tuple[Any, bool]]:
+    """Each returned row's native identity and scope verdict, in chunks of 500."""
+    rows = model._base_manager.using(using).order_by()
+    values = list(native)
+    verdict = models.Case(
+        models.When(scope, then=models.Value(True)),
+        default=models.Value(False),
+        output_field=models.BooleanField(),
+    )
+    for start in range(0, len(values), 500):
+        chunk = values[start : start + 500]
+        yield from rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
+
+
 def _held(
     *,
     backend: LocalBackend,
@@ -2401,23 +2489,12 @@ def _held(
             return set()
         pending = set(native.values())
         if context is None:
-            # One statement per chunk: each candidate row with its verdict.
-            rows = model._base_manager.using(using).order_by()
-            values = list(native)
             scope = scope_q(backend=backend, model=model, action=action, actor=actor, using=using)
-            verdict = models.Case(
-                models.When(scope, then=models.Value(True)),
-                default=models.Value(False),
-                output_field=models.BooleanField(),
-            )
-            for start in range(0, len(values), 500):
-                chunk = values[start : start + 500]
-                for value, allowed in rows.filter(**{f"{identity}__in": chunk}).values_list(
-                    identity, verdict
-                ):
-                    pending.discard(native[value])
-                    if allowed:
-                        found.add(native[value])
+            for identity_value, allowed in _row_verdicts(model, identity, native, scope, using):
+                value = native[identity_value]
+                pending.discard(value)
+                if allowed:
+                    found.add(value)
     if not pending:
         return found
     # Ids that name no row, and every id under a caveat context, are checked

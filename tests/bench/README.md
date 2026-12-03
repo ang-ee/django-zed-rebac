@@ -51,14 +51,32 @@ reads the actor's profile at every compile.
 `read` prints one line per scenario, actor and mechanism: rows read, statements, their SQL size, the wall time
 (median of `--repeats`), and with `--explain` on PostgreSQL the planning time, the execution time and the
 planner's memory, summed over the statements. A mechanism is a named set of settings (`today`, `structural`,
-`reach`, `rows`, `named`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
+`reach`, `even`, `even-reach`, `check-scope`, `rows`, `named`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
 the first mechanism did. `plain` is `REBAC_ENABLED = False`: Django's own queries, with every row
 readable, as the floor the others can be compared with.
 
 `reach` enables `REBAC_CONSTANT_ARM_REACH`: fixed-target no answers fold granting constant arrows;
-yes answers keep the ordinary statement. `all` includes `reach`, and the smoke comparison runs
-`today,reach,all`. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
+qualifying yes answers select a live union arm. `all` includes `reach`, and the smoke comparison runs
+`today,reach,even,even-reach,all`. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
 scope after a change, never wider than the ordinary read.
+
+`check-scope` enables `REBAC_CHECK_ROW_SCOPE`, reach and even facts. Compare it with `even-reach`
+to isolate the new single-check mechanism; every other cell explicitly resets the new switch off.
+Both policy profiles provide `point_held` and `point_denied`: each returns the complete result of a
+first and repeated backend check **inside one evaluator scope**, including conditional parameters
+and reason, or a named depth error. A missing held/denied sample is reported as `unavailable`.
+Use administrator and member actors (for example `--actor admin,light`) and both storage layouts.
+The fixture lookup is warmed before statement capture; it is not a measured point decision.
+
+The JSON includes each point call's statement count, SQL bytes and wall time, as well as totals.
+Phases distinguish profile, own witness, inherited preparation, reach questions, scope attempt,
+ordinary LOWER, UPPER, depth and other data work. `--explain` adds planning, execution and planner
+memory per call and phase on PostgreSQL; it executes captured SQL again and is a separate sample.
+The former `witness` phase is now split into `own_witness` and `inherited`.
+Planner memory is summed, not peak process memory. Warm-template repeats are separate from the
+within-scope repeat: `--repeats` opens a new evaluator for each scenario invocation. Include
+`--uncommitted` and denied cells, whose recovery can cost more than the ordinary check. These new
+cells have not been benchmarked by the implementation pass.
 
 ## The cast
 

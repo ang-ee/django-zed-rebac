@@ -1264,6 +1264,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
 | `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A qualifying yes selects its live union arm. See [Constant arms in reach](#constant-arms-in-reach). |
 | `REBAC_EVEN_EXCLUSION_FACTS` | `False` | `bool` | Experimental. Apply existing profile and reach facts at lower-bound occurrences under even policy exclusions, outside convergence calculations. See [Actor facts under even exclusions](#actor-facts-under-even-exclusions). |
+| `REBAC_CHECK_ROW_SCOPE` | `False` | `bool` | Experimental. An eligible concrete single check tries its model-row scope after the own witness, when inherited choices or known reach answers exist; a miss follows the ordinary point path. See [A check asks the row scope first](#a-check-asks-the-row-scope-first). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
@@ -1291,7 +1292,7 @@ value it does not accept is read in one of three ways:
   `REBAC_AUDIT_DENIALS`, `REBAC_LINT_BARE_PREFETCH`); off for a loosening or a
   mechanism that skips or shortens a permission statement (`REBAC_ALLOW_SUDO`,
   `REBAC_SUPERUSER_BYPASS`, `REBAC_TRUSTED_IDS`, `REBAC_STRUCTURAL_PREFETCH`,
-  `REBAC_ACTOR_PROFILES`, `REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK`,
+  `REBAC_ACTOR_PROFILES`, `REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_CHECK_ROW_SCOPE`, `REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK`,
   `REBAC_DISPLAY_FIELDS`). `rebac.E028`.
 - **Raises** `ImproperlyConfigured` where it is read: a number, a name, a
   dotted path, a subject type or a directory has no safe reading (a default
@@ -2723,8 +2724,10 @@ caveats are not read, so the profile is a superset of what the actor holds.
   profile. A consumer that writes a relationship per record gives its users
   as many rows as records; reading them all cost 240 ms for 100,000.
 - **Freshness.** A revoked or expired grant is still compiled and evaluated
-  live. A point check is exact: before it answers no it reads the profile
-  again, and a profile that moved decides the check anew. A read may be
+  live. An executed single point decision in `_point_result` reads its profile
+  again after a miss, unless it already read it freshly; a profile that moved
+  decides the check anew, at most once. `_check_chunk` does not perform this
+  refresh, and a kept evaluator decision bypasses the backend. A read may be
   narrower, never wider, until the scope ends when a grant of a kind the actor
   did not hold is written by another process or behind the library; a check in
   the same scope refreshes the profile and reads are exact after it.
@@ -2752,6 +2755,7 @@ selects one live union arm under the equality guards above.
 |---|---|---|
 | `REBAC_CONSTANT_ARM_REACH` | Fixed-target no answers fold granting constant arrows; qualifying yes answers select a live union arm; see [Constant arms in reach](#constant-arms-in-reach) | Unknown answers, every negated context (double subtraction included), upper bounds, bare references and deferred surfaces; yes also requires the path, TRUE, source-deadline and inherited-choice guards above |
 | `REBAC_EVEN_EXCLUSION_FACTS` | Existing profile and reach facts also apply at lower-bound occurrences under exclusions | UPPER occurrences, convergence inputs, unknown facts, deferred surfaces and every existing yes-selection guard |
+| `REBAC_CHECK_ROW_SCOPE` | A concrete single check with inherited/reach advice first executes the existing model-row scope for its candidate | Own positive answers immediately; ineligible calls and no-advice cases retain the point path; every scope miss recovers through it |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
@@ -2796,6 +2800,48 @@ selects one live union arm under the equality guards above.
   an arm proved, just before it, is used by a statement that runs after it. After an exclusion the walk reads the
   fence again, so a policy revision published under it answers nothing.
 - **Display fields need a `RebacMixin` model**, whose `save` leaves hidden columns alone.
+
+#### A check asks the row scope first
+
+Experimental, default-off `REBAC_CHECK_ROW_SCOPE`
+([proposal 0028](./proposals/0028-check-row-scope-first.md)). In `compile/read.py::check`, after
+the existing own witness is not positive, `_row_scope_yes` prepares the same `scope_expression`
+as `_held`. Eligibility requires an evaluator scope, `context is None` (not `{}`), a stored resource
+model and a canonical nonempty id, no explicit consistency (`fresh=False`) and no uncommitted
+relationship writes. The last two exclusions run exactly the setting-off statements, with no new
+operation or scope preparation. The existing backend enforcement-off return precedes all work.
+A positive own witness has exactly its old statement sequence and skips scope preparation.
+
+`scope_expression` remains the preparation owner. Its `_Scope` supplies inherited choices and known
+reach answers. Advice requires an inherited choice or a known reach answer beyond the root's own
+constant arms, enumerated by `Compiler.constant_arms`. An answer that only repeats the own witness
+is not advice; profiles, an own-negative fold and even mode alone do not trigger an attempt. Reach
+can be off when an inherited choice exists. `_row_verdicts`, shared with `_held`, executes the candidate
+with the same CASE verdict, identity decoding and policy fence and yields native identities. A true
+row with exactly the candidate's native identity returns through `_answer` as ordinary HAS, with
+the helper's `operation.policy`. A different identity, false or no such row continues through the unchanged
+`_point_result`, including profile refresh, generic type preparation, UPPER and depth diagnostics.
+Only that ordinary path answers NO, CONDITIONAL or a depth error. A stale choice can cost extra
+work but cannot be the reason an executed concrete single check denies.
+
+The soundness contract is the existing tested implication from a model-row LOWER to a point LOWER
+at that row's canonical id (`tests/reference_harness.py::assert_scope_matches`). `held`, `held_many`
+and queryset writes already authorize this way. The known nullable `_flat_self_fk` discrepancy makes
+the scope narrower; this check recovers on its miss. No point compiler receives new facts, and no
+point statement key or decision cache changes. An unsupported identity raises `rebac.E014` on an
+eligible check, as `held` does. With `REBAC_TRUSTED_IDS`, the row scope's trust in stored ids now also
+reaches checks.
+
+First calls can pay inherited/reach preparation plus the candidate statement; repeat calls can
+reuse preparation. Denied calls additionally pay the entire ordinary point decision. Live-backed
+targets need fresh reach probes.
+Final-decision cache hits bypass preparation; their existing generation, alias and transaction rules
+remain. Bulk, empty-id checks, subject lookup, `grants_all`, tuple-only enumeration, correlated
+subjects and virtual preflight decisions keep their paths. A canonical id naming no row can pay the
+attempt before falling back. The scope has live generic filters but lacks point content-type pruning,
+so generic-heavy policies and non-integer identities need separate measurements. `rebac explain`
+is unchanged. The benchmark includes labeled held/denied point cells with preparation and both
+decision paths measured separately; the coordinator records its results.
 
 #### The clock
 
@@ -2940,7 +2986,7 @@ needs one is not in its lower bound.
 
 | Operation | Implementation |
 |---|---|
-| `check_access()` | Inside an evaluator scope, a permission with constant arms is first answered by the constant-arm witness, decided at that check: `HAS` when the actor holds one; otherwise the bounds below, with every arm (see [Inline permission scopes](#inline-permission-scopes)). The lower bound at the resource id, selected from the fenced generation row: one statement, which alone can answer `HAS`. When it does not hold and neither a caveat nor a recursion is in reach, the answer is `NO`. Otherwise the upper bound is a second statement: when it fails, `NO`. Otherwise, when a recursion is in reach, a third statement probes whether the uncertainty is depth, and the residual evaluator names what is undecided. When the permission reaches relations of the resource's type backed by a `GenericForeignKey`, the row's content types in those columns are read first, by one statement, and the statements compile only the arms of those types (an edge to a party compiles `party->read`, not every target type's chain); each statement re-reads the content types, so a row changed in between selects nothing. `check_bulk_permissions()` reads them for a chunk by one statement per resource type, `lookup_subjects()` once for every candidate, and `accessible()` once for the ids it checks one by one. |
+| `check_access()` | Inside an evaluator scope, a permission with constant arms is first answered by the constant-arm witness, decided at that check: `HAS` when the actor holds one; otherwise an eligible `REBAC_CHECK_ROW_SCOPE` attempt may answer HAS, and a miss follows the ordinary bounds below with every arm (see [A check asks the row scope first](#a-check-asks-the-row-scope-first)). The ordinary lower bound at the resource id, selected from the fenced generation row, can answer `HAS`. When it does not hold and neither a caveat nor a recursion is in reach, the answer is `NO`. Otherwise the upper bound is a second statement: when it fails, `NO`. Otherwise, when a recursion is in reach, a third statement probes whether the uncertainty is depth, and the residual evaluator names what is undecided. When the permission reaches relations of the resource's type backed by a `GenericForeignKey`, the row's content types in those columns are read first, by one statement, and the statements compile only the arms of those types (an edge to a party compiles `party->read`, not every target type's chain); each statement re-reads the content types, so a row changed in between selects nothing. `check_bulk_permissions()` reads them for a chunk by one statement per resource type, `lookup_subjects()` once for all candidate subjects. `accessible()` uses set queries over its universe branches; it does not check ids one by one. |
 | `check_bulk_permissions()` | The answers of `check_access()`, with the work shared: see [Bulk checks](#bulk-checks). |
 | Queryset scope (`queryset_filter()`) | `Model.filter(holds(key, At(type, identity column, identity field, row=True), LOWER))`, with every arrow and subject set inline. |
 | `accessible()` | The lower bound over each part of the type's universe: the model's rows, the ids that tuples name at either end, constant targets, attribute containers, and field-backed targets whose model stores no rows. Wildcard and empty ids are excluded and the result is deduplicated. |
@@ -3106,6 +3152,15 @@ a stronger order uses a stronger transaction protocol of its own.
 
 #### Known limits
 
+- **Empty-id stale reach denial (separate correction).** An unsaved-document check of
+  `update = folder->edit`, where `folder#edit = (admin->member + editor)`, can miss an out-of-band
+  administrator grant after a list pins admin reach no. The empty-id point misses the field arrow;
+  `accessible_ids().exists()` can then deny using stale reach even after the profile refreshed.
+  A reach-off ordinary enumeration can grant. Fixing this requires a recheck before NO or ordinary
+  enumeration for this caller; `REBAC_CHECK_ROW_SCOPE` excludes empty-id checks.
+- **Bulk stale profile denial (separate correction).** `_check_chunk` has no profile refresh/retry
+  before NO. A kept profile can hide an out-of-band grant. The new check-row-scope switch does not
+  change bulk checks. Kept final decisions have the separate out-of-band invalidation gap below.
 - Recursive permissions lower to recursive CTEs where their columns allow it
   and otherwise expand into nested SQL to `REBAC_DEPTH_LIMIT`. Statement size
   and database planning work grow with the schema and bound.
@@ -3176,7 +3231,8 @@ a stronger order uses a stronger transaction protocol of its own.
   witness inside an evaluator scope admits the row, even with reach off.
   Refusing to open recursive aliases preserves on/off equality without fixing
   this incomplete ordinary result.
-- A cached check can be wider than the database. `PermissionEvaluator.check()`
+- **Kept final decisions after out-of-band writes (separate correction).** A cached check can be
+  wider or narrower than the database. `PermissionEvaluator.check()`
   (also behind `check_field_access()`, and what GraphQL resolvers reach through
   the adapter's evaluator) and the field-visibility memo keep their answers for
   the scope under the decision-cache key, and only this process's tuple writes
@@ -3187,6 +3243,8 @@ a stronger order uses a stronger transaction protocol of its own.
   stays cacheable unless a decision about it reads a model column, so in an
   application whose user type has a model-backed relation, the types that
   admit users directly are cached too (since 0.31.5).
+  A kept NO can likewise miss an out-of-band grant without invoking the
+  single-check profile refresh. The scope-first attempt preserves this cache contract.
 - Id sets are driven from the actor's grants, not bounded by the rows the
   selecting query reads: a read of one parent's children computes the set of
   parents the actor reads, by index from its grants, and then that parent's

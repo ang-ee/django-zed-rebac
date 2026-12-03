@@ -57,6 +57,7 @@ CLOSED = {
     "REBAC_ACTOR_PROFILES": False,
     "REBAC_CONSTANT_ARM_REACH": False,
     "REBAC_EVEN_EXCLUSION_FACTS": False,
+    "REBAC_CHECK_ROW_SCOPE": False,
     "REBAC_ROW_SCOPE": False,
     "REBAC_BOUNDED_WALK": False,
     # Auditing and linting stay on.
@@ -174,6 +175,8 @@ def test_a_wrongly_typed_value_without_a_safe_reading_raises_and_is_reported(nam
         ("REBAC_CONSTANT_ARM_REACH", True),
         ("REBAC_EVEN_EXCLUSION_FACTS", False),
         ("REBAC_EVEN_EXCLUSION_FACTS", True),
+        ("REBAC_CHECK_ROW_SCOPE", False),
+        ("REBAC_CHECK_ROW_SCOPE", True),
         ("REBAC_ROW_SCOPE", "named"),
         ("REBAC_DISPLAY_FIELDS", "fallback"),
         ("REBAC_BOUNDED_WALK", "prove"),
