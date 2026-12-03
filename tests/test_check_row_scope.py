@@ -155,8 +155,19 @@ GENERATORS = [
     policies.subtracting_constants,
     policies.nested_exclusions,
 ]
-ACTORS = [MEMBER, ADMIN, policies.group("g1"), SubjectRef.of("auth/anonymous", "*")]
-MODELS = [ScopeThread, ScopeMessage, pytest.param(ScopePart, marks=pytest.mark.slow)]
+# The default suite keeps the configuration deployments run (even-exclusion facts and profiles on)
+# with reach both ways, three actor shapes and two models, in both storage layouts; the slow tier,
+# nightly on SQLite and PostgreSQL, adds the anonymous actor, the settings off and the third model.
+# Each cell is its own database setup, which on PostgreSQL is what a cell costs.
+SLOW = pytest.mark.slow
+ACTORS = [
+    MEMBER,
+    ADMIN,
+    policies.group("g1"),
+    pytest.param(SubjectRef.of("auth/anonymous", "*"), marks=SLOW),
+]
+MODELS = [ScopeThread, ScopeMessage, pytest.param(ScopePart, marks=SLOW)]
+DEPLOYED = [pytest.param(False, marks=SLOW), True]
 
 
 @pytest.mark.parametrize("generate", GENERATORS)
@@ -164,8 +175,8 @@ MODELS = [ScopeThread, ScopeMessage, pytest.param(ScopePart, marks=pytest.mark.s
 @pytest.mark.parametrize("actor", ACTORS)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("reach", [False, True])
-@pytest.mark.parametrize("even", [False, True])
-@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize("even", DEPLOYED)
+@pytest.mark.parametrize("profiles", DEPLOYED)
 def test_generated_complete_results_equal(
     generate, seed, actor, model, reach, even, profiles, settings
 ):
@@ -215,8 +226,8 @@ def all_questions(schema):
 @pytest.mark.parametrize("seed", policies.seeds(4, fast=1))
 @pytest.mark.parametrize("actor", ACTORS)
 @pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("even", [False, True])
-@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize("even", DEPLOYED)
+@pytest.mark.parametrize("profiles", DEPLOYED)
 @pytest.mark.parametrize("witness", [None, False])
 def test_forced_scope_true_implies_ordinary_point(
     generate, seed, actor, model, even, profiles, witness, settings
