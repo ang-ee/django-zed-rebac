@@ -1262,7 +1262,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
-| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A yes changes no statement; yes lowering is deferred. See [Constant arms in reach](#constant-arms-in-reach). |
+| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A qualifying yes selects its live union arm. See [Constant arms in reach](#constant-arms-in-reach). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
@@ -2339,17 +2339,24 @@ non-parametric branches have the two instants described under [The clock](#the-c
 ##### Constant arms in reach
 
 [Proposal 0026](./proposals/0026-constant-arms-decided-in-reach.md) implements
-negative constant-arrow lowering behind `REBAC_CONSTANT_ARM_REACH`, an
-experimental switch with default `False`. Off leaves discovery, statements
-and witness counts unchanged. On prepares fixed-target Boolean answers and
-folds granting arrows answered no. A yes changes no statement; its specified
-lowering is deferred in this release.
+constant-arrow lowering behind `REBAC_CONSTANT_ARM_REACH`, an experimental
+switch with default `False`. Off leaves discovery, statements and witness
+counts unchanged. On prepares fixed-target Boolean answers, folds granting
+arrows answered no, and selects a qualifying yes arm in a union with its
+ordinary live recheck intact.
 
-**Safety and completeness.** Replacing a granting lower-bound constant arm
-by false is a subset of the ordinary result whatever the answer is. Answers
-decide completeness (rows lost), never admission. Correct no answers on
-unchanged data/verdicts preserve rows. A stale no can miss a new grant; the
-prepared map remains pinned after a write. Keeping and keying preserve the
+**Safety and completeness.** In a granting, non-negated lower-bound position,
+replacing a constant arm by false, or retaining an actual disjunct with its
+live recheck intact, is a subset of the ordinary result whatever the answer
+is. Yes selection also depends on never opening a recursive alias, whose
+ordinary compile can instead use a flattened form that denies a row the
+opened arm admits, or a source-tagged alias reference, whose deadline is on
+the reference and not on the arm found behind it. With these guards, answers
+decide completeness (rows lost),
+never admission. Correct current answers on unchanged data/verdicts preserve rows.
+A stale no can miss a new grant; a stale yes can lose its union siblings
+after revocation or expiry, until the scope ends or a fresh preparation.
+The prepared map remains pinned after a write. Keeping and keying preserve the
 intended choice, and position guards preserve the subset property under
 composition. Existing own/inherited witness behavior is unchanged.
 
@@ -2417,24 +2424,49 @@ filters and other relation conditions remain on every arm that is kept.
 The memo already distinguishes bounds, the relevant visit path, depth probes
 and negated context; the answer map is fixed for its compiler.
 
-**Yes lowering: specified and deferred.** The optional design selects an
-unfiltered constant arrow in a union only with the same position guard,
-an empty `_path(target_key, visits)` and a proof that the union is not TRUE
-for the actor's shape. It would retain the arm's full in-context recheck and
-enclosing intersections, exclusions, tags and deadlines. Its disjunct meaning
-opens untagged same-type permission aliases while retaining `&`, `-` and tagged
-syntax boundaries; flattened recursive unions would remain unchanged. The
-TRUE proof would use a separate ordinary compiler without a profile or choices,
-keeping its exploratory id sets out of the statement, and be memoized per
-policy/shape only when verdicts are empty. These rules preserve non-null FK
-behavior and dangling targets.
+**Yes selection.** In `_expression`'s unions, the same LOWER/non-negated
+guard permits selecting one unfiltered, uncaveated constant arrow answered
+true, unless an own negative witness has already folded that candidate.
+Its target's `_path(target_key, visits)` must be empty, so the target has the
+probe's recursion context. That proof covers only recursion: the data compile
+also applies the render-time profile, nested yes/no answers and the own fold,
+which agree with the probe only with current facts. Open untagged, nonrecursive
+same-type aliases, including those alias visits in this proof; never open an
+alias already cut at this identity or a source-tagged alias reference. Retain
+`&`, `-` and tagged syntax boundaries. Recursive aliases are not opened because
+the ordinary compiler's flattened form can deny rows the opened arm admits.
+The flattened recursive forms keep their own unions.
 
-That design still has an unresolved completeness blocker: an expired source
-override can have a true fixed-target answer but a false arm recheck, so
-selecting it drops live siblings even in a fresh scope. The policy retains
-those tagged arms after their deadline. Proposal 0026 recommends requiring
-the policy fence to imply a selected arm's own deadline guard; that condition
-is not yet ruled or implemented. This release does not select any yes arm.
+Select deterministically in disjunct discovery order and compile the selected
+arm normally. Never replace it by TRUE: its target membership, source tag,
+outer tags, deadlines, intersections, exclusions and policy fence remain live.
+The union must not be TRUE for the actor's shape. As in `_find_constant_arms`,
+a separate ordinary compiler at an empty identity, without a profile or
+choices, proves this; its exploratory id sets never enter the data statement.
+The Boolean proof is memoized per policy/actor shape when verdicts are empty,
+and per compiler otherwise. This preserves `fk IS NOT NULL` and dangling
+foreign keys when a compound sibling makes the whole union TRUE.
+
+**Source deadlines (proposal 0026, G5).** Select a source-tagged arm only when its deadline
+guard is implied by the policy fence: an ahead fence deadline at or before
+the arm's deadline suffices. Otherwise retain the union. For example, a live
+`viewer` arm beside an expired override `admin->member` must survive even
+when the admin target answers yes. The target probe alone does not prove the
+source override live; policies can still contain expired source tags. The
+selected arm's actual guard is retained even when the fence implies it.
+
+**Inherited choices.** Also retain the union if the candidate's target reaches
+an inherited witness choice. The probe asks the ordinary target; a stale
+advisory inherited positive can instead make the data statement recheck a
+revoked constant arm. A fresh target yes through a fallback does not prove
+that narrower recheck holds, and selecting it would drop live siblings. This
+guard protects against a stale inherited choice; it is not needed when the
+choice is current and the data unchanged. Inherited retention is unchanged.
+Filtered or source-caveated constants do not qualify either.
+
+Selection adds no question, statement, answer-key field or retention rule.
+A pinned stale yes can deny fallback grants until a new preparation obtains
+a current answer, but its live recheck never admits a revoked grant.
 
 **Planner's bound.** A pinned no retains `_BOUND` on PostgreSQL where the
 source is not one object, under the lowering guard. This uses `_left_out`'s
@@ -2464,8 +2496,9 @@ witness, the member's extra batch for pending questions, true-answer equality,
 forced-answer subsets, pinned stale answers, excluded
 placement and PostgreSQL bounds with both bindings and profiles on/off, in
 both storage layouts. The proposal records the guard mutations and the
-coordinator's phase-gate and benchmark evidence. Yes lowering remains deferred;
-its specification is not a claim of implementation or verification.
+coordinator's phase-gate and benchmark evidence. Yes tests also require
+changed statements, test G5 and inherited-choice equality, and cover stale
+yes, aliases, recursive paths, shape-TRUE unions and dangling foreign keys.
 
 #### Kept statements and the policy fence
 
@@ -2610,13 +2643,13 @@ Experimental, [proposal 0020](./proposals/0020-switchable-read-mechanisms.md). E
 default and changes no statement while it is off. They exist so that a consumer can turn one on, compare cost and
 results on its own reads (`rebac.testing.compare_mechanisms`, the [policy benchmark](#the-policy-benchmark)) and
 decide. The existing mechanisms retain their result contracts and the limits below, falling back where they
-cannot handle a policy. Reach has a different contract: correct no answers on unchanged data preserve
-results, while stale answers may narrow a read, never widen it. Lowering of no answers is implemented; every yes
-keeps the ordinary arm. The specified yes lowering is deferred pending the source-deadline ruling above.
+cannot handle a policy. Reach has a different contract: correct current answers on unchanged data preserve
+results, while stale answers may narrow a read, never widen it. No folds a granting arrow; a qualifying yes
+selects one live union arm under the equality guards above.
 
 | Setting | What it does | What keeps the compiled statement |
 |---|---|---|
-| `REBAC_CONSTANT_ARM_REACH` | Fixed-target no answers fold granting constant arrows in lower-bound scope statements; see [Constant arms in reach](#constant-arms-in-reach) | Unknown and every yes keep the arm, as do every negated context (double subtraction included), upper bounds, bare constant references and deferred surfaces |
+| `REBAC_CONSTANT_ARM_REACH` | Fixed-target no answers fold granting constant arrows; qualifying yes answers select a live union arm; see [Constant arms in reach](#constant-arms-in-reach) | Unknown answers, every negated context (double subtraction included), upper bounds, bare references and deferred surfaces; yes also requires the path, TRUE, source-deadline and inherited-choice guards above |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
@@ -3008,6 +3041,7 @@ a stronger order uses a stronger transaction protocol of its own.
   not limited to already prepared querysets or out-of-band writers.
 - With `REBAC_CONSTANT_ARM_REACH`, a pinned no can miss a grant made after
   preparation, including one exposed by expiry of an exclusion in the target.
+  A stale yes can lose sibling grants after revocation or expiry, until the scope ends or a fresh preparation.
   Reach answers are reusable across uncovered transactions and tuple expiry;
   fresh preparations re-probe after library writes, while writes outside the
   library may leave remembered answers until explicit freshness or a new
@@ -3017,9 +3051,23 @@ a stronger order uses a stronger transaction protocol of its own.
   probe templates share the 512-entry cache. A positive own witness skips
   reach preparation and pays the switch-off cost, or less when an earlier
   read's reach answer supplies it. Otherwise pending
-  questions cost a second batch after the own/inherited batch. Yes lowering
-  is deferred. See proposal 0026 for the supplied 0.41.0 composed-policy
-  measurements motivating this order and the remaining scale limits.
+  questions cost a second batch after the own/inherited batch. Ineligible yes
+  arms retain their unions and may pay for no reduction. See proposal 0026
+  for supplied composed-policy measurements and the remaining scale limits.
+- Yes selection never opens source-tagged alias references or recursive aliases.
+  It leaves every negated context alone, including an even number of exclusions
+  where selection would be sound. The TRUE proof still compiles the whole union,
+  so selection does not reduce compile time. The library benchmark has no actor
+  whose yes is not also an own witness, so it shows no change for this rule.
+- A pre-existing `_flat_self_fk` defect remains: for a self foreign key to a
+  nullable unique column, the flattened recursive form does not test the row's
+  own base when the target column is NULL. With `parent` backed by that foreign
+  key, `view = admin->member + parent->view` and `read = view + viewer`, an actor
+  holding admin is denied a row whose target column is NULL and that has no
+  parent by a plain compile, although the policy grants it. A positive own
+  witness inside an evaluator scope admits the row, even with reach off.
+  Refusing to open recursive aliases preserves on/off equality without fixing
+  this incomplete ordinary result.
 - A cached check can be wider than the database. `PermissionEvaluator.check()`
   (also behind `check_field_access()`, and what GraphQL resolvers reach through
   the adapter's evaluator) and the field-visibility memo keep their answers for

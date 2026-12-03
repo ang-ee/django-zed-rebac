@@ -313,9 +313,9 @@ class PermissionEvaluator:
         Signatures include SQL, parameters, actor and database alias; an
         unhashable signature is decided every time.
 
-        ``reach`` supplies separate reuse/retention keys for reach consumers.
-        Their positions are separate from own/inherited consumers, even for
-        equal signatures. They receive a fresh Boolean even when it cannot be retained.
+        The caller deduplicates signatures and submits either an own/inherited
+        batch or a reach-only batch. ``reach`` supplies the latter's separate
+        reuse/retention keys. A fresh Boolean is usable even when it cannot be retained.
         A current own answer can supply that same fact; advisory retention alone
         cannot. No reach consumer changes the own or inherited keeping rules.
         """
@@ -374,46 +374,29 @@ class PermissionEvaluator:
         if any(answers[index] is True for index in primary):
             pending = []
         if pending:
-            distinct: list[int] = []
-            consumers: dict[int, list[int]] = {}
-            for index in pending:
-                shared = next(
-                    (other for other in distinct if statements[other][0] == statements[index][0]),
-                    index,
-                )
-                if shared == index:
-                    distinct.append(index)
-                    consumers[index] = []
-                consumers[shared].append(index)
-            for index, held in zip(distinct, decide(distinct), strict=True):
-                group = consumers[index]
-                own_index = next((item for item in group if item not in reach), None)
-                reach_index = next((item for item in group if item in reach), None)
-                statement, kept = statements[index if own_index is None else own_index]
+            for index, held in zip(pending, decide(pending), strict=True):
+                statement, kept = statements[index]
                 if index in cacheable:
                     key = (_BackendKey(backend), statement)
                     previous = self._constant_witnesses.get(key)
                     metadata = self._constant_reach.get(key)
                     own = (
                         (held, kept)
-                        if own_index is not None
+                        if index not in reach
                         else metadata[1]
                         if metadata is not None
                         else previous
                     )
                     self._constant_witnesses[key] = (held, kept)
-                    if reach_index is not None:
-                        self._constant_reach[key] = (reach[reach_index][1], own)
+                    if index in reach:
+                        self._constant_reach[key] = (reach[index][1], own)
                     else:
                         self._constant_reach.pop(key, None)
                     self._constant_witnesses.move_to_end(key)
                     while len(self._constant_witnesses) > self._max_size:
                         oldest, _ = self._constant_witnesses.popitem(last=False)
                         self._constant_reach.pop(oldest, None)
-                for item in group:
-                    answers[item] = (
-                        held if item in reach or statements[item][1] is not None or held else None
-                    )
+                answers[index] = held if index in reach or kept is not None or held else None
         return answers
 
     # ----- introspection (for tests + debugging) -----

@@ -1,7 +1,8 @@
-"""Fixed-target preparation and guarded negative lowering; yes leaves the SQL alone."""
+"""Fixed-target preparation and guarded no/yes lowering with live rechecks."""
 
 from __future__ import annotations
 
+import json
 import random
 from contextlib import nullcontext
 from dataclasses import replace
@@ -25,7 +26,7 @@ from rebac.models import active_relationship_model
 from rebac.testing import install_schema
 from rebac.types import Consistency
 from tests import mechanism_policies as policies
-from tests.testapp.models import Post, ScopeMessage, ScopePart, ScopeThread
+from tests.testapp.models import CodedFolder, Post, ScopeMessage, ScopePart, ScopeThread
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.pg_delta]
 
@@ -282,7 +283,9 @@ def test_expiration_elsewhere_does_not_disable_reach_retention():
 
 
 @pytest.mark.parametrize("excluded", [False, True], ids=["grant", "exclusion"])
-def test_expiration_in_the_target_keeps_answers_but_not_authority(settings, monkeypatch, excluded):
+def test_target_expiry_keeps_stale_answers_and_a_stale_yes_loses_sibling_grants(
+    settings, monkeypatch, excluded
+):
     clock = {"now": timezone.now()}
     monkeypatch.setattr(timezone, "now", lambda: clock["now"])
     deadline = clock["now"] + timedelta(minutes=1)
@@ -318,7 +321,8 @@ def test_expiration_in_the_target_keeps_answers_but_not_authority(settings, monk
         assert set(prepared.values_list("pk", flat=True)) == ({1} if excluded else {1, 2})
         clock["now"] = deadline + timedelta(seconds=1)
         # Neither expiry nor an uncovered transaction invalidates the kept
-        # Boolean. The target's expiring exclusion can make that no stale.
+        # Boolean. The target's expiring exclusion can make that no stale;
+        # expiry of its grant makes a stale yes discard the viewer sibling.
         assert prepare(local) == ({ADMIN: not excluded}, [])
         with CaptureQueriesContext(connection) as captured:
             stale = set(prepared.values_list("pk", flat=True))
@@ -327,7 +331,7 @@ def test_expiration_in_the_target_keeps_answers_but_not_authority(settings, monk
         settings.REBAC_CONSTANT_ARM_REACH = False
         ordinary = set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True))
         settings.REBAC_CONSTANT_ARM_REACH = True
-        assert stale == {1} and stale <= ordinary
+        assert stale == ({1} if excluded else set()) and stale <= ordinary
         assert ordinary == ({1, 2} if excluded else {1})
         fresh, sql = prepare(local, fresh=True)
         assert fresh == {ADMIN: excluded} and len(sql) == 1
@@ -502,7 +506,7 @@ def test_shared_profile_keeping_checks_every_supplied_alias(monkeypatch):
         "accessible",
     ],
 )
-def test_the_switch_preserves_rows_and_yes_keeps_data_sql(
+def test_the_switch_preserves_rows_on_every_surface(
     local, settings, profiles, member, action, surface, monkeypatch
 ):
     settings.REBAC_ACTOR_PROFILES = profiles
@@ -587,7 +591,7 @@ def test_the_switch_preserves_rows_and_yes_keeps_data_sql(
     expected = [public.pk, private.pk] if action == "own" and member else [public.pk]
     assert results == [expected, expected]
     assert statements[0]
-    if member or profiles:
+    if action == "own" or (profiles and not member):
         assert statements[0] == statements[1]
     assert prepared and all(scope.operation is None for scope in prepared)
     # A profile that proves the target false leaves the reach answer unknown,
@@ -918,31 +922,6 @@ def test_cached_own_gate_skips_fresh_and_remembered_reach_questions(
         assert scope.answers == {}
 
 
-def test_a_shared_probe_preserves_each_consumers_retention(local):
-    evaluator = PermissionEvaluator()
-    calls = []
-
-    def decide(indices):
-        calls.append(indices)
-        return [True] * len(indices)
-
-    # Equal SQL is executed once, but an unkeepable own negative must remain
-    # unknown while reach gets its usable fresh Boolean.
-    statements = [("same", None), ("same", None)]
-    assert evaluator._constant_witness_batch(
-        local, statements, lambda indices: [False] * len(indices), reach={1: ((1,), (1,))}
-    ) == [None, False]
-    assert evaluator._constant_witness_batch(
-        local, statements, decide, reach={1: ((2,), (2,))}
-    ) == [None, True]
-    assert calls == [[1]]
-    # The reach-only refresh did not change the retained own negative.
-    assert evaluator._constant_witness_batch(
-        local, statements, decide, reach={1: ((2,), (2,))}
-    ) == [None, True]
-    assert calls == [[1]]
-
-
 @pytest.mark.parametrize(
     "generate",
     [policies.application_shaped, policies.subtracting_constants],
@@ -1038,11 +1017,41 @@ def test_forced_reach_answers_are_subsets(
             assert selected <= expected & {1, 3}, context
             assert rows.count() == len(found) <= len(expected), context
             assert bounded.count() == len(selected) <= len(expected & {1, 3}), context
-            if False not in forced.values():
-                assert rows.query.sql_with_params() == ordinary_sql, context
             if name == "true":
                 assert found == expected, context
                 assert selected == expected & {1, 3}, context
+                if (
+                    generate is policies.subtracting_constants
+                    and seed == 0
+                    and actor == policies.ADMIN
+                    and model is ScopeThread
+                    and not profiles
+                ):
+                    # This generated equality case must exercise yes, not
+                    # pass merely because no already shortened its statement.
+                    op = read._Operation.begin(local, actor, "default")
+                    negative_only = read._scope_statement(
+                        op,
+                        model,
+                        root,
+                        witness=pinned.witness,
+                        inherited=pinned.inherited,
+                        answers={
+                            question: answer for question, answer in forced.items() if not answer
+                        },
+                    )
+                    selected_statement = read._scope_statement(
+                        op,
+                        model,
+                        root,
+                        witness=pinned.witness,
+                        inherited=pinned.inherited,
+                        answers=forced,
+                    )
+                    assert isinstance(negative_only, read._Kept)
+                    assert isinstance(selected_statement, read._Kept)
+                    assert selected_statement.sql != negative_only.sql, context
+                    assert rows.query.sql_with_params() != ordinary_sql, context
 
 
 def test_no_does_not_lower_a_bare_constant_reference(settings, monkeypatch):
@@ -1421,3 +1430,627 @@ def test_postgresql_no_keeps_one_bound_and_no_target_closure(
                     assert "(SELECT FALSE)" not in guarded_sql
         finally:
             connection.close()
+
+
+@pytest.mark.parametrize("bound", [Bound.LOWER, Bound.UPPER])
+@pytest.mark.parametrize(
+    ("expression", "selected"),
+    [
+        ("(admin->member & y) + x", None),
+        ("alias + x", "admin->member"),
+        ("backup->member + admin->member + x", "backup->member"),
+        ("(admin->member + x) & y", "admin->member & y"),
+        ("(admin->member + x) - y", "admin->member - y"),
+        ("y - (admin->member + x)", None),
+        ("y - (y - (admin->member + x))", None),
+        ("(admin->member + x) + (authenticated & authenticated)", None),
+        ("staff->member + x", None),
+        ("caveated->member + x", None),
+    ],
+    ids=[
+        "intersection-arm",
+        "alias",
+        "deterministic",
+        "intersection",
+        "exclusion",
+        "excluded",
+        "double",
+        "true",
+        "filtered",
+        "caveated",
+    ],
+)
+def test_yes_selects_only_a_qualifying_union_disjunct(expression, selected, bound):
+    from rebac.schema import parse_zed
+
+    text = ("caveat enabled(ok bool) { ok }\n" + SCHEMA).replace(
+        "    permission read = (viewer + admin->member) & (viewer + staff->member)",
+        "    relation x: auth/user\n    relation y: auth/user\n"
+        "    relation backup: org/role // rebac:const=staff\n"
+        "    relation caveated: org/role with enabled // rebac:const=admin\n"
+        "    permission alias = admin->member + y\n    permission read = " + expression,
+    )
+    # Backed source caveats are rejected by schema validation. The predicate
+    # guard also declines them if supplied such an AST directly.
+    schema = parse_zed(text)
+    queries = []
+    sizes = []
+    for answers in ({}, {ADMIN: True, STAFF: True}):
+        compiler = Compiler(schema, ACTOR, "default", answers=answers)
+        condition = compiler.holds(ROOT, read._model_at(Post), bound)
+        queries.append(
+            compiler.statement(Post._base_manager.filter(condition)).query.sql_with_params()
+        )
+        sizes.append(len(compiler._id_sets))
+    if selected is None or bound is Bound.UPPER:
+        assert queries[0] == queries[1]
+    else:
+        expected_schema = parse_zed(
+            text.replace("permission read = " + expression, "permission read = " + selected)
+        )
+        compiler = Compiler(expected_schema, ACTOR, "default")
+        condition = compiler.holds(ROOT, read._model_at(Post), bound)
+        expected = compiler.statement(Post._base_manager.filter(condition)).query.sql_with_params()
+        assert queries[1] == expected
+        assert queries[0] != queries[1]
+        assert sizes[1] < sizes[0]
+
+
+@pytest.mark.parametrize("deadline_case", ["expired", "fenced", "unfenced"])
+@pytest.mark.parametrize("tagged_part", ["arm", "union", "outer", "site"])
+def test_yes_retains_source_and_enclosing_deadlines(
+    settings, monkeypatch, deadline_case, tagged_part
+):
+    settings.REBAC_ACTOR_PROFILES = False
+    text = SCHEMA.replace(
+        "(viewer + admin->member) & (viewer + staff->member)",
+        "(viewer + admin->member) & authenticated",
+    )
+    if tagged_part == "site":
+        text = text.replace(
+            "(viewer + admin->member) & authenticated", "(viewer + admin->member) & viewer"
+        )
+    local = install_schema(text)
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [grant(), RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)]
+    )
+    now = timezone.now()
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    deadline = now + timedelta(minutes=-1 if deadline_case == "expired" else 1)
+    policy = read._policy(local)
+    expr = policy.schema.get_permission(*ROOT).expression
+    tagged = (
+        expr.left.right if tagged_part == "arm" else expr.left if tagged_part == "union" else expr
+    )
+    policy = replace(
+        policy,
+        key=(*policy.key, "source-override"),
+        tagged=TaggedComposition(
+            policy.schema,
+            {} if tagged_part == "site" else {id(tagged): ArmTag(deadline, "temporary-role")},
+            {id(tagged): ArmTag(deadline, "temporary-limit")} if tagged_part == "site" else {},
+        ),
+        selected_at=now,
+        caveat_deadlines=(deadline,) if deadline_case == "fenced" else (),
+        true_unions={},
+    )
+    monkeypatch.setattr(read, "_policy", lambda backend: policy)
+    sql = []
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            if enabled:
+                assert scope.witness is None and scope.answers == {ADMIN: True}
+            rows = Post._base_manager.filter(condition)
+            sql.append(rows.query.sql_with_params())
+            results.append(set(rows.values_list("pk", flat=True)))
+    expected = (
+        ({1, 2} if deadline_case == "expired" else {1})
+        if tagged_part == "site"
+        else ({1} if tagged_part == "arm" else set())
+        if deadline_case == "expired"
+        else {1, 2}
+    )
+    assert results == [expected, expected]
+    if tagged_part == "arm" and deadline_case != "fenced":
+        assert sql[0] == sql[1]  # Proposal 0026, G5: the live sibling stays.
+    else:
+        assert sql[0] != sql[1]
+        # The emitted selected statement still carries the source/outer deadline.
+        assert connection.ops.adapt_datetimefield_value(deadline) in sql[1][1]
+
+    if deadline_case == "fenced":
+        now = deadline + timedelta(seconds=1)
+        assert not rows.exists()  # A previously selected arm cannot outlive the fence.
+
+
+@pytest.mark.parametrize("outside", [False, True], ids=["library", "outside-library"])
+@pytest.mark.parametrize("excluded", [False, True], ids=["granting", "excluded"])
+def test_a_pinned_yes_rechecks_after_revocation(settings, monkeypatch, outside, excluded):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    expression = (
+        "(viewer + admin->member) - (viewer - (viewer + admin->member))"
+        if excluded
+        else "(viewer + admin->member) & authenticated"
+    )
+    local = install_schema(
+        SCHEMA.replace("(viewer + admin->member) & (viewer + staff->member)", expression)
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [grant(), RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)]
+    )
+    with evaluator_scope():
+        condition = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        [pinned] = condition.children
+        assert pinned.witness is None and pinned.answers == {ADMIN: True}
+        prepared = Post._base_manager.filter(condition)
+        assert set(prepared.values_list("pk", flat=True)) == {1, 2}
+        if outside:
+            generation = local_module._relationship_generation
+            active_relationship_model()._base_manager.filter(relation="direct").delete()
+            assert local_module._relationship_generation == generation
+        else:
+            local.delete_relationship(grant())
+
+        def no_probe(*args, **kwargs):
+            pytest.fail("a prepared yes must stay pinned at render")
+
+        with monkeypatch.context() as patch, CaptureQueriesContext(connection) as captured:
+            patch.setattr(read, "_constant_target_statement", no_probe)
+            stale = set(prepared.values_list("pk", flat=True))
+        assert len(captured) == 1 and stale == set()
+        assert pinned.answers == {ADMIN: True}
+        settings.REBAC_CONSTANT_ARM_REACH = False
+        ordinary = set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True))
+        assert stale < ordinary == {1}
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    with evaluator_scope():
+        assert set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True)) == {1}
+
+
+@pytest.mark.parametrize(
+    "unconditional", ["authenticated & authenticated", "authenticated - impossible"]
+)
+def test_yes_keeps_shape_true_unions_and_dangling_foreign_keys(settings, unconditional):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(
+        """
+        definition auth/user {}
+        definition auth/group { relation member: auth/user }
+        definition scope/role { relation member: auth/user }
+        definition scope/thread {
+            relation admin: scope/role // rebac:const=admin
+            relation direct: auth/user
+            relation impossible: auth/group
+            permission read = (admin->member + direct) + ("""
+        + unconditional
+        + """)
+        }
+        definition scope/message {
+            relation thread: scope/thread // rebac:field=thread
+            permission read = thread->read
+        }
+        """
+    )
+    local.write_relationships([policies.grant("scope/role", "admin", "member", ACTOR)])
+    with transaction.atomic():
+        ScopeMessage._base_manager.bulk_create([ScopeMessage(id=1, thread_id=999)])
+        statements = []
+        for enabled in (False, True):
+            settings.REBAC_CONSTANT_ARM_REACH = enabled
+            with evaluator_scope():
+                rows = ScopeMessage.objects.with_actor(ACTOR).scoped().values_list("pk", flat=True)
+                assert list(rows) == [1]
+                statements.append(rows.query.sql_with_params())
+        assert statements[0] == statements[1]
+        assert '"thread_id" IS NOT NULL' in statements[1][0]
+        ScopeMessage._base_manager.filter(pk=1).delete()
+
+
+@pytest.mark.parametrize("kind", ["recursion", "alias-cycle", "entered-alias", "flattened"])
+def test_yes_keeps_entered_target_paths_and_flattened_unions(kind):
+    from rebac.schema import parse_zed
+
+    expressions = {
+        "recursion": "permission read = (viewer + self->read) & authenticated",
+        "alias-cycle": "permission read = (viewer + admin->cycle) & authenticated",
+        "entered-alias": "permission read = alias + viewer\npermission alias = (self->alias + viewer) & authenticated",
+        "flattened": "permission read = (viewer + admin->member) + parent->read",
+    }
+    text = SCHEMA.replace(
+        "permission read = (viewer + admin->member) & (viewer + staff->member)",
+        "relation self: blog/post // rebac:const=1\nrelation parent: blog/post\n"
+        + expressions[kind],
+    )
+    if kind == "alias-cycle":
+        text = text.replace(
+            "permission alias = member",
+            "permission alias = cycle + direct\npermission cycle = alias",
+        )
+    schema = parse_zed(text)
+    statements = []
+    for answers in (
+        {},
+        {
+            ADMIN: True,
+            ("blog/post", "read", "1"): True,
+            ("blog/post", "alias", "1"): True,
+            ("org/role", "cycle", "admin"): True,
+        },
+    ):
+        compiler = Compiler(schema, ACTOR, "default", answers=answers, depth_limit=2)
+        if kind == "alias-cycle":
+            # An entered pure alias component: its ordinary revisit is cut
+            # even if its standalone fixed-target probe had answered yes.
+            assert ("org/role", "cycle") in compiler.program.alias_cycles
+            condition = compiler._expression(
+                schema.get_definition(ROOT[0]),
+                schema.get_permission(*ROOT).expression,
+                read._model_at(Post),
+                Bound.LOWER,
+                {("org/role", "cycle"): 1},
+                depth_possible=True,
+            )
+        else:
+            condition = compiler.holds(ROOT, read._model_at(Post))
+        statements.append(
+            compiler.statement(Post._base_manager.filter(condition)).query.sql_with_params()
+        )
+    assert statements[0] == statements[1]
+
+
+@pytest.mark.parametrize("caveated", [False, True])
+def test_yes_true_proofs_share_only_a_verdict_free_policy_shape(settings, caveated):
+    settings.REBAC_ACTOR_PROFILES = False
+    text = SCHEMA
+    if caveated:
+        text = "caveat enabled(ok bool) { ok }\n" + text.replace(
+            "relation direct: auth/user", "relation direct: auth/user with enabled"
+        )
+    local = install_schema(text)
+    if caveated:
+        local.write_relationships(
+            [replace(grant(), caveat_name="enabled", caveat_context={"ok": True})]
+        )
+    op = operation(local)
+    compilers = [op.compiler(op.verdicts(ROOT), answers={ADMIN: True}) for _ in range(2)]
+    for compiler in compilers:
+        compiler.holds(ROOT, read._model_at(Post))
+        assert compiler._true_unions
+    assert (compilers[0]._true_unions is compilers[1]._true_unions) is not caveated
+    assert bool(next(iter(op.policy.true_unions.values()))) is not caveated
+
+
+@pytest.mark.parametrize("holds", [False, True], ids=["member", "role-holder"])
+def test_yes_and_no_statement_shapes_and_unchanged_counts(settings, tmp_path, holds):
+    settings.REBAC_ACTOR_PROFILES = False
+    # Both fixed roles are unfiltered, but neither is an own disjunct because
+    # their unions sit under an intersection. A yes must shorten both unions.
+    local = install_schema(
+        SCHEMA.replace(
+            '// rebac:const={"target_id":"staff","filters":{"title":"public"}}',
+            "// rebac:const=staff",
+        )
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR),
+            *([grant(), grant("staff")] if holds else []),
+        ]
+    )
+    measurements = []
+    statements = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            op = operation(local)
+            with CaptureQueriesContext(connection) as first:
+                condition = local.queryset_filter(
+                    model=Post, subject=ACTOR, action="read", using="default"
+                )
+                [scope] = condition.children
+                rows = Post._base_manager.filter(condition).values_list("pk", flat=True)
+                assert set(rows) == ({1, 2} if holds else {1})
+            with CaptureQueriesContext(connection) as again:
+                condition = local.queryset_filter(
+                    model=Post, subject=ACTOR, action="read", using="default"
+                )
+                assert set(Post._base_manager.filter(condition).values_list("pk", flat=True)) == (
+                    {1, 2} if holds else {1}
+                )
+            kept = read._scope_statement(op, Post, ROOT, answers=scope.answers)
+            assert isinstance(kept, read._Kept)
+            sql, _ = rows.query.sql_with_params()
+            statements.append(sql)
+            measurements.append(
+                {
+                    "enabled": enabled,
+                    "sql_bytes": len(sql.encode()),
+                    "id_sets": len(kept.definitions),
+                    "statements": [len(first), len(again)],
+                }
+            )
+    assert measurements[0]["statements"] == [1, 1]
+    assert measurements[1]["statements"] == [2, 1]  # The 0.41.1 count, yes or no.
+    assert measurements[1]["sql_bytes"] < measurements[0]["sql_bytes"]
+    assert measurements[1]["id_sets"] < measurements[0]["id_sets"]
+    assert statements[1].count("UNION") < statements[0].count("UNION")
+    # A report artifact from this verification run, not a separate benchmark.
+    (tmp_path / "reach-statement-shapes.json").write_text(
+        json.dumps(
+            {
+                "vendor": connection.vendor,
+                "storage": settings.REBAC_LOCAL_BACKEND_STORAGE,
+                "holds": holds,
+                "measurements": measurements,
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def test_yes_retains_a_union_when_an_inherited_choice_changes_its_target(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = False
+    local = install_schema("""
+        definition auth/user {}
+        definition scope/role { relation member: auth/user }
+        definition scope/thread {
+            relation admin: scope/role // rebac:const=admin
+            relation direct: auth/user
+            permission read = admin->member + direct
+        }
+        definition scope/message {
+            relation thread: scope/thread // rebac:field=thread
+            relation fixed: scope/thread // rebac:const=1
+            relation direct: auth/user
+            permission nested = (fixed->read + direct) & authenticated
+            permission read = thread->read + nested
+        }
+    """)
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=n) for n in (1, 2)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=n, thread_id=n) for n in (1, 2)])
+    role = policies.grant("scope/role", "admin", "member", ACTOR)
+    local.write_relationships(
+        [
+            role,
+            policies.grant("scope/thread", 1, "direct", ACTOR),
+            policies.grant("scope/message", 2, "direct", ACTOR),
+        ]
+    )
+    with evaluator_scope():
+        # Preserve the inherited advisory yes, then revoke its constant arm.
+        initial = local.queryset_filter(
+            model=ScopeMessage, subject=ACTOR, action="read", using="default"
+        )
+        assert initial.children[0].inherited == (("scope/thread", "read"),)
+        local.delete_relationship(role)
+        results = []
+        for enabled in (False, True):
+            settings.REBAC_CONSTANT_ARM_REACH = enabled
+            condition = local.queryset_filter(
+                model=ScopeMessage, subject=ACTOR, action="read", using="default"
+            )
+            [pinned] = condition.children
+            assert pinned.inherited == (("scope/thread", "read"),)
+            if enabled:
+                # A correct, fresh target answer holds through its direct
+                # fallback, which the inherited choice's recheck omits.
+                assert pinned.answers[("scope/thread", "read", "1")] is True
+            results.append(
+                set(ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True))
+            )
+        assert results == [{2}, {2}]
+
+
+def test_yes_does_not_open_a_recursive_alias_with_a_null_target_column(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(
+        """
+        definition auth/user {}
+        definition org/role {
+            relation direct: auth/user
+            permission member = direct
+        }
+        definition blog/codedfolder {
+            relation parent: blog/codedfolder // rebac:field=parent
+            relation admin: org/role // rebac:const=admin
+            relation viewer: auth/user
+            permission view = admin->member + parent->view
+            permission read = (view + viewer) & authenticated
+        }
+        """
+    )
+    CodedFolder._base_manager.bulk_create(
+        [
+            CodedFolder(id=1, code=None),
+            CodedFolder(id=2, code="a"),
+            CodedFolder(id=3, code="b", parent_id="a"),
+        ]
+    )
+    local.write_relationships([grant()])
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=CodedFolder, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            assert scope.witness is None
+            assert scope.answers == ({ADMIN: True} if enabled else {})
+            results.append(
+                set(CodedFolder._base_manager.filter(condition).values_list("pk", flat=True))
+            )
+    # _flat_self_fk's ordinary result is incomplete for the NULL code. Pin
+    # on/off equality, not that result as the policy's intended grant set.
+    assert results[1] == results[0]
+
+
+def test_yes_does_not_open_an_expired_source_tagged_alias(settings, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(
+        SCHEMA.replace(
+            "permission read = (viewer + admin->member) & (viewer + staff->member)",
+            "relation y: auth/user\n"
+            "permission alias = admin->member + y\npermission read = viewer + alias",
+        )
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [grant(), RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)]
+    )
+    now = timezone.now()
+    policy = read._policy(local)
+    expr = policy.schema.get_permission(*ROOT).expression
+    # _policy retains an expired extend override's `+ alias` reference,
+    # with the deadline on that reference rather than on admin->member.
+    policy = replace(
+        policy,
+        key=(*policy.key, "expired-alias"),
+        tagged=TaggedComposition(
+            policy.schema, {id(expr.right): ArmTag(now - timedelta(minutes=1), "extend:1")}, {}
+        ),
+        selected_at=now,
+        caveat_deadlines=(),
+        true_unions={},
+        constant_arms={},
+        inherited={},
+    )
+    monkeypatch.setattr(read, "_policy", lambda backend: policy)
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            if enabled:
+                assert scope.witness is None and scope.answers == {ADMIN: True}
+            results.append(set(Post._base_manager.filter(condition).values_list("pk", flat=True)))
+    assert results == [{1}, {1}]
+
+
+def test_yes_keeps_an_opened_alias_in_the_target_path(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_DEPTH_LIMIT = 1
+    local = install_schema(
+        """
+        definition auth/user {}
+        definition blog/post {
+            relation viewer: auth/user
+            relation parent: blog/post
+            relation self: blog/post // rebac:const=1
+            permission alias = self->hop + viewer
+            permission hop = parent->alias
+            permission read = (alias + viewer) & authenticated
+        }
+        """
+    )
+    Post._base_manager.bulk_create([Post(id=n, title=str(n)) for n in (1, 2, 3)])
+    local.write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("blog/post", "1"), "parent", SubjectRef.of("blog/post", "2")
+            ),
+            RelationshipTuple(ObjectRef("blog/post", "2"), "viewer", ACTOR),
+        ]
+    )
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            if enabled:
+                assert scope.witness is None
+                assert scope.answers == {("blog/post", "hop", "1"): True}
+            results.append(set(Post._base_manager.filter(condition).values_list("pk", flat=True)))
+    # Forgetting the opened alias restarts hop's depth budget. The recursive
+    # alias refusal also protects this case, before the path proof is reached.
+    assert results == [{2}, {2}]
+
+
+def test_yes_leaves_a_union_under_intersection_in_double_subtraction_alone():
+    from rebac.schema import parse_zed
+
+    schema = parse_zed(
+        SCHEMA.replace(
+            "permission read = (viewer + admin->member) & (viewer + staff->member)",
+            "relation x: auth/user\nrelation y: auth/user\nrelation z: auth/user\n"
+            "permission read = y - (y - ((admin->member + x) & z))",
+        )
+    )
+    queries = []
+    for answers in ({}, {ADMIN: True}):
+        compiler = Compiler(schema, ACTOR, "default", answers=answers)
+        condition = compiler.holds(ROOT, read._model_at(Post), Bound.LOWER)
+        queries.append(
+            compiler.statement(Post._base_manager.filter(condition)).query.sql_with_params()
+        )
+    # The intersection keeps De Morgan from splitting this union before its
+    # selection branch. This pins placement, not an overgrant counterexample.
+    assert queries[0] == queries[1]
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("(staff->member + admin->member + viewer) & authenticated", {1, 2}),
+        ("(staff->member + viewer) & (admin->member + viewer)", {1}),
+    ],
+    ids=["same-union", "sibling-unions"],
+)
+def test_yes_selects_only_the_true_candidate_in_a_mixed_answer_map(settings, expression, expected):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(
+        SCHEMA.replace('{"target_id":"staff","filters":{"title":"public"}}', "staff").replace(
+            "(viewer + admin->member) & (viewer + staff->member)", expression
+        )
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [grant(), RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)]
+    )
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            if enabled:
+                assert scope.witness is None and scope.answers == {ADMIN: True, STAFF: False}
+            results.append(set(Post._base_manager.filter(condition).values_list("pk", flat=True)))
+    assert results == [expected, expected]
+
+
+def test_yes_does_not_select_an_arm_folded_by_an_own_negative(local):
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships([RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)])
+    schema = read._policy(local).schema
+    queries = []
+    for answers in ({}, {ADMIN: True}):
+        # Force the defensive own-negative/reach-yes mismatch. Current facts
+        # would answer no; selecting this folded arm would lose the viewer.
+        compiler = Compiler(schema, ACTOR, "default", fold=OWN, answers=answers)
+        condition = compiler.holds(OWN, read._model_at(Post), Bound.LOWER)
+        rows = compiler.statement(Post._base_manager.filter(condition))
+        queries.append(rows.query.sql_with_params())
+        assert set(rows.values_list("pk", flat=True)) == {1}
+    assert queries[0] == queries[1]
