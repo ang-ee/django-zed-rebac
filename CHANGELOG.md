@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-03
+
 ### Added
 
 - **`REBAC_CONSTANT_ARM_REACH`, experimental** (`False` by default;
