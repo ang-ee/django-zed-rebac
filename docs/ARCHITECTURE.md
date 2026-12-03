@@ -2361,7 +2361,8 @@ intended choice, and position guards preserve the subset property under
 composition. Existing own/inherited witness behavior is unchanged.
 
 **Questions.** `CompileProgram` keeps the distinct sorted
-`(target_type, target_name, fixed_id)` questions per scoped permission root,
+`(target_type, target_name, fixed_id)` questions per scoped permission root and
+decided inherited constant arms,
 for arrows through valid constant backings. Discovery follows named
 permissions, arrow targets and subject sets, including tags and recursion,
 but never enters an exclusion's right operand, even under double subtraction.
@@ -2372,6 +2373,23 @@ their existing own/inherited handling remains. Invalid backings still raise
 at the ordinary relation owner (`rebac.E009`). A backing compiled by a target
 probe fails during preparation; an invalid source backing that discovery
 skips still fails when the data statement renders.
+
+Discovery runs after the own/inherited witness decisions. For each
+positive inherited choice, it walks the actual `Compiler.constant_arms(key)`
+expressions instead of the key's full permission: `_holds` compiles that key
+as `self.constant(key)` at every lower-bound dispatch in this scope. Questions
+inside those arms' targets remain. A descendant cut off by that choice is
+still walked normally if another path reaches it directly; pruning one path
+does not mark its omitted descendants as visited. The discovery memo includes
+the decided keys and their arms. Negative or unknown decisions do not prune.
+There is no separate usability or full-permission check: `_holds` compiles
+every lower-bound occurrence of a witnessed key as its constant arms, at any
+negation depth. No witnessed key can also compile in full at a lower bound
+in this scope. Its full permission compiles only at an upper bound, where
+reach answers are not read, or in compilers that carry no answers, such as
+ordinary probes and exploratory proofs. Inherited advisory retention is
+unchanged: use the choices returned under that rule, not a raw cached reach
+answer or a new freshness test.
 
 `Compiler.constant_target()` compiles a fixed target's ordinary lower bound
 at `At(type, Value(id), None, False)` with empty visits, no reach choices and
@@ -2388,7 +2406,12 @@ probe and pins an empty answer map: its key and data statement are the
 setting-off ones, and so is every issued statement given the same evaluator
 contents. A reach answer remembered from an earlier read in the scope can
 supply a current own answer, which issues fewer statements and returns the
-same rows. Otherwise pending reach questions are
+same rows. Otherwise discovery follows those inherited choices. If no
+questions remain, there is no reach batch and the scope pins no answers,
+preserving the setting-off statements. This removes probes for fallback arms
+that the inherited constant recheck cannot enter. Questions in the constant
+arms themselves remain eligible; an equivalent current witness can supply
+their answers without another statement. Remaining pending reach questions are
 decided in a second batch, one SELECT with one EXISTS per distinct
 SQL/parameter/actor/database signature. A current equivalent witness answer
 can supply a reach answer under the existing reuse rules; only pending
@@ -3050,8 +3073,14 @@ a stronger order uses a stronger transaction protocol of its own.
   statements and answer-map variants can offset smaller data statements;
   probe templates share the 512-entry cache. A positive own witness skips
   reach preparation and pays the switch-off cost, or less when an earlier
-  read's reach answer supplies it. Otherwise pending
-  questions cost a second batch after the own/inherited batch. Ineligible yes
+  read's reach answer supplies it. Positive inherited choices remove questions
+  confined to their omitted fallback arms; an empty result pins no answers
+  and costs no reach batch. Questions inside retained constant targets can
+  still cost a batch unless equivalent current witnesses supply them. Pruned
+  questions are not probed or remembered by that read; a later read that needs
+  one pays its own probe unless another current answer supplies it. A
+  non-positive own witness with no positive inherited choice still pays for
+  pending questions after the own/inherited batch. Ineligible yes
   arms retain their unions and may pay for no reduction. See proposal 0026
   for supplied composed-policy measurements and the remaining scale limits.
 - Yes selection never opens source-tagged alias references or recursive aliases.

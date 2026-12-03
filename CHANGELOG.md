@@ -5,6 +5,14 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Changed
+
+- **Prune reach questions after positive inherited witnesses.** With `REBAC_CONSTANT_ARM_REACH`
+  enabled, discovery walks only the constant arms a witnessed target will compile, preserving questions
+  inside those arms and along other paths. Questions confined to omitted fallback arms no longer cost
+  a reach batch; an empty question set pins no answers and preserves the setting-off statements.
+  Own-first preparation, witness and reach keeping rules, answer sharing and lowering guards are unchanged.
+
 ## [0.41.2] — 2026-12-03
 
 ### Added

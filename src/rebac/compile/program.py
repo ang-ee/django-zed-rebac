@@ -8,6 +8,7 @@ together.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from django.core import checks
@@ -42,9 +43,10 @@ class CompileProgram:
     tagged: TaggedComposition | None = None
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
-    _questions: dict[Key, tuple[tuple[str, str, str], ...]] = field(
-        default_factory=dict, compare=False
-    )
+    _questions: dict[
+        tuple[Key, tuple[tuple[Key, tuple[PermExpr, ...]], ...]],
+        tuple[tuple[str, str, str], ...],
+    ] = field(default_factory=dict, compare=False)
 
     @classmethod
     def build(cls, schema: Schema, *, tagged: TaggedComposition | None = None) -> CompileProgram:
@@ -131,16 +133,24 @@ class CompileProgram:
         result = self._inherited[root] = tuple(sorted(found))
         return result
 
-    def constant_questions(self, root: Key) -> tuple[tuple[str, str, str], ...]:
-        """Fixed-target arrow questions in granting reach, derived once per root.
+    def constant_questions(
+        self, root: Key, *, decided: Mapping[Key, tuple[PermExpr, ...]] | None = None
+    ) -> tuple[tuple[str, str, str], ...]:
+        """Fixed-target arrow questions in granting reach, per root and choices.
 
         Follow aliases, arrows and subject sets, including tags and recursion,
         but never enter an exclusion's right operand (even a double exclusion).
+        ``decided`` supplies the actual constant arms of keys this scope will
+        dispatch to ``Compiler.constant`` at every lower bound. Walk those arms,
+        including their targets, without visiting their omitted siblings. A
+        sibling reached by another path still receives its ordinary walk.
         Filters belong to each occurrence, not the question. Bare constant
         references are deferred. Invalid backings remain the compiler's to report.
         """
-        if root in self._questions:
-            return self._questions[root]
+        decided = decided if decided is not None else {}
+        memo = (root, tuple(sorted(decided.items())))
+        if memo in self._questions:
+            return self._questions[memo]
         found: set[tuple[str, str, str]] = set()
         seen: set[Key] = set()
         pending = [root]
@@ -157,7 +167,10 @@ class CompileProgram:
                 # A relation dispatches to its allowed subject sets.
                 pending.extend(dep.target for dep in self.dependencies.get(key, ()))
                 continue
-            expressions = [permission.expression]
+            # Missing arms are not proof that this key's ordinary expression
+            # can be omitted. Only the caller's actual positive choice prunes.
+            arms = decided.get(key)
+            expressions = list(arms) if arms else [permission.expression]
             while expressions:
                 expr = expressions.pop()
                 if isinstance(expr, PermBinOp):
@@ -187,7 +200,7 @@ class CompileProgram:
                     pending.extend(
                         (allowed.type, expr.target) for allowed in relation.allowed_subjects
                     )
-        result = self._questions[root] = tuple(sorted(found))
+        result = self._questions[memo] = tuple(sorted(found))
         return result
 
     def named_ids(self, type_: str, *, root: Key | None = None) -> frozenset[str]:

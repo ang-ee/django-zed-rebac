@@ -54,6 +54,24 @@ definition blog/post {
     permission duplicate = ((admin->member + same->member) + admin->alias)
 }
 """
+INHERITED_SCHEMA = """
+definition auth/user {}
+definition org/role {
+    relation direct: auth/user
+    permission member = direct
+}
+definition scope/thread {
+    relation admin: org/role // rebac:const=admin
+    relation staff: org/role // rebac:const=staff
+    relation viewer: auth/user
+    permission fallback = viewer + staff->member
+    permission read = admin->member + (fallback & authenticated)
+}
+definition scope/message {
+    relation parent: scope/thread // rebac:field=thread
+    permission read = parent->read
+}
+"""
 
 
 @pytest.fixture(params=["denormalized", "registry"], autouse=True)
@@ -786,6 +804,295 @@ def test_the_pinned_map_keys_the_compiler_and_rendering_does_not_prepare(
             backend=local, model=Post, action="read", actor=ACTOR, using="default"
         )
         assert refreshed.answers == {ADMIN: True, STAFF: False}
+
+
+@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize("holds", [False, True], ids=["member", "role-holder"])
+def test_inherited_witness_prunes_pending_questions(
+    settings, monkeypatch, tmp_path, profiles, holds
+):
+    settings.REBAC_ACTOR_PROFILES = profiles
+    local = install_schema(INHERITED_SCHEMA)
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=n) for n in (1, 2)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=n, thread_id=n) for n in (1, 2)])
+    local.write_relationships(
+        [
+            grant("other"),  # The member's profile must leave the role predicates live.
+            policies.grant("scope/thread", 1, "viewer", ACTOR),
+            *([grant()] if holds else []),
+        ]
+    )
+    original = read.CompileProgram.constant_questions
+
+    def before(program, root, *, decided=None):
+        # Reproduce 0.41.2's full discovery inside this verification run.
+        # Everything after discovery, including the keeping rule, is unchanged.
+        return original(program, root)
+
+    executed = []
+
+    def capture(execute, sql, params, many, context):
+        executed.append((sql, params))
+        return execute(sql, params, many, context)
+
+    reads = []
+    measurements = []
+    for mode in ("off", "on-before", "on-after"):
+        settings.REBAC_CONSTANT_ARM_REACH = mode != "off"
+        operation(local)  # Warm policy selection outside the measured scope.
+        mode_reads = []
+        with monkeypatch.context() as patch, evaluator_scope():
+            if mode == "on-before":
+                patch.setattr(read.CompileProgram, "constant_questions", before)
+            for _ in range(2):
+                executed.clear()
+                with connection.execute_wrapper(capture):
+                    condition = local.queryset_filter(
+                        model=ScopeMessage, subject=ACTOR, action="read", using="default"
+                    )
+                    [scope] = condition.children
+                    assert scope.witness is None
+                    assert scope.inherited == ((("scope/thread", "read"),) if holds else ())
+                    expected = (
+                        {}
+                        if mode == "off"
+                        else {ADMIN: holds}
+                        if mode == "on-after" and holds
+                        else {ADMIN: holds, STAFF: False}
+                    )
+                    assert scope.answers == expected
+                    rows = ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True)
+                    assert set(rows) == ({1, 2} if holds else {1})
+                mode_reads.append(list(executed))
+        reads.append(mode_reads)
+        measurements.append(
+            {
+                "mode": mode,
+                "statements": list(map(len, mode_reads)),
+                "sql_bytes": [sum(len(sql.encode()) for sql, _ in read_) for read_ in mode_reads],
+            }
+        )
+    ordinary, before_read, after = reads
+    assert list(map(len, ordinary)) == [2 + profiles, 1]
+    assert list(map(len, before_read)) == [3 + profiles, 1]
+    if holds:
+        # Every issued SQL statement and its ordered parameters, not just
+        # the last data statement, match off (before any cursor DECLARE name).
+        assert after == ordinary
+        assert before_read[0][:-2] == ordinary[0][:-1]
+        assert before_read[0][-1] == ordinary[0][-1]
+    else:
+        assert after == before_read
+        assert after[0][-1] != ordinary[0][-1]  # The retained no still lowers.
+    (tmp_path / "inherited-reach-statements.json").write_text(
+        json.dumps(
+            {
+                "vendor": connection.vendor,
+                "storage": settings.REBAC_LOCAL_BACKEND_STORAGE,
+                "profiles": profiles,
+                "holds": holds,
+                "measurements": measurements,
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize("direct_first", [False, True])
+def test_inherited_pruning_keeps_a_descendant_reached_directly(settings, direct_first):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    arms = ["parent->read", "direct->fallback"]
+    if direct_first:
+        arms.reverse()
+    local = install_schema(
+        INHERITED_SCHEMA.replace(
+            "permission read = parent->read",
+            "relation direct: scope/thread\npermission read = " + " + ".join(arms),
+        )
+    )
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=1)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=1, thread_id=1)])
+    local.write_relationships(
+        [grant(), policies.grant("scope/message", 1, "direct", SubjectRef.of("scope/thread", "1"))]
+    )
+    with evaluator_scope():
+        condition = local.queryset_filter(
+            model=ScopeMessage, subject=ACTOR, action="read", using="default"
+        )
+        [scope] = condition.children
+        assert scope.inherited == (("scope/thread", "read"),)
+        assert scope.answers == {ADMIN: True, STAFF: False}
+        assert list(ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True)) == [
+            1
+        ]
+
+
+def test_inherited_pruning_keeps_both_constant_arms(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    local = install_schema(
+        INHERITED_SCHEMA.replace(
+            "relation staff: org/role // rebac:const=staff",
+            "relation staff: org/role // rebac:const=staff\n"
+            "relation audit: org/role // rebac:const=audit",
+        ).replace(
+            "permission read = admin->member + (fallback & authenticated)",
+            "permission read = (admin->member + audit->member) + (fallback & authenticated)",
+        )
+    )
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=n) for n in (1, 2)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=n, thread_id=n) for n in (1, 2)])
+    local.write_relationships([grant()])  # Only admin holds; audit must still be asked.
+    operation(local)
+    with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        condition = local.queryset_filter(
+            model=ScopeMessage, subject=ACTOR, action="read", using="default"
+        )
+        [scope] = condition.children
+        assert scope.inherited == (("scope/thread", "read"),)
+        assert scope.answers == {ADMIN: True, ("org/role", "member", "audit"): False}
+        assert set(ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True)) == {
+            1,
+            2,
+        }
+    assert len(captured) == 2  # Both answers reuse the witness batch, then data.
+
+
+def test_inherited_pruning_walks_the_constant_arms_target(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    local = install_schema(
+        INHERITED_SCHEMA.replace(
+            "relation admin: org/role // rebac:const=admin",
+            "relation admin: blog/post // rebac:const=1",
+        ).replace("permission read = admin->member", "permission read = admin->read")
+        + """
+        definition blog/post {
+            relation nested: org/role // rebac:const=admin
+            relation viewer: auth/user
+            permission read = nested->member + viewer
+        }
+        """
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="fixed")])
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=1)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=1, thread_id=1)])
+    local.write_relationships([grant()])
+    operation(local)
+    with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        condition = local.queryset_filter(
+            model=ScopeMessage, subject=ACTOR, action="read", using="default"
+        )
+        [scope] = condition.children
+        assert scope.inherited == (("scope/thread", "read"),)
+        assert scope.answers == {("blog/post", "read", "1"): True, ADMIN: True}
+        assert list(ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True)) == [
+            1
+        ]
+    assert len(captured) == 3  # Witness, retained target question, data.
+
+
+def test_empty_inherited_discovery_pins_no_answers_and_issues_no_batch(settings, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = False
+    # A tagged bare constant reference has a live deadline to witness, but
+    # no reach-arrow question of its own. Its omitted fallback has one.
+    local = install_schema(
+        INHERITED_SCHEMA.replace(
+            "relation admin: org/role // rebac:const=admin",
+            "relation admin: auth/user // rebac:const=reader",
+        ).replace("permission read = admin->member", "permission read = admin")
+    )
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=1)])
+    ScopeMessage._base_manager.bulk_create([ScopeMessage(id=1, thread_id=1)])
+    root, parent = ("scope/message", "read"), ("scope/thread", "read")
+    policy = read._policy(local)
+    now = timezone.now()
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    deadline = now + timedelta(hours=1)
+    arm = policy.schema.get_permission(*parent).expression.left
+    tagged = TaggedComposition(policy.schema, {id(arm): ArmTag(deadline, "temporary-reader")}, {})
+    policy = replace(
+        policy,
+        key=(*policy.key, "temporary-reader"),
+        tagged=tagged,
+        program=read.CompileProgram.build(policy.schema, tagged=tagged),
+        selected_at=now,
+        caveat_deadlines=(deadline,),
+        constant_arms={},
+        inherited={},
+        true_unions={},
+    )
+    monkeypatch.setattr(read, "_policy", lambda backend: policy)
+    op = operation(local)
+    program = op.policy.program
+    decided = {parent: op.compiler(op.verdicts(root)).constant_arms(parent)}
+    # Exercise both memo orders and the conservative empty-arms fallback.
+    assert program.constant_questions(root) == (STAFF,)
+    assert program.constant_questions(root, decided=decided) == ()
+    assert program.constant_questions(root) == (STAFF,)
+    assert program.constant_questions(root, decided={parent: ()}) == (STAFF,)
+    assert program.constant_questions(root, decided=decided) == ()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("empty discovery must prepare no reach probe")
+
+    monkeypatch.setattr(read, "_constant_target_statement", unexpected)
+    executed = []
+
+    def capture(execute, sql, params, many, context):
+        executed.append((sql, params))
+        return execute(sql, params, many, context)
+
+    reads = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        operation(local)
+        executed.clear()
+        with evaluator_scope(), connection.execute_wrapper(capture):
+            condition = local.queryset_filter(
+                model=ScopeMessage, subject=ACTOR, action="read", using="default"
+            )
+            [scope] = condition.children
+            assert scope.inherited == (parent,)
+            assert scope.answers == {}
+            assert list(
+                ScopeMessage._base_manager.filter(condition).values_list("pk", flat=True)
+            ) == [1]
+        reads.append(list(executed))
+    assert len(reads[0]) == len(reads[1]) == 2
+    assert reads[0] == reads[1]
+
+
+def test_positive_answers_prune_only_when_carried_as_inherited_choices(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(INHERITED_SCHEMA)
+    local.write_relationships([grant()])
+    root, parent = ("scope/message", "read"), ("scope/thread", "read")
+    with evaluator_scope():
+        # A caller that does not install inherited choices must keep the full
+        # walk, even when another supplied key has a positive witness.
+        witnesses, answers = read._constant_witnesses(operation(local), (root, parent), reach=root)
+    assert witnesses == (None, True)
+    assert answers == {ADMIN: True, STAFF: False}
+
+
+def test_unknown_inherited_witness_keeps_the_complete_question_walk(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    local = install_schema(
+        INHERITED_SCHEMA + "\ndefinition other/type { relation temp: auth/user with expiration }"
+    )
+    root, parent = ("scope/message", "read"), ("scope/thread", "read")
+    with evaluator_scope():
+        # Expiration elsewhere makes the negative witness unusable under its
+        # keeping rule. The second batch can still supply fresh reach answers.
+        witnesses, answers = read._constant_witnesses(
+            operation(local), (root, parent), inherited=True, reach=root
+        )
+    assert witnesses == (None, None)
+    assert answers == {ADMIN: False, STAFF: False}
 
 
 def test_kept_statements_share_exactly_the_shape_and_answer_map(local, settings):

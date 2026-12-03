@@ -931,13 +931,15 @@ def _constant_witnesses(
     is ``None`` when an arm's answer may not be kept, and ``False`` otherwise.
     The own/inherited batch is decided first, exactly as without reach.
     Only a non-positive own witness needs the second batch for ``reach``;
-    otherwise those answers remain unknown and the scope pins an empty map.
+    discovery then follows the constant arms selected by positive inherited
+    choices. No questions means no second batch and an empty pinned map.
     Both batches retain their existing per-consumer reuse rules.
     """
-    questions = operation.policy.program.constant_questions(reach) if reach is not None else ()
-    reach_answers: dict[tuple[str, str, str], bool | None] = dict.fromkeys(questions)
+    reach_answers: dict[tuple[str, str, str], bool | None] = {}
     evaluator = current_evaluator()
     if evaluator is None or operation.context is not None:
+        if reach is not None:
+            reach_answers = dict.fromkeys(operation.policy.program.constant_questions(reach))
         return (None,) * len(keys), reach_answers
     signatures: list[tuple[str, tuple[Any, ...], SubjectRef, str]] = []
     statements: list[tuple[Hashable, tuple[Hashable, ...] | None]] = []
@@ -996,8 +998,29 @@ def _constant_witnesses(
         return None if None in found or not found else False
 
     witnesses = tuple(held(arms) for arms in positions)
-    if not questions or (witnesses and witnesses[0] is True):
+    if reach is None:
         return witnesses, reach_answers
+    if witnesses and witnesses[0] is True:
+        # Preserve the existing unknown map for this private caller. _Scope
+        # pins none beside an own positive, and no target probe is prepared.
+        return witnesses, dict.fromkeys(operation.policy.program.constant_questions(reach))
+
+    # These are exactly the positive choices scope_expression carries on
+    # _Scope. _holds dispatches each to constant(key) at every lower bound.
+    # Use the returned decisions under the inherited keeping rule, never a
+    # raw cached Boolean; other callers do not install inherited choices.
+    decided: dict[Key, tuple[PermExpr, ...]] = {}
+    if inherited and True in witnesses[1:]:
+        compiler = operation.compiler(verdicts)
+        decided = {
+            key: compiler.constant_arms(key)
+            for key, witness in zip(keys[1:], witnesses[1:], strict=True)
+            if witness is True
+        }
+    questions = operation.policy.program.constant_questions(reach, decided=decided)
+    if not questions:
+        return witnesses, reach_answers
+    reach_answers = dict.fromkeys(questions)
 
     # The first batch is finished. The reach batch may reuse its current
     # answers from the evaluator, without changing either retention rule.
@@ -1006,7 +1029,6 @@ def _constant_witnesses(
     compiled_arms.clear()
     retention: dict[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]] = {}
     question_positions: dict[tuple[str, str, str], int] = {}
-    assert reach is not None
     reuse, keep = _profile_generations(
         (
             operation.using,
