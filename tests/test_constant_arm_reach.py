@@ -843,7 +843,11 @@ def test_a_shared_probe_preserves_each_consumers_retention(local):
 @pytest.mark.parametrize("actor", [policies.MEMBER, policies.ADMIN], ids=["member", "admin"])
 @pytest.mark.parametrize("profiles", [False, True])
 @pytest.mark.parametrize(
-    "model", [ScopeThread, ScopeMessage, ScopePart], ids=["thread", "message", "part"]
+    "model",
+    # The part's read reaches through two arrows; on SQLite 3.54 its statements
+    # alone take most of the default timeout, so it runs in the slow tier.
+    [ScopeThread, ScopeMessage, pytest.param(ScopePart, marks=pytest.mark.slow)],
+    ids=["thread", "message", "part"],
 )
 def test_forced_reach_answers_are_subsets(
     generate, seed, actor, profiles, model, settings, monkeypatch, request
