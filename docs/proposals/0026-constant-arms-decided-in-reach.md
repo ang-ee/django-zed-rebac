@@ -49,6 +49,11 @@ their named-subject branches. Those branches do have concrete actors; they are e
 correlated projection on its existing operation and preparation path, not because they lack identities.
 No public method or `CheckResult` state is added.
 
+[Proposal 0028](./0028-check-row-scope-first.md) adds the separate default-off
+`REBAC_CHECK_ROW_SCOPE`: only when it is enabled may a concrete single check first ask this model-row
+scope for its candidate, recovering through its ordinary point path on a miss. Reach alone still
+does not change point checks; bulk and the other deferred paths above remain unchanged.
+
 ### Questions and probes
 
 A question is `(target_type, target_name, fixed_id)` for a `PermArrow` through a valid `ConstBinding`.
@@ -428,7 +433,8 @@ application policy. Tier 3 and the scale matrix were not run.
 
 The actor holding role memberships read 13–25% less SQL. An actor whose grant profile already folds the
 arms gained nothing and paid the probe statements. The administrator paid about 7.4 KB more per scope,
-because reach questions joined the batch beside the own witness. Point checks were unchanged. On SQLite
+because reach questions joined the batch beside the own witness. Point checks were unchanged in these
+measurements; proposal 0028's later, separate switch changes eligible single checks only when on. On SQLite
 these benchmark reads showed no reduction: the PostgreSQL saving came from arms the planner's bound had
 kept in the statement. These are measurements of this policy and size, not a general performance promise.
 Planner memory and the scale matrix were not measured.

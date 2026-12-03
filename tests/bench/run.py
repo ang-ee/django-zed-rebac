@@ -38,6 +38,11 @@ MECHANISMS: dict[str, dict[str, Any]] = {
     "reach": {"REBAC_CONSTANT_ARM_REACH": True},
     "even": {"REBAC_EVEN_EXCLUSION_FACTS": True},
     "even-reach": {"REBAC_EVEN_EXCLUSION_FACTS": True, "REBAC_CONSTANT_ARM_REACH": True},
+    "check-scope": {
+        "REBAC_CHECK_ROW_SCOPE": True,
+        "REBAC_EVEN_EXCLUSION_FACTS": True,
+        "REBAC_CONSTANT_ARM_REACH": True,
+    },
     # Django's own queries: nothing enforced, so every actor reads every row.
     "plain": {"REBAC_ENABLED": False},
     "all": {
@@ -152,7 +157,11 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
             actor = bench.actor(who)
             baseline: Any = None
             for mechanism in arguments.mechanism.split(","):
-                controls = {"REBAC_EVEN_EXCLUSION_FACTS": False, "REBAC_CONSTANT_ARM_REACH": False}
+                controls = {
+                    "REBAC_EVEN_EXCLUSION_FACTS": False,
+                    "REBAC_CONSTANT_ARM_REACH": False,
+                    "REBAC_CHECK_ROW_SCOPE": False,
+                }
                 with override_settings(**(controls | MECHANISMS[mechanism])):
                     compiled.reset()
                     rowscope._built.clear()
@@ -183,13 +192,24 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                     statements: list[tuple[str, Any]] = []
                     phases: dict[str, list[tuple[str, Any]]] = {
                         "profile": [],
-                        "witness": [],
+                        "own_witness": [],
+                        "inherited": [],
                         "questions": [],
+                        "scope_attempt": [],
+                        "lower": [],
+                        "upper": [],
+                        "depth": [],
                         "data": [],
                     }
                     phase = ["data"]
                     batch = PermissionEvaluator._constant_witness_batch
                     profile = compiled._actor_profile
+                    own = compiled._constant_witness
+                    verdicts = compiled._row_verdicts
+                    point = compiled._point
+                    check = compiled.check
+                    check_samples: list[dict[str, Any]] = []
+                    current_check: list[dict[str, Any] | None] = [None]
 
                     def prepared(
                         self: Any,
@@ -200,7 +220,11 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                     ) -> Any:
                         previous, current[0] = (
                             current[0],
-                            "questions" if kwargs.get("reach") else "witness",
+                            "questions"
+                            if kwargs.get("reach")
+                            else "own_witness"
+                            if current[0] == "own_witness"
+                            else "inherited",
                         )
                         try:
                             return original(self, *args, **kwargs)
@@ -219,18 +243,80 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         finally:
                             current[0] = previous
 
+                    def own_witness(
+                        *args: Any, current: list[str] = phase, original: Any = own, **kwargs: Any
+                    ) -> Any:
+                        previous, current[0] = current[0], "own_witness"
+                        try:
+                            return original(*args, **kwargs)
+                        finally:
+                            current[0] = previous
+
+                    def scoped(
+                        *args: Any,
+                        current: list[str] = phase,
+                        call: list[Any] = current_check,
+                        original: Any = verdicts,
+                        **kwargs: Any,
+                    ) -> Any:
+                        previous, current[0] = (
+                            current[0],
+                            "scope_attempt" if call[0] is not None else "data",
+                        )
+                        try:
+                            yield from original(*args, **kwargs)
+                        finally:
+                            current[0] = previous
+
+                    def pointed(
+                        *args: Any, current: list[str] = phase, original: Any = point, **kwargs: Any
+                    ) -> Any:
+                        previous, current[0] = (
+                            current[0],
+                            args[3] if len(args) > 3 else kwargs["which"],
+                        )
+                        try:
+                            return original(*args, **kwargs)
+                        finally:
+                            current[0] = previous
+
+                    def checked(
+                        *args: Any,
+                        original: Any = check,
+                        current: list[Any] = current_check,
+                        samples: list[Any] = check_samples,
+                        **kwargs: Any,
+                    ) -> Any:
+                        sample: dict[str, Any] = {"statements": [], "phases": {}}
+                        samples.append(sample)
+                        previous, current[0] = current[0], sample
+                        started = perf_counter()
+                        try:
+                            return original(*args, **kwargs)
+                        finally:
+                            sample["wall_ms"] = round((perf_counter() - started) * 1000, 2)
+                            current[0] = previous
+
                     def capture(execute: Any, sql: str, params: Any, many: bool, context: Any,
                                 seen: list[tuple[str, Any]] = statements,
                                 by_phase: dict[str, list[tuple[str, Any]]] = phases,
-                                current: list[str] = phase) -> Any:  # fmt: skip
+                                current: list[str] = phase,
+                                call: list[Any] = current_check) -> Any:  # fmt: skip
                         seen.append((sql, params))
                         by_phase[current[0]].append((sql, params))
+                        if call[0] is not None:
+                            call[0]["statements"].append((sql, params))
+                            call[0]["phases"].setdefault(current[0], []).append((sql, params))
                         return execute(sql, params, many, context)
 
                     with _transaction(bench, actor, arguments.uncommitted):
                         with (
                             patch.object(PermissionEvaluator, "_constant_witness_batch", prepared),
                             patch.object(compiled, "_actor_profile", profiled),
+                            patch.object(compiled, "_constant_witness", own_witness),
+                            patch.object(compiled, "_row_verdicts", scoped),
+                            patch.object(compiled, "_point", pointed),
+                            patch.object(compiled, "check", checked),
                             connection.execute_wrapper(capture),
                         ):
                             run()
@@ -248,6 +334,7 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         "statements": len(statements),
                         "sql_kb": round(sum(len(sql) for sql, _ in statements) / 1024, 1),
                         "wall_ms": round(median(times), 1),
+                        "result": result,
                         "phases": {
                             name: {
                                 "statements": len(items),
@@ -260,6 +347,23 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         row.update(_explain(connection, statements))
                         for phase_name, items in phases.items():
                             row["phases"][phase_name].update(_explain(connection, items))
+                    row["checks"] = []
+                    for sample in check_samples:
+                        detail = {
+                            "statements": len(sample["statements"]),
+                            "sql_bytes": sum(len(sql.encode()) for sql, _ in sample["statements"]),
+                            "wall_ms": sample["wall_ms"],
+                            "phases": {
+                                label: {
+                                    "statements": len(items),
+                                    "sql_bytes": sum(len(sql.encode()) for sql, _ in items),
+                                }
+                                for label, items in sample["phases"].items()
+                            },
+                        }
+                        if arguments.explain and connection.vendor == "postgresql":
+                            detail.update(_explain(connection, sample["statements"]))
+                        row["checks"].append(detail)
                 compiled.reset()
                 rowscope._built.clear()
                 if mechanism == "plain":
@@ -277,7 +381,7 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 if "plan_ms" in row:
                     line += f"{row['plan_ms']:>9}{row['exec_ms']:>9}{row['plan_mib']:>9}"
                 print(line + ("  DIFFERS" if row["same"] is False else ""), flush=True)
-                for phase_name in ("questions", "data"):
+                for phase_name in ("questions", "scope_attempt", "lower", "upper", "depth", "data"):
                     phase_row = row["phases"][phase_name]
                     print(
                         f"  {phase_name}: {phase_row['statements']} statements, {phase_row['sql_bytes']} SQL bytes",

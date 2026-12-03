@@ -40,6 +40,7 @@ _DEFAULTS: dict[str, Any] = {
     # Pins and keys answers; no folds a granting arrow, yes can select its live union arm.
     "REBAC_CONSTANT_ARM_REACH": False,
     "REBAC_EVEN_EXCLUSION_FACTS": False,
+    "REBAC_CHECK_ROW_SCOPE": False,
     # Read a prefetch's children without their permission statement where the policy proves
     # that the parents just admitted imply them (proposal 0020). Off: every prefetch is scoped.
     "REBAC_STRUCTURAL_PREFETCH": False,
@@ -259,6 +260,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_ACTOR_PROFILES": _bool(closed=False),
     "REBAC_CONSTANT_ARM_REACH": _bool(closed=False),
     "REBAC_EVEN_EXCLUSION_FACTS": _bool(closed=False),
+    "REBAC_CHECK_ROW_SCOPE": _bool(closed=False),
     "REBAC_STRUCTURAL_PREFETCH": _bool(closed=False),
     "REBAC_BOUNDED_WALK": _switch("prove", "decide"),
     "REBAC_ROW_SCOPE": _switch("named", also=("always",)),

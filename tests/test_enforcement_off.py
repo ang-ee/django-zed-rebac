@@ -168,13 +168,18 @@ def test_reach_switch_prepares_nothing_when_enforcement_is_off(
     settings.REBAC_ENABLED = False
     settings.REBAC_CONSTANT_ARM_REACH = True
     settings.REBAC_EVEN_EXCLUSION_FACTS = even
+    settings.REBAC_CHECK_ROW_SCOPE = True
 
     def unexpected(*args, **kwargs):
         pytest.fail("unenforced reads must not prepare reach answers")
 
     monkeypatch.setattr(read.CompileProgram, "constant_questions", unexpected)
     monkeypatch.setattr(read, "_constant_target_statement", unexpected)
+    monkeypatch.setattr(read, "check", unexpected)
     with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        assert world.check_access(
+            subject=OUTSIDER, action="read", resource=ObjectRef("scope/thread", "1")
+        ).allowed
         assert list(
             ScopeThread.objects.with_actor(OUTSIDER).order_by("pk").values_list("pk", flat=True)
         ) == [1, 2]

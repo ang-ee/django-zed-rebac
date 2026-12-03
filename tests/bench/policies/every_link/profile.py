@@ -100,6 +100,33 @@ def embedded_twice(bench: Any, actor: Any) -> Any:
     )
 
 
+def point(bench: Any, actor: Any, *, held: bool) -> Any:
+    """First and repeated complete results; missing held/denied fixtures are explicit."""
+    from dataclasses import asdict
+
+    from rebac import ObjectRef, PermissionDepthExceeded
+    from rebac.backends import backend
+
+    pk = (
+        bench.readable("sample.Result", actor) if held else bench.unreadable("sample.Result", actor)
+    )
+    if pk is None:
+        return {"held" if held else "denied": "unavailable"}
+    decisions = []
+    for _ in range(2):
+        try:
+            decisions.append(
+                asdict(
+                    backend().check_access(
+                        subject=actor, action="read", resource=ObjectRef("sample/result", str(pk))
+                    )
+                )
+            )
+        except PermissionDepthExceeded as error:
+            decisions.append({"error": type(error).__name__, "message": str(error)})
+    return {"held" if held else "denied": decisions}
+
+
 SCENARIOS = {
     "every_link": page,
     "broad": broad,
@@ -107,4 +134,6 @@ SCENARIOS = {
     "granting": granting,
     "bounded": bounded,
     "embedded_twice": embedded_twice,
+    "point_held": lambda bench, actor: point(bench, actor, held=True),
+    "point_denied": lambda bench, actor: point(bench, actor, held=False),
 }

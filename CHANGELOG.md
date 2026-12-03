@@ -5,6 +5,20 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.4] — 2026-12-03
+
+### Added
+
+- **`REBAC_CHECK_ROW_SCOPE`, experimental and default off.** An eligible concrete single check can
+  use the existing model-row scope's inherited choices and reach answers after its own witness.
+  An executed scope yes authorizes; every miss follows the ordinary point decision, preserving its
+  denials, caveat results and depth errors. Bulk checks stay unchanged. Held checks can issue smaller
+  statements; denied checks pay the extra preparation and attempt, so measure both before enabling.
+  Explicit consistency and uncommitted relationship writes keep the exact ordinary path. An answer
+  that only repeats the root's own witness does not trigger an attempt; a returned native identity
+  must equal the candidate's. Eligible checks inherit `held`'s identity support (`rebac.E014` for an
+  unsupported identity) and the row scope's stored-id trust under `REBAC_TRUSTED_IDS`.
+
 ## [0.41.3] — 2026-12-03
 
 ### Added
