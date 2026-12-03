@@ -218,6 +218,8 @@ class _Policy:
     # Each key's constant arms (``Compiler.constant_arms``), by what an operation
     # compiles for apart from the actor's profile (``_Operation.unprofiled``).
     constant_arms: dict[tuple[Any, ...], dict[Key, tuple[Any, ...]]] = field(default_factory=dict)
+    # The ordinary TRUE proof for a union, under the same policy/actor shape.
+    true_unions: dict[tuple[Any, ...], dict[int, bool]] = field(default_factory=dict)
     # The program of the effective schema, untagged, that ``lookup_subjects`` walks
     # (``_subjects_program``), built once.
     subjects: list[CompileProgram] = field(default_factory=list)
@@ -473,6 +475,8 @@ class _Operation:
             answers=answers,
             profile=self.profile,
             arm_memo=self.policy.constant_arms.setdefault((self.unprofiled, parametric), {}),
+            true_unions=self.policy.true_unions.setdefault((self.unprofiled, parametric), {}),
+            fence=self.policy.fence,
             actor_identity=actor_identity,
         )
 
@@ -1554,8 +1558,8 @@ def _scope_statement(
     selects the targets' constant rechecks alone, retaining live membership.
     Revocation may deny other inherited grants until a fresh evaluator scope.
     ``answers`` is the scope's pinned fixed-target map, also part of this
-    statement's key. A no folds only a granting lower-bound arrow; yes keeps
-    its ordinary predicate. A stale no can miss a new grant, never add rows.
+    statement's key. A no folds only a granting lower-bound arrow; a qualifying
+    yes selects its live union arm. Stale choices may lose grants, never add rows.
     """
     if witness:
         # The constant gate is all-row and no reach answer could change it.

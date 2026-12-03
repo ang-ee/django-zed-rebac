@@ -412,6 +412,8 @@ class Compiler:
         answers: Mapping[tuple[str, str, str], bool] | None = None,
         profile: frozenset[Key] | None = None,
         arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
+        true_unions: dict[int, bool] | None = None,
+        fence: tuple[tuple[datetime, bool], ...] = (),
         actor_identity: ActorOperands | None = None,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
@@ -434,9 +436,19 @@ class Compiler:
         self.parametric = parametric
         self.point = point
         self.witnessed = witnessed
-        # Fixed-target answers pinned and keyed by the scope owner. Only no
-        # lowers an arrow, in a granting lower bound (proposal 0026).
+        # Fixed-target answers pinned and keyed by the scope owner. No folds
+        # an arrow; a qualifying yes selects its live union arm (proposal 0026).
         self.answers = answers if answers is not None else {}
+        self.fence = fence
+        # A union's ordinary TRUE proof reads neither profile nor answers.
+        # Caveat verdicts restrict it to this compiler, as for constant arms.
+        self._true_unions: dict[int, bool] = (
+            true_unions
+            if true_unions is not None
+            and verdicts is not None
+            and getattr(verdicts, "empty", False)
+            else {}
+        )
         # The stored relation keys the actor can hold, or None when undecided
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
@@ -1531,6 +1543,114 @@ class Compiler:
                 if len(arms) == 1:
                     # A tagged union: its own tag applies below, its operands here.
                     arms = [expr.left, expr.right]
+                if bound is Bound.LOWER and self._negated == 0 and True in self.answers.values():
+                    # Disjuncts as in _find_constant_arms, restricted to untagged
+                    # nonrecursive aliases; never across & or - boundaries.
+                    # Keep the alias visits for the target-path proof, since
+                    # the ordinary arm would have entered those nodes first.
+                    pending = [(arm, dict(visits)) for arm in arms]
+                    seen: set[str] = set()
+                    selected: PermArrow | None = None
+                    while pending:
+                        candidate, path = pending.pop(0)
+                        if id(candidate) in self._folded:
+                            continue
+                        if isinstance(candidate, PermRef):
+                            key = (type_, candidate.name)
+                            if (
+                                candidate.name not in seen
+                                and not (
+                                    self.tagged is not None and id(candidate) in self.tagged.arms
+                                )
+                                and not (
+                                    path.get(key, 0)
+                                    and (
+                                        key in self.program.alias_cycles
+                                        or path.get(("#seen", f"{type_}#{candidate.name}"))
+                                        == path.get(_HOPS, 0)
+                                    )
+                                )
+                                # The ordinary compiler may flatten recursion
+                                # (_flat_self_fk) and deny a row the opened arm
+                                # admits. Opening it would break on <= off.
+                                and key not in self.program.recursive
+                                and (named := self.schema.get_permission(*key)) is not None
+                            ):
+                                seen.add(candidate.name)
+                                pending.extend(
+                                    (arm, {**path, key: path.get(key, 0) + 1})
+                                    for arm in self._union_arms(named.expression)
+                                )
+                            continue
+                        if not isinstance(candidate, PermArrow):
+                            continue
+                        relation = next(
+                            (r for r in definition.relations if r.name == candidate.via), None
+                        )
+                        if relation is None or not _fixed(relation):
+                            continue
+                        resolved = resolve_const_backing(definition, relation)
+                        if resolved is None or relation.allowed_subjects[0].with_caveat:
+                            continue
+                        target_key = (resolved.target_resource_type, candidate.target)
+                        if (
+                            self.answers.get((*target_key, resolved.target_id)) is not True
+                            or self._path(target_key, path)
+                            or (
+                                self.witnessed
+                                and self.witnessed.intersection(
+                                    self.program.reachable(target_key) | {target_key}
+                                )
+                            )
+                        ):
+                            # A stale inherited choice can make this target's
+                            # recheck narrower than its fresh ordinary probe.
+                            continue
+                        source = (
+                            self.tagged.arms.get(id(candidate)) if self.tagged is not None else None
+                        )
+                        if (
+                            source is not None
+                            and source.deadline is not None
+                            and not any(
+                                ahead and deadline <= source.deadline
+                                for deadline, ahead in self.fence
+                            )
+                        ):
+                            # Proposal 0026, G5: a true target cannot drop a live
+                            # sibling beside an expired source override.
+                            continue
+                        selected = candidate
+                        break
+                    if selected is not None:
+                        outright = self._true_unions.get(id(expr))
+                        if outright is None:
+                            # As in _find_constant_arms, ask an ordinary compiler
+                            # at an empty identity. Its exploratory id sets must
+                            # never become definitions of this statement.
+                            ordinary = Compiler(
+                                self.schema,
+                                self.actor,
+                                self.using,
+                                tagged=self.tagged,
+                                verdicts=self.verdicts,
+                                now=self.now,
+                                depth_limit=self.depth_limit,
+                                program=self.program,
+                                parametric=self.parametric,
+                            )
+                            empty = At(
+                                type_, Value("", output_field=models.TextField()), None, False
+                            )
+                            outright = self._true_unions[id(expr)] = is_true(
+                                ordinary._expression(
+                                    definition, expr, empty, Bound.LOWER, {}, depth_possible=True
+                                )
+                            )
+                        if not outright:
+                            # Compile the actual arm, retaining its source tag,
+                            # target membership and this expression's outer tag.
+                            arms = [selected]
                 result = self._union(
                     at, self._arms(definition, arms, at, bound, visits, depth_possible)
                 )

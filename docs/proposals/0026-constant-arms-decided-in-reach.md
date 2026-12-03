@@ -1,8 +1,8 @@
 # 0026: Constant arms decided in reach
 
-Status: **accepted**. Negative constant-arrow lowering is implemented behind the experimental,
-default-off `REBAC_CONSTANT_ARM_REACH` setting. Yes lowering is specified and deferred in this release:
-every yes keeps the ordinary statement, pending the source-deadline completeness ruling below.
+Status: **accepted**. Negative constant-arrow lowering and guarded yes selection are implemented behind
+the experimental, default-off `REBAC_CONSTANT_ARM_REACH` setting. A selected yes retains its live recheck;
+G5 requires its source deadline to be implied by the policy fence.
 
 ## Problem
 
@@ -21,17 +21,20 @@ bound must survive the implementation, and its cost must be measured.
 
 ## Contract
 
-**Safety and completeness.** At the lower bound in a granting position, replacing a constant arm by false,
-or replacing a union by one of its arms with that arm's live recheck intact, is a subset of the ordinary
-result whatever the answer is: correct, stale, rolled back or forced by a test. The answers decide
-completeness (rows lost), never admission. The keeping rule and statement key preserve the intended choice
-and completeness; the position guard preserves this subset property under composition.
+**Safety and completeness.** At the lower bound in a granting, non-negated position, replacing a constant
+arm by false, or retaining an actual disjunct with its live recheck intact, is a subset of the ordinary
+result whatever the answer is: correct, stale, rolled back or forced by a test. For yes selection this
+also requires that the search never open a recursive alias (the ordinary compiler can replace it by a
+flattened form that denies a row the opened arm admits) or a source-tagged alias reference (its deadline
+is on the reference, not on the arm found behind it). With these guards, answers decide completeness
+(rows lost), never admission. The keeping rule and statement key preserve the intended choice and
+completeness; the position guard preserves this subset property under composition.
 
 ### Switch and surfaces
 
 | Setting | Default | Type | Purpose |
 |---|---|---|---|
-| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target questions in granting reach and fold arrows answered no. Stale answers may narrow a read, never widen it. Every yes keeps the ordinary arm; yes lowering is deferred. |
+| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target questions in granting reach and fold arrows answered no. Stale answers may narrow a read, never widen it. A qualifying yes selects its live arm in a union; every other yes leaves the union intact. |
 
 The switch is declared in `rebac.conf` with `_bool(closed=False)` and is available through `app_settings`.
 An invalid value means off and is reported by `rebac.E028`; the name is known to `rebac.W017`. There is no
@@ -136,9 +139,14 @@ A positive own gate skips reach preparation entirely, whether that gate was just
 LRU eviction and unhashable signatures retain the existing bounded-cache behavior; neither batch promises
 to ask only once in an entire scope.
 
+The batch owner has only two production callers, both in `_constant_witnesses`: the first supplies no
+reach positions, the second supplies reach retention for every position. Both deduplicate actual
+signatures before calling it. The mixed-consumer grouping and its synthetic-only test were removed
+after the yes path verified. Cross-batch answer sharing and each consumer's keeping rules remain.
+
 ### Lowering, memoization and completeness
 
-The implemented no lowering and the specified, deferred yes lowering both require
+The no lowering and yes selection both require
 `bound is Bound.LOWER` and `_negated == 0`. The first permits only a lower-bound
 choice; the second follows the profile's conservative rule of leaving every excluded context alone,
 including double subtraction, depth probes and convergence tests. `_holds` already separates bounds,
@@ -151,17 +159,30 @@ below) under the shared guard, including recursive interiors and tagged expressi
 permission is not excluded: a TRUE sibling absorbs false under the ordinary algebra. The
 flattened recursive forms reach `_const_relation` through their base arms and can benefit from this rule.
 
-**Yes lowering is specified and deferred.** The following design is not implemented in this release;
-only no changes a statement. The optional yes lowering belongs in `_expression`'s unions. A candidate
-must be an unfiltered constant arrow
-whose target compiles in context exactly as in its probe: `_path(target_key, visits)` is empty, so no
-relevant recursive component or alias cycle has already been entered. Its union must not be TRUE for the
-actor's shape. Select a deterministic qualifying arm, keep its actual live predicate, and omit its union
-siblings. Never replace the recheck by TRUE or discard an enclosing intersection or exclusion. The
+**Yes selection applies in `_expression`'s unions.** A candidate must be an unfiltered, uncaveated
+constant arrow with a pinned true answer that is not folded by the root's own negative witness.
+`_path(target_key, visits)` must be empty, proving that no relevant recursive component or alias cycle
+has already been entered. This proves recursion context only: the data compile also applies the
+render-time profile, nested yes/no answers and the own fold. These agree with the probe only with
+current facts. Alias expansion includes the aliases entered on the way to that disjunct; an alias
+already cut at this identity is not opened. Neither are source-tagged alias references or recursive
+aliases. In particular, `_flat_self_fk` can deny a row the opened arm admits, so opening such an alias
+breaks the requirement that on be a subset of off.
+The target must also reach no inherited witness choice: its probe uses the ordinary target, whereas
+an advisory inherited positive can still select a revoked constant arm in the data statement. A fresh
+target yes through a fallback then does not prove the selected recheck holds. Retain the union in this
+case, including its sibling grants. This protects against a stale inherited choice; it is not needed
+when the inherited choice is current and the data unchanged. The inherited keeping rule itself is
+unchanged. Its union must not be TRUE for the actor's shape. Under G5, a source-tagged candidate is
+selected only when its own deadline guard is
+implied by the policy fence; otherwise retain its union. Select a deterministic qualifying arm, keep its
+actual live predicate, and omit its union siblings. Never replace the recheck by TRUE or discard an
+enclosing intersection or exclusion. The
 flattened recursive forms keep the unions they assemble themselves; no new yes selection is added there.
 
-Use `_find_constant_arms`'s meaning of a disjunct: open untagged same-type permissions named by a union,
-while retaining `&` and `-` boundaries. Thus `alias + x`, where `alias = c + y`, can select `c`; `(c & y) + x`
+Use `_find_constant_arms`'s meaning of a disjunct, restricted to nonrecursive aliases: open untagged
+same-type permissions named by a union, while retaining `&` and `-` boundaries. Thus `alias + x`, where
+`alias = c + y`, can select `c`; `(c & y) + x`
 cannot. Tags are not an eligibility ban: retain the selected arm's and enclosing expression's ordinary
 tags, deadlines and fence, without flattening across a tag that `_union_arms` keeps intact. For example,
 `(c + x) & y` can become `c & y`, and `(c + x) - y` can become `c - y`.
@@ -175,24 +196,25 @@ foreign keys when a compound sibling makes the union TRUE for the actor's shape.
 The ordinary relation owners still emit source filters, tuple caveats and expiry, content-type tests,
 null checks, live target membership and separate subqueries for multi-valued paths. The no and yes rules
 cannot bypass any of those conditions on a remaining arm. Correct, current no answers on identical
-data/verdicts preserve the ordinary lower-bound result. A stale no can miss a new grant. The deferred yes
-selection could lose a fallback sibling after its role is revoked; no such selection occurs in this
-release. Either design can only narrow under these guards. On the excluded side that reasoning reverses:
+data/verdicts preserve the ordinary lower-bound result; qualifying true answers do too. A stale no can
+miss a new grant. A stale yes can lose fallback siblings after revocation or expiry, until the scope
+ends or a fresh preparation. Its selected arm still rechecks live membership. Both rules can
+only narrow under these guards. On the excluded side that reasoning reverses:
 making `B` smaller in `A - B` can admit rows, so it is left alone.
 
-**Unresolved completeness conflict in F3/F5.** The ruled yes guards do not suffice for equality under true
-target answers. `_policy` retains expired extend/loosen arms in the tagged tree, and `_expression` adds
+**G5 resolves the completeness conflict in F3/F5.** Without the source-deadline condition, the other
+yes guards do not suffice for equality under true target answers. `_policy` retains expired extend/loosen arms in the tagged tree, and `_expression` adds
 their source deadline after compiling the target. Consider a live `viewer` arm plus an expired override
 `admin->member`: the fixed admin target can answer yes now, yet selecting that arm rechecks false and
 drops `viewer`. The union need not be shape-TRUE, and its target path can be empty. The policy fence does
 not close a scope freshly prepared after that source deadline. This narrows safely, but loses rows with
 fresh, correct answers and unchanged data. Separating probe signatures alone does not fix selection.
 
-Before pass 5, the owner must resolve this conflict between the listed guards and the equality requirement.
-The recommended additional condition is to select a source-tagged arm only when its own deadline guard
-is implied by the policy fence; otherwise retain its union. This is a local, memo-compatible condition,
-not a blanket exclusion of tagged subtrees, and it preserves the question map. It is a proposed amendment
-beyond the rulings, not an implemented or accepted condition. The no-only release does not need it.
+The coordinator adopted the proposal's recommended condition in G5: select a source-tagged arm only
+when its own deadline guard is implied by the policy fence; otherwise retain its union. An ahead fence
+at or before that deadline proves the guard. An expired source arm has no such proof. The arm's guard
+is still emitted, as are enclosing tags, intersections and exclusions. This local condition depends
+only on the compiler's fixed policy/fence and does not add path-history inputs to memoization.
 
 ### Pinning and kept statements
 
@@ -204,7 +226,7 @@ surfaces that already prepare a scope during outer compilation keep their isolat
 
 The new part of the scope statement key is exactly the sorted tuple
 `(target_type, target_name, fixed_id, answer)` for every discovered question in granting reach, with
-unknowns omitted. Known yes answers remain included even though they are not lowered. Exactly
+unknowns omitted. Known yes answers remain included whether or not an occurrence qualifies for selection. Exactly
 that map is handed to the compiler, which consults no answer outside it. There are no site paths, SQL
 signatures or actor ids in this part of the key. The mechanism's mode stays out of `_Operation.shape` and
 `unprofiled`, so it does not split existing discovery or inherited metadata caches.
@@ -212,7 +234,7 @@ signatures or actor ids in this part of the key. The mechanism's mode stays out 
 An empty answer map uses the ordinary template and cache entry. A positive own witness always has this
 empty map and `_scope_statement` returns `_constant_statement(operation, key)` directly; there is no
 separate `"constant"` scope-key partition. A nonempty map is keyed as specified even if
-position guards or the absence of yes lowering leave some of its answers unused. Actors with the same
+position or completeness guards leave some of its answers unused. Actors with the same
 existing shape/profile and answer map share a template. Key separation preserves the chosen completeness
 and predictable reuse; a wrong map applied only through the guarded lowerings would still narrow. The
 template key must describe every answer the compiler can use.
@@ -249,14 +271,14 @@ proved for positive untagged union references and single-valued field arrows; th
 of that mechanism. Multi-valued paths must retain separate source joins, and shape-TRUE targets can retain
 their non-null-FK behavior without requiring a target row.
 
-The new no lowering leaves relation owners in place rather than extending inherited inlining. The deferred yes design
-would retain its in-context recheck and apply the path and TRUE guards. Those guards protect
+The no lowering leaves relation owners in place rather than extending inherited inlining. Yes selection
+retains its in-context recheck and applies the path, TRUE and source-deadline guards. Those guards protect
 completeness and dangling-target behavior, without banning all tagged or recursive reach. Own and
 inherited witness signatures can be shared when their questions match; their keeping rules do not converge.
 
 ## Verification
 
-The implemented no path is covered by `tests/test_constant_arm_reach.py`, with module-level
+The implemented no and yes paths are covered by `tests/test_constant_arm_reach.py`, with module-level
 `django_db(transaction=True)` and `pg_delta`, in both `denormalized` and `registry` storage. The tests
 exercise the real preparation batch and the map pinned on `_Scope`; no test-only preparation wrapper
 remains. `application_shaped` and `subtracting_constants` supply fast seeds, with the remaining seeds
@@ -286,19 +308,69 @@ The on-path count tests run with the setting off and on. Their existing off pins
 | `test_keys_whose_constant_arms_overlap_share_each_arms_witness` | Equal signatures share their answers; the subsequent post read remains one statement. |
 | `test_a_member_of_another_role_has_the_witness_decide_the_constant_arms` | First/repeat remain 3/1; reach folds the negative inherited role arm, retaining PostgreSQL's bound. |
 
-**Mutation evidence, measured on this change.** Removing both `Bound.LOWER` and `_negated == 0` guards
-produced 24 forced-answer subset failures and 4 stale-exclusion failures, admitting denied rows. Removing
+**No-rule mutation evidence, measured during its implementation.** Removing both `Bound.LOWER` and
+`_negated == 0` guards produced 24 forced-answer subset failures and 4 stale-exclusion failures, admitting denied rows. Removing
 only `_negated == 0` produced 2 failures, both double-subtraction placement cases. This first mutation
 alone is not an overgrant counterexample: the remaining bound guard excludes odd negation. An independent
 reviewer reproduced the result: 32 failures with both guards removed, including 4 placement failures,
 and 2 with only the negation guard removed. All these cases pass with the guards in place. The mutations
 were restored and are not part of the implementation.
 
+**Yes-rule mutation evidence, measured in review-fix pass 3.1f.** Targeted SQLite runs, both storage
+layouts: removing the recursive-alias refusal failed the nullable-column equality case twice, with
+off `{2, 3}` and on `{1, 2, 3}`. Removing the tagged-alias refusal failed twice, with off `{1}` and
+on `{1, 2}`. Removing only the negation guard failed both nested-intersection double-subtraction SQL
+placement checks; this is not an overgrant counterexample. Accepting any known answer instead of only
+true failed all four mixed-answer cases (one union and sibling unions, both layouts), losing grants.
+
+Removing opened-alias path tracking alone passed both depth-limit cases: the new recursive-alias
+refusal prevents that search from opening `alias`. Removing both guards failed twice, with off `{2}`
+and on `{1, 2, 3}`. Thus this named case does not independently pin path tracking after the recursive-alias
+fix. The reviewer's plugin was used read-only for these path, tag, negation and answer mutations;
+the recursive-alias refusal was temporarily removed and restored byte-for-byte.
+
+**Full guard sweep at the phase gate for this rule.** Each guard of the selection removed in memory, one
+at a time, and this module's default tier run on SQLite in both storage layouts (450 tests pass
+unmutated):
+
+| Guard removed | Tests failed |
+|---|---|
+| The whole selection (control) | 46 |
+| Lower bound only | 8 |
+| Not under a negation | 2 |
+| Both of the above | 10 |
+| Target path empty | 6 |
+| Inherited witness choices in the target's reach | 2 |
+| Source deadline implied by the fence | 4 |
+| Union not TRUE for the actor's shape | 6 |
+| Unfiltered constant | 4 |
+| Uncaveated constant | 2 |
+| Source-tagged alias reference not opened | 2 |
+| The answer is yes | 4 |
+| Recursive alias not opened | 2 |
+| Candidate not folded by an own negative witness | 2 |
+| Opened aliases kept in the target path | 0; 4 with the recursive-alias refusal also removed |
+| Alias already cut at this identity not reopened | 0 |
+| Alias cycle already entered not reopened | 0 |
+
+The last three are not pinned by a test of their own. Path tracking, and the half of the cut test
+that compares the hop at which an alias was last seen, are redundant since the search refuses recursive
+aliases: an opened alias in the target's reach sits on a cycle through the candidate's arrow, so it is
+recursive and already refused. The alias-cycle half is argued unobservable: the arms of an alias already
+cut appear in an enclosing expansion of the same node. They stay as defence.
+
 **Coordinator's 0.41.0 phase-gate evidence.** Tier 1: 7,055 passed, 23 skipped and 43 expected
 failures, with ruff, `mypy --strict` and pyright clean. Tier 2 on PostgreSQL 18: 2,991 passed under server
 binding; client binding had 2,989 passed and 2 failures caused solely by changing server-cursor names.
 The review fix compares Django's SELECT and parameters before psycopg assigns those names. These are the
 coordinator's recorded wide runs, not a claim that this documentation pass reran either phase gate.
+
+**Coordinator's phase-gate evidence for the yes rule.** Tier 1: 7,209 passed, 27 skipped and 43 expected
+failures, with ruff, `mypy --strict` and pyright clean. Tier 2 on PostgreSQL 18: 3,149 passed under each
+binding. Policy benchmark (`tests/bench`, policy `angee`, size small, `today` against `reach`): every cell
+identical to 0.41.1 in SQL size, statement count and rows, because no benchmark actor holds a yes that is not
+also a positive own witness. The gain is shown by this module's policies and must be measured on a composed
+application policy. Tier 3 and the scale matrix were not run.
 
 **Coordinator's 0.41.0 benchmark evidence.** The exported application policy in
 [`tests/bench`](../../tests/bench/README.md), size `small`, PostgreSQL 18, median of 3, `today` against
@@ -341,16 +413,25 @@ alter the forced-answer, placement or stale-answer tests, the keeping rules or n
 
 `reach` is in `MECHANISMS`, `all` and the `today,reach,all` smoke comparison. The benchmark is outside the
 test tiers. The test-tier policy is unchanged; default-on adoption needs scale evidence. Yes-selection
-tests for expired source tags and the corresponding completeness ruling remain deferred with that path.
-That future verification must also cover stale yes after revocation with live siblings in granting and
-excluded positions, same-type aliases, entered target recursion and alias cycles, flattened recursive
-unions, tagged deadlines, compound shape-TRUE siblings and dangling foreign keys. The no-path evidence
-does not establish those unbuilt selection rules.
+coverage includes expired source tags under G5, stale yes after revocation or expiry, excluded positions, same-type
+aliases, entered target recursion and alias cycles, flattened recursive unions, tagged deadlines,
+compound shape-TRUE siblings and dangling foreign keys. The equality and forced-answer properties must
+include changed statements, so this coverage cannot pass with selection disabled.
+
+**Supplied 0.41.1 motivation for yes selection.** On a composed application policy with PostgreSQL 18,
+seven of 161 models paid for reach answers but gained nothing for a role holder. Data SQL plus probes
+rose, for example, from 24.5 to 112.8 KB, 307.9 to 376.8 KB, and 358.6 to 423.4 KB. A supplied prototype
+with yes selection and live rechecks returned the same rows while reducing examples from 266.8 to
+4.4 KB (planner memory 220 to 1.8 MiB), 165.2 to 9.9 KB, and 312.3 to 21.4 KB. For an actor without
+those roles, an example fell from 75.5 to 45.3 KB beyond the no-only saving. These are supplied prototype
+measurements, not measurements of this implementation or a performance promise; the benchmark was not
+rerun for this pass. The test module records statement bytes, id-set counts and unchanged preparation
+counts for a small policy with and without the fixed roles.
 
 ## Decisions for the owner
 
 The following design decisions were taken on the reviewer's recommendation. The proposal is accepted
-with no implemented and yes deferred; the unresolved qualification below still blocks yes selection:
+with both no lowering and guarded yes selection implemented; G5 adds the source-deadline condition:
 
 1. **F2 / judgement 3:** reach answers use the profile's keeping test plus fresh-only live targets.
    Extract one shared helper; leave own and inherited retention unchanged. This changes the initial brief.
@@ -374,15 +455,15 @@ Code qualifications to the review: `_expression` swaps the bound at each exclusi
 `depth_unknown` is incorrect. This also limits what a `_negated`-only mutation can prove. E016 rejects
 negative dependencies **within** a recursive component, not every exclusion in a recursive permission:
 `(owner - blocked) + parent->read` can have an external `blocked` dependency. F5's equal-target signature
-claim needs the source-guard qualification described above. In addition, F3's listed yes guards leave
-the fresh-answer equality conflict for expired source tags unresolved; the recommended additional
-condition needs an owner ruling before pass 5. F7's policy/shape memo must retain the existing
+claim needs the source-guard qualification described above. G5 resolves F3's fresh-answer equality
+conflict for expired source tags by requiring the fence to imply the selected arm's deadline guard. F7's policy/shape memo must retain the existing
 verdict-empty condition, with compiler-local treatment otherwise. None of these authorizes altering
 existing witnesses or relaxing the position guards.
 
 ## Build order
 
-Passes 1–4 are implemented; pass 5 is deferred in this release. Pass 6 records the review fixes and evidence.
+Passes 1–5 are implemented. Pass 6 records the review fixes and evidence; the later own-first order
+and G5 ruling refine preparation and yes selection respectively.
 The original staged order was:
 
 1. **Specification and switch.** Amend this proposal and `docs/ARCHITECTURE.md`; add the inert default and
@@ -410,9 +491,8 @@ The original staged order was:
    `tests/test_constant_arm_reach.py` covers aliases, revocation with live siblings on both sides of an
    exclusion, recursion-context guards, tags and dangling foreign keys; retain
    `tests/test_constant_arm_discovery.py` and `tests/test_inherited_witness_review.py`'s existing contracts.
-   This release ships no alone; any later yes lowering also needs evidence that it is worth its cost.
-   Resolve the expired-source-tag equality conflict above before implementing this pass; do not silently
-   accept fresh-answer narrowing or introduce an unruled eligibility condition.
+   G5 resolves the expired-source-tag conflict with the fence condition above. Correct current answers
+   still require equality; a case without that proof retains its union.
 6. **Measured results.** Update this proposal and `docs/ARCHITECTURE.md` to identify exactly what is
    implemented and measured, and add `CHANGELOG.md`'s **[Unreleased] / Added** entry for the experimental
    switch and narrowing contract. Do not claim an unbuilt yes path or revise old release entries.
@@ -431,24 +511,21 @@ The specification pass amended these pre-change sentences in `docs/ARCHITECTURE.
   Distinguish the reach mechanism's equality on unchanged data from permitted within-scope narrowing.
 
 The first pass registered and validated the setting while it was inert. This release documents the
-implemented no path, evaluator retention, cache costs and measured limits, and adds the experimental
-switch to the changelog. The existing test-tier policy is unchanged.
+implemented no and yes paths, evaluator retention, cache costs and measured limits. The existing
+test-tier policy is unchanged.
 
 ## Known limits
 
 - The second reach batch is not always necessary. When a permission has no own constant arms, or a
   first-batch answer cannot be kept, the reach questions could have been decided with the first batch;
   they cost one more statement on the first read instead. Not taken in 0.41.1.
-- `PermissionEvaluator._constant_witness_batch` still groups shared signatures and handles batches that
-  mix own, inherited and reach positions. The own-first order no longer produces such a batch, so that
-  handling and the test that exercises it are retained only until a separate cleanup of the batch.
 - No cost guarantee for a non-positive own witness: pending reach questions cost a second batch, and
   probes and more template variants can offset savings. Actors whose profiles already remove the arms
   can gain nothing while paying for remaining questions. Live-backed targets and this thread's
   uncommitted writes require fresh probes at each preparation. A positive own witness has no reach cost.
 - The library benchmark's planner memory and the scale matrix were not measured. The bound removes role
-  closures but retains a conservative planning estimate. The 512-entry template cache has no byte budget; fixed-target probe
-  templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
+  closures but retains a conservative planning estimate. The 512-entry template cache has no byte budget;
+  fixed-target probe templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
   remain. The supplied composed-policy measurement covers 0.41.0, not a scale guarantee for this order.
 - Review finding 6's positive-witness template duplication is removed: that witness now has no reach
   map and returns the existing constant statement. Its shared-refresh costs remain deferred: an
@@ -456,12 +533,24 @@ switch to the changelog. The existing test-tier policy is unchanged.
   not adopt a current reach answer. These can duplicate probes; their keeping rules are unchanged.
 - Correct answers can become stale between preparation and execution. A no can miss a new grant, including
   one exposed by expiry of an exclusion inside its target. A pinned map does not change at render after
-  a write. Existing own/inherited behavior can also make reads order-dependent; their rules are unchanged.
-- Every yes keeps the ordinary arm. The deferred selection's guards would still lose rows on a fresh
-  answer when the selected arm's source tag has expired; the proposed additional fence condition needs
-  an owner ruling. Filtered constants, entered target recursion, shape-TRUE unions and flattened recursive
-  unions are also outside that specified selection. Bare constant references and correlated subject
-  projections remain deferred. No works inside recursive and tagged granting expressions.
+  a write. A stale yes can lose sibling grants after revocation or expiry, until the scope ends or a fresh
+  preparation. Existing own/inherited behavior can also make reads order-dependent; their rules are unchanged.
+- Yes selection leaves unions intact for filtered or caveated constants, inherited witness choices
+  in the target's reach, entered target recursion or alias cycles, shape-TRUE unions, and source deadlines not implied by the policy fence. Flattened
+  recursive forms retain their own unions; bare constant references and correlated subject projections
+  remain deferred. These cases can still pay for answers that shorten no statement. No works inside
+  recursive and tagged granting expressions.
+- The selection search never opens source-tagged alias references or recursive aliases. Every negated
+  context is left alone, including an even number of exclusions where selection would be sound.
+- The TRUE proof compiles the whole union, so selection does not reduce compile time. The library
+  benchmark has no actor whose yes is not also a positive own witness; it shows no change for this rule.
+- Pre-existing `_flat_self_fk` defect, not fixed here: with a self foreign key to a nullable unique
+  column, the flattened recursive form does not test the row's own base when its target column is NULL.
+  For `parent` backed by that foreign key, `view = admin->member + parent->view` and
+  `read = view + viewer`, an actor holding admin is denied the row with a NULL target column and no
+  parent by a plain compile, although the policy grants it. A positive own witness inside an evaluator
+  scope admits it, even with reach off. Refusing to open recursive aliases prevents yes selection from
+  introducing another on/off discrepancy; it does not complete the ordinary flattened result.
 - The probe and data statement need not see one database snapshot; permitted lowering only removes rows.
   `read_snapshot()` alone does not change PostgreSQL's isolation level.
 
@@ -471,5 +560,5 @@ New permission semantics, a new backend or schema form, a public witness API, ca
 actor impersonation, membership/id-set prefetches into Python, model-ownership fact reads, cross-type
 enumeration, changes to three-state or point-check semantics, new raw SQL or database functions, a larger
 cache, changing isolation, default-on rollout, or the work reserved for proposals 0022 through 0025.
-This release implements discovery, probes, answer retention and pinning, the keyed scope map and guarded
-no lowering. Yes selection remains specified and deferred; it is not an authorizing shortcut.
+This release implements discovery, probes, answer retention and pinning, the keyed scope map,
+guarded no lowering and guarded yes selection. Neither is an authorizing shortcut.

@@ -5,6 +5,23 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.2] — 2026-12-03
+
+### Added
+
+- **Guarded yes selection for `REBAC_CONSTANT_ARM_REACH`.** A positive fixed-target answer can select
+  one unfiltered constant arrow in a granting union, retaining its live recheck. Selection preserves
+  equality with current answers through guards for recursion context, shape-TRUE unions, source deadlines
+  and stale inherited witness choices. Source-tagged and recursive aliases are never opened by the
+  selection search. A stale yes can narrow a read after revocation or expiry, until the scope ends or a
+  fresh preparation; it never widens the read. The
+  own-first preparation order, statement counts, keeping rules, keys and negative lowering are unchanged.
+
+### Removed
+
+- Unreachable mixed own/inherited/reach batch grouping. Preparation already submits separate batches
+  with distinct signatures; cross-batch answer sharing and retention are unchanged.
+
 ## [0.41.1] — 2026-12-03
 
 ### Changed
