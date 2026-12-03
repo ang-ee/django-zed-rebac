@@ -287,8 +287,10 @@ def counts(make, reads=3):
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("case", ["plain", "caveated_target", "expiring", "atomic"])
 @pytest.mark.parametrize("actor", [ADMIN, MEMBER], ids=["admin", "member"])
-def test_statement_counts(storage, case, actor, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_statement_counts(storage, case, actor, settings, reach):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     head = ""
     extra_thread = ""
     if case == "caveated_target":
@@ -499,8 +501,10 @@ def test_generic_fk_arrow(storage, actor, settings):
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("case", ["plain", "caveated_target", "expiring", "atomic"])
 @pytest.mark.parametrize("actor", [ADMIN, MEMBER], ids=["admin", "member"])
-def test_own_witness_statement_counts(storage, case, actor, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_own_witness_statement_counts(storage, case, actor, settings, reach):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     text = schema(
         "(admin->member + direct) + thread->read",
         extra_message="relation admin: scope/role // rebac:const=admin",

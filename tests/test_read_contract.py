@@ -1026,9 +1026,18 @@ def test_reach_switch_leaves_deferred_read_surfaces_unchanged(active, settings, 
 
     monkeypatch.setattr(read.CompileProgram, "constant_questions", unexpected)
     observations = []
+    executed = []
+
+    def capture(execute, sql, params, many, context):
+        # Compare Django's SELECT and parameters before psycopg assigns a
+        # different DECLARE cursor name to each enumeration.
+        executed.append((sql, params))
+        return execute(sql, params, many, context)
+
     for enabled in (False, True):
         settings.REBAC_CONSTANT_ARM_REACH = enabled
-        with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        executed.clear()
+        with evaluator_scope(), connection.execute_wrapper(capture):
             projection = list(
                 Post._base_manager.annotate(
                     allowed=permission_expression(
@@ -1062,7 +1071,7 @@ def test_reach_switch_leaves_deferred_read_surfaces_unchanged(active, settings, 
                 accessible,
                 held,
                 all_rows,
-                [query["sql"] for query in captured.captured_queries],
+                list(executed),
             )
         )
     assert observations[0] == observations[1]

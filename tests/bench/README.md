@@ -51,9 +51,14 @@ reads the actor's profile at every compile.
 `read` prints one line per scenario, actor and mechanism: rows read, statements, their SQL size, the wall time
 (median of `--repeats`), and with `--explain` on PostgreSQL the planning time, the execution time and the
 planner's memory, summed over the statements. A mechanism is a named set of settings (`today`, `structural`,
-`rows`, `named`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
+`reach`, `rows`, `named`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
 the first mechanism did. `plain` is `REBAC_ENABLED = False`: Django's own queries, with every row
 readable, as the floor the others can be compared with.
+
+`reach` enables `REBAC_CONSTANT_ARM_REACH`: fixed-target no answers fold granting constant arrows;
+yes answers keep the ordinary statement. `all` includes `reach`, and the smoke comparison runs
+`today,reach,all`. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
+scope after a change, never wider than the ordinary read.
 
 ## The cast
 

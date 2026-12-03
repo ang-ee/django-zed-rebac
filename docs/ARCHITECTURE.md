@@ -1262,7 +1262,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
-| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental; specified, not implemented. Decide fixed-target questions in a scope's reach to choose a statement that may narrow a read. The switch is registered but currently changes no read, even when true. See [Constant arms in reach](#constant-arms-in-reach-specified-not-implemented). |
+| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A yes changes no statement; yes lowering is deferred. See [Constant arms in reach](#constant-arms-in-reach). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
@@ -1309,8 +1309,7 @@ value it does not accept is read in one of three ways:
   (`rebac.E008`), and an unknown `REBAC_ZOOKIE_TRANSPORT` carries no Zookie,
   which affects freshness across requests and no permission (`rebac.E007`).
 
-The table is every setting the library recognizes. `REBAC_CONSTANT_ARM_REACH`
-is registered and validated but has no runtime reader yet. A `REBAC_*` name in
+The table is every setting the library recognizes. A `REBAC_*` name in
 the project's settings that is not in the table has no effect: a misspelled setting is not read, and
 the setting it was meant for keeps its default. `rebac.W017` names each such
 name, with the setting it is closest to where one is close. It reports a
@@ -2088,11 +2087,11 @@ recursive paths are bounded by `REBAC_DEPTH_LIMIT`. No arrow target,
 hierarchy row, fixed object or actor membership is selected into Python
 while building or rendering a scope. The exception is Boolean answers that
 choose the statement: inside an evaluator scope, preparation decides the
-permission's own and inherited constant arms (below). The specified
-[constant-arm reach mechanism](#constant-arms-in-reach-specified-not-implemented)
-extends this to fixed-target questions throughout its reach; that extension
-is not implemented yet. No target ids or memberships are returned by those
-probes. The statement reads tuples and backing rows in its own database snapshot.
+permission's own and inherited constant arms (below). With
+`REBAC_CONSTANT_ARM_REACH`, preparation also decides
+[fixed-target questions in granting reach](#constant-arms-in-reach). No target
+ids or memberships are returned by those probes. The statement reads tuples
+and backing rows in its own database snapshot.
 
 A policy reaches the same id set (an arrow's targets, a subject set's members)
 from many arms: a permission named by several others, a type reached through
@@ -2335,34 +2334,45 @@ bind the application clock at the start of outermost hooked SELECT compilation,
 so tuple expiration and timed override sites follow that instant. Enumeration's
 non-parametric branches have the two instants described under [The clock](#the-clock).
 
-##### Constant arms in reach (specified; not implemented)
+##### Constant arms in reach
 
-[Proposal 0026](./proposals/0026-constant-arms-decided-in-reach.md) specifies
-`REBAC_CONSTANT_ARM_REACH`, an experimental switch with default `False`. Only
-its registration and settings validation are implemented: neither value
-changes a read yet. The contract in this subsection is for the later build.
+[Proposal 0026](./proposals/0026-constant-arms-decided-in-reach.md) implements
+negative constant-arrow lowering behind `REBAC_CONSTANT_ARM_REACH`, an
+experimental switch with default `False`. Off leaves discovery, statements
+and witness counts unchanged. On prepares fixed-target Boolean answers and
+folds granting arrows answered no. A yes changes no statement; its specified
+lowering is deferred in this release.
 
-**Safety and completeness.** At the lower bound in a granting position,
-replacing a constant arm by false, or a union by one of its arms with its live
-recheck intact, is a subset of the ordinary result whatever the answer is.
-Answers decide completeness (rows lost), never admission. Keeping and keying
-preserve the intended choice; position guards preserve this property when
-the choice is composed with the rest of the permission.
+**Safety and completeness.** Replacing a granting lower-bound constant arm
+by false is a subset of the ordinary result whatever the answer is. Answers
+decide completeness (rows lost), never admission. Correct no answers on
+unchanged data/verdicts preserve rows. A stale no can miss a new grant; the
+prepared map remains pinned after a write. Keeping and keying preserve the
+intended choice, and position guards preserve the subset property under
+composition. Existing own/inherited witness behavior is unchanged.
 
 **Questions.** `CompileProgram` keeps the distinct sorted
 `(target_type, target_name, fixed_id)` questions per scoped permission root,
-for arrows through valid constant backings. Discovery may include questions
-reached through exclusions, tags and recursion; the compiler enforces the
-positions where an answer can be used. There are no site paths or rules about
-ancestors the compiler's memo forgets. Bare constant subject-set references
-are deferred; their current own/inherited handling remains.
+for arrows through valid constant backings. Discovery follows named
+permissions, arrow targets and subject sets, including tags and recursion,
+but never enters an exclusion's right operand, even under double subtraction.
+A question found elsewhere can also occur in an excluded position; the
+compiler guards each occurrence. There are no site paths or rules about
+ancestors the compiler's memo forgets. Bare constant references are deferred;
+their existing own/inherited handling remains. Invalid backings still raise
+at the ordinary relation owner (`rebac.E009`). A backing compiled by a target
+probe fails during preparation; an invalid source backing that discovery
+skips still fails when the data statement renders.
 
-One builder beside `Compiler.constant()` compiles a fixed target's ordinary
-lower bound at `At(type, Value(id), None, False)` with empty visits, no reach
-choices, the root operation's verdicts and the policy fence. Its kept
-statement has its own question key and `reads = (type,)`. A filtered constant
-probes the target alone: no can eliminate the arm; yes cannot select the
-filtered arm or discard its source filters. A known yes is still in the map.
+`Compiler.constant_target()` compiles a fixed target's ordinary lower bound
+at `At(type, Value(id), None, False)` with empty visits, no reach choices and
+the root operation's verdicts. Its statement owner applies the policy fence,
+with its own question key and `reads = (type,)`. A filtered constant probes the
+target alone: no eliminates the whole arm; yes keeps its source filters.
+A known yes remains in the map. A target that compiles to false without a
+database probe stays unknown: the ordinary compiler and `_left_out` retain
+their existing planner-bound decision.
+
 The existing witness batch executes one SELECT with one EXISTS per pending
 distinct SQL/parameter/actor/database signature, sharing raw Boolean answers
 with equivalent existing witnesses. Equal targets alone do not guarantee
@@ -2370,80 +2380,77 @@ equal signatures: a source arm's override tag can add a deadline condition.
 No id or membership is selected into Python.
 
 **Keeping.** Inside an evaluator scope without a supplied caveat context
-(`context is None`, not `{}`), a fresh reach answer is always usable. Remembered
-answers use the profile's keeping rule: unchanged policy and relationship
-generation, no explicit freshness, and no uncommitted relationship writes by
-this thread on the involved aliases. Live-backed target types are fresh-only
-and are probed at every preparation. An uncovered transaction or expiration
-anywhere in the schema does not make an answer unknown. A fresh answer from
-uncommitted writes is usable now but is not retained for reuse. Extract the
-profile's keeping test into one helper for it and reach preparation, preserving
-the profile's existing actor eligibility and alias handling; reach preparation
-checks its involved aliases. No evaluator, supplied context or unprepared
-question means unknown and applies no new choice. Existing own-witness and
-0018 advisory-inherited retention rules remain unchanged, even when their raw
-probe result is shared with a reach consumer.
+(`context is None`, not `{}`), a fresh reach answer is always usable.
+Remembered answers use the profile's keeping rule: unchanged policy, fence
+and relationship generation, no explicit freshness, and no uncommitted
+relationship writes by this thread on the involved aliases. Live-backed
+target types are fresh-only and are probed at every preparation. An
+uncovered transaction or expiration anywhere in the schema does not make an
+answer unknown. An expiring exclusion inside a target can therefore leave
+a remembered no stale. A fresh answer from uncommitted writes is usable now
+but is not retained for reuse.
 
-**Lowering.** Both rules require `bound is Bound.LOWER` and `_negated == 0`,
-leaving every excluded context alone, double subtraction included. The memo
-already distinguishes bounds, the target's relevant visit path, depth probes
-and negated context; substitution must depend only on these inputs and the
-compiler's fixed policy, actor shape and answer map.
+`_profile_generations` shares the keeping test between profile and reach
+preparation. Profile actor eligibility and alias handling are unchanged;
+reach checks its read, schema and relationship-check aliases. No evaluator,
+supplied context or unprepared question means unknown and applies no new
+choice. Existing own-witness and 0018 advisory-inherited retention rules
+remain unchanged, even when their raw probe result is shared with reach.
 
-- A no applies in `_const_relation` for an arrow, including recursive interiors
-  and tagged expressions. It does not need the TRUE-for-shape guard. Source
-  filters and other relation conditions remain on every arm that is kept.
-- A yes selects an unfiltered constant arrow only in `_expression`'s union
-  lowering, where `_path(target_key, visits)` is empty and the union is not
-  TRUE for the actor's shape. Retain its full in-context recheck and enclosing
-  intersections, exclusions, tags and deadlines. Use `_find_constant_arms`'s
-  disjunct meaning: open untagged same-type permissions named by a union,
-  retaining the boundaries of `&`, `-` and tagged syntax. The flattened
-  recursive forms keep the unions they assemble themselves.
-- Prove the TRUE guard as `_find_constant_arms` does, in a separate ordinary
-  compiler at the empty identity without a profile or choices. Its exploratory
-  id sets stay out of the statement. Memoize by policy and actor shape when
-  verdicts are empty, otherwise on the compiler. This yes-only guard preserves
-  `fk IS NOT NULL` and dangling targets for a shape-TRUE union.
+**Implemented lowering.** A no applies in `_const_relation` only to an arrow
+(`target is not None`), where `bound is Bound.LOWER` and `_negated == 0`.
+Every excluded context is left alone, double subtraction included. Recursive
+interiors and tagged expressions are covered. No TRUE-for-shape proof is
+needed; the ordinary Boolean algebra absorbs false beside TRUE. Source
+filters and other relation conditions remain on every arm that is kept.
+The memo already distinguishes bounds, the relevant visit path, depth probes
+and negated context; the answer map is fixed for its compiler.
 
-A stale no may miss a new grant; a stale yes may lose fallback grants after
-its live recheck fails. Correct no answers on unchanged data/verdicts preserve
-the ordinary lower bound. The yes equality contract needs one further ruling:
-an expired source override can have a true fixed-target answer but a false
-arm recheck, so selecting it drops live siblings even in a fresh scope. The
-policy retains those tagged arms after their deadline. Proposal 0026 records
-this conflict and recommends requiring the policy fence to imply a selected
-arm's own deadline guard; that extra condition is not yet ruled or implemented.
-Do not build yes until this completeness issue is resolved. Keep the excluded side intact:
-shrinking `B` in `A - B` could admit rows. Tagged syntax is not a blanket
-exclusion from the mechanism, and no keeps working inside recursive forms.
+**Yes lowering: specified and deferred.** The optional design selects an
+unfiltered constant arrow in a union only with the same position guard,
+an empty `_path(target_key, visits)` and a proof that the union is not TRUE
+for the actor's shape. It would retain the arm's full in-context recheck and
+enclosing intersections, exclusions, tags and deadlines. Its disjunct meaning
+opens untagged same-type permission aliases while retaining `&`, `-` and tagged
+syntax boundaries; flattened recursive unions would remain unchanged. The
+TRUE proof would use a separate ordinary compiler without a profile or choices,
+keeping its exploratory id sets out of the statement, and be memoized per
+policy/shape only when verdicts are empty. These rules preserve non-null FK
+behavior and dangling targets.
+
+That design still has an unresolved completeness blocker: an expired source
+override can have a true fixed-target answer but a false arm recheck, so
+selecting it drops live siblings even in a fresh scope. The policy retains
+those tagged arms after their deadline. Proposal 0026 recommends requiring
+the policy fence to imply a selected arm's own deadline guard; that condition
+is not yet ruled or implemented. This release does not select any yes arm.
 
 **Planner's bound.** A pinned no retains `_BOUND` on PostgreSQL where the
-source is not one object, under the same position guard. This uses
-`_left_out`'s vendor/object conditions without requiring a profile or an
-exploratory unprofiled compile. Reuse the existing one-bound algebra and
-relation propagation. There is no new bound in a witness, one-object
-predicate, upper bound or excluded context, and none on other vendors.
+source is not one object, under the lowering guard. This uses `_left_out`'s
+vendor/object conditions without requiring a profile or an exploratory
+unprofiled compile. Existing one-bound algebra and relation propagation keep
+one bound per id set. There is no new bound in a witness, one-object predicate,
+upper bound or excluded context, and none on other vendors. Compile-time false
+targets stay unknown rather than introducing a reach bound.
 
-**Preparation and surfaces.** Pin the map as a new `_Scope` field beside
-`witness` and `inherited`; leave `operation` unset so statement keeping and
-bounded-identity selection remain available. `_accessible_branches` prepares
-with its branch operation and freshness flag, then passes only the answers.
+**Preparation and surfaces.** The map is pinned on `_Scope` beside `witness`
+and `inherited`; `operation` remains unset so statement keeping and bounded
+identity selection remain available. `_accessible_branches` prepares with
+its branch operation and freshness flag, then passes only the answers.
 Prepared rendering runs no new probe. The mechanism covers concrete-actor
-queryset scopes and embeddings, permission expressions, and the model-row
-branches of `held`, `held_many` and `accessible`. Correlated `SubjectIdentity`
-projections, including named branches which do have concrete actors, are
-deferred to keep their existing preparation/operation ownership. Point checks,
-bulk checks, subject lookups, `grants_all`, tuple-only enumeration and non-row
-candidates retain their paths. Enforcement off performs no reach preparation.
+queryset scopes and embeddings, permission expressions, and model-row branches
+of `held`, `held_many` and `accessible`. Correlated `SubjectIdentity`
+projections, including named branches with concrete actors, remain deferred.
+Point checks, bulk checks, subject lookups, `grants_all`, tuple-only enumeration
+and non-row candidates retain their paths. Enforcement off prepares no reach
+answers.
 
-The answer key is specified below. Implement and measure no before yes; yes
-is built only if those measurements justify it, and a first release may ship
-no alone. Proposal 0026's verification requires true-answer equality and
-forced-answer subset properties, excluded-side stale cases with pinned-choice
-assertions, placement assertions and reported mutation evidence, both storage
-layouts and PostgreSQL bounds with profiles both on and off. None of those
-permission tests or measurements is claimed by the inert switch.
+The key below includes the exact map handed to the compiler. Tests cover
+true-answer equality, forced-answer subsets, pinned stale answers, excluded
+placement and PostgreSQL bounds with both bindings and profiles on/off, in
+both storage layouts. The proposal records the guard mutations and the
+coordinator's phase-gate and benchmark evidence. Yes lowering remains deferred;
+its specification is not a claim of implementation or verification.
 
 #### Kept statements and the policy fence
 
@@ -2451,8 +2458,8 @@ A statement is compiled once and kept as Django's SQL with placeholders.
 Its body and ordered id-set definitions are frozen SQL and parameter tuples,
 not retained Django query graphs. Embedding binds parameters and registers
 these definitions without asking Django to render the kept statement again.
-The statement cache retains at most 512 templates, least recently used evicted
-first. These immutable fragments carry no query graphs. There is no byte budget;
+The statement cache retains at most 512 templates, including fixed-target
+probe templates, least recently used evicted first. These immutable fragments carry no query graphs. There is no byte budget;
 memory depends on the sizes of those bounded entries.
 The assembled SQL text has its own 512-entry least-recently-used cache, keyed by
 connection alias and vendor, body SQL, ordered definition names/SQL/materialization and
@@ -2466,11 +2473,11 @@ alias and vendor, depth limit, active relationship model and scope model, and in
 scope the actor's grant profile (see [Actor grant profiles](#actor-grant-profiles)).
 The current scope key also distinguishes its own-arm fold and positive
 inherited choices. It carries no fetched membership lists or per-row fact
-verdicts. The specified, not-yet-implemented
-[reach mechanism](#constant-arms-in-reach-specified-not-implemented) adds exactly
+verdicts. The
+[reach mechanism](#constant-arms-in-reach) adds exactly
 the sorted tuple of `(target_type, target_name, fixed_id, answer)` for all
-questions in the scoped permission's reach, unknowns omitted. Fixed ids here
-are policy names, not fetched actor facts; known answers are included even
+discovered questions in the scoped permission's granting reach, unknowns
+omitted. Fixed ids here are policy names, not fetched actor facts; known answers are included even
 when a position guard leaves them unused. Exactly this map is handed to the
 compiler, which consults no answer outside it. An empty map shares today's
 template and cache entry. The mode stays out of `_Operation.shape` and
@@ -2588,14 +2595,13 @@ Experimental, [proposal 0020](./proposals/0020-switchable-read-mechanisms.md). E
 default and changes no statement while it is off. They exist so that a consumer can turn one on, compare cost and
 results on its own reads (`rebac.testing.compare_mechanisms`, the [policy benchmark](#the-policy-benchmark)) and
 decide. The existing mechanisms retain their result contracts and the limits below, falling back where they
-cannot handle a policy. The specified reach mechanism adds a different contract: correct no answers on unchanged
-data preserve results, while stale choices may narrow a read, never widen it. The optional yes path's equality
-contract still needs the source-deadline ruling described above. The mechanism is not implemented yet;
-the registered switch currently changes no statement or result, even when true.
+cannot handle a policy. Reach has a different contract: correct no answers on unchanged data preserve
+results, while stale answers may narrow a read, never widen it. Lowering of no answers is implemented; every yes
+keeps the ordinary arm. The specified yes lowering is deferred pending the source-deadline ruling above.
 
 | Setting | What it does | What keeps the compiled statement |
 |---|---|---|
-| `REBAC_CONSTANT_ARM_REACH` | **Specified, not implemented.** Fixed-target Boolean questions choose smaller lower-bound scope statements; see [Constant arms in reach](#constant-arms-in-reach-specified-not-implemented) | Currently every statement. Once implemented: unknown answers and excluded positions keep the ordinary arm; filtered constants, entered target recursion, shape-TRUE unions and flattened recursive unions keep their union on yes |
+| `REBAC_CONSTANT_ARM_REACH` | Fixed-target no answers fold granting constant arrows in lower-bound scope statements; see [Constant arms in reach](#constant-arms-in-reach) | Unknown and every yes keep the arm, as do every negated context (double subtraction included), upper bounds, bare constant references and deferred surfaces |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
@@ -2985,6 +2991,17 @@ a stronger order uses a stronger transaction protocol of its own.
   first refreshes the shared answer and can make a later child read admit
   those grants. This order dependence ends with the evaluator scope; it is
   not limited to already prepared querysets or out-of-band writers.
+- With `REBAC_CONSTANT_ARM_REACH`, a pinned no can miss a grant made after
+  preparation, including one exposed by expiry of an exclusion in the target.
+  Reach answers are reusable across uncovered transactions and tuple expiry;
+  fresh preparations re-probe after library writes, while writes outside the
+  library may leave remembered answers until explicit freshness or a new
+  evaluator scope. Live-backed targets are always re-probed. Existing prepared
+  maps never change at render. These choices only narrow a read. Extra probe
+  statements and answer-map variants can offset smaller data statements;
+  probe templates share the 512-entry cache. Yes lowering is deferred. See
+  proposal 0026 for measured administrator overhead and the unmeasured scale
+  and planner-memory limits.
 - A cached check can be wider than the database. `PermissionEvaluator.check()`
   (also behind `check_field_access()`, and what GraphQL resolvers reach through
   the adapter's evaluator) and the field-visibility memo keep their answers for
@@ -3903,6 +3920,17 @@ name and the call states no explicit `consistency` or `at_zookie`; elsewhere
 a `True` is decided again and a `False` selects the statement with every arm.
 `invalidate()` forgets it, a tuple write through the library changes its key,
 and `stats()` reports it as `constant_witness_entries`.
+
+With `REBAC_CONSTANT_ARM_REACH`, the evaluator also keeps fixed-target
+Boolean answers in this bounded witness cache, with separate reach retention
+metadata. Equivalent probes share SQL and raw answers without changing own
+or inherited reuse rules. Reach follows the profile's generation and
+uncommitted-write checks, with live-backed targets fresh-only; explicit
+freshness re-probes, and `invalidate()` or a new scope forgets the answers.
+Neither an uncovered transaction nor tuple expiry alone prevents reuse.
+These answers choose only granting negative folds. A prepared `_Scope` keeps
+its map even after invalidation; it can miss new grants but cannot add rows.
+`stats()` counts shared entries under `constant_witness_entries`.
 
 The old `accessible_cached`, `enable_accessible_cache`, and
 `disable_accessible_cache` helpers were removed in 0.5. Use

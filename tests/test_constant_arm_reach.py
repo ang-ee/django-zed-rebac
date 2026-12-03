@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import random
 from contextlib import nullcontext
 from dataclasses import replace
@@ -20,6 +19,7 @@ from rebac.backends import local as local_module
 from rebac.compile import At, Bound, Compiler, read
 from rebac.compile.predicate import _BOUND, _FALSE
 from rebac.composition import ArmTag, TaggedComposition
+from rebac.errors import SchemaError
 from rebac.evaluator import PermissionEvaluator
 from rebac.models import active_relationship_model
 from rebac.testing import install_schema
@@ -78,7 +78,7 @@ def operation(local, *, context=None, actor=ACTOR, policy=None):
 def prepare(local, root=ROOT, *, fresh=False, context=None, actor=ACTOR):
     op = operation(local, context=context, actor=actor)
     with CaptureQueriesContext(connection) as captured:
-        answers = read._constant_reach_answers(op, root, fresh=fresh)
+        _, answers = read._constant_witnesses(op, (), fresh=fresh, reach=root)
     return answers, [query["sql"] for query in captured.captured_queries]
 
 
@@ -102,7 +102,19 @@ def test_a_source_deadline_keeps_a_different_signature(local):
         {id(arm): ArmTag(timezone.now() + timedelta(hours=1), "source-deadline")},
         {},
     )
-    op = operation(local, policy=replace(policy, tagged=tagged))
+    # Warm the original key first: a tagged policy must not reuse that probe
+    # or any of the original policy's mutable discovery memos.
+    read._constant_arm_statement(operation(local, policy=policy), OWN, 0)
+    tagged_policy = read._Policy(
+        key=(*policy.key, "source-deadline"),
+        snapshot=policy.snapshot,
+        tagged=tagged,
+        effective=policy.effective,
+        program=read.CompileProgram.build(tagged.schema),
+        selected_at=policy.selected_at,
+        caveat_deadlines=policy.caveat_deadlines,
+    )
+    op = operation(local, policy=tagged_policy)
     own = read._constant_arm_statement(op, OWN, 0)
     target = read._constant_target_statement(op, OWN, ADMIN)
     assert isinstance(own, read._Kept) and isinstance(target, read._Kept)
@@ -167,7 +179,7 @@ def test_probes_use_the_root_operations_prepared_caveat_verdicts():
         verdicts = op.verdicts(ROOT)
         assert not verdicts.empty
         with CaptureQueriesContext(connection) as captured:
-            assert read._constant_reach_answers(op, ROOT) == {ADMIN: True, STAFF: False}
+            assert read._constant_witnesses(op, (), reach=ROOT)[1] == {ADMIN: True, STAFF: False}
         assert len(captured) == 1
         assert op.verdicts(ROOT) is verdicts
 
@@ -198,9 +210,9 @@ def test_own_and_reach_consumers_share_equivalent_answers(local, own_first, held
         with CaptureQueriesContext(connection) as captured:
             if own_first:
                 assert read._constant_witness(op, OWN) is held
-                assert read._constant_reach_answers(op, OWN) == {ADMIN: held}
+                assert read._constant_witnesses(op, (), reach=OWN)[1] == {ADMIN: held}
             else:
-                assert read._constant_reach_answers(op, OWN) == {ADMIN: held}
+                assert read._constant_witnesses(op, (), reach=OWN)[1] == {ADMIN: held}
                 assert read._constant_witness(op, OWN) is held
     assert len(captured) == 1
 
@@ -226,7 +238,7 @@ def test_a_changed_policy_cannot_reuse_a_previous_answer(local):
     with evaluator_scope():
         assert prepare(local, OWN)[0] == {ADMIN: True}
         local.set_schema(parse_zed(SCHEMA.replace("direct + includes->member", "nil")))
-        assert prepare(local, OWN)[0] == {ADMIN: False}
+        assert prepare(local, OWN)[0] == {ADMIN: None}
 
 
 @pytest.mark.parametrize("rollback", [False, True])
@@ -267,6 +279,96 @@ def test_expiration_elsewhere_does_not_disable_reach_retention():
         assert prepare(local, OWN) == ({ADMIN: False}, [])
         # The own witness's stricter negative rule remains unchanged.
         assert read._constant_witness(operation(local), OWN) is None
+
+
+@pytest.mark.parametrize("excluded", [False, True], ids=["grant", "exclusion"])
+def test_expiration_in_the_target_keeps_answers_but_not_authority(settings, monkeypatch, excluded):
+    clock = {"now": timezone.now()}
+    monkeypatch.setattr(timezone, "now", lambda: clock["now"])
+    deadline = clock["now"] + timedelta(minutes=1)
+    text = SCHEMA.replace(
+        "(viewer + admin->member) & (viewer + staff->member)",
+        "(viewer + admin->member) & authenticated",
+    )
+    if excluded:
+        text = text.replace(
+            "relation direct: auth/user",
+            "relation direct: auth/user\nrelation blocked: auth/user with expiration",
+        ).replace("direct + includes->member", "direct - blocked")
+    else:
+        text = text.replace(
+            "relation direct: auth/user", "relation direct: auth/user with expiration"
+        )
+    local = install_schema("use expiration\n" + text)
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR),
+            grant() if excluded else replace(grant(), expires_at=deadline),
+            *([replace(grant(), relation="blocked", expires_at=deadline)] if excluded else []),
+        ]
+    )
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_ACTOR_PROFILES = False
+    with evaluator_scope():
+        condition = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        [pinned] = condition.children
+        assert pinned.answers == {ADMIN: not excluded}
+        prepared = Post._base_manager.filter(condition)
+        assert set(prepared.values_list("pk", flat=True)) == ({1} if excluded else {1, 2})
+        clock["now"] = deadline + timedelta(seconds=1)
+        # Neither expiry nor an uncovered transaction invalidates the kept
+        # Boolean. The target's expiring exclusion can make that no stale.
+        assert prepare(local) == ({ADMIN: not excluded}, [])
+        with CaptureQueriesContext(connection) as captured:
+            stale = set(prepared.values_list("pk", flat=True))
+        assert len(captured) == 1
+        assert pinned.answers == {ADMIN: not excluded}
+        settings.REBAC_CONSTANT_ARM_REACH = False
+        ordinary = set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True))
+        settings.REBAC_CONSTANT_ARM_REACH = True
+        assert stale == {1} and stale <= ordinary
+        assert ordinary == ({1, 2} if excluded else {1})
+        fresh, sql = prepare(local, fresh=True)
+        assert fresh == {ADMIN: excluded} and len(sql) == 1
+        assert pinned.answers == {ADMIN: not excluded}
+    with evaluator_scope():
+        fresh = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        assert fresh.children[0].answers == {ADMIN: excluded}
+        assert set(Post._base_manager.filter(fresh).values_list("pk", flat=True)) == ordinary
+
+
+@pytest.mark.parametrize("reach", [False, True])
+@pytest.mark.parametrize("in_target", [False, True], ids=["source", "target"])
+def test_invalid_constant_backing_reports_e009_when_compiled(settings, reach, in_target):
+    from rebac.checks import check_field_backed_relations
+
+    text = (
+        SCHEMA.replace(
+            "relation direct: auth/user",
+            "relation broken: auth/user // rebac:const=1\nrelation direct: auth/user",
+        ).replace("direct + includes->member", "direct + broken")
+        if in_target
+        else SCHEMA.replace('"title":"public"', '"missing":true')
+    )
+    # The target's declaring type has no model; the source's filter names no
+    # column. Both remain the ordinary relation owner's error to report.
+    local = install_schema(text)
+    settings.REBAC_CONSTANT_ARM_REACH = reach
+    settings.REBAC_ACTOR_PROFILES = False
+    assert any(issue.id == "rebac.E009" for issue in check_field_backed_relations())
+    with evaluator_scope():
+        if reach and in_target:
+            with pytest.raises(SchemaError, match=r"rebac\.E009"):
+                local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        else:
+            # Discovery skips an invalid source backing; without a target
+            # probe that compiles it, the failure remains at rendering.
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            with pytest.raises(SchemaError, match=r"rebac\.E009"):
+                Post._base_manager.filter(condition).query.sql_with_params()
 
 
 def test_explicit_freshness_redecides_and_keeps_the_new_answer(local):
@@ -485,10 +587,12 @@ def test_the_switch_preserves_rows_and_yes_keeps_data_sql(
     expected = [public.pk, private.pk] if action == "own" and member else [public.pk]
     assert results == [expected, expected]
     assert statements[0]
-    if member:
+    if member or profiles:
         assert statements[0] == statements[1]
     assert prepared and all(scope.operation is None for scope in prepared)
-    assert any(scope.answers for scope in prepared)
+    # A profile that proves the target false leaves the reach answer unknown,
+    # preserving the ordinary statement and its existing planner bounds.
+    assert any(scope.answers for scope in prepared) is (member or not profiles)
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -771,8 +875,8 @@ def test_forced_reach_answers_are_subsets(
         ordinary_sql = ordinary.query.sql_with_params()
     with evaluator_scope():
         op = read._Operation.begin(local, actor, "default")
-        actual = read._constant_reach_answers(op, root)
-    assert all(answer is not None for answer in actual.values())
+        _, prepared = read._constant_witnesses(op, (), reach=root)
+        actual = {question: answer for question, answer in prepared.items() if answer is not None}
     questions = sorted(actual)
     variants = [
         ("true", actual),
@@ -886,26 +990,46 @@ def test_excluded_occurrences_are_not_lowered_even_under_double_subtraction(
 
 @pytest.mark.parametrize("excluded", [False, True], ids=["granting", "excluded"])
 @pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
-def test_a_pinned_no_stays_stale_after_a_role_grant(settings, monkeypatch, excluded, rollback):
+@pytest.mark.parametrize("outside", [False, True], ids=["library", "outside-library"])
+def test_a_pinned_no_stays_stale_after_a_role_grant(
+    settings, monkeypatch, excluded, rollback, outside
+):
     expression = (
         "(viewer + admin->member) - admin->member"
         if excluded
         else "(viewer + admin->member) & authenticated"
     )
     local = install_schema(
-        SCHEMA.replace("(viewer + admin->member) & (viewer + staff->member)", expression)
+        SCHEMA.replace("(viewer + admin->member) & (viewer + staff->member)", expression).replace(
+            "relation direct: auth/user", "relation staged: auth/user\nrelation direct: auth/user"
+        )
     )
     settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = True
     Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
-    local.write_relationships([RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)])
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR),
+            *([replace(grant(), relation="staged")] if outside else []),
+        ]
+    )
     with evaluator_scope():
         condition = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
         [pinned] = condition.children
         assert pinned.answers == {ADMIN: False}
         prepared = Post._base_manager.filter(condition)
         with transaction.atomic():
-            local.write_relationships([grant()])
+            if outside:
+                generation = local_module._relationship_generation
+                assert (
+                    active_relationship_model()
+                    ._base_manager.filter(relation="staged")
+                    .update(relation="direct")
+                    == 1
+                )
+                assert local_module._relationship_generation == generation
+            else:
+                local.write_relationships([grant()])
 
             def no_probe(*args, **kwargs):
                 pytest.fail("a prepared scope must not re-decide its stale answer")
@@ -916,7 +1040,7 @@ def test_a_pinned_no_stays_stale_after_a_role_grant(settings, monkeypatch, exclu
             assert len(captured) == 1
             assert pinned.answers == {ADMIN: False}
             fresh = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
-            assert fresh.children[0].answers == {ADMIN: True}
+            assert fresh.children[0].answers == {ADMIN: not outside}
             settings.REBAC_CONSTANT_ARM_REACH = False
             ordinary = set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True))
             settings.REBAC_CONSTANT_ARM_REACH = True
@@ -930,6 +1054,13 @@ def test_a_pinned_no_stays_stale_after_a_role_grant(settings, monkeypatch, exclu
         assert pinned.answers == {ADMIN: False}
         after = set(prepared.values_list("pk", flat=True))
         assert after == ({1} if rollback or not excluded else set())
+    # A fresh evaluator after the transaction sees the committed grant, or
+    # its rollback, even when the writer never invalidated the old evaluator.
+    with evaluator_scope():
+        fresh = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        assert fresh.children[0].answers == {ADMIN: not rollback}
+        expected = {1} if rollback else set() if excluded else {1, 2}
+        assert set(Post._base_manager.filter(fresh).values_list("pk", flat=True)) == expected
 
 
 @pytest.mark.parametrize("tagged", [False, True])
@@ -980,7 +1111,7 @@ def test_no_reaches_recursive_interiors_and_tagged_constants(settings, monkeypat
     )
 
 
-def test_a_representative_nested_no_shortens_sql(settings, monkeypatch, tmp_path):
+def test_a_representative_nested_no_shortens_sql(settings, monkeypatch):
     settings.REBAC_ACTOR_PROFILES = False
     schema, tuples, labels = policies.subtracting_constants(0)
     local = install_schema(schema)
@@ -1022,25 +1153,39 @@ def test_a_representative_nested_no_shortens_sql(settings, monkeypatch, tmp_path
     assert after < before
     if connection.vendor != "postgresql":
         assert "(SELECT FALSE)" not in statements[1]
-    # A test artifact, not a benchmark: retain the actual SQL and its measured
-    # length so a pass report can quote the observation without another run.
-    for name, sql in zip(("before", "after"), statements, strict=True):
-        (tmp_path / f"{name}.sql").write_text(sql + "\n")
-    (tmp_path / "reach-sql-length.json").write_text(
-        json.dumps(
-            {
-                "before": before,
-                "after": after,
-                "vendor": connection.vendor,
-                "storage": settings.REBAC_LOCAL_BACKEND_STORAGE,
-                "seed": 0,
-                "generator": "subtracting_constants",
-            },
-            sort_keys=True,
-            indent=2,
-        )
-        + "\n"
-    )
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize("profiles", [False, True])
+def test_postgresql_compile_time_false_stays_unknown_and_keeps_ordinary_sql(
+    settings, monkeypatch, profiles
+):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL's planner bound")
+    local = install_schema(SCHEMA.replace("direct + includes->member", "nil"))
+    settings.REBAC_ACTOR_PROFILES = profiles
+    Post._base_manager.bulk_create([Post(id=1, title="public"), Post(id=2, title="private")])
+    local.write_relationships([RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a compile-time false should need no database probe")
+
+    monkeypatch.setattr(read, "_probe_root", unexpected)
+    statements = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            condition = local.queryset_filter(
+                model=Post, subject=ACTOR, action="read", using="default"
+            )
+            assert condition.children[0].answers == {}
+            rows = Post._base_manager.filter(condition).values_list("pk", flat=True)
+            assert list(rows) == [1]
+            statements.append(rows.query.sql_with_params())
+            if enabled:
+                assert prepare(local)[0] == {ADMIN: None, STAFF: None}
+    assert statements[0] == statements[1]
+    assert "(SELECT FALSE)" not in statements[1][0]
 
 
 @pytest.mark.postgresql

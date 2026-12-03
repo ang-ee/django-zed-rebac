@@ -882,18 +882,6 @@ def _constant_target_statement(
     return operation.statement(("constant-target", question), verdicts, build)
 
 
-def _constant_reach_answers(
-    operation: _Operation, root: Key, *, fresh: bool = False
-) -> dict[tuple[str, str, str], bool | None]:
-    """Prepare reach answers alone, through the same batch as scope witnesses.
-
-    Unknown outside an evaluator or with supplied caveat context. Fresh yes
-    and no are usable; retention follows the profile, with live targets
-    fresh-only. Own and inherited consumers keep their existing batch rules.
-    """
-    return _constant_witnesses(operation, (), fresh=fresh, reach=root)[1]
-
-
 def _probe_root(using: str) -> models.QuerySet[SchemaGeneration]:
     """A probe executes its own statement, even during another one's compilation."""
     return ctes.share_id_sets(SchemaGeneration.objects.using(using).filter(pk=1))
@@ -999,7 +987,8 @@ def _constant_witnesses(
         for question in questions:
             probe = _constant_target_statement(operation, reach, question)
             if isinstance(probe, bool):
-                reach_answers[question] = probe
+                # A compile-time false needs no reach choice: the ordinary
+                # compiler and _left_out retain its existing planning size.
                 continue
             signature = (probe.sql, probe.params, operation.actor, operation.using)
             own_generation = _backend_cache_key(operation.backend, question[0], operation.using)
@@ -1554,6 +1543,9 @@ def _scope_statement(
     arms alone; when ``False`` it is the policy's without them. ``inherited``
     selects the targets' constant rechecks alone, retaining live membership.
     Revocation may deny other inherited grants until a fresh evaluator scope.
+    ``answers`` is the scope's pinned fixed-target map, also part of this
+    statement's key. A no folds only a granting lower-bound arrow; yes keeps
+    its ordinary predicate. A stale no can miss a new grant, never add rows.
     """
     if witness and not answers:
         return _constant_statement(operation, key)
@@ -1570,8 +1562,8 @@ def _scope_statement(
             actor_identity=actor_identity,
         )
         if witness:
-            # The same all-row gate as _constant_statement, partitioned by
-            # the pinned map even before the compiler uses these answers.
+            # The same all-row gate as _constant_statement, with the pinned
+            # map keyed and applied to its granting constant arrows.
             condition = compiler.constant(key)
             if is_false(condition) or is_true(condition):
                 return False
@@ -1795,9 +1787,11 @@ def scope_expression(
     using: str,
     identity: Expression | None = None,
 ) -> Expression:
-    """The Boolean scope of ``model`` rows, its policy, caveat verdicts and
-    constant-arm witness pinned now.
+    """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
+    own/inherited witnesses and fixed-target reach answers pinned now.
 
+    Rendering reuses these choices without another probe. Unknown answers
+    are omitted; the remaining map keys and selects the scope statement.
     ``identity`` replaces the scope's own identity column, for a caller that
     resolved it through another query path.
     """
