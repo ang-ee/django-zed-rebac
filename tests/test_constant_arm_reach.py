@@ -1,7 +1,9 @@
-"""Fixed-target preparation, pinned scope answers and keys, without lowering."""
+"""Fixed-target preparation and guarded negative lowering; yes leaves the SQL alone."""
 
 from __future__ import annotations
 
+import json
+import random
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -9,19 +11,21 @@ from datetime import timedelta
 import pytest
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
-from django.db.models import Exists, OuterRef, Subquery
+from django.db.models import Exists, OuterRef, Subquery, Value
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from rebac import ObjectRef, RelationshipTuple, SubjectRef, evaluator_scope, permission_expression
 from rebac.backends import local as local_module
-from rebac.compile import read
+from rebac.compile import At, Bound, Compiler, read
+from rebac.compile.predicate import _BOUND, _FALSE
 from rebac.composition import ArmTag, TaggedComposition
 from rebac.evaluator import PermissionEvaluator
 from rebac.models import active_relationship_model
 from rebac.testing import install_schema
 from rebac.types import Consistency
-from tests.testapp.models import Post
+from tests import mechanism_policies as policies
+from tests.testapp.models import Post, ScopeMessage, ScopePart, ScopeThread
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.pg_delta]
 
@@ -396,7 +400,7 @@ def test_shared_profile_keeping_checks_every_supplied_alias(monkeypatch):
         "accessible",
     ],
 )
-def test_the_switch_preserves_data_sql_and_rows(
+def test_the_switch_preserves_rows_and_yes_keeps_data_sql(
     local, settings, profiles, member, action, surface, monkeypatch
 ):
     settings.REBAC_ACTOR_PROFILES = profiles
@@ -417,9 +421,16 @@ def test_the_switch_preserves_data_sql_and_rows(
     monkeypatch.setattr(read._Scope, "__init__", pin)
     results = []
     statements = []
+    executed = []
+
+    def capture(execute, sql, params, many, context):
+        executed.append((sql, params))
+        return execute(sql, params, many, context)
+
     for enabled in (False, True):
         settings.REBAC_CONSTANT_ARM_REACH = enabled
-        with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        executed.clear()
+        with evaluator_scope(), connection.execute_wrapper(capture):
             if surface == "queryset":
                 query = Post.objects.with_actor(ACTOR).with_action(action)
             elif surface == "filter":
@@ -468,19 +479,14 @@ def test_the_switch_preserves_data_sql_and_rows(
             if surface not in ("held", "held_many", "accessible"):
                 result = query.values_list("pk", flat=True)
             results.append(sorted(map(int, result)))
-        # These are the actual executing data statements, including the
-        # enumeration's named-id branches. Only preparation may differ.
-        statements.append(
-            [
-                query["sql"]
-                for query in captured.captured_queries
-                if '"testapp_post"' in query["sql"]
-            ]
-        )
+        # Capture before psycopg gives iterator()'s server cursor a fresh
+        # DECLARE name. Compare the unchanged SELECT and parameters themselves.
+        statements.append([(sql, params) for sql, params in executed if '"testapp_post"' in sql])
     expected = [public.pk, private.pk] if action == "own" and member else [public.pk]
     assert results == [expected, expected]
     assert statements[0]
-    assert statements[0] == statements[1]
+    if member:
+        assert statements[0] == statements[1]
     assert prepared and all(scope.operation is None for scope in prepared)
     assert any(scope.answers for scope in prepared)
 
@@ -597,7 +603,7 @@ def test_kept_statements_share_exactly_the_shape_and_answer_map(local, settings)
     assert statements[0] is not statements[1]
     assert statements[1] is statements[2]
     assert all(isinstance(statement, read._Kept) for statement in statements)
-    assert statements[0].sql == statements[1].sql
+    assert statements[0].sql != statements[1].sql
 
 
 def test_unknown_answers_and_switch_off_keep_the_original_key(local, settings, monkeypatch):
@@ -722,3 +728,432 @@ def test_a_shared_probe_preserves_each_consumers_retention(local):
         local, statements, decide, reach={1: ((2,), (2,))}
     ) == [None, True]
     assert calls == [[1]]
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [policies.application_shaped, policies.subtracting_constants],
+    ids=["application", "subtracting"],
+)
+@pytest.mark.parametrize("seed", policies.seeds(12, fast=2))
+@pytest.mark.parametrize("actor", [policies.MEMBER, policies.ADMIN], ids=["member", "admin"])
+@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize(
+    "model", [ScopeThread, ScopeMessage, ScopePart], ids=["thread", "message", "part"]
+)
+def test_forced_reach_answers_are_subsets(
+    generate, seed, actor, profiles, model, settings, monkeypatch
+):
+    settings.REBAC_ACTOR_PROFILES = profiles
+    schema, tuples, labels = generate(seed)
+    local = install_schema(schema)
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=n, label=labels[n]) for n in (1, 2)])
+    ScopeMessage._base_manager.bulk_create(
+        [
+            ScopeMessage(id=1, thread_id=1),
+            ScopeMessage(id=2, thread_id=1),
+            ScopeMessage(id=3, thread_id=2),
+        ]
+    )
+    ScopePart._base_manager.bulk_create(
+        [ScopePart(id=n, message_id=n, fragment_id=n) for n in (1, 2, 3)]
+    )
+    if tuples:
+        local.write_relationships(tuples)
+    root = (model._meta.rebac_resource_type, "read")
+    settings.REBAC_CONSTANT_ARM_REACH = False
+    with evaluator_scope():
+        ordinary = model._base_manager.filter(
+            local.queryset_filter(model=model, subject=actor, action="read", using="default")
+        )
+        expected = set(ordinary.values_list("pk", flat=True))
+        assert ordinary.count() == len(expected)
+        ordinary_sql = ordinary.query.sql_with_params()
+    with evaluator_scope():
+        op = read._Operation.begin(local, actor, "default")
+        actual = read._constant_reach_answers(op, root)
+    assert all(answer is not None for answer in actual.values())
+    questions = sorted(actual)
+    variants = [
+        ("true", actual),
+        ("all-no", dict.fromkeys(questions, False)),
+        ("all-yes", dict.fromkeys(questions, True)),
+        *(
+            (f"flip-{question}", {**actual, question: not actual[question]})
+            for question in questions
+        ),
+    ]
+    rng = random.Random(seed)
+    for index in range(3):
+        chosen = rng.sample(questions, rng.randrange(len(questions) + 1))
+        variants.append(
+            (f"subset-{index}", {question: rng.choice([False, True]) for question in chosen})
+        )
+    original = read._constant_witnesses
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    for name, forced in variants:
+
+        def prepare_forced(*args, _forced=forced, **kwargs):
+            witnesses, answers = original(*args, **kwargs)
+            assert kwargs.get("reach") == root
+            assert set(_forced) <= set(answers)
+            return witnesses, _forced
+
+        with monkeypatch.context() as patch, evaluator_scope():
+            patch.setattr(read, "_constant_witnesses", prepare_forced)
+            condition = local.queryset_filter(
+                model=model, subject=actor, action="read", using="default"
+            )
+            [pinned] = condition.children
+            assert isinstance(pinned, read._Scope) and pinned.answers == forced
+            rows = model._base_manager.filter(condition)
+            found = set(rows.values_list("pk", flat=True))
+            bounded = rows.filter(pk__in=[1, 3])
+            selected = set(bounded.values_list("pk", flat=True))
+            context = (generate.__name__, seed, actor, model.__name__, name, forced)
+            assert found <= expected, context
+            assert selected <= expected & {1, 3}, context
+            assert rows.count() == len(found) <= len(expected), context
+            assert bounded.count() == len(selected) <= len(expected & {1, 3}), context
+            if False not in forced.values():
+                assert rows.query.sql_with_params() == ordinary_sql, context
+            if name == "true":
+                assert found == expected, context
+                assert selected == expected & {1, 3}, context
+
+
+def test_no_does_not_lower_a_bare_constant_reference(settings, monkeypatch):
+    schema = SCHEMA.replace(
+        "relation direct: auth/user", "relation direct: auth/user | org/role"
+    ).replace(
+        "(viewer + admin->member) & (viewer + staff->member)",
+        "(admin + admin->direct) & authenticated",
+    )
+    local = install_schema(schema)
+    actor = SubjectRef.of("org/role", "admin")
+    local.write_relationships([grant(actor=actor)])
+    Post._base_manager.bulk_create([Post(id=n, title=str(n)) for n in (1, 2)])
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_ACTOR_PROFILES = False
+    original = read._constant_witnesses
+    question = ("org/role", "direct", "admin")
+
+    def forced(*args, **kwargs):
+        witnesses, answers = original(*args, **kwargs)
+        assert answers == {question: True}
+        return witnesses, {question: False}
+
+    monkeypatch.setattr(read, "_constant_witnesses", forced)
+    with evaluator_scope():
+        assert set(Post.objects.with_actor(actor).values_list("pk", flat=True)) == {1, 2}
+
+
+@pytest.mark.parametrize("double", [False, True], ids=["single", "double"])
+def test_excluded_occurrences_are_not_lowered_even_under_double_subtraction(
+    settings, monkeypatch, double
+):
+    from rebac.schema import parse_zed
+
+    expression = "(viewer + admin->member) - " + (
+        "(viewer - admin->member)" if double else "admin->member"
+    )
+    schema = parse_zed(
+        SCHEMA.replace("(viewer + admin->member) & (viewer + staff->member)", expression)
+    )
+    calls = []
+    original = Compiler._const_relation
+
+    def placed(self, resolved, at, bound, visits, target, depth_possible):
+        result = original(self, resolved, at, bound, visits, target, depth_possible)
+        if self.answers and resolved.target_id == "admin" and target == "member":
+            calls.append((bound, self._negated, result is _FALSE or result is _BOUND))
+        return result
+
+    monkeypatch.setattr(Compiler, "_const_relation", placed)
+    compiler = Compiler(schema, ACTOR, "default", answers={ADMIN: False})
+    compiler.holds(ROOT, read._model_at(Post))
+    assert any(
+        bound is Bound.LOWER and negated == 0 and lowered for bound, negated, lowered in calls
+    )
+    excluded = [(bound, negated, lowered) for bound, negated, lowered in calls if negated]
+    assert excluded
+    assert all(not lowered for _bound, _negated, lowered in excluded), calls
+    if double:
+        assert any(bound is Bound.LOWER for bound, _negated, _lowered in excluded), calls
+    else:
+        assert all(bound is Bound.UPPER for bound, _negated, _lowered in excluded), calls
+
+
+@pytest.mark.parametrize("excluded", [False, True], ids=["granting", "excluded"])
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
+def test_a_pinned_no_stays_stale_after_a_role_grant(settings, monkeypatch, excluded, rollback):
+    expression = (
+        "(viewer + admin->member) - admin->member"
+        if excluded
+        else "(viewer + admin->member) & authenticated"
+    )
+    local = install_schema(
+        SCHEMA.replace("(viewer + admin->member) & (viewer + staff->member)", expression)
+    )
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    local.write_relationships([RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR)])
+    with evaluator_scope():
+        condition = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+        [pinned] = condition.children
+        assert pinned.answers == {ADMIN: False}
+        prepared = Post._base_manager.filter(condition)
+        with transaction.atomic():
+            local.write_relationships([grant()])
+
+            def no_probe(*args, **kwargs):
+                pytest.fail("a prepared scope must not re-decide its stale answer")
+
+            with monkeypatch.context() as patch, CaptureQueriesContext(connection) as captured:
+                patch.setattr(read, "_constant_target_statement", no_probe)
+                stale = set(prepared.values_list("pk", flat=True))
+            assert len(captured) == 1
+            assert pinned.answers == {ADMIN: False}
+            fresh = local.queryset_filter(model=Post, subject=ACTOR, action="read", using="default")
+            assert fresh.children[0].answers == {ADMIN: True}
+            settings.REBAC_CONSTANT_ARM_REACH = False
+            ordinary = set(Post.objects.with_actor(ACTOR).values_list("pk", flat=True))
+            settings.REBAC_CONSTANT_ARM_REACH = True
+            assert stale <= ordinary
+            if excluded:
+                assert stale == ordinary == set()
+            else:
+                assert stale == {1} and ordinary == {1, 2}
+            if rollback:
+                transaction.set_rollback(True)
+        assert pinned.answers == {ADMIN: False}
+        after = set(prepared.values_list("pk", flat=True))
+        assert after == ({1} if rollback or not excluded else set())
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_no_reaches_recursive_interiors_and_tagged_constants(settings, monkeypatch, tagged):
+    schema_text = SCHEMA.replace(
+        "permission read = (viewer + admin->member) & (viewer + staff->member)",
+        "relation parent: blog/post\npermission walk = (viewer + admin->member) + parent->walk\npermission read = parent->walk",
+    )
+    local = install_schema(schema_text)
+    Post._base_manager.bulk_create([Post(id=n, title=str(n)) for n in (1, 2, 3)])
+    local.write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("blog/post", "1"), "parent", SubjectRef.of("blog/post", "2")
+            ),
+            RelationshipTuple(
+                ObjectRef("blog/post", "2"), "parent", SubjectRef.of("blog/post", "3")
+            ),
+            RelationshipTuple(ObjectRef("blog/post", "3"), "viewer", ACTOR),
+        ]
+    )
+    schema = read._policy(local).schema
+    arrow = schema.get_permission("blog/post", "walk").expression.left.right
+    composition = TaggedComposition(
+        schema,
+        {id(arrow): ArmTag(timezone.now() + timedelta(hours=1), "grant")} if tagged else {},
+        {},
+    )
+    applied = []
+    original = Compiler._const_relation
+
+    def placed(self, resolved, at, bound, visits, target, depth_possible):
+        result = original(self, resolved, at, bound, visits, target, depth_possible)
+        if self.answers and target == "member" and (result is _FALSE or result is _BOUND):
+            applied.append((bound, self._negated, bool(visits)))
+        return result
+
+    monkeypatch.setattr(Compiler, "_const_relation", placed)
+    results = []
+    for answers in ({}, {ADMIN: False}):
+        compiler = Compiler(schema, ACTOR, "default", tagged=composition, answers=answers)
+        predicate = compiler.holds(ROOT, read._model_at(Post))
+        query = compiler.statement(Post._base_manager.filter(predicate))
+        results.append(set(query.values_list("pk", flat=True)))
+    assert results == [{1, 2}, {1, 2}]
+    assert applied and all(
+        bound is Bound.LOWER and not negated and visits for bound, negated, visits in applied
+    )
+
+
+def test_a_representative_nested_no_shortens_sql(settings, monkeypatch, tmp_path):
+    settings.REBAC_ACTOR_PROFILES = False
+    schema, tuples, labels = policies.subtracting_constants(0)
+    local = install_schema(schema)
+    ScopeThread._base_manager.bulk_create([ScopeThread(id=n, label=labels[n]) for n in (1, 2)])
+    local.write_relationships(tuples)
+    question = ("scope/role", "member", "admin")
+    applied = []
+    original = Compiler._const_relation
+
+    def placed(self, resolved, at, bound, visits, target, depth_possible):
+        result = original(self, resolved, at, bound, visits, target, depth_possible)
+        if (
+            self.answers.get(question) is False
+            and target == "member"
+            and resolved.target_id == "admin"
+            and bound is Bound.LOWER
+            and not self._negated
+        ):
+            applied.append(result is _FALSE or result is _BOUND)
+        return result
+
+    monkeypatch.setattr(Compiler, "_const_relation", placed)
+    statements = []
+    results = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope():
+            rows = (
+                ScopeThread.objects.with_actor(policies.MEMBER)
+                .scoped()
+                .order_by("pk")
+                .values_list("pk", flat=True)
+            )
+            statements.append(rows.query.sql_with_params()[0])
+            results.append(list(rows))
+    before, after = map(len, statements)
+    assert applied and all(applied)
+    assert results[0] == results[1]
+    assert after < before
+    if connection.vendor != "postgresql":
+        assert "(SELECT FALSE)" not in statements[1]
+    # A test artifact, not a benchmark: retain the actual SQL and its measured
+    # length so a pass report can quote the observation without another run.
+    for name, sql in zip(("before", "after"), statements, strict=True):
+        (tmp_path / f"{name}.sql").write_text(sql + "\n")
+    (tmp_path / "reach-sql-length.json").write_text(
+        json.dumps(
+            {
+                "before": before,
+                "after": after,
+                "vendor": connection.vendor,
+                "storage": settings.REBAC_LOCAL_BACKEND_STORAGE,
+                "seed": 0,
+                "generator": "subtracting_constants",
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize("binding", ["client", "server"])
+@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize(
+    "actor", [policies.MEMBER, policies.group("team")], ids=["member", "subject-set"]
+)
+def test_postgresql_no_keeps_one_bound_and_no_target_closure(
+    settings, monkeypatch, binding, profiles, actor
+):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL's planner bound and parameter bindings")
+    settings.REBAC_ACTOR_PROFILES = profiles
+    settings.REBAC_CONSTANT_ARM_REACH = True
+    # Both bindings run in the same selected test command. Only this test's
+    # connection is reopened; migrations have already run, and the original
+    # options are restored before pytest-django's cleanup.
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            connection.settings_dict,
+            "OPTIONS",
+            {
+                **connection.settings_dict["OPTIONS"],
+                "server_side_binding": binding == "server",
+                "prepare_threshold": 0 if binding == "server" else None,
+            },
+        )
+        connection.close()
+        try:
+            local = install_schema("""
+                definition auth/user {}
+                definition auth/group { relation member: auth/user }
+                definition scope/role {
+                    relation direct: auth/user | auth/group#member
+                    relation includes: scope/role
+                    permission member = direct + includes->member
+                }
+                definition scope/thread {
+                    relation admin: scope/role // rebac:const=admin
+                    relation staff: scope/role // rebac:const={"target_id":"staff","filters":{"label":"staff"}}
+                    relation reader: auth/user | auth/group#member
+                    permission roles = (admin->member + staff->member) & authenticated
+                    permission read = reader + roles
+                }
+                definition scope/message {
+                    relation thread: scope/thread // rebac:field=thread
+                    permission read = thread->read
+                    permission roles = thread->roles
+                }
+            """)
+            ScopeThread._base_manager.bulk_create([ScopeThread(id=1), ScopeThread(id=2)])
+            ScopeMessage._base_manager.bulk_create(
+                [ScopeMessage(id=n, thread_id=n) for n in (1, 2)]
+            )
+            local.write_relationships(
+                [
+                    policies.grant("scope/thread", 1, "reader", actor),
+                    # A profile knows this relation, so it cannot remove either
+                    # fixed role before reach asks about the actual role ids.
+                    policies.grant("scope/role", "unrelated", "direct", actor),
+                ]
+            )
+            with evaluator_scope():
+                condition = local.queryset_filter(
+                    model=ScopeMessage, subject=actor, action="read", using="default"
+                )
+                [pinned] = condition.children
+                expected = {("scope/role", "member", name): False for name in ("admin", "staff")}
+                assert pinned.answers == expected
+                rows = (
+                    ScopeMessage._base_manager.filter(condition)
+                    .order_by("pk")
+                    .values_list("pk", flat=True)
+                )
+                sql, params = rows.query.sql_with_params()
+                assert list(rows) == [1]
+                assert sql.count("(SELECT FALSE)") == 1
+                assert "scope/role" not in params and "includes" not in params
+                op = read._Operation.begin(local, actor, "default")
+                for question in expected:
+                    probe = read._constant_target_statement(op, ("scope/message", "read"), question)
+                    assert isinstance(probe, read._Kept)
+                    assert "includes" in probe.params
+                    assert "(SELECT FALSE)" not in probe.sql
+                # A target of bounds alone propagates its one bound through
+                # the field relation, without an empty thread id set.
+                roles = local.queryset_filter(
+                    model=ScopeMessage, subject=actor, action="roles", using="default"
+                )
+                empty = ScopeMessage._base_manager.filter(roles).values_list("pk", flat=True)
+                empty_sql, empty_params = empty.query.sql_with_params()
+                assert list(empty) == []
+                assert empty_sql.count("(SELECT FALSE)") == 1
+                assert ScopeThread._meta.db_table not in empty_sql
+                assert "scope/role" not in empty_params
+                # No bound on one object, at the upper bound, or anywhere
+                # inside an excluded context (including LOWER there).
+                compiler = op.compiler(op.verdicts(("scope/thread", "roles")), answers=expected)
+                assert (
+                    compiler.holds(
+                        ("scope/thread", "roles"), At("scope/thread", Value("1"), None, False)
+                    )
+                    is _FALSE
+                )
+                for bound, negated in ((Bound.UPPER, 0), (Bound.LOWER, 1)):
+                    compiler = op.compiler(op.verdicts(("scope/thread", "roles")), answers=expected)
+                    compiler._negated = negated
+                    predicate = compiler.holds(
+                        ("scope/thread", "roles"), read._model_at(ScopeThread), bound
+                    )
+                    query = compiler.statement(ScopeThread._base_manager.filter(predicate))
+                    guarded_sql, _ = query.query.sql_with_params()
+                    assert "(SELECT FALSE)" not in guarded_sql
+        finally:
+            connection.close()

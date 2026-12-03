@@ -37,7 +37,7 @@ _DEFAULTS: dict[str, Any] = {
     # Compile an evaluator scope's statements for the stored grants its actor can hold (proposal 0019).
     "REBAC_ACTOR_PROFILES": True,
     # Constant-arm answers throughout a scope's reach (proposal 0026).
-    # Prepares and keys answers; predicate lowering is not implemented yet.
+    # Pins and keys answers; no folds a granting arrow, yes leaves it unchanged.
     "REBAC_CONSTANT_ARM_REACH": False,
     # Read a prefetch's children without their permission statement where the policy proves
     # that the parents just admitted imply them (proposal 0020). Off: every prefetch is scoped.
