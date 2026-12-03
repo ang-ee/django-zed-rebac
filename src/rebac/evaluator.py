@@ -123,9 +123,14 @@ class PermissionEvaluator:
         self._constant_witnesses: OrderedDict[
             Hashable, tuple[bool, tuple[Hashable, ...] | None]
         ] = OrderedDict()
-        # Reach retention metadata for the same raw answers, not another answer
-        # cache. It is removed with the witness LRU entry (proposal 0026).
-        self._constant_reach: dict[Hashable, tuple[Hashable, ...]] = {}
+        # Reach validity and the own/inherited choice preceding a reach-only
+        # refresh. One raw answer remains in the witness LRU; refreshing it for
+        # reach must not refresh an advisory plan choice. None means that no
+        # own/inherited consumer has used it. Eviction removes both together.
+        self._constant_reach: dict[
+            Hashable,
+            tuple[tuple[Hashable, ...] | None, tuple[bool, tuple[Hashable, ...] | None] | None],
+        ] = {}
         # Field visibility per actor, model, action and row batch; bounded by
         # entries and by the candidate ids they hold together.
         self._visibility_decisions: OrderedDict[tuple[Any, ...], frozenset[str]] = OrderedDict()
@@ -309,7 +314,8 @@ class PermissionEvaluator:
         unhashable signature is decided every time.
 
         ``reach`` supplies separate reuse/retention keys for reach consumers.
-        They always receive a fresh Boolean, even when it cannot be retained.
+        Their positions are separate from own/inherited consumers, even for
+        equal signatures. They receive a fresh Boolean even when it cannot be retained.
         A current own answer can supply that same fact; advisory retention alone
         cannot. No reach consumer changes the own or inherited keeping rules.
         """
@@ -328,16 +334,34 @@ class PermissionEvaluator:
             if found is not None:
                 held, at = found
                 current = kept is not None and at == kept
+                metadata = self._constant_reach.get(key)
                 if index in reach:
                     reuse, keep = reach[index]
-                    if reuse is not None and (self._constant_reach.get(key) == reuse or current):
+                    if reuse is not None and (
+                        (metadata is not None and metadata[0] == reuse) or current
+                    ):
                         answers[index] = held
                         self._constant_witnesses.move_to_end(key)
-                        if keep is not None:
-                            self._constant_reach[key] = keep
+                        self._constant_reach[key] = (
+                            keep,
+                            metadata[1] if metadata is not None else found,
+                        )
                         continue
                     pending.append(index)
                     continue
+                own = metadata[1] if metadata is not None else found
+                if own is None and current:
+                    # A reach answer can supply an ordinary witness while its
+                    # own decision-cache key is current, never merely because
+                    # reach's more permissive retention allows it.
+                    own = found
+                if own is None:
+                    pending.append(index)
+                    continue
+                held, at = own
+                current = kept is not None and at == kept
+                if metadata is not None:
+                    self._constant_reach[key] = (metadata[0], own)
                 if index in advisory and not recheck:
                     answers[index] = held
                     self._constant_witnesses.move_to_end(key)
@@ -350,22 +374,46 @@ class PermissionEvaluator:
         if any(answers[index] is True for index in primary):
             pending = []
         if pending:
-            for index, held in zip(pending, decide(pending), strict=True):
-                statement, kept = statements[index]
+            distinct: list[int] = []
+            consumers: dict[int, list[int]] = {}
+            for index in pending:
+                shared = next(
+                    (other for other in distinct if statements[other][0] == statements[index][0]),
+                    index,
+                )
+                if shared == index:
+                    distinct.append(index)
+                    consumers[index] = []
+                consumers[shared].append(index)
+            for index, held in zip(distinct, decide(distinct), strict=True):
+                group = consumers[index]
+                own_index = next((item for item in group if item not in reach), None)
+                reach_index = next((item for item in group if item in reach), None)
+                statement, kept = statements[index if own_index is None else own_index]
                 if index in cacheable:
                     key = (_BackendKey(backend), statement)
+                    previous = self._constant_witnesses.get(key)
+                    metadata = self._constant_reach.get(key)
+                    own = (
+                        (held, kept)
+                        if own_index is not None
+                        else metadata[1]
+                        if metadata is not None
+                        else previous
+                    )
                     self._constant_witnesses[key] = (held, kept)
-                    if index in reach:
-                        keep = reach[index][1]
-                        if keep is None:
-                            self._constant_reach.pop(key, None)
-                        else:
-                            self._constant_reach[key] = keep
+                    if reach_index is not None:
+                        self._constant_reach[key] = (reach[reach_index][1], own)
+                    else:
+                        self._constant_reach.pop(key, None)
                     self._constant_witnesses.move_to_end(key)
                     while len(self._constant_witnesses) > self._max_size:
                         oldest, _ = self._constant_witnesses.popitem(last=False)
                         self._constant_reach.pop(oldest, None)
-                answers[index] = held if index in reach or kept is not None or held else None
+                for item in group:
+                    answers[item] = (
+                        held if item in reach or statements[item][1] is not None or held else None
+                    )
         return answers
 
     # ----- introspection (for tests + debugging) -----

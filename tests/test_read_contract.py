@@ -991,6 +991,87 @@ def test_permission_expression_embeds_the_scope_statement(active, monkeypatch):
     assert calls == ["population"]
 
 
+@pytest.mark.pg_delta
+def test_reach_switch_leaves_deferred_read_surfaces_unchanged(active, settings, monkeypatch):
+    from rebac.types import CheckItem
+
+    install_schema(
+        active,
+        parse_zed("""
+        definition auth/user {}
+        definition org/role { relation member: auth/user }
+        definition blog/post {
+            relation viewer: auth/user
+            relation admin: org/role // rebac:const=admin
+            relation named: auth/user // rebac:const=1
+            permission read = (viewer + admin->member) + named
+        }
+        definition test/roleanchor {
+            relation viewer: auth/user
+            relation admin: org/role // rebac:const=admin
+            permission read = viewer + admin->member
+        }
+    """),
+    )
+    Post._base_manager.bulk_create([Post(id=1, title="one"), Post(id=2, title="two")])
+    active.write_relationships(
+        [
+            row("org/role:admin", "member", "auth/user:alice"),
+            row("test/roleanchor:only", "viewer", "auth/user:alice"),
+        ]
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a deferred surface discovered reach questions")
+
+    monkeypatch.setattr(read.CompileProgram, "constant_questions", unexpected)
+    observations = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+            projection = list(
+                Post._base_manager.annotate(
+                    allowed=permission_expression(
+                        Post, "read", actor=SubjectIdentity("auth/user", models.F("pk"))
+                    )
+                )
+                .order_by("pk")
+                .values_list("pk", "allowed")
+            )
+            point = active.check_access(
+                subject=ALICE, action="read", resource=ObjectRef("blog/post", "1")
+            )
+            bulk = active.check_bulk_permissions(
+                [CheckItem(ALICE, "read", ObjectRef("blog/post", "2"))]
+            )
+            accessible = sorted(
+                active.accessible(subject=ALICE, action="read", resource_type="test/roleanchor")
+            )
+            held = active.held(
+                subject=ALICE,
+                action="read",
+                resource_type="test/roleanchor",
+                ids=["only", "absent"],
+            )
+            all_rows = active.grants_all(subject=ALICE, action="read", resource_type="blog/post")
+        observations.append(
+            (
+                projection,
+                point.allowed,
+                [answer.allowed for answer in bulk],
+                accessible,
+                held,
+                all_rows,
+                [query["sql"] for query in captured.captured_queries],
+            )
+        )
+    assert observations[0] == observations[1]
+    assert observations[0][0] == [(1, True), (2, False)]
+    assert observations[0][1:3] == (True, [True])
+    assert observations[0][3] == ["only"]
+    assert observations[0][4] == {"only", "absent"}
+
+
 def test_permission_expression_binds_new_schema_but_scope_remains_pinned(active):
     from rebac import permission_expression
 

@@ -409,6 +409,7 @@ class Compiler:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        answers: Mapping[tuple[str, str, str], bool] | None = None,
         profile: frozenset[Key] | None = None,
         arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
         actor_identity: ActorOperands | None = None,
@@ -433,6 +434,9 @@ class Compiler:
         self.parametric = parametric
         self.point = point
         self.witnessed = witnessed
+        # Fixed-target answers pinned and keyed by the scope owner. Lowering
+        # is a later pass of proposal 0026; no predicate consults them yet.
+        self.answers = answers if answers is not None else {}
         # The stored relation keys the actor can hold, or None when undecided
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
