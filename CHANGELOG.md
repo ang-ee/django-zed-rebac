@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.1] — 2026-12-03
+
 ### Changed
 
 - **Decide the own constant-arm witness before reach questions.** With `REBAC_CONSTANT_ARM_REACH`
