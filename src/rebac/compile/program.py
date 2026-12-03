@@ -14,7 +14,7 @@ from django.core import checks
 
 from ..composition import TaggedComposition
 from ..errors import SchemaError
-from ..field_backing import resolve_field_backing
+from ..field_backing import resolve_const_backing, resolve_field_backing
 from ..schema.ast import (
     ConstBinding,
     PermArrow,
@@ -42,6 +42,9 @@ class CompileProgram:
     tagged: TaggedComposition | None = None
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
+    _questions: dict[Key, tuple[tuple[str, str, str], ...]] = field(
+        default_factory=dict, compare=False
+    )
 
     @classmethod
     def build(cls, schema: Schema, *, tagged: TaggedComposition | None = None) -> CompileProgram:
@@ -126,6 +129,65 @@ class CompileProgram:
 
         visit(root)
         result = self._inherited[root] = tuple(sorted(found))
+        return result
+
+    def constant_questions(self, root: Key) -> tuple[tuple[str, str, str], ...]:
+        """Fixed-target arrow questions in granting reach, derived once per root.
+
+        Follow aliases, arrows and subject sets, including tags and recursion,
+        but never enter an exclusion's right operand (even a double exclusion).
+        Filters belong to each occurrence, not the question. Bare constant
+        references are deferred. Invalid backings remain the compiler's to report.
+        """
+        if root in self._questions:
+            return self._questions[root]
+        found: set[tuple[str, str, str]] = set()
+        seen: set[Key] = set()
+        pending = [root]
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            definition = self.schema.get_definition(key[0])
+            if definition is None:
+                continue
+            permission = self.schema.get_permission(*key)
+            if permission is None:
+                # A relation dispatches to its allowed subject sets.
+                pending.extend(dep.target for dep in self.dependencies.get(key, ()))
+                continue
+            expressions = [permission.expression]
+            while expressions:
+                expr = expressions.pop()
+                if isinstance(expr, PermBinOp):
+                    expressions.append(expr.left)
+                    if expr.op != "-":
+                        expressions.append(expr.right)
+                elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
+                    pending.append((key[0], expr.name))
+                elif isinstance(expr, PermArrow):
+                    relation = next((r for r in definition.relations if r.name == expr.via), None)
+                    if relation is None:
+                        continue
+                    if isinstance(relation.backing, ConstBinding):
+                        resolved = resolve_const_backing(definition, relation)
+                        if resolved is None:
+                            continue
+                        allowed = relation.allowed_subjects[0]
+                        target = self.schema.get_definition(allowed.type)
+                        if target is None or (
+                            allowed.relation
+                            and not any(r.name == allowed.relation for r in target.relations)
+                        ):
+                            continue
+                        if (allowed.type, expr.target) in self.dependencies:
+                            found.add((allowed.type, expr.target, resolved.target_id))
+                    pending.append((key[0], expr.via))
+                    pending.extend(
+                        (allowed.type, expr.target) for allowed in relation.allowed_subjects
+                    )
+        result = self._questions[root] = tuple(sorted(found))
         return result
 
     def named_ids(self, type_: str, *, root: Key | None = None) -> frozenset[str]:

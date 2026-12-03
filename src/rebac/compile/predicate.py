@@ -703,6 +703,15 @@ class Compiler:
             )
         )
 
+    def constant_target(self, question: tuple[str, str, str]) -> Q:
+        """A fixed target's lower bound, independent of any source row or arm tag.
+
+        Called on an ordinary compiler with the root's verdicts and empty visits.
+        Source filters stay with the arrow; this probe reads only its target.
+        """
+        type_, name, id_ = question
+        return self.holds((type_, name), At(type_, Value(id_), None, False))
+
     def depth_unknown(self, key: Key, at: At) -> Q:
         """Whether an undecided case is undecided only because a cycle was cut.
 

@@ -31,7 +31,7 @@ task does not leak back to the parent.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
@@ -107,6 +107,7 @@ class PermissionEvaluator:
     __slots__ = (
         "__weakref__",
         "_check_cache",
+        "_constant_reach",
         "_constant_witnesses",
         "_max_size",
         "_profiles",
@@ -122,6 +123,9 @@ class PermissionEvaluator:
         self._constant_witnesses: OrderedDict[
             Hashable, tuple[bool, tuple[Hashable, ...] | None]
         ] = OrderedDict()
+        # Reach retention metadata for the same raw answers, not another answer
+        # cache. It is removed with the witness LRU entry (proposal 0026).
+        self._constant_reach: dict[Hashable, tuple[Hashable, ...]] = {}
         # Field visibility per actor, model, action and row batch; bounded by
         # entries and by the candidate ids they hold together.
         self._visibility_decisions: OrderedDict[tuple[Any, ...], frozenset[str]] = OrderedDict()
@@ -194,6 +198,7 @@ class PermissionEvaluator:
         """
         self._check_cache.clear()
         self._constant_witnesses.clear()
+        self._constant_reach.clear()
         self._profiles.clear()
         self._visibility_decisions.clear()
         self._visibility_decision_ids = 0
@@ -278,6 +283,8 @@ class PermissionEvaluator:
         recheck: bool = False,
         advisory: frozenset[int] = frozenset(),
         primary: frozenset[int] = frozenset(),
+        reach: Mapping[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]]
+        | None = None,
     ) -> list[bool | None]:
         """Batch missing witnesses, sharing decisions between own and inherited reads.
 
@@ -300,7 +307,13 @@ class PermissionEvaluator:
         negative is not pending, so inherited probes may need a new statement.
         Signatures include SQL, parameters, actor and database alias; an
         unhashable signature is decided every time.
+
+        ``reach`` supplies separate reuse/retention keys for reach consumers.
+        They always receive a fresh Boolean, even when it cannot be retained.
+        A current own answer can supply that same fact; advisory retention alone
+        cannot. No reach consumer changes the own or inherited keeping rules.
         """
+        reach = reach if reach is not None else {}
         answers: list[bool | None] = [None] * len(statements)
         pending = []
         cacheable = set()
@@ -315,6 +328,16 @@ class PermissionEvaluator:
             if found is not None:
                 held, at = found
                 current = kept is not None and at == kept
+                if index in reach:
+                    reuse, keep = reach[index]
+                    if reuse is not None and (self._constant_reach.get(key) == reuse or current):
+                        answers[index] = held
+                        self._constant_witnesses.move_to_end(key)
+                        if keep is not None:
+                            self._constant_reach[key] = keep
+                        continue
+                    pending.append(index)
+                    continue
                 if index in advisory and not recheck:
                     answers[index] = held
                     self._constant_witnesses.move_to_end(key)
@@ -332,10 +355,17 @@ class PermissionEvaluator:
                 if index in cacheable:
                     key = (_BackendKey(backend), statement)
                     self._constant_witnesses[key] = (held, kept)
+                    if index in reach:
+                        keep = reach[index][1]
+                        if keep is None:
+                            self._constant_reach.pop(key, None)
+                        else:
+                            self._constant_reach[key] = keep
                     self._constant_witnesses.move_to_end(key)
                     while len(self._constant_witnesses) > self._max_size:
-                        self._constant_witnesses.popitem(last=False)
-                answers[index] = True if held else (False if kept is not None else None)
+                        oldest, _ = self._constant_witnesses.popitem(last=False)
+                        self._constant_reach.pop(oldest, None)
+                answers[index] = held if index in reach or kept is not None or held else None
         return answers
 
     # ----- introspection (for tests + debugging) -----

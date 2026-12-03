@@ -42,7 +42,7 @@ from rebac.conf import app_settings
 from rebac.errors import PermissionDepthExceeded, SchemaError
 from rebac.evaluator import _backend_cache_key, _ctx_key, current_evaluator
 from rebac.field_backing import resolve_attribute_backing, resolve_field_backing
-from rebac.models import active_relationship_model
+from rebac.models import SchemaDefinition, active_relationship_model
 from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
     model_for_resource_type,
@@ -570,6 +570,24 @@ class _Operation:
 # ---------- The actor's grant profile ----------
 
 
+def _profile_generations(
+    aliases: Iterable[str], *, fresh: bool = False
+) -> tuple[int | None, int | None]:
+    """Generations for reusing and retaining a narrowing fact, respectively.
+
+    The caller keys by policy. Freshness prevents reuse, but a fresh result
+    can still be kept. This thread's uncommitted writes prevent both; an open
+    transaction with no such writes does not. The profile supplies its single
+    read alias; reach preparation supplies every alias involved in its probe.
+    """
+    from rebac.backends import local
+
+    generation = local._relationship_generation
+    volatile = any(local.uncommitted_relationship_writes(alias) for alias in sorted(set(aliases)))
+    kept = None if volatile else generation
+    return None if fresh else kept, kept
+
+
 def _actor_profile(
     backend: LocalBackend,
     actor: SubjectRef,
@@ -604,22 +622,17 @@ def _actor_profile(
         return None
     if actor.optional_relation or not actor.subject_id or is_anonymous_actor(actor):
         return None
-    from rebac.backends import local
-
     policy = policy if policy is not None else _policy(backend)
     relationships = active_relationship_model()
     # The subject sets followed and the relations named are the policy's.
     key = (id(backend), using, relationships._meta.label_lower, actor, policy.key)
-    generation = local._relationship_generation
-    # Rows this thread wrote in a transaction still open may roll back: until
-    # it ends, the profile is read at each compile.
-    volatile = local.uncommitted_relationship_writes(using)
+    reuse, keep = _profile_generations((using,), fresh=fresh)
     found = evaluator._profiles.get(key)
-    if not fresh and not volatile and found is not None and found[0] == generation:
+    if reuse is not None and found is not None and found[0] == reuse:
         return found[1]
     profile = _read_profile(policy, actor, using)
-    if not volatile:
-        evaluator._profiles[key] = (generation, profile)
+    if keep is not None:
+        evaluator._profiles[key] = (keep, profile)
     return profile
 
 
@@ -841,6 +854,105 @@ def _constant_arm_statement(operation: _Operation, key: Key, index: int) -> _Kep
         return rows.values("pk"), True, compiler.constant_types(key, arm)
 
     return operation.statement(("constant", key, index), verdicts, build)
+
+
+def _constant_target_statement(
+    operation: _Operation, root: Key, question: tuple[str, str, str]
+) -> _Kept | bool:
+    """A fixed-target question, with the root's verdicts and the policy fence.
+
+    Its own kept key also covers nested and filtered occurrences, which have
+    no index in ``constant_arms``. Equivalent untagged own-arm probes compile
+    the same SQL/parameters and therefore share the witness batch's answer.
+    """
+    verdicts = operation.verdicts(root)
+
+    def build() -> bool | tuple[models.QuerySet[Any], bool, tuple[str, ...]]:
+        compiler = operation.compiler(verdicts)
+        condition = compiler.constant_target(question)
+        if is_false(condition):
+            return False
+        gate = operation.gate()
+        rows = gate if is_true(condition) else compiler.statement(gate.filter(condition))
+        return rows.values("pk"), True, (question[0],)
+
+    return operation.statement(("constant-target", question), verdicts, build)
+
+
+def _constant_reach_answers(
+    operation: _Operation, root: Key, *, fresh: bool = False
+) -> dict[tuple[str, str, str], bool | None]:
+    """Prepare reach answers directly; no read surface calls this yet.
+
+    Unknown outside an evaluator or with supplied caveat context. Fresh yes
+    and no are usable; retention follows the profile, with live targets
+    fresh-only. Own and inherited consumers keep their existing batch rules.
+    """
+    questions = operation.policy.program.constant_questions(root)
+    answers: dict[tuple[str, str, str], bool | None] = dict.fromkeys(questions)
+    evaluator = current_evaluator()
+    if not questions or evaluator is None or operation.context is not None:
+        return answers
+    reuse, keep = _profile_generations(
+        (
+            operation.using,
+            operation.policy.snapshot.using or SchemaDefinition.objects.db,
+            operation.backend._check_alias(),
+        ),
+        fresh=fresh,
+    )
+    policy_key = (operation.policy.key, operation.policy.fence)
+    live_types = operation.backend._schema_facts(operation.policy.snapshot).live_types
+    assert live_types is not None
+    signatures: list[tuple[str, tuple[Any, ...], SubjectRef, str]] = []
+    statements: list[tuple[Hashable, tuple[Hashable, ...] | None]] = []
+    retention: dict[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]] = {}
+    compiled: list[_Kept] = []
+    positions: dict[tuple[str, str, str], int] = {}
+    for question in questions:
+        probe = _constant_target_statement(operation, root, question)
+        if isinstance(probe, bool):
+            answers[question] = probe
+            continue
+        signature = (probe.sql, probe.params, operation.actor, operation.using)
+        own_generation = _backend_cache_key(operation.backend, question[0], operation.using)
+        own_keep = None if fresh or own_generation is None else (own_generation,)
+        reuse_key = (
+            (*policy_key, reuse) if reuse is not None and question[0] not in live_types else None
+        )
+        keep_key = (
+            (*policy_key, keep) if keep is not None and question[0] not in live_types else None
+        )
+        try:
+            index = signatures.index(signature)
+        except ValueError:
+            index = len(signatures)
+            signatures.append(signature)
+            compiled.append(probe)
+            statements.append((signature, own_keep))
+            retention[index] = (reuse_key, keep_key)
+        else:
+            # Equal predicates may name different types (a shape-TRUE target,
+            # for example). A live consumer still requires this shared probe.
+            if statements[index][1] != own_keep:
+                statements[index] = (signature, None)
+            retention[index] = (
+                reuse_key if retention[index][0] == reuse_key else None,
+                keep_key if retention[index][1] == keep_key else None,
+            )
+        positions[question] = index
+
+    def decide(indices: list[int]) -> list[bool]:
+        probes = [_Sql(compiled[index], operation) for index in indices]
+        row = next(iter(_probe_root(operation.using).order_by().values_list(*probes)), None)
+        return [bool(value) for value in row] if row is not None else [False] * len(indices)
+
+    decided = evaluator._constant_witness_batch(
+        operation.backend, statements, decide, reach=retention
+    )
+    for question, index in positions.items():
+        answers[question] = decided[index]
+    return answers
 
 
 def _probe_root(using: str) -> models.QuerySet[SchemaGeneration]:
