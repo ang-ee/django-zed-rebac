@@ -55,6 +55,7 @@ CLOSED = {
     # Mechanisms that skip or shorten a permission statement stay off.
     "REBAC_STRUCTURAL_PREFETCH": False,
     "REBAC_ACTOR_PROFILES": False,
+    "REBAC_CONSTANT_ARM_REACH": False,
     "REBAC_ROW_SCOPE": False,
     "REBAC_BOUNDED_WALK": False,
     # Auditing and linting stay on.
@@ -168,6 +169,8 @@ def test_a_wrongly_typed_value_without_a_safe_reading_raises_and_is_reported(nam
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("REBAC_CONSTANT_ARM_REACH", False),
+        ("REBAC_CONSTANT_ARM_REACH", True),
         ("REBAC_ROW_SCOPE", "named"),
         ("REBAC_DISPLAY_FIELDS", "fallback"),
         ("REBAC_BOUNDED_WALK", "prove"),

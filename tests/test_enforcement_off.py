@@ -154,6 +154,59 @@ def test_every_check_allows(world, settings):
     )).values_list("pk", flat=True).order_by("pk")) == [1, 2]  # fmt: skip
 
 
+@pytest.mark.parametrize("storage", ["denormalized", "registry"])
+def test_reach_switch_prepares_nothing_when_enforcement_is_off(
+    world, settings, monkeypatch, storage
+):
+    from django.db.models import Exists, OuterRef
+
+    from rebac import evaluator_scope, permission_expression
+    from rebac.compile import read
+
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_ENABLED = False
+    settings.REBAC_CONSTANT_ARM_REACH = True
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unenforced reads must not prepare reach answers")
+
+    monkeypatch.setattr(read.CompileProgram, "constant_questions", unexpected)
+    monkeypatch.setattr(read, "_constant_target_statement", unexpected)
+    with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        assert list(
+            ScopeThread.objects.with_actor(OUTSIDER).order_by("pk").values_list("pk", flat=True)
+        ) == [1, 2]
+        assert (
+            ScopeThread._base_manager.filter(
+                Exists(ScopeThread.objects.with_actor(OUTSIDER).filter(pk=OuterRef("pk")))
+            ).count()
+            == 2
+        )
+        assert list(
+            ScopeThread._base_manager.annotate(
+                allowed=permission_expression(ScopeThread, "read", actor=OUTSIDER)
+            ).values_list("allowed", flat=True)
+        ) == [True, True]
+        assert world.held(
+            subject=OUTSIDER, action="read", resource_type="scope/thread", ids=["1", "2"]
+        ) == {"1", "2"}
+        assert world.held_many(
+            subject=OUTSIDER, actions=["read"], resource_type="scope/thread", ids=["1", "2"]
+        ) == {"read": {"1", "2"}}
+        assert sorted(
+            world.accessible(subject=OUTSIDER, action="read", resource_type="scope/thread")
+        ) == ["1", "2"]
+        assert (
+            ScopeThread._base_manager.filter(
+                world.queryset_filter(
+                    model=ScopeThread, subject=OUTSIDER, action="read", using="default"
+                )
+            ).count()
+            == 2
+        )
+    assert not permission_statements([query["sql"] for query in captured.captured_queries])
+
+
 def test_every_write_is_allowed_without_an_actor(world, settings):
     settings.REBAC_ENABLED = False
     # Explicit keys: the fixture's rows were written with theirs, past the sequences.

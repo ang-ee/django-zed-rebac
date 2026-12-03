@@ -34,9 +34,11 @@ MECHANISMS: dict[str, dict[str, Any]] = {
     "walk": {"REBAC_BOUNDED_WALK": "decide"},
     "trusted": {"REBAC_TRUSTED_IDS": True},
     "noprofile": {"REBAC_ACTOR_PROFILES": False},
+    "reach": {"REBAC_CONSTANT_ARM_REACH": True},
     # Django's own queries: nothing enforced, so every actor reads every row.
     "plain": {"REBAC_ENABLED": False},
     "all": {
+        "REBAC_CONSTANT_ARM_REACH": True,
         "REBAC_STRUCTURAL_PREFETCH": True,
         "REBAC_ROW_SCOPE": True,
         "REBAC_BOUNDED_WALK": "decide",
@@ -97,7 +99,7 @@ def main() -> None:
         everything = argparse.Namespace(
             scenario="",
             actor="heavy,light,outsider,admin",
-            mechanism="today,all",
+            mechanism="today,reach,all",
             repeats=1,
             explain=False,
             uncommitted=False,

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import batched
 from threading import RLock
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import EmptyResultSet
@@ -42,7 +43,7 @@ from rebac.conf import app_settings
 from rebac.errors import PermissionDepthExceeded, SchemaError
 from rebac.evaluator import _backend_cache_key, _ctx_key, current_evaluator
 from rebac.field_backing import resolve_attribute_backing, resolve_field_backing
-from rebac.models import active_relationship_model
+from rebac.models import SchemaDefinition, active_relationship_model
 from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
     model_for_resource_type,
@@ -455,6 +456,7 @@ class _Operation:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        answers: Mapping[tuple[str, str, str], bool] | None = None,
         actor_identity: ActorOperands | None = None,
     ) -> Compiler:
         return Compiler(
@@ -468,6 +470,7 @@ class _Operation:
             point=point,
             fold=fold,
             witnessed=witnessed,
+            answers=answers,
             profile=self.profile,
             arm_memo=self.policy.constant_arms.setdefault((self.unprofiled, parametric), {}),
             actor_identity=actor_identity,
@@ -570,6 +573,24 @@ class _Operation:
 # ---------- The actor's grant profile ----------
 
 
+def _profile_generations(
+    aliases: Iterable[str], *, fresh: bool = False
+) -> tuple[int | None, int | None]:
+    """Generations for reusing and retaining a narrowing fact, respectively.
+
+    The caller keys by policy. Freshness prevents reuse, but a fresh result
+    can still be kept. This thread's uncommitted writes prevent both; an open
+    transaction with no such writes does not. The profile supplies its single
+    read alias; reach preparation supplies every alias involved in its probe.
+    """
+    from rebac.backends import local
+
+    generation = local._relationship_generation
+    volatile = any(local.uncommitted_relationship_writes(alias) for alias in sorted(set(aliases)))
+    kept = None if volatile else generation
+    return None if fresh else kept, kept
+
+
 def _actor_profile(
     backend: LocalBackend,
     actor: SubjectRef,
@@ -604,22 +625,17 @@ def _actor_profile(
         return None
     if actor.optional_relation or not actor.subject_id or is_anonymous_actor(actor):
         return None
-    from rebac.backends import local
-
     policy = policy if policy is not None else _policy(backend)
     relationships = active_relationship_model()
     # The subject sets followed and the relations named are the policy's.
     key = (id(backend), using, relationships._meta.label_lower, actor, policy.key)
-    generation = local._relationship_generation
-    # Rows this thread wrote in a transaction still open may roll back: until
-    # it ends, the profile is read at each compile.
-    volatile = local.uncommitted_relationship_writes(using)
+    reuse, keep = _profile_generations((using,), fresh=fresh)
     found = evaluator._profiles.get(key)
-    if not fresh and not volatile and found is not None and found[0] == generation:
+    if reuse is not None and found is not None and found[0] == reuse:
         return found[1]
     profile = _read_profile(policy, actor, using)
-    if not volatile:
-        evaluator._profiles[key] = (generation, profile)
+    if keep is not None:
+        evaluator._profiles[key] = (keep, profile)
     return profile
 
 
@@ -843,6 +859,29 @@ def _constant_arm_statement(operation: _Operation, key: Key, index: int) -> _Kep
     return operation.statement(("constant", key, index), verdicts, build)
 
 
+def _constant_target_statement(
+    operation: _Operation, root: Key, question: tuple[str, str, str]
+) -> _Kept | bool:
+    """A fixed-target question, with the root's verdicts and the policy fence.
+
+    Its own kept key also covers nested and filtered occurrences, which have
+    no index in ``constant_arms``. Equivalent untagged own-arm probes compile
+    the same SQL/parameters and therefore share the witness batch's answer.
+    """
+    verdicts = operation.verdicts(root)
+
+    def build() -> bool | tuple[models.QuerySet[Any], bool, tuple[str, ...]]:
+        compiler = operation.compiler(verdicts)
+        condition = compiler.constant_target(question)
+        if is_false(condition):
+            return False
+        gate = operation.gate()
+        rows = gate if is_true(condition) else compiler.statement(gate.filter(condition))
+        return rows.values("pk"), True, (question[0],)
+
+    return operation.statement(("constant-target", question), verdicts, build)
+
+
 def _probe_root(using: str) -> models.QuerySet[SchemaGeneration]:
     """A probe executes its own statement, even during another one's compilation."""
     return ctes.share_id_sets(SchemaGeneration.objects.using(using).filter(pk=1))
@@ -869,7 +908,7 @@ def _constant_witness(
       caveat context, and when ``key`` has no constant arm beside its other
       arms.
     """
-    return _constant_witnesses(operation, (key,), recheck=recheck, fresh=fresh)[0]
+    return _constant_witnesses(operation, (key,), recheck=recheck, fresh=fresh)[0][0]
 
 
 def _constant_witnesses(
@@ -879,21 +918,26 @@ def _constant_witnesses(
     recheck: bool = False,
     fresh: bool = False,
     inherited: bool = False,
-) -> tuple[bool | None, ...]:
+    reach: Key | None = None,
+) -> tuple[tuple[bool | None, ...], dict[tuple[str, str, str], bool | None]]:
     """One Boolean per key, from its arms' witnesses: the uncached ones decided in one SELECT.
 
     Each constant arm is its own witness signature, so keys whose arms reach
     the same fixed objects share their answers. A key holds when one arm does,
     is ``None`` when an arm's answer may not be kept, and ``False`` otherwise.
+    The second result holds ``reach``'s fixed-target answers, if requested;
+    their distinct retention rules are applied by the same witness batch.
     """
+    questions = operation.policy.program.constant_questions(reach) if reach is not None else ()
+    reach_answers: dict[tuple[str, str, str], bool | None] = dict.fromkeys(questions)
     evaluator = current_evaluator()
     if evaluator is None or operation.context is not None:
-        return (None,) * len(keys)
+        return (None,) * len(keys), reach_answers
     signatures: list[tuple[str, tuple[Any, ...], SubjectRef, str]] = []
     statements: list[tuple[Hashable, tuple[Hashable, ...] | None]] = []
     compiled_arms = []
     positions: list[tuple[int, ...] | None] = []
-    verdicts = operation.verdicts(keys[0])
+    verdicts = operation.verdicts(keys[0] if keys else cast(Key, reach))
     for key in keys:
         # The root reaches every inherited target; its verdicts cover them.
         operation.adopt(key, verdicts)
@@ -922,6 +966,60 @@ def _constant_witnesses(
             arms.append(position)
         positions.append(tuple(arms))
 
+    # Keep distinct consumer positions even when an own/inherited witness has
+    # the same signature. The batch shares its SQL, not its retention rule.
+    witness_count = len(statements)
+    retention: dict[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]] = {}
+    question_positions: dict[tuple[str, str, str], int] = {}
+    if questions:
+        assert reach is not None
+        reuse, keep = _profile_generations(
+            (
+                operation.using,
+                operation.policy.snapshot.using or SchemaDefinition.objects.db,
+                operation.backend._check_alias(),
+            ),
+            fresh=fresh,
+        )
+        policy_key = (operation.policy.key, operation.policy.fence)
+        live_types = operation.backend._schema_facts(operation.policy.snapshot).live_types
+        assert live_types is not None
+        for question in questions:
+            probe = _constant_target_statement(operation, reach, question)
+            if isinstance(probe, bool):
+                # A compile-time false needs no reach choice: the ordinary
+                # compiler and _left_out retain its existing planning size.
+                continue
+            signature = (probe.sql, probe.params, operation.actor, operation.using)
+            own_generation = _backend_cache_key(operation.backend, question[0], operation.using)
+            own_keep = None if fresh or own_generation is None else (own_generation,)
+            reuse_key = (
+                (*policy_key, reuse)
+                if reuse is not None and question[0] not in live_types
+                else None
+            )
+            keep_key = (
+                (*policy_key, keep) if keep is not None and question[0] not in live_types else None
+            )
+            try:
+                index = signatures.index(signature, witness_count)
+            except ValueError:
+                index = len(signatures)
+                signatures.append(signature)
+                compiled_arms.append(probe)
+                statements.append((signature, own_keep))
+                retention[index] = (reuse_key, keep_key)
+            else:
+                # A live question still requires a fresh shared probe when a
+                # different target type happens to compile the same predicate.
+                if statements[index][1] != own_keep:
+                    statements[index] = (signature, None)
+                retention[index] = (
+                    reuse_key if retention[index][0] == reuse_key else None,
+                    keep_key if retention[index][1] == keep_key else None,
+                )
+            question_positions[question] = index
+
     def decide(indices: list[int]) -> list[bool]:
         probes = [_Sql(compiled_arms[index], operation) for index in indices]
         row = next(iter(_probe_root(operation.using).order_by().values_list(*probes)), None)
@@ -933,8 +1031,9 @@ def _constant_witnesses(
         statements,
         decide,
         recheck=recheck,
-        advisory=frozenset(range(len(statements))) - primary if inherited else frozenset(),
+        advisory=frozenset(range(witness_count)) - primary if inherited else frozenset(),
         primary=primary,
+        reach=retention,
     )
 
     def held(arms: tuple[int, ...] | None) -> bool | None:
@@ -945,7 +1044,9 @@ def _constant_witnesses(
             return True
         return None if None in found or not found else False
 
-    return tuple(held(arms) for arms in positions)
+    for question, index in question_positions.items():
+        reach_answers[question] = answers[index]
+    return tuple(held(arms) for arms in positions), reach_answers
 
 
 # ---------- Point checks ----------
@@ -1427,6 +1528,7 @@ def _scope_statement(
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
+    answers: Mapping[tuple[str, str, str], bool] | None = None,
     actor_identity: ActorOperands | None = None,
     carrying_aliases: set[str] | None = None,
     allow_keep: bool = True,
@@ -1441,8 +1543,11 @@ def _scope_statement(
     arms alone; when ``False`` it is the policy's without them. ``inherited``
     selects the targets' constant rechecks alone, retaining live membership.
     Revocation may deny other inherited grants until a fresh evaluator scope.
+    ``answers`` is the scope's pinned fixed-target map, also part of this
+    statement's key. A no folds only a granting lower-bound arrow; yes keeps
+    its ordinary predicate. A stale no can miss a new grant, never add rows.
     """
-    if witness:
+    if witness and not answers:
         return _constant_statement(operation, key)
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower
@@ -1450,8 +1555,19 @@ def _scope_statement(
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         compiler = operation.compiler(
-            verdicts, fold=fold, witnessed=frozenset(inherited), actor_identity=actor_identity
+            verdicts,
+            fold=fold,
+            witnessed=frozenset() if witness else frozenset(inherited),
+            answers=answers,
+            actor_identity=actor_identity,
         )
+        if witness:
+            # The same all-row gate as _constant_statement, with the pinned
+            # map keyed and applied to its granting constant arrows.
+            condition = compiler.constant(key)
+            if is_false(condition) or is_true(condition):
+                return False
+            return compiler.statement(operation.gate().filter(condition).values("pk")), True
         predicate = compiler.holds(key, _model_at(model), Bound.LOWER)
         if is_false(predicate):
             return False
@@ -1480,8 +1596,10 @@ def _scope_statement(
             selected.query.change_aliases(aliases)
         return compiler.statement(selected), False
 
+    answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     return operation.statement(
-        ("scope", label, key, fold is not None, inherited, slots),
+        ("scope", label, key, "constant" if witness else fold is not None, inherited, slots)
+        + ((answer_key,) if answer_key else ()),
         verdicts,
         build,
         allow_keep=allow_keep,
@@ -1564,6 +1682,8 @@ class _Scope(Expression):
 
     ``witness`` is the own constant-arm answer when built. ``inherited`` names
     positive target witnesses; their other grants remain in the statement.
+    ``answers`` pins only known fixed-target answers, including those not used
+    by lowering. The identical map partitions the kept statement and compiler.
     """
 
     def __init__(
@@ -1577,6 +1697,7 @@ class _Scope(Expression):
         verdicts: CaveatVerdicts,
         witness: bool | None = None,
         inherited: tuple[Key, ...] = (),
+        answers: Mapping[tuple[str, str, str], bool | None] | None = None,
     ) -> None:
         super().__init__(output_field=models.BooleanField())
         self.backend = backend
@@ -1588,6 +1709,13 @@ class _Scope(Expression):
         self.verdicts = verdicts
         self.witness = witness
         self.inherited = inherited
+        self.answers = MappingProxyType(
+            {
+                question: answer
+                for question, answer in sorted((answers or {}).items())
+                if answer is not None
+            }
+        )
         self.operation: _Operation | None = None
         self.lhs: Any = F(resource_id_attr(model))
 
@@ -1620,6 +1748,7 @@ class _Scope(Expression):
             slots=None if identities is None else _candidate_slots(len(identities)),
             witness=self.witness,
             inherited=self.inherited,
+            answers=self.answers,
             allow_keep=self.operation is None,
         )
         if isinstance(compiled, bool):
@@ -1658,9 +1787,11 @@ def scope_expression(
     using: str,
     identity: Expression | None = None,
 ) -> Expression:
-    """The Boolean scope of ``model`` rows, its policy, caveat verdicts and
-    constant-arm witness pinned now.
+    """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
+    own/inherited witnesses and fixed-target reach answers pinned now.
 
+    Rendering reuses these choices without another probe. Unknown answers
+    are omitted; the remaining map keys and selects the scope statement.
     ``identity`` replaces the scope's own identity column, for a caller that
     resolved it through another query path.
     """
@@ -1681,7 +1812,14 @@ def scope_expression(
                 if compiler.constant_arms(target)
             )
         targets = cached
-    witness, *decisions = _constant_witnesses(operation, (key, *targets), inherited=True)
+    (witness, *decisions), answers = _constant_witnesses(
+        operation,
+        (key, *targets),
+        inherited=True,
+        reach=key
+        if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
+        else None,
+    )
     inherited = tuple(
         target for target, decision in zip(targets, decisions, strict=True) if decision is True
     )
@@ -1695,6 +1833,7 @@ def scope_expression(
         operation.verdicts(key),
         witness,
         inherited,
+        answers,
     )
     if identity is not None:
         expression.set_source_expressions([identity])
@@ -1954,6 +2093,14 @@ def _accessible_branches(
                 return None
 
         if self.context is None:
+            (witness,), answers = _constant_witnesses(
+                operation,
+                (key,),
+                fresh=self.fresh,
+                reach=key
+                if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
+                else None,
+            )
             condition = Q(
                 _Scope(
                     self.backend,
@@ -1963,7 +2110,8 @@ def _accessible_branches(
                     self.using,
                     policy,
                     verdicts,
-                    _constant_witness(operation, key, fresh=self.fresh),
+                    witness,
+                    answers=answers,
                 )
             )
         else:

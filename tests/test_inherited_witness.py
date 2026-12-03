@@ -103,8 +103,10 @@ def test_inherited_witness_requires_live_target_and_preserves_other_arms(
 
 
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
-def test_own_and_distinct_inherited_witnesses_share_one_statement(storage, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_own_and_distinct_inherited_witnesses_share_one_statement(storage, settings, reach):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     local = install_schema(
         """
         definition auth/user {}

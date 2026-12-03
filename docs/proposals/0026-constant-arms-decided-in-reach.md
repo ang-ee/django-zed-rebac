@@ -1,0 +1,437 @@
+# 0026: Constant arms decided in reach
+
+Status: **accepted**. Negative constant-arrow lowering is implemented behind the experimental,
+default-off `REBAC_CONSTANT_ARM_REACH` setting. Yes lowering is specified and deferred in this release:
+every yes keeps the ordinary statement, pending the source-deadline completeness ruling below.
+
+## Problem
+
+A permission's own constant-arm witness chooses between its constant arms and its other grants. Proposal
+0018 carries positive witnesses to targets reached through single-valued field arrows. Neither mechanism
+decides each constant arrow throughout the permission's granting expression. An intersection or exclusion
+stops own-arm discovery; a negative inherited witness leaves the target's complete permission in the
+statement. A member can consequently pay to plan the same absent role grants, including their `includes`
+closures, in every scope statement.
+
+The design brief reports a prototype on **a composed application policy** of 185 types and 986 permissions:
+one member's list scope fell from 94.5 KB of SQL and 112 MiB of PostgreSQL planner memory to 32.8 KB and
+44 MiB, with identical rows. Deciding from the actor grant profile alone reached 70 KB. These are supplied
+prototype measurements, not results reproduced by this proposal or a performance promise. The planner's
+bound must survive the implementation, and its cost must be measured.
+
+## Contract
+
+**Safety and completeness.** At the lower bound in a granting position, replacing a constant arm by false,
+or replacing a union by one of its arms with that arm's live recheck intact, is a subset of the ordinary
+result whatever the answer is: correct, stale, rolled back or forced by a test. The answers decide
+completeness (rows lost), never admission. The keeping rule and statement key preserve the intended choice
+and completeness; the position guard preserves this subset property under composition.
+
+### Switch and surfaces
+
+| Setting | Default | Type | Purpose |
+|---|---|---|---|
+| `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target questions in granting reach and fold arrows answered no. Stale answers may narrow a read, never widen it. Every yes keeps the ordinary arm; yes lowering is deferred. |
+
+The switch is declared in `rebac.conf` with `_bool(closed=False)` and is available through `app_settings`.
+An invalid value means off and is reported by `rebac.E028`; the name is known to `rebac.W017`. There is no
+new check id. False leaves discovery, statements and witness counts unchanged. `REBAC_ENABLED = False`
+returns before any reach preparation.
+
+The mechanism is for concrete-actor model-row scopes: queryset filters and embeddings, concrete-subject
+permission expressions, and the scoped model-row branches of `held()`, `held_many()` and `accessible()`.
+Point checks, bulk point checks, subject lookups, `grants_all()`, tuple-only enumeration and non-row
+candidates retain their paths. Row-dependent `SubjectIdentity` projections are also deferred, including
+their named-subject branches. Those branches do have concrete actors; they are excluded to keep the whole
+correlated projection on its existing operation and preparation path, not because they lack identities.
+No public method or `CheckResult` state is added.
+
+### Questions and probes
+
+A question is `(target_type, target_name, fixed_id)` for a `PermArrow` through a valid `ConstBinding`.
+`CompileProgram` discovers and keeps the distinct sorted questions per scoped permission root. Discovery
+never enters an exclusion's right operand, even under double subtraction. A question found in granting
+reach can also occur in an excluded position, so the compiler still guards every occurrence. There are
+no site paths or ancestor-dependent eligibility rules, and `inherited_targets()` is unchanged.
+
+Discovery follows named permissions, arrow targets and subject-set dispatch, including recursive and
+tagged expressions, and is independent of the actor's answers. Invalid backings still raise at their
+ordinary relation owner, including `rebac.E009`: during preparation when a target probe compiles the
+backing, or at rendering when discovery skips an invalid source backing. Bare constant references can ask the same
+fixed-target question in `_const_relation`, but their new reach lowering is **deferred**: the new rule
+applies to arrows, where `target is not None`. Existing own/inherited handling of bare references stays.
+
+`Compiler.constant_target()`, beside `Compiler.constant()`, compiles the ordinary lower bound
+at `At(target_type, Value(fixed_id), None, False)` with empty visits, using the root operation's prepared
+verdicts and no reach choices. Its statement owner in `compile/read.py` gives it its own kept key, the
+policy fence and `reads = (target_type,)`. `_constant_arm_statement(key, index)` cannot be that owner:
+it indexes the top-level disjuncts and has no index for a nested or filtered question.
+
+A filtered constant means `source_filters AND fixed_target_holds`. The probe asks only about the fixed
+target. A no can eliminate the whole arm; a yes remains an answer in the map and leaves the arm unchanged.
+The probe does not feed source filters a fake empty source identity through `constant()`.
+The executing statement retains the source filters whenever the arm remains.
+
+An ordinary unfiltered, untagged top-level arrow with the same target compiles the same probe SQL and
+ordered parameters, so existing and reach witnesses share its signature and raw Boolean answer. Equality
+is tested on the actual signature, not inferred from the target tuple: a tagged source arm can add a
+deadline condition in `_expression` and then has a different signature. Preserve that condition rather
+than making different questions share an answer. Target predicates containing their own tags are compiled
+normally by either builder.
+
+The existing `_constant_witnesses` / `PermissionEvaluator._constant_witness_batch` owns preparation.
+All pending distinct signatures share one SELECT, one EXISTS per signature, through `_probe_root` and its
+isolated statement owner. A signature includes SQL, ordered parameters, actor and database alias, with
+backend identity in the evaluator. Equal questions at several schema locations need only one probe. Only
+Booleans come back; no role ids, target ids or memberships are selected into Python. Existing profile and
+caveat-verdict preparation remains existing work, not another fact query introduced by this mechanism.
+
+### Keeping reach answers
+
+Reach answers follow the **actor grant profile's keeping rule**, with live-backed targets fresh-only.
+This is taken on the reviewer's recommendation. It replaces the first draft's own-witness retention rule.
+Inside an evaluator scope with `operation.context is None`, a fresh answer decided in this preparation is
+always usable, yes or no. No evaluator, a supplied caveat context (including `{}`), or a question not
+prepared means unknown; unknown leaves the ordinary arm in place. A probe that cannot decide an eligible
+question supplies no choice, never an invented negative. A target compiled to false without a database
+probe stays unknown, preserving the ordinary compiler's and `_left_out`'s planner-bound decision.
+
+A remembered answer is reusable only while:
+
+- the policy and relationship generation are the ones under which it was decided;
+- the operation asks for no explicit freshness;
+- this thread has no uncommitted relationship writes on the aliases involved; and
+- the target type is not live-backed (`live_backed_resource_types`).
+
+Otherwise re-probe at this preparation. A live-backed target is always fresh-only, since an ordinary model
+write can change it without advancing the relationship generation. An uncovered atomic or manual
+transaction does not by itself prevent reuse; neither does expiration anywhere in the schema, including
+inside the target. A fresh answer from uncommitted writes is usable for this preparation but is not kept
+for reuse. A library relationship write invalidates remembered reach answers through the generation; a
+fresh evaluator scope forgets them. Policy/deadline changes retain the existing policy selection and fence.
+
+`_profile_generations` in `compile/read.py` shares the freshness/generation/uncommitted-write keeping
+test between `_actor_profile` and reach preparation. Profile actor eligibility and its single read alias
+are unchanged; reach supplies its read, schema and check aliases. The helper uses
+`uncommitted_relationship_writes` and its commit/rollback bookkeeping; an open transaction alone is not
+volatile. Live targets have the additional fresh-only restriction.
+
+The existing own witness still follows `_backend_cache_key`; the 0018 inherited witness still retains its
+advisory choices. Do not give a reach consumer priority that changes either rule. The batch shares raw
+Boolean results and records the validity metadata needed by each consumer; each consumer applies its own
+reuse rule. If one requires a new probe, its signature is executed once, and that fresh result can serve
+the other consumers without merging their retention contracts. A cached positive own gate can still skip
+pending questions made irrelevant by that gate. LRU eviction and unhashable signatures retain the existing
+bounded-cache behavior, so one batch per preparation is not a promise to ask only once in an entire scope.
+
+### Lowering, memoization and completeness
+
+The implemented no lowering and the specified, deferred yes lowering both require
+`bound is Bound.LOWER` and `_negated == 0`. The first permits only a lower-bound
+choice; the second follows the profile's conservative rule of leaving every excluded context alone,
+including double subtraction, depth probes and convergence tests. `_holds` already separates bounds,
+`_path(key, visits)`, `depth_possible` and `_negated > 0` in its memo. Every substitution test must depend
+only on those memoized inputs and the compiler's fixed policy, shape and answer map. Do not add a rule
+about an ancestor that `_path` deliberately forgets.
+
+**No applies in `_const_relation`.** An arrow with a pinned no returns false (or its planner bound
+below) under the shared guard, including recursive interiors and tagged expressions. A shape-TRUE
+permission is not excluded: a TRUE sibling absorbs false under the ordinary algebra. The
+flattened recursive forms reach `_const_relation` through their base arms and can benefit from this rule.
+
+**Yes lowering is specified and deferred.** The following design is not implemented in this release;
+only no changes a statement. The optional yes lowering belongs in `_expression`'s unions. A candidate
+must be an unfiltered constant arrow
+whose target compiles in context exactly as in its probe: `_path(target_key, visits)` is empty, so no
+relevant recursive component or alias cycle has already been entered. Its union must not be TRUE for the
+actor's shape. Select a deterministic qualifying arm, keep its actual live predicate, and omit its union
+siblings. Never replace the recheck by TRUE or discard an enclosing intersection or exclusion. The
+flattened recursive forms keep the unions they assemble themselves; no new yes selection is added there.
+
+Use `_find_constant_arms`'s meaning of a disjunct: open untagged same-type permissions named by a union,
+while retaining `&` and `-` boundaries. Thus `alias + x`, where `alias = c + y`, can select `c`; `(c & y) + x`
+cannot. Tags are not an eligibility ban: retain the selected arm's and enclosing expression's ordinary
+tags, deadlines and fence, without flattening across a tag that `_union_arms` keeps intact. For example,
+`(c + x) & y` can become `c & y`, and `(c + x) - y` can become `c - y`.
+
+Decide the TRUE guard as `_find_constant_arms` does: use a separate ordinary compiler at the empty identity,
+without a profile or choices, so exploratory id sets do not enter the statement. Memoize per policy and
+actor shape where caveat verdicts are empty; retain the existing compiler-local treatment when verdicts
+participate. This guard is for yes only. It preserves the ordinary `fk IS NOT NULL` treatment and dangling
+foreign keys when a compound sibling makes the union TRUE for the actor's shape.
+
+The ordinary relation owners still emit source filters, tuple caveats and expiry, content-type tests,
+null checks, live target membership and separate subqueries for multi-valued paths. The no and yes rules
+cannot bypass any of those conditions on a remaining arm. Correct, current no answers on identical
+data/verdicts preserve the ordinary lower-bound result. A stale no can miss a new grant. The deferred yes
+selection could lose a fallback sibling after its role is revoked; no such selection occurs in this
+release. Either design can only narrow under these guards. On the excluded side that reasoning reverses:
+making `B` smaller in `A - B` can admit rows, so it is left alone.
+
+**Unresolved completeness conflict in F3/F5.** The ruled yes guards do not suffice for equality under true
+target answers. `_policy` retains expired extend/loosen arms in the tagged tree, and `_expression` adds
+their source deadline after compiling the target. Consider a live `viewer` arm plus an expired override
+`admin->member`: the fixed admin target can answer yes now, yet selecting that arm rechecks false and
+drops `viewer`. The union need not be shape-TRUE, and its target path can be empty. The policy fence does
+not close a scope freshly prepared after that source deadline. This narrows safely, but loses rows with
+fresh, correct answers and unchanged data. Separating probe signatures alone does not fix selection.
+
+Before pass 5, the owner must resolve this conflict between the listed guards and the equality requirement.
+The recommended additional condition is to select a source-tagged arm only when its own deadline guard
+is implied by the policy fence; otherwise retain its union. This is a local, memo-compatible condition,
+not a blanket exclusion of tagged subtrees, and it preserves the question map. It is a proposed amendment
+beyond the rulings, not an implemented or accepted condition. The no-only release does not need it.
+
+### Pinning and kept statements
+
+The answer map is pinned on `_Scope` beside `witness` and `inherited`. `_Scope.operation` remains
+unset on these concrete-actor paths, preserving statement keeping and bounded-identity selection in
+`as_sql`. `_accessible_branches` prepares answers with its own branch operation, verdicts and
+freshness flag, then passes the answers into `_Scope`. Rendering an already prepared scope probes nothing;
+surfaces that already prepare a scope during outer compilation keep their isolated preparation boundary.
+
+The new part of the scope statement key is exactly the sorted tuple
+`(target_type, target_name, fixed_id, answer)` for every discovered question in granting reach, with
+unknowns omitted. Known yes answers remain included even though they are not lowered. Exactly
+that map is handed to the compiler, which consults no answer outside it. There are no site paths, SQL
+signatures or actor ids in this part of the key. The mechanism's mode stays out of `_Operation.shape` and
+`unprofiled`, so it does not split existing discovery or inherited metadata caches.
+
+An empty answer map uses today's template and cache entry. A nonempty map is keyed as specified even if
+position guards or the absence of yes lowering leave some of its answers unused. Actors with the same
+existing shape/profile and answer map share a template. Key separation preserves the chosen completeness
+and predictable reuse; a wrong map applied only through the guarded lowerings would still narrow. The
+template key must describe every answer the compiler can use.
+
+The statement cache stays a 512-entry LRU with no new cache or larger limit. For `q` questions there are at
+most `3^q` maps per existing shape/profile (yes, no, unknown), so more variants may reduce reuse.
+Fixed-target probes occupy that same 512-entry cache. Witness templates do not depend on their answers;
+caveat-bearing statements remain unkept. The actor, clock and candidate ids retain their existing
+parameter binding, and the policy/deadline fence remains authoritative.
+
+### The planner's bound
+
+Under the lowering guard, a pinned no in `_const_relation` yields `_BOUND` on PostgreSQL when the source
+is not a single object; other vendors and single-object checks receive `_FALSE`. Upper-bound and excluded
+positions remain unchanged. These are `_left_out`'s position/vendor/object conditions,
+without its `self.profile is not None` requirement. Profiles switched off, subject-set actors and actors
+whose profiles exceed their bound need the same planning size. Do not run `_left_out`'s exploratory
+unprofiled compile for a witnessed no: its question already identifies the constant arrow being folded.
+
+The lowering reuses `_BOUND`, `_PlannerBound`, `_bounded` and the existing Boolean folds. An absent constant could have
+sized an id set as the whole table; keeping its false planning condition avoids the underestimated-grants
+rescans measured in proposal 0019. Several bounds in a union remain one, and an all-bound target propagates
+its bound without an empty target id set. A witness carries no reach choices and needs no new bound;
+one-object predicates, upper bounds and excluded contexts receive no reach bound. No new handwritten SQL
+or planning device is introduced. A compile-time false probe stays unknown so the ordinary path decides
+whether its arm needs a bound; reach does not add one just because a target is structurally false.
+
+### Relation to 0018
+
+Reach answers subsume many of the fixed-target questions used by inherited witnesses and add negative
+folding under intersections, the granting side of exclusions and recursive interiors. They do not replace
+0018's key-wide whole-target choice, retention rule or selective field-arrow inlining. Its discovery was
+proved for positive untagged union references and single-valued field arrows; those are still the limits
+of that mechanism. Multi-valued paths must retain separate source joins, and shape-TRUE targets can retain
+their non-null-FK behavior without requiring a target row.
+
+The new no lowering leaves relation owners in place rather than extending inherited inlining. The deferred yes design
+would retain its in-context recheck and apply the path and TRUE guards. Those guards protect
+completeness and dangling-target behavior, without banning all tagged or recursive reach. Own and
+inherited witness signatures can be shared when their questions match; their keeping rules do not converge.
+
+## Verification
+
+The implemented no path is covered by `tests/test_constant_arm_reach.py`, with module-level
+`django_db(transaction=True)` and `pg_delta`, in both `denormalized` and `registry` storage. The tests
+exercise the real preparation batch and the map pinned on `_Scope`; no test-only preparation wrapper
+remains. `application_shaped` and `subtracting_constants` supply fast seeds, with the remaining seeds
+marked `slow`. Reads, bounded reads and counts must remain subsets for true, all-no, all-yes, single-flip
+and random-subset maps; true answers preserve rows. The subtracting generator supplies two fixed targets,
+recursive role inclusion, a filtered granting constant, exclusions on both sides and double subtraction.
+The overgrant mutation evidence comes from this generator's member actor; `application_shaped` did not
+produce a counterexample under that mutation.
+
+Named cases assert pinned stale answers before and after a grant, including excluded occurrences,
+commit/rollback, a writer outside library invalidation and a fresh evaluator after commit. Expiration
+inside the target covers both a grant and an exclusion whose expiry makes a remembered no stale. Other
+coverage includes explicit freshness, policy changes, live targets, supplied caveat context, no evaluator,
+shared signatures, bounded retention, invalid backings (`rebac.E009`), embeddings and deferred surfaces.
+PostgreSQL cases cover profiles on/off, subject-set actors, both parameter bindings, one bound per id set,
+no target closure after a no, and no bound in probes or one-object/excluded/upper contexts. A target that
+compiles to false without a probe stays unknown and preserves the ordinary SQL and bound decision.
+
+The on-path count tests run with the setting off and on. Their existing off pins remain unchanged:
+
+| Test | Assertion with reach on |
+|---|---|
+| `test_statement_counts` | Administrator plain/atomic/expiring reads retain `[3, 1, 1]`; caveat preparation retains its existing cost. Member profiles that prove the target false add no probe. |
+| `test_own_witness_statement_counts` | Own-positive refreshes retain their existing counts, including repeat probes under atomic/expiring policies. |
+| `test_keys_whose_constant_arms_overlap_share_each_arms_witness` | Equal signatures share their answers; the subsequent post read remains one statement. |
+| `test_a_member_of_another_role_has_the_witness_decide_the_constant_arms` | First/repeat remain 3/1; reach folds the negative inherited role arm, retaining PostgreSQL's bound. |
+
+**Mutation evidence, measured on this change.** Removing both `Bound.LOWER` and `_negated == 0` guards
+produced 24 forced-answer subset failures and 4 stale-exclusion failures, admitting denied rows. Removing
+only `_negated == 0` produced 2 failures, both double-subtraction placement cases. This first mutation
+alone is not an overgrant counterexample: the remaining bound guard excludes odd negation. An independent
+reviewer reproduced the result: 32 failures with both guards removed, including 4 placement failures,
+and 2 with only the negation guard removed. All these cases pass with the guards in place. The mutations
+were restored and are not part of the implementation.
+
+**Coordinator's phase-gate evidence for this change.** Tier 1: 7,055 passed, 23 skipped and 43 expected
+failures, with ruff, `mypy --strict` and pyright clean. Tier 2 on PostgreSQL 18: 2,991 passed under server
+binding; client binding had 2,989 passed and 2 failures caused solely by changing server-cursor names.
+The review fix compares Django's SELECT and parameters before psycopg assigns those names. These are the
+coordinator's recorded wide runs, not a claim that this documentation pass reran either phase gate.
+
+**Coordinator's benchmark evidence for this change.** The exported application policy in
+[`tests/bench`](../../tests/bench/README.md), size `small`, PostgreSQL 18, median of 3, `today` against
+`reach`: identical rows in every scenario, with no `DIFFERS` in the smoke comparison.
+
+| Scenario, actor | SQL, today to reach | Wall time, today to reach | Statements, today to reach |
+|---|---|---|---|
+| inbox, heavy | 349.5 to 271.2 KB | 330 to 193 ms | 6 to 8 |
+| selected, heavy | 905.5 to 678.4 KB | 638 to 484 ms | 14 to 19 |
+| transcript, heavy | 384.0 to 299.5 KB | 220 to 196 ms | 8 to 10 |
+| files, heavy | 190.6 to 143.1 KB | 136 to 85 ms | 4 to 4 |
+| tasks, heavy | 141.5 to 122.8 KB | 84 to 64 ms | 5 to 6 |
+| people, heavy | 137.2 to 116.7 KB | 66 to 58 ms | 5 to 5 |
+| inbox, light | 190.4 to 191.9 KB | 123 to 121 ms | 4 to 7 |
+| inbox, admin | 7.5 to 14.9 KB | 10 to 15 ms | 5 to 5 |
+| point, heavy | 361.4 to 361.4 KB | unchanged | 8 to 8 |
+
+The actor holding role memberships read 13–25% less SQL. An actor whose grant profile already folds the
+arms gained nothing and paid the probe statements. The administrator paid about 7.4 KB more per scope,
+because reach questions joined the batch beside the own witness. Point checks were unchanged. On SQLite
+these benchmark reads showed no reduction: the PostgreSQL saving came from arms the planner's bound had
+kept in the statement. These are measurements of this policy and size, not a general performance promise.
+Planner memory and the scale matrix were not measured.
+
+`reach` is in `MECHANISMS`, `all` and the `today,reach,all` smoke comparison. The benchmark is outside the
+test tiers. The test-tier policy is unchanged; default-on adoption needs scale evidence. Yes-selection
+tests for expired source tags and the corresponding completeness ruling remain deferred with that path.
+That future verification must also cover stale yes after revocation with live siblings in granting and
+excluded positions, same-type aliases, entered target recursion and alias cycles, flattened recursive
+unions, tagged deadlines, compound shape-TRUE siblings and dangling foreign keys. The no-path evidence
+does not establish those unbuilt selection rules.
+
+## Decisions for the owner
+
+The following design decisions were taken on the reviewer's recommendation. The proposal is accepted
+with no implemented and yes deferred; the unresolved qualification below still blocks yes selection:
+
+1. **F2 / judgement 3:** reach answers use the profile's keeping test plus fresh-only live targets.
+   Extract one shared helper; leave own and inherited retention unchanged. This changes the initial brief.
+2. **F3, F7, F10, F11:** no in `_const_relation`, including recursive interiors; guarded yes only in
+   `_expression` unions, with the existing disjunct meaning and separate TRUE proof. Remove path-history
+   and blanket tagged exclusions. The first draft overstated existing guards as unsafe; the requirement
+   is compatibility with the memo key and the specified conservative positions.
+3. **F4, F8:** key and hand over exactly the sorted question/answer map, omit unknowns, keep mode out of
+   `_Operation.shape`, and pin answers in a new `_Scope` field with `operation` unset.
+4. **F5, F6:** add the fixed-target builder, share equivalent actual signatures, and preserve the planner
+   bound independently of a profile. Filtered positives and bare constant subject-set references are not
+   new lowerings; the latter are explicitly deferred.
+5. **F1:** add true-answer equality, forced-answer containment, named excluded-side stale cases, proof
+   that choices stayed stale, transaction-level fixtures and reported mutation evidence.
+6. **F9:** use the six passes below, with the key before lowering and no before optional yes.
+7. **F12:** keep named branches of correlated projections deferred for scope/ownership reasons and amend
+   the three architecture invariants below, distinguishing specified behavior from implementation.
+
+Code qualifications to the review: `_expression` swaps the bound at each exclusion, so
+`a - (b - c)` reaches `c` at LOWER while `_negated > 0`; F10's statement that this occurs only in
+`depth_unknown` is incorrect. This also limits what a `_negated`-only mutation can prove. E016 rejects
+negative dependencies **within** a recursive component, not every exclusion in a recursive permission:
+`(owner - blocked) + parent->read` can have an external `blocked` dependency. F5's equal-target signature
+claim needs the source-guard qualification described above. In addition, F3's listed yes guards leave
+the fresh-answer equality conflict for expired source tags unresolved; the recommended additional
+condition needs an owner ruling before pass 5. F7's policy/shape memo must retain the existing
+verdict-empty condition, with compiler-local treatment otherwise. None of these authorizes altering
+existing witnesses or relaxing the position guards.
+
+## Build order
+
+Passes 1–4 are implemented; pass 5 is deferred in this release. Pass 6 records the review fixes and evidence.
+The original staged order was:
+
+1. **Specification and switch.** Amend this proposal and `docs/ARCHITECTURE.md`; add the inert default and
+   type in `src/rebac/conf.py`, with `tests/test_setting_types.py`, `tests/test_removed_settings.py` and
+   `tests/test_unknown_settings.py`. The catalog row lands with the setting because a test requires exact
+   agreement. No read changes.
+2. **Questions and probes.** `src/rebac/compile/program.py` owns question discovery per root;
+   `src/rebac/compile/predicate.py` owns the fixed-target builder beside `constant()`;
+   `src/rebac/compile/read.py` and `src/rebac/evaluator.py` own preparation, the shared keeping helper and
+   per-consumer answer reuse. Add direct batch/discovery tests in `tests/test_constant_arm_reach.py` and
+   `tests/test_compile_program.py`, retaining existing witness/profile tests. Do not pin surface counts yet.
+3. **Pinning and key, without lowering.** `src/rebac/compile/read.py` prepares answers on model-row
+   surfaces, pins the new `_Scope` field and keys `_scope_statement` on the map. Pass the map to the
+   compiler in `src/rebac/compile/predicate.py` without applying it. Test in
+   `tests/test_constant_arm_reach.py` and `tests/test_enforcement_off.py`; retire the switch-pass inertness
+   pin in `tests/test_removed_settings.py`. With the switch on permission SQL remains byte-identical;
+   only preparation and the nonempty-map cache partition are new.
+4. **Negative-answer lowering and the bound.** `src/rebac/compile/predicate.py` applies no in `_const_relation`.
+   `tests/test_constant_arm_reach.py` and the new generator in `tests/mechanism_policies.py` establish
+   forced-answer containment, excluded-side grants and placement; `tests/test_actor_profiles.py` retains
+   the existing bound contract. Add PostgreSQL cases with profiles on/off and both parameter bindings,
+   the benchmark entry in `tests/bench/run.py`, and report mutation evidence and measurements here.
+5. **Yes lowering, conditional.** `src/rebac/compile/predicate.py` owns the guarded union selection;
+   `src/rebac/compile/read.py` owns policy/shape memoization of the ordinary TRUE proof as needed.
+   `tests/test_constant_arm_reach.py` covers aliases, revocation with live siblings on both sides of an
+   exclusion, recursion-context guards, tags and dangling foreign keys; retain
+   `tests/test_constant_arm_discovery.py` and `tests/test_inherited_witness_review.py`'s existing contracts.
+   This release ships no alone; any later yes lowering also needs evidence that it is worth its cost.
+   Resolve the expired-source-tag equality conflict above before implementing this pass; do not silently
+   accept fresh-answer narrowing or introduce an unruled eligibility condition.
+6. **Measured results.** Update this proposal and `docs/ARCHITECTURE.md` to identify exactly what is
+   implemented and measured, and add `CHANGELOG.md`'s **[Unreleased] / Added** entry for the experimental
+   switch and narrowing contract. Do not claim an unbuilt yes path or revise old release entries.
+
+The specification pass amended these pre-change sentences in `docs/ARCHITECTURE.md`:
+
+- [Inline permission scopes](../ARCHITECTURE.md#inline-permission-scopes): “The one exception is a Boolean:
+  inside an evaluator scope, building a scope decides whether the actor holds the permission's constant
+  arms (below), which chooses the statement.” Extend the exception to specified fixed-target reach
+  questions, while keeping all ids and memberships in the statement.
+- [Kept statements and the policy fence](../ARCHITECTURE.md#kept-statements-and-the-policy-fence): “The key
+  contains no ids, membership lists, row decisions or fact verdicts.” State the existing own/inherited
+  choices and specified question/Boolean map, whose fixed ids are policy names, not fetched actor facts.
+- [Switchable read mechanisms](../ARCHITECTURE.md#switchable-read-mechanisms): “None changes what a read
+  returns: where a mechanism cannot read a policy exactly, it leaves the compiled statement in place.”
+  Distinguish the reach mechanism's equality on unchanged data from permitted within-scope narrowing.
+
+The first pass registered and validated the setting while it was inert. This release documents the
+implemented no path, evaluator retention, cache costs and measured limits, and adds the experimental
+switch to the changelog. The existing test-tier policy is unchanged.
+
+## Known limits
+
+- No cost guarantee: wider first probes and more template variants can offset savings. The measured
+  administrator inbox cost rose by about 7.4 KB per scope (7.5 to 14.9 KB; 10 to 15 ms), and actors whose
+  profiles already remove the arms gain nothing while paying extra probes. Live-backed targets and this
+  thread's uncommitted writes require fresh probes at each preparation.
+- Planner memory and the scale matrix were not measured. The bound removes role closures but retains a
+  conservative planning estimate. The 512-entry template cache has no byte budget; fixed-target probe
+  templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
+  remain. The supplied prototype's memory saving is not a measurement of this implementation.
+- Review finding 6 is deferred: witness-plus-answers keys retain `inherited` and candidate `slots` even
+  when those fields produce identical templates; an own-only refresh drops reach metadata; an own
+  consumer holding an older preserved entry does not adopt a current reach answer. These can duplicate
+  templates or probes. This release does not change the key or shared-refresh rules to optimize them.
+- Correct answers can become stale between preparation and execution. A no can miss a new grant, including
+  one exposed by expiry of an exclusion inside its target. A pinned map does not change at render after
+  a write. Existing own/inherited behavior can also make reads order-dependent; their rules are unchanged.
+- Every yes keeps the ordinary arm. The deferred selection's guards would still lose rows on a fresh
+  answer when the selected arm's source tag has expired; the proposed additional fence condition needs
+  an owner ruling. Filtered constants, entered target recursion, shape-TRUE unions and flattened recursive
+  unions are also outside that specified selection. Bare constant references and correlated subject
+  projections remain deferred. No works inside recursive and tagged granting expressions.
+- The probe and data statement need not see one database snapshot; permitted lowering only removes rows.
+  `read_snapshot()` alone does not change PostgreSQL's isolation level.
+
+## Not in this proposal
+
+New permission semantics, a new backend or schema form, a public witness API, cached authorizing answers,
+actor impersonation, membership/id-set prefetches into Python, model-ownership fact reads, cross-type
+enumeration, changes to three-state or point-check semantics, new raw SQL or database functions, a larger
+cache, changing isolation, default-on rollout, or the work reserved for proposals 0022 through 0025.
+This release implements discovery, probes, answer retention and pinning, the keyed scope map and guarded
+no lowering. Yes selection remains specified and deferred; it is not an authorizing shortcut.

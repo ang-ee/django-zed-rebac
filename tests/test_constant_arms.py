@@ -276,7 +276,11 @@ def test_the_member_statement_is_the_policy_without_its_constant_arms(console):
 
 
 @KEPT
-def test_a_member_of_another_role_has_the_witness_decide_the_constant_arms(console):
+@pytest.mark.parametrize("reach", [False, True])
+def test_a_member_of_another_role_has_the_witness_decide_the_constant_arms(
+    console, settings, reach
+):
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     local, _folders, posts = console
     # A membership of another role: the member's profile holds ``org/role#member``,
     # so it folds no constant arm, and the witness decides them.
@@ -292,9 +296,12 @@ def test_a_member_of_another_role_has_the_witness_decide_the_constant_arms(conso
     assert len(statements) == 3
     assert _profiles(statements) == 1
     assert again == statements[-1:]
-    # The post's own constant arm leaves the statement; the folder's stays, as
-    # an inherited witness that does not hold keeps the ordinary predicate.
-    assert statements[-1].count("'org/role'") == 1
+    # The post's own constant arm leaves the statement. With reach off the
+    # negative inherited witness keeps the folder's ordinary predicate; with
+    # reach on its no folds that arm too, retaining PostgreSQL's bound.
+    assert statements[-1].count("'org/role'") == (0 if reach else 1)
+    if reach and connection.vendor == "postgresql":
+        assert "(SELECT FALSE)" in statements[-1]
     # The same policy without the post's constant arm, read for the same profile.
     install_schema(_console(POST_ARMS))
     read.reset()
@@ -976,7 +983,9 @@ definition blog/post {
 
 
 @KEPT
-def test_keys_whose_constant_arms_overlap_share_each_arms_witness():
+@pytest.mark.parametrize("reach", [False, True])
+def test_keys_whose_constant_arms_overlap_share_each_arms_witness(settings, reach):
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     local = install_schema(OVERLAPPING_ARMS)
     with sudo(reason="overlapping constant arms fixture"):
         folder = Folder.objects.create(name="folder")

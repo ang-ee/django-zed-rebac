@@ -409,6 +409,7 @@ class Compiler:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        answers: Mapping[tuple[str, str, str], bool] | None = None,
         profile: frozenset[Key] | None = None,
         arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
         actor_identity: ActorOperands | None = None,
@@ -433,6 +434,9 @@ class Compiler:
         self.parametric = parametric
         self.point = point
         self.witnessed = witnessed
+        # Fixed-target answers pinned and keyed by the scope owner. Only no
+        # lowers an arrow, in a granting lower bound (proposal 0026).
+        self.answers = answers if answers is not None else {}
         # The stored relation keys the actor can hold, or None when undecided
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
@@ -702,6 +706,15 @@ class Compiler:
                 for each in (self.constant_arms(key) if arm is None else (arm,))
             )
         )
+
+    def constant_target(self, question: tuple[str, str, str]) -> Q:
+        """A fixed target's lower bound, independent of any source row or arm tag.
+
+        Called on an ordinary compiler with the root's verdicts and empty visits.
+        Source filters stay with the arrow; this probe reads only its target.
+        """
+        type_, name, id_ = question
+        return self.holds((type_, name), At(type_, Value(id_), None, False))
 
     def depth_unknown(self, key: Key, at: At) -> Q:
         """Whether an undecided case is undecided only because a cycle was cut.
@@ -1844,6 +1857,16 @@ class Compiler:
         allowed = resolved.relation.allowed_subjects[0]
         if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
             return _FALSE
+        if (
+            target is not None
+            and bound is Bound.LOWER
+            and self._negated == 0
+            and self.answers.get((allowed.type, target, resolved.target_id)) is False
+        ):
+            # This whole arrow is absent, including a filtered occurrence.
+            # Preserve the id set's planning size without exploring the target
+            # or requiring an actor profile; one-object predicates size no set.
+            return self._bounded(at) if connections[self.using].vendor == "postgresql" else _FALSE
         if target is not None or allowed.relation:
             name = target if target is not None else allowed.relation
             target_key = (allowed.type, name)

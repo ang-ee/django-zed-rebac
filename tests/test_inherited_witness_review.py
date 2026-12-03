@@ -287,8 +287,10 @@ def counts(make, reads=3):
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("case", ["plain", "caveated_target", "expiring", "atomic"])
 @pytest.mark.parametrize("actor", [ADMIN, MEMBER], ids=["admin", "member"])
-def test_statement_counts(storage, case, actor, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_statement_counts(storage, case, actor, settings, reach):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     head = ""
     extra_thread = ""
     if case == "caveated_target":
@@ -383,9 +385,11 @@ def test_diamond_sql_size():
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("raw_writer", [True, False])
-def test_inherited_revocation_is_denial_only_until_next_scope(storage, raw_writer, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_inherited_revocation_is_denial_only_until_next_scope(storage, raw_writer, settings, reach):
     """A revoked inherited witness may narrow exactly like an own witness."""
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     local = install_schema(schema("thread->read"))
     rows()
     admin_edge = RelationshipTuple(ObjectRef("scope/role", "admin"), "member", ADMIN)
@@ -407,6 +411,10 @@ def test_inherited_revocation_is_denial_only_until_next_scope(storage, raw_write
         after_prepared = ids(prepared)
         after_fresh = ids(ScopePart.objects.with_actor(ADMIN).scoped())
         assert after_prepared == []
+        if not raw_writer:
+            # The refreshed profile folds the absent role before witnessing;
+            # fresh scopes therefore retain the direct grant with either switch.
+            assert after_fresh == ids(ScopePart.objects.with_actor(ADMIN).scoped()) == [1, 2]
         if raw_writer:
             assert (
                 after_prepared
@@ -493,8 +501,10 @@ def test_generic_fk_arrow(storage, actor, settings):
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("case", ["plain", "caveated_target", "expiring", "atomic"])
 @pytest.mark.parametrize("actor", [ADMIN, MEMBER], ids=["admin", "member"])
-def test_own_witness_statement_counts(storage, case, actor, settings):
+@pytest.mark.parametrize("reach", [False, True])
+def test_own_witness_statement_counts(storage, case, actor, settings, reach):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    settings.REBAC_CONSTANT_ARM_REACH = reach
     text = schema(
         "(admin->member + direct) + thread->read",
         extra_message="relation admin: scope/role // rebac:const=admin",

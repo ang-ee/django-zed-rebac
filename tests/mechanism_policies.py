@@ -153,6 +153,81 @@ definition scope/part {{
     return schema, tuples, labels
 
 
+def subtracting_constants(seed: int) -> tuple[str, list[RelationshipTuple], dict[int, str]]:
+    """Two fixed roles in granting and excluded positions, including double subtraction.
+
+    The member holds staff through a recursive role edge, and reads thread 1
+    directly but never through an editor or child fallback. Staff excludes
+    that row in the ordinary read: forcing its excluded occurrence to no
+    must be caught even when the granting occurrences are forced to no too.
+    The seed varies the remaining grants, aliases and Boolean composition.
+    """
+    rng = random.Random(seed)
+    candidate = rng.choice(
+        [
+            "(reader + admin->member) + filtered->member",
+            "(reader + filtered->member) + admin->member",
+            "(reader + roles) & (authenticated + filtered->member)",
+        ]
+    )
+    double = rng.choice(
+        [
+            "editor - (admin->member - staff->member)",
+            "editor - ((admin->member + blocked) - staff->member)",
+        ]
+    )
+    schema = f"""
+definition auth/user {{}}
+definition auth/group {{ relation member: auth/user }}
+definition scope/role {{
+    relation direct: auth/user | auth/group#member
+    relation includes: scope/role
+    permission member = direct + includes->member
+}}
+definition scope/thread {{
+    relation admin: scope/role // rebac:const=admin
+    relation staff: scope/role // rebac:const=staff
+    relation filtered: scope/role // rebac:const={{"target_id":"staff","filters":{{"label":"open"}}}}
+    relation reader: auth/user | auth/group#member | auth/user:*
+    relation editor: auth/user | auth/group#member
+    relation blocked: auth/user | auth/group#member
+    permission roles = admin->member + filtered->member
+    permission candidate = {candidate}
+    permission read = (candidate - (blocked + staff->member)) + ({double})
+}}
+definition scope/message {{
+    relation thread: scope/thread // rebac:field=thread
+    relation direct: auth/user
+    permission read = thread->read + direct
+}}
+definition scope/part {{
+    relation message: scope/message // rebac:field=message
+    relation direct: auth/user
+    permission read = message->read + direct
+}}
+"""
+    tuples = [
+        grant("scope/role", "staff", "includes", SubjectRef.of("scope/role", "staff_leaf")),
+        grant("scope/role", "staff_leaf", "direct"),
+        grant("scope/role", "admin", "includes", SubjectRef.of("scope/role", "admin_leaf")),
+        grant("scope/role", "admin_leaf", "direct", ADMIN),
+        grant("scope/thread", 1, "reader"),
+    ]
+    optional = [
+        grant("auth/group", "team", "member"),
+        grant("scope/thread", 2, "reader", EVERYONE),
+        grant("scope/thread", 2, "reader", group("team")),
+        grant("scope/thread", 2, "editor"),
+        grant("scope/thread", 2, "editor", group("team")),
+        grant("scope/thread", 2, "blocked"),
+        grant("scope/thread", 1, "blocked", ADMIN),
+        *(grant("scope/message", n, "direct") for n in (2, 3)),
+        *(grant("scope/part", n, "direct") for n in (2, 3)),
+    ]
+    tuples.extend(item for item in optional if rng.random() < 0.5)
+    return schema, tuples, {1: "open", 2: rng.choice(["open", "closed"])}
+
+
 def label_threads(labels: dict[int, str]) -> None:
     for pk, label in labels.items():
         ScopeThread._base_manager.filter(pk=pk).update(label=label)

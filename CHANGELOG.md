@@ -5,6 +5,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-03
+
+### Added
+
+- **`REBAC_CONSTANT_ARM_REACH`, experimental** (`False` by default;
+  [proposal 0026](docs/proposals/0026-constant-arms-decided-in-reach.md)). Inside an evaluator scope,
+  fixed-target Boolean probes let granting constant arrows answered no leave model-row permission
+  statements, retaining PostgreSQL's planner bound. Correct answers on unchanged data preserve rows;
+  after a change, a read can be narrower within the scope and never wider than the ordinary read.
+  A yes changes no statement: yes lowering is specified and deferred. Off leaves discovery, statements
+  and witness counts unchanged. The switch is released to be measured and may change or be withdrawn
+  in a minor release.
+
 ## [0.40.0] — 2026-12-01
 
 ### Added
