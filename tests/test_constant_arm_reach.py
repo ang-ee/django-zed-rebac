@@ -592,11 +592,107 @@ def test_the_switch_preserves_rows_and_yes_keeps_data_sql(
     assert prepared and all(scope.operation is None for scope in prepared)
     # A profile that proves the target false leaves the reach answer unknown,
     # preserving the ordinary statement and its existing planner bounds.
-    assert any(scope.answers for scope in prepared) is (member or not profiles)
+    assert any(scope.answers for scope in prepared) is (
+        (member or not profiles) and not (member and action == "own")
+    )
+
+
+@pytest.mark.parametrize("profiles", [False, True])
+@pytest.mark.parametrize("own", [True, False, None], ids=["admin", "member", "unkept-member"])
+@pytest.mark.parametrize("surface", ["queryset", "accessible"])
+def test_own_witness_precedes_pending_reach_questions(
+    settings, monkeypatch, profiles, own, surface
+):
+    settings.REBAC_ACTOR_PROFILES = profiles
+    text = SCHEMA.replace(
+        "permission own = viewer + admin->member",
+        "permission own = (viewer + admin->member) + (staff->member & same->alias)",
+    )
+    if own is None:
+        # Expiration elsewhere makes an own negative unknown, but does not
+        # prevent the fresh reach answers from being used and retained.
+        text += "\ndefinition other/type { relation temp: auth/user with expiration }"
+    local = install_schema(text)
+    Post._base_manager.bulk_create([Post(id=1, title="public"), Post(id=2, title="private")])
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("blog/post", "1"), "viewer", ACTOR),
+            grant("other"),  # Keep the member's profile from folding every role probe.
+            *([grant()] if own else []),
+        ]
+    )
+    prepared = []
+    original_scope = read._Scope.__init__
+    original_probe = read._constant_target_statement
+
+    def pin(self, *args, **kwargs):
+        original_scope(self, *args, **kwargs)
+        prepared.append(self)
+
+    def probe(*args, **kwargs):
+        assert own is not True, "A positive own witness must prepare no reach probe"
+        return original_probe(*args, **kwargs)
+
+    monkeypatch.setattr(read._Scope, "__init__", pin)
+    monkeypatch.setattr(read, "_constant_target_statement", probe)
+    executed = []
+
+    def capture(execute, sql, params, many, context):
+        # Compare Django's SQL before psycopg adds a per-iterator DECLARE name.
+        # This captures every statement, including all preparation and branches.
+        executed.append((sql, params))
+        return execute(sql, params, many, context)
+
+    reads = []
+    for enabled in (False, True):
+        settings.REBAC_CONSTANT_ARM_REACH = enabled
+        operation(local)  # Warm policy selection outside the measured scope.
+        prepared.clear()
+        mode = []
+        with evaluator_scope():
+            for _ in range(2):
+                executed.clear()
+                with connection.execute_wrapper(capture):
+                    if surface == "queryset":
+                        result = (
+                            Post.objects.with_actor(ACTOR)
+                            .with_action("own")
+                            .values_list("pk", flat=True)
+                        )
+                    else:
+                        result = local.accessible(
+                            subject=ACTOR, action="own", resource_type="blog/post"
+                        )
+                    assert sorted(map(int, result)) == ([1, 2] if own else [1])
+                mode.append(list(executed))
+        reads.append(mode)
+        expected = (
+            {ADMIN: False, STAFF: False, ("org/role", "alias", "admin"): False}
+            if enabled and own is not True
+            else {}
+        )
+        assert prepared and all(scope.witness is own for scope in prepared)
+        assert all(scope.answers == expected and scope.operation is None for scope in prepared)
+
+    ordinary, reach = reads
+    if own is True:
+        assert reach == ordinary
+    else:
+        # The member pays one extra statement for the pending questions on
+        # the first read; the next read keeps those answers without a probe.
+        assert len(reach[0]) == len(ordinary[0]) + 1
+        assert len(reach[1]) == len(ordinary[1])
+        preparation = 1 + profiles
+        assert reach[0][:preparation] == ordinary[0][:preparation]
+    if surface == "queryset":
+        assert list(map(len, ordinary)) == [2 + profiles, 1]
+        assert list(map(len, reach)) == [2 + profiles + (own is not True), 1]
 
 
 @pytest.mark.parametrize("held", [False, True])
-def test_scope_batch_shares_own_and_reach_signatures(local, settings, monkeypatch, held):
+def test_own_batch_supplies_an_equivalent_reach_answer_only_when_needed(
+    local, settings, monkeypatch, held
+):
     settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = True
     if held:
@@ -614,20 +710,23 @@ def test_scope_batch_shares_own_and_reach_signatures(local, settings, monkeypatc
             backend=local, model=Post, action="own", actor=ACTOR, using="default"
         )
     assert scope.witness is held
-    assert scope.answers == {ADMIN: held}
+    assert scope.answers == ({} if held else {ADMIN: False})
     assert len(captured) == len(probes) == 1
     op = operation(local)
     keyed = read._scope_statement(op, Post, OWN, witness=scope.witness, answers=scope.answers)
     ordinary = read._scope_statement(op, Post, OWN, witness=scope.witness)
     assert isinstance(keyed, read._Kept) and isinstance(ordinary, read._Kept)
     assert (keyed.sql, keyed.params) == (ordinary.sql, ordinary.params)
+    if held:
+        assert keyed is ordinary is read._constant_statement(op, OWN)
+        return
     assert keyed is not ordinary
     key = (
         *op.shape,
         "scope",
         Post._meta.label_lower,
         OWN,
-        "constant" if held else True,
+        True,
         (),
         None,
         ((*ADMIN, held),),
@@ -784,7 +883,10 @@ def test_accessible_prepares_with_its_operation_and_freshness(local, settings, m
     assert preparations[1][2] == {ADMIN: False, STAFF: False}
 
 
-def test_cached_own_gate_can_leave_irrelevant_reach_questions_unknown(local, settings):
+@pytest.mark.parametrize("remember_reach", [False, True])
+def test_cached_own_gate_skips_fresh_and_remembered_reach_questions(
+    local, settings, monkeypatch, remember_reach
+):
     settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = True
     from rebac.schema import parse_zed
@@ -798,15 +900,22 @@ def test_cached_own_gate_can_leave_irrelevant_reach_questions_unknown(local, set
         )
     )
     local.write_relationships([grant()])
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("A positive own witness must not prepare a reach probe")
+
     with evaluator_scope():
+        if remember_reach:
+            assert prepare(local, OWN)[0] == {ADMIN: True, STAFF: False}
         assert read._constant_witness(operation(local), OWN) is True
+        monkeypatch.setattr(read, "_constant_target_statement", unexpected_probe)
         with CaptureQueriesContext(connection) as captured:
             scope = read.scope_expression(
                 backend=local, model=Post, action="own", actor=ACTOR, using="default"
             )
         assert not captured
         assert scope.witness is True
-        assert scope.answers == {ADMIN: True}
+        assert scope.answers == {}
 
 
 def test_a_shared_probe_preserves_each_consumers_retention(local):

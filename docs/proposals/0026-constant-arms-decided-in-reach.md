@@ -80,11 +80,21 @@ than making different questions share an answer. Target predicates containing th
 normally by either builder.
 
 The existing `_constant_witnesses` / `PermissionEvaluator._constant_witness_batch` owns preparation.
-All pending distinct signatures share one SELECT, one EXISTS per signature, through `_probe_root` and its
-isolated statement owner. A signature includes SQL, ordered parameters, actor and database alias, with
-backend identity in the evaluator. Equal questions at several schema locations need only one probe. Only
-Booleans come back; no role ids, target ids or memberships are selected into Python. Existing profile and
-caveat-verdict preparation remains existing work, not another fact query introduced by this mechanism.
+It first decides the own witness and the inherited witnesses decided with it, exactly as with the switch
+off. A positive own witness prepares no reach probe, fresh or remembered, and pins an empty answer map.
+Its key and data statement are the switch-off ones, and so is every issued statement, including
+preparation, given the same evaluator contents: a reach answer remembered from an earlier read in the
+scope can supply a current own answer, which issues fewer statements and returns the same rows.
+
+Only when the own witness is not positive does preparation ask the reach questions. Pending distinct
+signatures share a second SELECT, one EXISTS per signature, through `_probe_root` and its isolated
+statement owner. A member with pending reach questions pays this extra statement. An equivalent current
+witness answer can supply a reach answer under the existing reuse rules, so a second statement is needed
+only for questions still pending. With no own or inherited witness to probe, reach is the only batch.
+A signature includes SQL, ordered parameters, actor and database alias, with backend identity in the
+evaluator. Equal questions at several schema locations need only one probe. Only Booleans come back;
+no role ids, target ids or memberships are selected into Python. Existing profile and caveat-verdict
+preparation remains existing work, not another fact query introduced by this mechanism.
 
 ### Keeping reach answers
 
@@ -117,12 +127,14 @@ are unchanged; reach supplies its read, schema and check aliases. The helper use
 volatile. Live targets have the additional fresh-only restriction.
 
 The existing own witness still follows `_backend_cache_key`; the 0018 inherited witness still retains its
-advisory choices. Do not give a reach consumer priority that changes either rule. The batch shares raw
-Boolean results and records the validity metadata needed by each consumer; each consumer applies its own
-reuse rule. If one requires a new probe, its signature is executed once, and that fresh result can serve
-the other consumers without merging their retention contracts. A cached positive own gate can still skip
-pending questions made irrelevant by that gate. LRU eviction and unhashable signatures retain the existing
-bounded-cache behavior, so one batch per preparation is not a promise to ask only once in an entire scope.
+advisory choices. Do not give a reach consumer priority that changes either rule. The evaluator shares
+raw Boolean results and records the validity metadata needed by each consumer; each consumer applies its
+own reuse rule. A first-batch answer that cannot be kept (an inherited advisory answer, or an own
+negative inside a transaction or under an expiring policy) cannot supply a current reach answer. The
+same signature can therefore need a probe in each batch on the first read.
+A positive own gate skips reach preparation entirely, whether that gate was just decided or remembered.
+LRU eviction and unhashable signatures retain the existing bounded-cache behavior; neither batch promises
+to ask only once in an entire scope.
 
 ### Lowering, memoization and completeness
 
@@ -197,7 +209,9 @@ that map is handed to the compiler, which consults no answer outside it. There a
 signatures or actor ids in this part of the key. The mechanism's mode stays out of `_Operation.shape` and
 `unprofiled`, so it does not split existing discovery or inherited metadata caches.
 
-An empty answer map uses today's template and cache entry. A nonempty map is keyed as specified even if
+An empty answer map uses the ordinary template and cache entry. A positive own witness always has this
+empty map and `_scope_statement` returns `_constant_statement(operation, key)` directly; there is no
+separate `"constant"` scope-key partition. A nonempty map is keyed as specified even if
 position guards or the absence of yes lowering leave some of its answers unused. Actors with the same
 existing shape/profile and answer map share a template. Key separation preserves the chosen completeness
 and predictable reuse; a wrong map applied only through the guarded lowerings would still narrow. The
@@ -265,8 +279,10 @@ The on-path count tests run with the setting off and on. Their existing off pins
 
 | Test | Assertion with reach on |
 |---|---|
-| `test_statement_counts` | Administrator plain/atomic/expiring reads retain `[3, 1, 1]`; caveat preparation retains its existing cost. Member profiles that prove the target false add no probe. |
+| `test_statement_counts` | With no own positive, administrator plain reads retain `[3, 1, 1]`; atomic/expiring reads move from `[3, 1, 1]` to `[4, 1, 1]` because a first-batch answer that cannot be kept cannot supply a current reach answer. Caveat preparation retains its existing cost. Member profiles that prove the target false add no probe. |
 | `test_own_witness_statement_counts` | Own-positive refreshes retain their existing counts, including repeat probes under atomic/expiring policies. |
+| `test_own_witness_precedes_pending_reach_questions` | Several questions, profiles on: administrator first/repeat counts are 3/1 with the switch off or on, and all SQL and parameters match. A member with pending reach questions reads 3/1 off and 4/1 on; profiles off subtracts one initial statement. Both false and unknown own answers pin the reach map. |
+| `test_own_and_distinct_inherited_witnesses_share_one_statement` | The profile and own/inherited batch remain two statements; equivalent current answers supply reach without another probe. |
 | `test_keys_whose_constant_arms_overlap_share_each_arms_witness` | Equal signatures share their answers; the subsequent post read remains one statement. |
 | `test_a_member_of_another_role_has_the_witness_decide_the_constant_arms` | First/repeat remain 3/1; reach folds the negative inherited role arm, retaining PostgreSQL's bound. |
 
@@ -278,13 +294,13 @@ reviewer reproduced the result: 32 failures with both guards removed, including 
 and 2 with only the negation guard removed. All these cases pass with the guards in place. The mutations
 were restored and are not part of the implementation.
 
-**Coordinator's phase-gate evidence for this change.** Tier 1: 7,055 passed, 23 skipped and 43 expected
+**Coordinator's 0.41.0 phase-gate evidence.** Tier 1: 7,055 passed, 23 skipped and 43 expected
 failures, with ruff, `mypy --strict` and pyright clean. Tier 2 on PostgreSQL 18: 2,991 passed under server
 binding; client binding had 2,989 passed and 2 failures caused solely by changing server-cursor names.
 The review fix compares Django's SELECT and parameters before psycopg assigns those names. These are the
 coordinator's recorded wide runs, not a claim that this documentation pass reran either phase gate.
 
-**Coordinator's benchmark evidence for this change.** The exported application policy in
+**Coordinator's 0.41.0 benchmark evidence.** The exported application policy in
 [`tests/bench`](../../tests/bench/README.md), size `small`, PostgreSQL 18, median of 3, `today` against
 `reach`: identical rows in every scenario, with no `DIFFERS` in the smoke comparison.
 
@@ -306,6 +322,22 @@ because reach questions joined the batch beside the own witness. Point checks we
 these benchmark reads showed no reduction: the PostgreSQL saving came from arms the planner's bound had
 kept in the statement. These are measurements of this policy and size, not a general performance promise.
 Planner memory and the scale matrix were not measured.
+
+**Supplied 0.41.0 measurement motivating the 0.41.1 order.** On a composed application policy with
+PostgreSQL 18, a non-administrator's list statement fell from 94.5 to 45.5 KB, and its planner memory
+from 112.5 to 60.2 MiB, with a 27–34 KB probe per scope. An administrator's data statements were unchanged,
+but its witness statement grew from 14.4 KB and 5.7 MiB to 71–89 KB and 20–26 MiB per scope when reach
+questions joined the own batch. This was much larger than the roughly 7 KB administrator overhead in
+the library benchmark above. These are supplied measurements, not a rerun or a general cost guarantee.
+
+The own-first order removes that administrator overhead: the positive own gate now prepares no reach
+probe and uses the same key and, given the same evaluator contents, every statement of the switch-off
+path. The multi-question regression
+checks exact SQL and parameters for first and repeated queryset and `accessible()` reads, in both storage
+layouts on SQLite and PostgreSQL, capturing before server-cursor names are added. With profiles on,
+administrator first/repeat counts remain 3/1, while a member's pending questions move from the old combined
+batch's 3/1 to 4/1. Own-negative and unknown cases retain their pinned maps. This ordering change does not
+alter the forced-answer, placement or stale-answer tests, the keeping rules or negative lowering.
 
 `reach` is in `MECHANISMS`, `all` and the `today,reach,all` smoke comparison. The benchmark is outside the
 test tiers. The test-tier policy is unchanged; default-on adoption needs scale evidence. Yes-selection
@@ -404,18 +436,24 @@ switch to the changelog. The existing test-tier policy is unchanged.
 
 ## Known limits
 
-- No cost guarantee: wider first probes and more template variants can offset savings. The measured
-  administrator inbox cost rose by about 7.4 KB per scope (7.5 to 14.9 KB; 10 to 15 ms), and actors whose
-  profiles already remove the arms gain nothing while paying extra probes. Live-backed targets and this
-  thread's uncommitted writes require fresh probes at each preparation.
-- Planner memory and the scale matrix were not measured. The bound removes role closures but retains a
-  conservative planning estimate. The 512-entry template cache has no byte budget; fixed-target probe
+- The second reach batch is not always necessary. When a permission has no own constant arms, or a
+  first-batch answer cannot be kept, the reach questions could have been decided with the first batch;
+  they cost one more statement on the first read instead. Not taken in 0.41.1.
+- `PermissionEvaluator._constant_witness_batch` still groups shared signatures and handles batches that
+  mix own, inherited and reach positions. The own-first order no longer produces such a batch, so that
+  handling and the test that exercises it are retained only until a separate cleanup of the batch.
+- No cost guarantee for a non-positive own witness: pending reach questions cost a second batch, and
+  probes and more template variants can offset savings. Actors whose profiles already remove the arms
+  can gain nothing while paying for remaining questions. Live-backed targets and this thread's
+  uncommitted writes require fresh probes at each preparation. A positive own witness has no reach cost.
+- The library benchmark's planner memory and the scale matrix were not measured. The bound removes role
+  closures but retains a conservative planning estimate. The 512-entry template cache has no byte budget; fixed-target probe
   templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
-  remain. The supplied prototype's memory saving is not a measurement of this implementation.
-- Review finding 6 is deferred: witness-plus-answers keys retain `inherited` and candidate `slots` even
-  when those fields produce identical templates; an own-only refresh drops reach metadata; an own
-  consumer holding an older preserved entry does not adopt a current reach answer. These can duplicate
-  templates or probes. This release does not change the key or shared-refresh rules to optimize them.
+  remain. The supplied composed-policy measurement covers 0.41.0, not a scale guarantee for this order.
+- Review finding 6's positive-witness template duplication is removed: that witness now has no reach
+  map and returns the existing constant statement. Its shared-refresh costs remain deferred: an
+  own-only refresh drops reach metadata, and an own consumer holding an older preserved entry does
+  not adopt a current reach answer. These can duplicate probes; their keeping rules are unchanged.
 - Correct answers can become stale between preparation and execution. A no can miss a new grant, including
   one exposed by expiry of an exclusion inside its target. A pinned map does not change at render after
   a write. Existing own/inherited behavior can also make reads order-dependent; their rules are unchanged.

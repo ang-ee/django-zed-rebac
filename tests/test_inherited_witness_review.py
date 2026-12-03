@@ -337,7 +337,11 @@ def test_statement_counts(storage, case, actor, settings, reach):
     # witness is decided.
     witness = actor == ADMIN
     assert profiles == [1, 0, 0]
-    assert part == [base + 1 + witness, base, base]
+    # With no own positive, reach follows the inherited batch. Under an
+    # atomic/expiring policy its advisory answer is not current under the own
+    # keeping rule, so reach must probe once more and then keeps that answer.
+    pending_reach = reach and witness and case in ("atomic", "expiring")
+    assert part == [base + 1 + witness + pending_reach, base, base]
 
 
 # ---------------------------------------------------------------- SQL growth
@@ -534,7 +538,8 @@ def test_own_witness_statement_counts(storage, case, actor, settings, reach):
     # relationship row is written in it. The administrator's holds the role's
     # membership, so that read also decides the own witness; the member's
     # holds none, so the profile folds the constant arm and no witness is
-    # decided.
+    # decided. A positive own witness skips reach entirely, including when
+    # that own witness must be refreshed; these switch-off pins do not move.
     witness = actor == ADMIN
     assert profiles == [1, 0, 0]
     assert observed == [base + 1 + witness, repeat, repeat]
