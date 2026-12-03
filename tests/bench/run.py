@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from statistics import median
 from time import perf_counter
 from typing import Any
+from unittest.mock import patch
 
 MECHANISMS: dict[str, dict[str, Any]] = {
     "today": {},
@@ -35,10 +36,13 @@ MECHANISMS: dict[str, dict[str, Any]] = {
     "trusted": {"REBAC_TRUSTED_IDS": True},
     "noprofile": {"REBAC_ACTOR_PROFILES": False},
     "reach": {"REBAC_CONSTANT_ARM_REACH": True},
+    "even": {"REBAC_EVEN_EXCLUSION_FACTS": True},
+    "even-reach": {"REBAC_EVEN_EXCLUSION_FACTS": True, "REBAC_CONSTANT_ARM_REACH": True},
     # Django's own queries: nothing enforced, so every actor reads every row.
     "plain": {"REBAC_ENABLED": False},
     "all": {
         "REBAC_CONSTANT_ARM_REACH": True,
+        "REBAC_EVEN_EXCLUSION_FACTS": True,
         "REBAC_STRUCTURAL_PREFETCH": True,
         "REBAC_ROW_SCOPE": True,
         "REBAC_BOUNDED_WALK": "decide",
@@ -99,7 +103,7 @@ def main() -> None:
         everything = argparse.Namespace(
             scenario="",
             actor="heavy,light,outsider,admin",
-            mechanism="today,reach,all",
+            mechanism="today,reach,even,even-reach,all",
             repeats=1,
             explain=False,
             uncommitted=False,
@@ -133,6 +137,7 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
 
     from rebac import evaluator_scope, rowscope
     from rebac.compile import read as compiled
+    from rebac.evaluator import PermissionEvaluator
 
     scenarios: dict[str, Any] = bench.profile.SCENARIOS
     names = [name for name in arguments.scenario.split(",") if name] or list(scenarios)
@@ -147,7 +152,8 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
             actor = bench.actor(who)
             baseline: Any = None
             for mechanism in arguments.mechanism.split(","):
-                with override_settings(**MECHANISMS[mechanism]):
+                controls = {"REBAC_EVEN_EXCLUSION_FACTS": False, "REBAC_CONSTANT_ARM_REACH": False}
+                with override_settings(**(controls | MECHANISMS[mechanism])):
                     compiled.reset()
                     rowscope._built.clear()
 
@@ -175,14 +181,58 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         rowscope._built.clear()
                         continue
                     statements: list[tuple[str, Any]] = []
+                    phases: dict[str, list[tuple[str, Any]]] = {
+                        "profile": [],
+                        "witness": [],
+                        "questions": [],
+                        "data": [],
+                    }
+                    phase = ["data"]
+                    batch = PermissionEvaluator._constant_witness_batch
+                    profile = compiled._actor_profile
+
+                    def prepared(
+                        self: Any,
+                        *args: Any,
+                        current: list[str] = phase,
+                        original: Any = batch,
+                        **kwargs: Any,
+                    ) -> Any:
+                        previous, current[0] = (
+                            current[0],
+                            "questions" if kwargs.get("reach") else "witness",
+                        )
+                        try:
+                            return original(self, *args, **kwargs)
+                        finally:
+                            current[0] = previous
+
+                    def profiled(
+                        *args: Any,
+                        current: list[str] = phase,
+                        original: Any = profile,
+                        **kwargs: Any,
+                    ) -> Any:
+                        previous, current[0] = current[0], "profile"
+                        try:
+                            return original(*args, **kwargs)
+                        finally:
+                            current[0] = previous
 
                     def capture(execute: Any, sql: str, params: Any, many: bool, context: Any,
-                                seen: list[tuple[str, Any]] = statements) -> Any:  # fmt: skip
+                                seen: list[tuple[str, Any]] = statements,
+                                by_phase: dict[str, list[tuple[str, Any]]] = phases,
+                                current: list[str] = phase) -> Any:  # fmt: skip
                         seen.append((sql, params))
+                        by_phase[current[0]].append((sql, params))
                         return execute(sql, params, many, context)
 
                     with _transaction(bench, actor, arguments.uncommitted):
-                        with connection.execute_wrapper(capture):
+                        with (
+                            patch.object(PermissionEvaluator, "_constant_witness_batch", prepared),
+                            patch.object(compiled, "_actor_profile", profiled),
+                            connection.execute_wrapper(capture),
+                        ):
                             run()
                     times = []
                     for _ in range(arguments.repeats):
@@ -198,9 +248,18 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         "statements": len(statements),
                         "sql_kb": round(sum(len(sql) for sql, _ in statements) / 1024, 1),
                         "wall_ms": round(median(times), 1),
+                        "phases": {
+                            name: {
+                                "statements": len(items),
+                                "sql_bytes": sum(len(sql.encode()) for sql, _ in items),
+                            }
+                            for name, items in phases.items()
+                        },
                     }
                     if arguments.explain and connection.vendor == "postgresql":
                         row.update(_explain(connection, statements))
+                        for phase_name, items in phases.items():
+                            row["phases"][phase_name].update(_explain(connection, items))
                 compiled.reset()
                 rowscope._built.clear()
                 if mechanism == "plain":
@@ -218,6 +277,12 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 if "plan_ms" in row:
                     line += f"{row['plan_ms']:>9}{row['exec_ms']:>9}{row['plan_mib']:>9}"
                 print(line + ("  DIFFERS" if row["same"] is False else ""), flush=True)
+                for phase_name in ("questions", "data"):
+                    phase_row = row["phases"][phase_name]
+                    print(
+                        f"  {phase_name}: {phase_row['statements']} statements, {phase_row['sql_bytes']} SQL bytes",
+                        flush=True,
+                    )
     return report
 
 

@@ -231,3 +231,184 @@ definition scope/part {{
 def label_threads(labels: dict[int, str]) -> None:
     for pk, label in labels.items():
         ScopeThread._base_manager.filter(pk=pk).update(label=label)
+
+
+def nested_exclusions(seed: int) -> tuple[str, list[RelationshipTuple], dict[int, str]]:
+    """One to four exclusions through aliases and recursive thread/role targets."""
+    rng = random.Random(seed)
+    expression = "reader_alias & editor_alias"
+    for _ in range(seed % 4 + 1):
+        expression = f"authenticated - (({expression}) + (blocked & authenticated))"
+    schema = f"""
+definition auth/user {{}}
+definition scope/role {{
+    relation direct: auth/user
+    relation includes: scope/role
+    permission member = direct + includes->member
+}}
+definition scope/thread {{
+    relation parent: scope/thread
+    relation reader: auth/user
+    relation editor: auth/user
+    relation blocked: auth/user
+    relation admin: scope/role // rebac:const=admin
+    relation staff: scope/role // rebac:const=staff
+    permission inherited = (reader + admin->member) + parent->inherited
+    permission reader_alias = inherited
+    permission editor_alias = editor + staff->member
+    permission read = {expression}
+}}
+definition scope/message {{
+    relation thread: scope/thread // rebac:field=thread
+    permission read = thread->read
+}}
+definition scope/part {{
+    relation message: scope/message // rebac:field=message
+    permission read = message->read
+}}
+"""
+    tuples = [
+        grant("scope/thread", 1, "reader"),
+        grant("scope/thread", 1, "editor"),
+        grant("scope/thread", 2, "parent", SubjectRef.of("scope/thread", "1")),
+        grant("scope/role", "staff", "includes", SubjectRef.of("scope/role", "leaf")),
+    ]
+    candidates = [
+        grant("scope/role", "admin", "direct"),
+        grant("scope/role", "leaf", "direct", ADMIN),
+        grant("scope/thread", 2, "reader"),
+        grant("scope/thread", 2, "blocked"),
+    ]
+    tuples.extend(item for item in candidates if rng.random() < 0.5)
+    return schema, tuples, {1: "open", 2: "closed"}
+
+
+def converging_exclusion(kind: str, depth: int) -> tuple[str, list[RelationshipTuple]]:
+    """A bounded recursive upper form with a non-monotone convergence decision.
+
+    The chain ends one step beyond the limit; the isolated row is held by z.
+    Removing x, a filtered constant, or the fallback inside an intersection
+    can make that chain appear to converge and incorrectly admit the isolated row.
+    """
+    expression = {
+        "profile": "x + z",
+        "no": "admin->member + z",
+        "filtered-no": "fadmin->member + z",
+        "yes": "((admin->member + x) & w) + z",
+    }[kind]
+    schema = f"""
+definition auth/user {{}}
+definition org/role {{ relation member: auth/user }}
+definition blog/folder {{
+    relation sparent: blog/folder
+    relation admin: org/role // rebac:const=admin
+    relation fadmin: org/role // rebac:const={{"target_id":"admin","filters":{{"kind":"near"}}}}
+    relation x: auth/user
+    relation w: auth/user
+    relation z: auth/user
+    permission r = {expression}
+    permission base = authenticated - r
+    permission p = base + sparent->p
+    permission read = authenticated - p
+}}
+"""
+    tuples = [
+        grant("blog/folder", n, "sparent", SubjectRef.of("blog/folder", str(n + 1)))
+        for n in range(1, depth + 2)
+    ]
+    tuples.append(grant("blog/folder", depth + 3, "z"))
+    if kind in ("profile", "yes"):
+        tuples.extend(
+            grant("blog/folder", n, relation)
+            for n in range(1, depth + 2)
+            for relation in ("x", "w")
+        )
+    else:
+        tuples.append(grant("org/role", "admin", "member"))
+    return schema, tuples
+
+
+EVERY_LINK = """
+definition auth/user {}
+definition auth/group { relation member: auth/user }
+definition org/role {
+    relation direct: auth/user | auth/group#member
+    relation includes: org/role
+    permission member = direct + includes->member
+}
+definition blog/folder {
+    relation parent: blog/folder // rebac:field=parent__parent
+    relation fviewer: auth/user | auth/group#member
+    relation feditor: auth/user | auth/group#member
+    relation fowner: auth/user
+    relation fgroup: auth/group#member
+    relation admin: org/role // rebac:const=admin
+    relation staff: org/role // rebac:const=staff
+    permission shared = (((fviewer + feditor) + fowner) + fgroup) + (admin->member + staff->member)
+    permission tree = shared + parent->tree
+    permission record_read = tree + shared
+    permission hidden = (authenticated + anonymous) - record_read
+}
+definition blog/post {
+    relation viewer: auth/user | auth/group#member
+    relation collections: blog/folder // rebac:field=collections
+    permission read = viewer - collections->hidden
+    permission granting = viewer & collections->record_read
+}
+"""
+
+
+CONVERGING_WITNESS = """
+definition auth/user {}
+definition org/role { relation member: auth/user }
+definition blog/folder {
+    relation fviewer: auth/user
+    relation admin: org/role // rebac:const=admin
+    permission fread = fviewer + admin->member
+}
+definition blog/post {
+    relation folder: blog/folder // rebac:field=folder
+    relation sparent: blog/post
+    relation x: auth/user
+    permission base = x - folder->fread
+    permission q = base + sparent->q
+    permission read = folder->fread + (authenticated - q)
+}
+"""
+
+
+ODD_ROLE_EXCLUSION = """
+definition auth/user {}
+definition org/role { relation member: auth/user }
+definition blog/folder {
+    relation viewer: auth/user
+    relation v1: auth/user
+    relation v2: auth/user
+    relation admin: org/role // rebac:const=admin
+    permission read = viewer - ((admin->member + v2) & v1)
+}
+"""
+
+
+POINT_PROFILE = """
+definition auth/user {}
+definition auth/group { relation member: auth/user }
+definition org/role {
+    relation direct: auth/user | auth/group#member
+    relation includes: org/role
+    permission member = direct + includes->member
+}
+definition blog/folder {
+    relation parent: blog/folder // rebac:field=parent
+    relation gparent: blog/folder // rebac:field=parent__parent
+    relation sparent: blog/folder
+    relation v1: auth/user
+    relation v2: auth/user
+    relation viewer: auth/user
+    relation admin: org/role // rebac:const=admin
+    relation staff: org/role // rebac:const=staff
+    relation editor: auth/user
+    permission rr = (viewer + editor) + sparent->rr
+    permission read = rr
+}
+"""

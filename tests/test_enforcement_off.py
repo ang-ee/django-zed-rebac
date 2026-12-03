@@ -155,8 +155,9 @@ def test_every_check_allows(world, settings):
 
 
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
+@pytest.mark.parametrize("even", [False, True])
 def test_reach_switch_prepares_nothing_when_enforcement_is_off(
-    world, settings, monkeypatch, storage
+    world, settings, monkeypatch, storage, even
 ):
     from django.db.models import Exists, OuterRef
 
@@ -166,6 +167,7 @@ def test_reach_switch_prepares_nothing_when_enforcement_is_off(
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
     settings.REBAC_ENABLED = False
     settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
 
     def unexpected(*args, **kwargs):
         pytest.fail("unenforced reads must not prepare reach answers")

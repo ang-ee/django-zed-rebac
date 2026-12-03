@@ -711,12 +711,14 @@ def test_own_witness_precedes_pending_reach_questions(
         assert list(map(len, reach)) == [2 + profiles + (own is not True), 1]
 
 
+@pytest.mark.parametrize("even", [False, True])
 @pytest.mark.parametrize("held", [False, True])
 def test_own_batch_supplies_an_equivalent_reach_answer_only_when_needed(
-    local, settings, monkeypatch, held
+    local, settings, monkeypatch, held, even
 ):
     settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
     if held:
         local.write_relationships([grant()])
     probes = []
@@ -735,8 +737,12 @@ def test_own_batch_supplies_an_equivalent_reach_answer_only_when_needed(
     assert scope.answers == ({} if held else {ADMIN: False})
     assert len(captured) == len(probes) == 1
     op = operation(local)
-    keyed = read._scope_statement(op, Post, OWN, witness=scope.witness, answers=scope.answers)
-    ordinary = read._scope_statement(op, Post, OWN, witness=scope.witness)
+    keyed = read._scope_statement(
+        op, Post, OWN, witness=scope.witness, answers=scope.answers, even_exclusion_facts=even
+    )
+    ordinary = read._scope_statement(
+        op, Post, OWN, witness=scope.witness, even_exclusion_facts=even
+    )
     assert isinstance(keyed, read._Kept) and isinstance(ordinary, read._Kept)
     assert (keyed.sql, keyed.params) == (ordinary.sql, ordinary.params)
     if held:
@@ -753,14 +759,16 @@ def test_own_batch_supplies_an_equivalent_reach_answer_only_when_needed(
         None,
         ((*ADMIN, held),),
     )
-    assert read._statements[key] is keyed
+    assert read._statements[key + (("even_exclusion_facts",) if even else ())] is keyed
 
 
+@pytest.mark.parametrize("even", [False, True])
 def test_the_pinned_map_keys_the_compiler_and_rendering_does_not_prepare(
-    local, settings, monkeypatch
+    local, settings, monkeypatch, even
 ):
     settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
     handed = []
     original = read.Compiler
 
@@ -799,7 +807,7 @@ def test_the_pinned_map_keys_the_compiler_and_rendering_does_not_prepare(
         answer_key = ((*ADMIN, False), (*STAFF, False))
         for slots in (None, 4):
             key = (*op.shape, "scope", Post._meta.label_lower, ROOT, False, (), slots, answer_key)
-            assert key in read._statements
+            assert key + (("even_exclusion_facts",) if even else ()) in read._statements
         refreshed = read.scope_expression(
             backend=local, model=Post, action="read", actor=ACTOR, using="default"
         )
@@ -824,10 +832,10 @@ def test_inherited_witness_prunes_pending_questions(
     )
     original = read.CompileProgram.constant_questions
 
-    def before(program, root, *, decided=None):
+    def before(program, root, *, decided=None, even_exclusion_facts=False):
         # Reproduce 0.41.2's full discovery inside this verification run.
         # Everything after discovery, including the keeping rule, is unchanged.
-        return original(program, root)
+        return original(program, root, even_exclusion_facts=even_exclusion_facts)
 
     executed = []
 
@@ -1120,10 +1128,12 @@ def test_kept_statements_share_exactly_the_shape_and_answer_map(local, settings)
     assert statements[0].sql != statements[1].sql
 
 
-def test_unknown_answers_and_switch_off_keep_the_original_key(local, settings, monkeypatch):
+@pytest.mark.parametrize("even", [False, True])
+def test_unknown_answers_and_switch_off_keep_the_original_key(local, settings, monkeypatch, even):
     settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
     op = operation(local)
-    ordinary = read._scope_statement(op, Post, ROOT)
+    ordinary = read._scope_statement(op, Post, ROOT, even_exclusion_facts=even)
     settings.REBAC_CONSTANT_ARM_REACH = True
 
     # Without an evaluator nothing is discovered and the map stays empty.
@@ -1135,9 +1145,12 @@ def test_unknown_answers_and_switch_off_keep_the_original_key(local, settings, m
         backend=local, model=Post, action="read", actor=ACTOR, using="default"
     )
     assert scope.answers == {}
-    assert read._scope_statement(op, Post, ROOT, answers=scope.answers) is ordinary
+    assert (
+        read._scope_statement(op, Post, ROOT, answers=scope.answers, even_exclusion_facts=even)
+        is ordinary
+    )
     key = (*op.shape, "scope", Post._meta.label_lower, ROOT, False, (), None)
-    assert read._statements[key] is ordinary
+    assert read._statements[key + (("even_exclusion_facts",) if even else ())] is ordinary
     settings.REBAC_CONSTANT_ARM_REACH = False
     with evaluator_scope():
         disabled = read.scope_expression(
@@ -1145,14 +1158,27 @@ def test_unknown_answers_and_switch_off_keep_the_original_key(local, settings, m
         )
         assert disabled.answers == {}
         assert (
-            read._scope_statement(operation(local), Post, ROOT, answers=disabled.answers)
+            read._scope_statement(
+                operation(local), Post, ROOT, answers=disabled.answers, even_exclusion_facts=even
+            )
             is ordinary
         )
     unknown = read._Scope(
-        local, Post, "read", ACTOR, "default", op.policy, op.verdicts(ROOT), answers={ADMIN: None}
+        local,
+        Post,
+        "read",
+        ACTOR,
+        "default",
+        op.policy,
+        op.verdicts(ROOT),
+        answers={ADMIN: None},
+        even_exclusion_facts=even,
     )
     assert unknown.answers == {}
-    assert read._scope_statement(op, Post, ROOT, answers=unknown.answers) is ordinary
+    assert (
+        read._scope_statement(op, Post, ROOT, answers=unknown.answers, even_exclusion_facts=even)
+        is ordinary
+    )
 
 
 def test_accessible_prepares_with_its_operation_and_freshness(local, settings, monkeypatch):
@@ -1188,8 +1214,8 @@ def test_accessible_prepares_with_its_operation_and_freshness(local, settings, m
             == []
         )
     assert len(preparations) == 2
-    assert preparations[0][1] == {"fresh": False, "reach": ROOT}
-    assert preparations[1][1] == {"fresh": True, "reach": ROOT}
+    assert preparations[0][1] == {"fresh": False, "reach": ROOT, "even_exclusion_facts": False}
+    assert preparations[1][1] == {"fresh": True, "reach": ROOT, "even_exclusion_facts": False}
     assert preparations[0][2] == {ADMIN: True, STAFF: True}
     assert preparations[1][2] == {ADMIN: False, STAFF: False}
 

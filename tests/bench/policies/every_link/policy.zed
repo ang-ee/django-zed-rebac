@@ -1,0 +1,204 @@
+use typechecking
+
+definition auth/user {}
+
+definition auth/group { relation member: auth/user }
+
+definition sample/role {
+    relation direct: auth/user | auth/group#member
+    relation includes: sample/role
+    permission member = direct + includes->member
+}
+
+definition sample/record_0 {
+    relation parent: sample/record_0 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_1 {
+    relation parent: sample/record_1 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_2 {
+    relation parent: sample/record_2 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = (((viewer + editor) + group) + (admin->member + staff->member)) & (viewer + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_3 {
+    relation parent: sample/record_3 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_4 {
+    relation parent: sample/record_4 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_5 {
+    relation parent: sample/record_5 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = (((viewer + editor) + group) + (admin->member + staff->member)) & (viewer + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_6 {
+    relation parent: sample/record_6 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_7 {
+    relation parent: sample/record_7 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_8 {
+    relation parent: sample/record_8 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = (((viewer + editor) + group) + (admin->member + staff->member)) & (viewer + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_9 {
+    relation parent: sample/record_9 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_10 {
+    relation parent: sample/record_10 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_11 {
+    relation parent: sample/record_11 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = (((viewer + editor) + group) + (admin->member + staff->member)) & (viewer + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_12 {
+    relation parent: sample/record_12 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_13 {
+    relation parent: sample/record_13 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = ((viewer + editor) + group) + (admin->member + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/record_14 {
+    relation parent: sample/record_14 // rebac:field=parent__parent
+    relation viewer: auth/user | auth/group#member
+    relation editor: auth/user
+    relation group: auth/group#member
+    relation admin: sample/role // rebac:const=admin
+    relation staff: sample/role // rebac:const=staff
+    permission shared = (((viewer + editor) + group) + (admin->member + staff->member)) & (viewer + staff->member)
+    permission read = shared + parent->read
+}
+
+definition sample/evidence {
+    relation record_0: sample/record_0 // rebac:field=record_0
+    relation record_1: sample/record_1 // rebac:field=record_1
+    relation record_2: sample/record_2 // rebac:field=record_2
+    relation record_3: sample/record_3 // rebac:field=record_3
+    relation record_4: sample/record_4 // rebac:field=record_4
+    relation record_5: sample/record_5 // rebac:field=record_5
+    relation record_6: sample/record_6 // rebac:field=record_6
+    relation record_7: sample/record_7 // rebac:field=record_7
+    relation record_8: sample/record_8 // rebac:field=record_8
+    relation record_9: sample/record_9 // rebac:field=record_9
+    relation record_10: sample/record_10 // rebac:field=record_10
+    relation record_11: sample/record_11 // rebac:field=record_11
+    relation record_12: sample/record_12 // rebac:field=record_12
+    relation record_13: sample/record_13 // rebac:field=record_13
+    relation record_14: sample/record_14 // rebac:field=record_14
+    permission record_read = ((((((((((((((record_0->read) + (record_1->read)) + (record_2->read)) + (record_3->read)) + (record_4->read)) + (record_5->read)) + (record_6->read)) + (record_7->read)) + (record_8->read)) + (record_9->read)) + (record_10->read)) + (record_11->read)) + (record_12->read)) + (record_13->read)) + (record_14->read)
+    permission hidden = (authenticated + anonymous) - record_read
+    permission read = record_read
+}
+
+definition sample/result {
+    relation viewer: auth/user | auth/group#member
+    relation evidence: sample/evidence // rebac:field=evidence
+    permission read = viewer - evidence->hidden
+    permission granting = viewer & evidence->record_read
+}

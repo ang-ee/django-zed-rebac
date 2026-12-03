@@ -61,7 +61,8 @@ no site paths or ancestor-dependent eligibility rules, and `inherited_targets()`
 Discovery follows named permissions, arrow targets and subject-set dispatch, including recursive and
 tagged expressions. After the own/inherited witness batch, a positive inherited choice restricts
 the walk of that key to the actual expressions returned by `Compiler.constant_arms(key)`. These are what
-`Compiler._holds` dispatches to `self.constant(key)` at every lower bound in this scope. Questions inside
+`Compiler._holds` dispatches to `self.constant(key)` at lower bounds outside the convergence barrier
+specified by [proposal 0027](./0027-actor-facts-under-even-exclusions.md). Questions inside
 those arms' targets are still discovered. A descendant omitted on this path is not marked visited: when
 another path reaches it without passing through the witnessed key, its ordinary expression is walked.
 The memo includes the root and the decided keys with their arms, so a pruned answer cannot serve a
@@ -69,10 +70,11 @@ different set of choices. No query or second constant-arm recognizer is added to
 
 Only the inherited decisions actually carried by the scope count. Negative or unknown decisions leave
 discovery unchanged. There is no separate usability or full-permission check: `_holds` compiles every
-lower-bound occurrence of a witnessed key as its constant arms, at any negation depth, so no such key
-can also compile in full at a lower bound in this scope. Its full permission compiles only at an upper
-bound, where reach answers are not read, or in compilers that carry no answers, such as ordinary probes
-and exploratory proofs. The exclusion discovery boundary above remains unchanged. Use decisions returned
+lower-bound occurrence of a witnessed key outside that barrier as its constant arms, at any negation
+depth. Inside the barrier its full permission compiles even at LOWER, and reach answers cannot affect
+that convergence input. It also compiles in full at UPPER or in compilers without the inherited choice,
+such as ordinary probes and exploratory proofs. The exclusion discovery boundary above remains the
+default; proposal 0027's optional mode follows polarity under exclusions. Use decisions returned
 under the existing inherited keeping rule, including its advisory retention, rather than inspecting raw
 cached answers or imposing a new freshness rule. When in doubt, keep the question. Invalid backings still raise at their
 ordinary relation owner, including `rebac.E009`: during preparation when a target probe compiles the
