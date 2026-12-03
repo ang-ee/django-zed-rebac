@@ -82,7 +82,9 @@ normally by either builder.
 The existing `_constant_witnesses` / `PermissionEvaluator._constant_witness_batch` owns preparation.
 It first decides the own witness and the inherited witnesses decided with it, exactly as with the switch
 off. A positive own witness prepares no reach probe, fresh or remembered, and pins an empty answer map.
-Its key and every issued statement, including preparation, are the switch-off ones.
+Its key and data statement are the switch-off ones, and so is every issued statement, including
+preparation, given the same evaluator contents: a reach answer remembered from an earlier read in the
+scope can supply a current own answer, which issues fewer statements and returns the same rows.
 
 Only when the own witness is not positive does preparation ask the reach questions. Pending distinct
 signatures share a second SELECT, one EXISTS per signature, through `_probe_root` and its isolated
@@ -127,8 +129,9 @@ volatile. Live targets have the additional fresh-only restriction.
 The existing own witness still follows `_backend_cache_key`; the 0018 inherited witness still retains its
 advisory choices. Do not give a reach consumer priority that changes either rule. The evaluator shares
 raw Boolean results and records the validity metadata needed by each consumer; each consumer applies its
-own reuse rule. An inherited advisory answer alone cannot supply a current reach answer. In an atomic
-or expiring policy, the same signature can therefore need a probe in each batch on the first read.
+own reuse rule. A first-batch answer that cannot be kept (an inherited advisory answer, or an own
+negative inside a transaction or under an expiring policy) cannot supply a current reach answer. The
+same signature can therefore need a probe in each batch on the first read.
 A positive own gate skips reach preparation entirely, whether that gate was just decided or remembered.
 LRU eviction and unhashable signatures retain the existing bounded-cache behavior; neither batch promises
 to ask only once in an entire scope.
@@ -276,7 +279,7 @@ The on-path count tests run with the setting off and on. Their existing off pins
 
 | Test | Assertion with reach on |
 |---|---|
-| `test_statement_counts` | With no own positive, administrator plain reads retain `[3, 1, 1]`; atomic/expiring reads move from `[3, 1, 1]` to `[4, 1, 1]` because an advisory inherited answer cannot supply a current reach answer. Caveat preparation retains its existing cost. Member profiles that prove the target false add no probe. |
+| `test_statement_counts` | With no own positive, administrator plain reads retain `[3, 1, 1]`; atomic/expiring reads move from `[3, 1, 1]` to `[4, 1, 1]` because a first-batch answer that cannot be kept cannot supply a current reach answer. Caveat preparation retains its existing cost. Member profiles that prove the target false add no probe. |
 | `test_own_witness_statement_counts` | Own-positive refreshes retain their existing counts, including repeat probes under atomic/expiring policies. |
 | `test_own_witness_precedes_pending_reach_questions` | Several questions, profiles on: administrator first/repeat counts are 3/1 with the switch off or on, and all SQL and parameters match. A member with pending reach questions reads 3/1 off and 4/1 on; profiles off subtracts one initial statement. Both false and unknown own answers pin the reach map. |
 | `test_own_and_distinct_inherited_witnesses_share_one_statement` | The profile and own/inherited batch remain two statements; equivalent current answers supply reach without another probe. |
@@ -328,7 +331,8 @@ questions joined the own batch. This was much larger than the roughly 7 KB admin
 the library benchmark above. These are supplied measurements, not a rerun or a general cost guarantee.
 
 The own-first order removes that administrator overhead: the positive own gate now prepares no reach
-probe and uses the same key and every statement as the switch-off path. The multi-question regression
+probe and uses the same key and, given the same evaluator contents, every statement of the switch-off
+path. The multi-question regression
 checks exact SQL and parameters for first and repeated queryset and `accessible()` reads, in both storage
 layouts on SQLite and PostgreSQL, capturing before server-cursor names are added. With profiles on,
 administrator first/repeat counts remain 3/1, while a member's pending questions move from the old combined
@@ -432,6 +436,12 @@ switch to the changelog. The existing test-tier policy is unchanged.
 
 ## Known limits
 
+- The second reach batch is not always necessary. When a permission has no own constant arms, or a
+  first-batch answer cannot be kept, the reach questions could have been decided with the first batch;
+  they cost one more statement on the first read instead. Not taken in 0.41.1.
+- `PermissionEvaluator._constant_witness_batch` still groups shared signatures and handles batches that
+  mix own, inherited and reach positions. The own-first order no longer produces such a batch, so that
+  handling and the test that exercises it are retained only until a separate cleanup of the batch.
 - No cost guarantee for a non-positive own witness: pending reach questions cost a second batch, and
   probes and more template variants can offset savings. Actors whose profiles already remove the arms
   can gain nothing while paying for remaining questions. Live-backed targets and this thread's

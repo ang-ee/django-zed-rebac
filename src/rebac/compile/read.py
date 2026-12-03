@@ -1558,6 +1558,9 @@ def _scope_statement(
     its ordinary predicate. A stale no can miss a new grant, never add rows.
     """
     if witness:
+        # The constant gate is all-row and no reach answer could change it.
+        # Scope preparation pins none beside a positive own witness; a map
+        # handed in regardless is ignored, which is the setting-off result.
         return _constant_statement(operation, key)
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower

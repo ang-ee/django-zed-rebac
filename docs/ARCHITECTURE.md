@@ -2256,9 +2256,11 @@ Inside an evaluator scope, positive, untagged single-valued field arrows can
 also witness their targets' constant arms. The compile program keeps this
 reachability per policy; scope construction does not walk it again. Own and
 inherited witnesses, when both are pending, share one SELECT, deduplicated by
-statement, and reuse the operation's prepared caveat verdicts. A read with no own witness pays at most
-one additional first-read statement per evaluator scope; subsequent reads pay
-none, including inside transactions and in schemas with expiration.
+statement, and reuse the operation's prepared caveat verdicts. With `REBAC_CONSTANT_ARM_REACH` off, a read
+with no own witness pays at most one additional first-read statement per evaluator scope; subsequent reads pay
+none, including inside transactions and in schemas with expiration. With the setting on, pending reach
+questions add a second statement to that first read (see
+[constant arms in reach](#constant-arms-in-reach)).
 If `check_access()` first caches a negative own witness, a subsequent list read
 can still need an inherited probe: the first list costs two statements (probe
 and data), and a repeat list costs one. A cached positive own witness skips
@@ -2375,8 +2377,11 @@ their existing planner-bound decision.
 
 Preparation first decides the own witness and its existing inherited witnesses
 exactly as with the setting off. A positive own witness prepares no reach
-probe and pins an empty answer map: its key, data statement and every issued
-statement are the setting-off ones. Otherwise pending reach questions are
+probe and pins an empty answer map: its key and data statement are the
+setting-off ones, and so is every issued statement given the same evaluator
+contents. A reach answer remembered from an earlier read in the scope can
+supply a current own answer, which issues fewer statements and returns the
+same rows. Otherwise pending reach questions are
 decided in a second batch, one SELECT with one EXISTS per distinct
 SQL/parameter/actor/database signature. A current equivalent witness answer
 can supply a reach answer under the existing reuse rules; only pending
@@ -3010,7 +3015,8 @@ a stronger order uses a stronger transaction protocol of its own.
   maps never change at render. These choices only narrow a read. Extra probe
   statements and answer-map variants can offset smaller data statements;
   probe templates share the 512-entry cache. A positive own witness skips
-  reach preparation and pays exactly the switch-off cost. Otherwise pending
+  reach preparation and pays the switch-off cost, or less when an earlier
+  read's reach answer supplies it. Otherwise pending
   questions cost a second batch after the own/inherited batch. Yes lowering
   is deferred. See proposal 0026 for the supplied 0.41.0 composed-policy
   measurements motivating this order and the remaining scale limits.
