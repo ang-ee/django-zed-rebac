@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.41.4] — 2026-12-03
+
 ### Added
 
 - **`REBAC_CHECK_ROW_SCOPE`, experimental and default off.** An eligible concrete single check can
