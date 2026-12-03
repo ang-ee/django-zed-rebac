@@ -925,8 +925,10 @@ def _constant_witnesses(
     Each constant arm is its own witness signature, so keys whose arms reach
     the same fixed objects share their answers. A key holds when one arm does,
     is ``None`` when an arm's answer may not be kept, and ``False`` otherwise.
-    The second result holds ``reach``'s fixed-target answers, if requested;
-    their distinct retention rules are applied by the same witness batch.
+    The own/inherited batch is decided first, exactly as without reach.
+    Only a non-positive own witness needs the second batch for ``reach``;
+    otherwise those answers remain unknown and the scope pins an empty map.
+    Both batches retain their existing per-consumer reuse rules.
     """
     questions = operation.policy.program.constant_questions(reach) if reach is not None else ()
     reach_answers: dict[tuple[str, str, str], bool | None] = dict.fromkeys(questions)
@@ -966,60 +968,6 @@ def _constant_witnesses(
             arms.append(position)
         positions.append(tuple(arms))
 
-    # Keep distinct consumer positions even when an own/inherited witness has
-    # the same signature. The batch shares its SQL, not its retention rule.
-    witness_count = len(statements)
-    retention: dict[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]] = {}
-    question_positions: dict[tuple[str, str, str], int] = {}
-    if questions:
-        assert reach is not None
-        reuse, keep = _profile_generations(
-            (
-                operation.using,
-                operation.policy.snapshot.using or SchemaDefinition.objects.db,
-                operation.backend._check_alias(),
-            ),
-            fresh=fresh,
-        )
-        policy_key = (operation.policy.key, operation.policy.fence)
-        live_types = operation.backend._schema_facts(operation.policy.snapshot).live_types
-        assert live_types is not None
-        for question in questions:
-            probe = _constant_target_statement(operation, reach, question)
-            if isinstance(probe, bool):
-                # A compile-time false needs no reach choice: the ordinary
-                # compiler and _left_out retain its existing planning size.
-                continue
-            signature = (probe.sql, probe.params, operation.actor, operation.using)
-            own_generation = _backend_cache_key(operation.backend, question[0], operation.using)
-            own_keep = None if fresh or own_generation is None else (own_generation,)
-            reuse_key = (
-                (*policy_key, reuse)
-                if reuse is not None and question[0] not in live_types
-                else None
-            )
-            keep_key = (
-                (*policy_key, keep) if keep is not None and question[0] not in live_types else None
-            )
-            try:
-                index = signatures.index(signature, witness_count)
-            except ValueError:
-                index = len(signatures)
-                signatures.append(signature)
-                compiled_arms.append(probe)
-                statements.append((signature, own_keep))
-                retention[index] = (reuse_key, keep_key)
-            else:
-                # A live question still requires a fresh shared probe when a
-                # different target type happens to compile the same predicate.
-                if statements[index][1] != own_keep:
-                    statements[index] = (signature, None)
-                retention[index] = (
-                    reuse_key if retention[index][0] == reuse_key else None,
-                    keep_key if retention[index][1] == keep_key else None,
-                )
-            question_positions[question] = index
-
     def decide(indices: list[int]) -> list[bool]:
         probes = [_Sql(compiled_arms[index], operation) for index in indices]
         row = next(iter(_probe_root(operation.using).order_by().values_list(*probes)), None)
@@ -1031,9 +979,8 @@ def _constant_witnesses(
         statements,
         decide,
         recheck=recheck,
-        advisory=frozenset(range(witness_count)) - primary if inherited else frozenset(),
+        advisory=frozenset(range(len(statements))) - primary if inherited else frozenset(),
         primary=primary,
-        reach=retention,
     )
 
     def held(arms: tuple[int, ...] | None) -> bool | None:
@@ -1044,9 +991,72 @@ def _constant_witnesses(
             return True
         return None if None in found or not found else False
 
+    witnesses = tuple(held(arms) for arms in positions)
+    if not questions or (witnesses and witnesses[0] is True):
+        return witnesses, reach_answers
+
+    # The first batch is finished. The reach batch may reuse its current
+    # answers from the evaluator, without changing either retention rule.
+    signatures.clear()
+    statements.clear()
+    compiled_arms.clear()
+    retention: dict[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]] = {}
+    question_positions: dict[tuple[str, str, str], int] = {}
+    assert reach is not None
+    reuse, keep = _profile_generations(
+        (
+            operation.using,
+            operation.policy.snapshot.using or SchemaDefinition.objects.db,
+            operation.backend._check_alias(),
+        ),
+        fresh=fresh,
+    )
+    policy_key = (operation.policy.key, operation.policy.fence)
+    live_types = operation.backend._schema_facts(operation.policy.snapshot).live_types
+    assert live_types is not None
+    for question in questions:
+        probe = _constant_target_statement(operation, reach, question)
+        if isinstance(probe, bool):
+            # A compile-time false needs no reach choice: the ordinary
+            # compiler and _left_out retain its existing planning size.
+            continue
+        signature = (probe.sql, probe.params, operation.actor, operation.using)
+        own_generation = _backend_cache_key(operation.backend, question[0], operation.using)
+        own_keep = None if fresh or own_generation is None else (own_generation,)
+        reuse_key = (
+            (*policy_key, reuse) if reuse is not None and question[0] not in live_types else None
+        )
+        keep_key = (
+            (*policy_key, keep) if keep is not None and question[0] not in live_types else None
+        )
+        try:
+            index = signatures.index(signature)
+        except ValueError:
+            index = len(signatures)
+            signatures.append(signature)
+            compiled_arms.append(probe)
+            statements.append((signature, own_keep))
+            retention[index] = (reuse_key, keep_key)
+        else:
+            # A live question still requires a fresh shared probe when a
+            # different target type happens to compile the same predicate.
+            if statements[index][1] != own_keep:
+                statements[index] = (signature, None)
+            retention[index] = (
+                reuse_key if retention[index][0] == reuse_key else None,
+                keep_key if retention[index][1] == keep_key else None,
+            )
+        question_positions[question] = index
+
+    answers = evaluator._constant_witness_batch(
+        operation.backend,
+        statements,
+        decide,
+        reach=retention,
+    )
     for question, index in question_positions.items():
         reach_answers[question] = answers[index]
-    return tuple(held(arms) for arms in positions), reach_answers
+    return witnesses, reach_answers
 
 
 # ---------- Point checks ----------
@@ -1547,7 +1557,7 @@ def _scope_statement(
     statement's key. A no folds only a granting lower-bound arrow; yes keeps
     its ordinary predicate. A stale no can miss a new grant, never add rows.
     """
-    if witness and not answers:
+    if witness:
         return _constant_statement(operation, key)
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower
@@ -1557,17 +1567,10 @@ def _scope_statement(
         compiler = operation.compiler(
             verdicts,
             fold=fold,
-            witnessed=frozenset() if witness else frozenset(inherited),
+            witnessed=frozenset(inherited),
             answers=answers,
             actor_identity=actor_identity,
         )
-        if witness:
-            # The same all-row gate as _constant_statement, with the pinned
-            # map keyed and applied to its granting constant arrows.
-            condition = compiler.constant(key)
-            if is_false(condition) or is_true(condition):
-                return False
-            return compiler.statement(operation.gate().filter(condition).values("pk")), True
         predicate = compiler.holds(key, _model_at(model), Bound.LOWER)
         if is_false(predicate):
             return False
@@ -1598,7 +1601,7 @@ def _scope_statement(
 
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     return operation.statement(
-        ("scope", label, key, "constant" if witness else fold is not None, inherited, slots)
+        ("scope", label, key, fold is not None, inherited, slots)
         + ((answer_key,) if answer_key else ()),
         verdicts,
         build,

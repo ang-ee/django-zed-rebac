@@ -2373,11 +2373,17 @@ A known yes remains in the map. A target that compiles to false without a
 database probe stays unknown: the ordinary compiler and `_left_out` retain
 their existing planner-bound decision.
 
-The existing witness batch executes one SELECT with one EXISTS per pending
-distinct SQL/parameter/actor/database signature, sharing raw Boolean answers
-with equivalent existing witnesses. Equal targets alone do not guarantee
-equal signatures: a source arm's override tag can add a deadline condition.
-No id or membership is selected into Python.
+Preparation first decides the own witness and its existing inherited witnesses
+exactly as with the setting off. A positive own witness prepares no reach
+probe and pins an empty answer map: its key, data statement and every issued
+statement are the setting-off ones. Otherwise pending reach questions are
+decided in a second batch, one SELECT with one EXISTS per distinct
+SQL/parameter/actor/database signature. A current equivalent witness answer
+can supply a reach answer under the existing reuse rules; only pending
+questions cost that extra statement. With no own or inherited witness to
+probe, reach is the only batch. Equal targets alone do not guarantee equal
+signatures: a source arm's override tag can add a deadline condition. No id
+or membership is selected into Python.
 
 **Keeping.** Inside an evaluator scope without a supplied caveat context
 (`context is None`, not `{}`), a fresh reach answer is always usable.
@@ -2437,6 +2443,8 @@ targets stay unknown rather than introducing a reach bound.
 and `inherited`; `operation` remains unset so statement keeping and bounded
 identity selection remain available. `_accessible_branches` prepares with
 its branch operation and freshness flag, then passes only the answers.
+For a positive own witness the map is empty and `_scope_statement` returns
+`_constant_statement` directly, without a separate scope-key partition.
 Prepared rendering runs no new probe. The mechanism covers concrete-actor
 queryset scopes and embeddings, permission expressions, and model-row branches
 of `held`, `held_many` and `accessible`. Correlated `SubjectIdentity`
@@ -2446,7 +2454,9 @@ and non-row candidates retain their paths. Enforcement off prepares no reach
 answers.
 
 The key below includes the exact map handed to the compiler. Tests cover
-true-answer equality, forced-answer subsets, pinned stale answers, excluded
+every issued statement matching the switch-off path for a positive own
+witness, the member's extra batch for pending questions, true-answer equality,
+forced-answer subsets, pinned stale answers, excluded
 placement and PostgreSQL bounds with both bindings and profiles on/off, in
 both storage layouts. The proposal records the guard mutations and the
 coordinator's phase-gate and benchmark evidence. Yes lowering remains deferred;
@@ -2999,9 +3009,11 @@ a stronger order uses a stronger transaction protocol of its own.
   evaluator scope. Live-backed targets are always re-probed. Existing prepared
   maps never change at render. These choices only narrow a read. Extra probe
   statements and answer-map variants can offset smaller data statements;
-  probe templates share the 512-entry cache. Yes lowering is deferred. See
-  proposal 0026 for measured administrator overhead and the unmeasured scale
-  and planner-memory limits.
+  probe templates share the 512-entry cache. A positive own witness skips
+  reach preparation and pays exactly the switch-off cost. Otherwise pending
+  questions cost a second batch after the own/inherited batch. Yes lowering
+  is deferred. See proposal 0026 for the supplied 0.41.0 composed-policy
+  measurements motivating this order and the remaining scale limits.
 - A cached check can be wider than the database. `PermissionEvaluator.check()`
   (also behind `check_field_access()`, and what GraphQL resolvers reach through
   the adapter's evaluator) and the field-visibility memo keep their answers for

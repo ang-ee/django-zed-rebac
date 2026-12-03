@@ -131,7 +131,9 @@ def test_own_and_distinct_inherited_witnesses_share_one_statement(storage, setti
     with evaluator_scope() as evaluator:
         with CaptureQueriesContext(connection) as first:
             prepared = Post.objects.with_actor(ADMIN).scoped()
-        # The actor's profile, then one statement for both witnesses.
+        # The actor's profile, then one statement for both witnesses. The
+        # own answer is negative; reach reuses these current answers, leaving
+        # no pending question for a second statement and preserving both pins.
         assert len(first) == 2
         assert _profiles(first) == 1
         assert evaluator.stats()["constant_witness_entries"] == 2

@@ -5,6 +5,14 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Changed
+
+- **Decide the own constant-arm witness before reach questions.** With `REBAC_CONSTANT_ARM_REACH`
+  enabled, a positive own witness now pins no reach answers and issues exactly the same statements
+  as with the setting off, removing the administrator's larger preparation statement. Otherwise
+  pending reach questions use a second batch; an equivalent current witness answer can still supply
+  a reach answer. The keeping rules, guarded negative lowering and PostgreSQL planner bound are unchanged.
+
 ## [0.41.0] — 2026-12-03
 
 ### Added
