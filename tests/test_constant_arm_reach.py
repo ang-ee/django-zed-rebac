@@ -846,7 +846,7 @@ def test_a_shared_probe_preserves_each_consumers_retention(local):
     "model", [ScopeThread, ScopeMessage, ScopePart], ids=["thread", "message", "part"]
 )
 def test_forced_reach_answers_are_subsets(
-    generate, seed, actor, profiles, model, settings, monkeypatch
+    generate, seed, actor, profiles, model, settings, monkeypatch, request
 ):
     settings.REBAC_ACTOR_PROFILES = profiles
     schema, tuples, labels = generate(seed)
@@ -878,17 +878,23 @@ def test_forced_reach_answers_are_subsets(
         _, prepared = read._constant_witnesses(op, (), reach=root)
         actual = {question: answer for question, answer in prepared.items() if answer is not None}
     questions = sorted(actual)
+    # The default suite forces the true answers, all no, all yes and one random
+    # subset; the slow tier adds every single flip and two more subsets. Each
+    # variant compiles and reads again, which the in-place id sets of
+    # SQLite 3.54 make several times slower.
+    thorough = request.node.get_closest_marker("slow") is not None
     variants = [
         ("true", actual),
         ("all-no", dict.fromkeys(questions, False)),
         ("all-yes", dict.fromkeys(questions, True)),
-        *(
+    ]
+    if thorough:
+        variants += [
             (f"flip-{question}", {**actual, question: not actual[question]})
             for question in questions
-        ),
-    ]
+        ]
     rng = random.Random(seed)
-    for index in range(3):
+    for index in range(3 if thorough else 1):
         chosen = rng.sample(questions, rng.randrange(len(questions) + 1))
         variants.append(
             (f"subset-{index}", {question: rng.choice([False, True]) for question in chosen})
