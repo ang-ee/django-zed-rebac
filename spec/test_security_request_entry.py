@@ -54,7 +54,12 @@ class BeforeView(MiddlewareMixin):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("ENF.middleware-actor", "ENF.middleware-anonymous", "AUDIT.superuser-request")
+@pytest.mark.contract(
+    "ENF.middleware-actor",
+    "ENF.middleware-anonymous",
+    "AUDIT.superuser-request",
+    "ENF.request-entry-anonymous",
+)
 @pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("asgi", [False, True])
 @pytest.mark.parametrize(("route", "status"), [("early", 200), ("missing", 404), ("broken", 500)])
@@ -146,7 +151,9 @@ def wrap_callback(callback, shape):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request", "ENF.middleware-actor")
+@pytest.mark.contract(
+    "INT.drf-no-actor", "AUDIT.superuser-request", "ENF.middleware-actor", "INT.drf-wrapped-view"
+)
 @pytest.mark.parametrize(
     "shape",
     [
@@ -197,7 +204,7 @@ def test_wrapped_drf_view_never_uses_session_authority(shape, integrated):
         )
 
 
-@pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced")
+@pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced", "SCHEMA.W018")
 def test_identity_warning_understands_composition_roots_and_suffixes():
     class AlwaysFirst(BasePermission):
         def has_permission(self, request, view):
@@ -235,7 +242,7 @@ class InnerAuthority:
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor", "ENF.middleware-actor")
+@pytest.mark.contract("INT.drf-no-actor", "ENF.middleware-actor", "ENF.request-entry-anonymous")
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_drf_boundary_reasserts_anonymous_after_inner_middleware(wrapped):
     callback = PlainAPI.as_view(permission_classes=[AllowAny])

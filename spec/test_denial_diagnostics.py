@@ -9,7 +9,7 @@ from spec.surfaces import library
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
-    pytest.mark.contract("DIV.unlisted-unknown-type-action", "DIV.cycle-self-fk"),
+    pytest.mark.contract("DIV.unknown-names", "DIV.cycle-self-fk"),
 ]
 
 

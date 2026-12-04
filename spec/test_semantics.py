@@ -201,7 +201,7 @@ LANGUAGE_CONTRACTS = {
     "field_recursion": ("SEM.recursion-self-fk", "SEM.recursion-outside-operators"),
     "constants": ("SEM.const-unfiltered", "SEM.const-every-row"),
     "builtins": ("SEM.authenticated-builtin", "SEM.anonymous-builtin"),
-    "pinned": ("SEM.roles-linking-tuple", "DIV.unlisted-pinned-id-subject"),
+    "pinned": ("SEM.roles-linking-tuple", "DIV.pinned-id-subject"),
 }
 LANGUAGE_SHAPES = [
     pytest.param(name, marks=pytest.mark.contract(*contracts))

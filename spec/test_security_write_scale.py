@@ -79,7 +79,10 @@ def assert_retired():
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
 @pytest.mark.contract(
-    "WRITE.deleted-object-cleanup", "WRITE.cleanup-transactional", "AUDIT.tier3-mutation"
+    "WRITE.deleted-object-cleanup",
+    "WRITE.cleanup-transactional",
+    "AUDIT.tier3-mutation",
+    "WRITE.audited-delete-chunks",
 )
 def test_seventy_thousand_relationships_object_delete():
     with security_world(ZED):
@@ -91,7 +94,9 @@ def test_seventy_thousand_relationships_object_delete():
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
-@pytest.mark.contract("SCHEMA.prune-stale", "AUDIT.sync-row", "AUDIT.tier3-mutation")
+@pytest.mark.contract(
+    "SCHEMA.prune-stale", "AUDIT.sync-row", "AUDIT.tier3-mutation", "WRITE.audited-delete-chunks"
+)
 def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
     source = tmp_path / "permissions.zed"
     source.write_text(ZED)
@@ -108,7 +113,12 @@ def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
-@pytest.mark.contract("WRITE.write-atomic", "AUDIT.follows-transaction", "AUDIT.tier3-mutation")
+@pytest.mark.contract(
+    "WRITE.write-atomic",
+    "AUDIT.follows-transaction",
+    "AUDIT.tier3-mutation",
+    "WRITE.touch-lock-order",
+)
 def test_overlapping_touch_batches_lock_in_identity_order(record_property):
     # The same 200 identities, reversed by the second writer. Insertion order
     # deliberately differs from lexical identity order too.

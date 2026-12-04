@@ -289,7 +289,7 @@ def test_d6_prune_stale(oracle_channel, tmp_path, monkeypatch):
         call_command("flush", interactive=False, verbosity=0)
 
 
-@pytest.mark.contract("DIV.unlisted-pinned-id-subject")
+@pytest.mark.contract("DIV.pinned-id-subject")
 def test_d7_pinned_id(oracle_channel):
     text = """
     definition auth/user {}
@@ -338,7 +338,7 @@ def test_d7_pinned_id(oracle_channel):
                 )
 
 
-@pytest.mark.contract("DIV.unlisted-same-object-cycle")
+@pytest.mark.contract("DIV.same-object-cycle")
 def test_d8_same_object_fixed_point(oracle_channel):
     scenario = world(
         BASIC.replace(
@@ -358,7 +358,7 @@ def test_d8_same_object_fixed_point(oracle_channel):
         assert accessible(STRANGER) == set()
 
 
-@pytest.mark.contract("DIV.unlisted-ipaddress")
+@pytest.mark.contract("DIV.ipaddress")
 def test_d9_ipaddress(oracle_channel):
     text = FLAG.replace(
         "flag(on bool) { on }", "flag(ip ipaddress, cidr string) { ip.in_cidr(cidr) }"
@@ -386,7 +386,7 @@ def test_d9_ipaddress(oracle_channel):
         assert library.resources(USER, "read", "spec/doc") == set()
 
 
-@pytest.mark.contract("DIV.unlisted-unknown-type-action")
+@pytest.mark.contract("DIV.unknown-names")
 def test_d10_unknown_names(oracle_channel):
     differences = []
     scenario = world(BASIC, [edge("spec/doc:1#reader@auth/user:1")], [Row("spec/doc", "1")])
@@ -432,7 +432,7 @@ def test_d10_unknown_names(oracle_channel):
     assert not differences, "\n".join(differences)
 
 
-@pytest.mark.contract("SEM.caveat-none-missing", "SEM.caveat-pinned-precedence")
+@pytest.mark.contract("DIV.caveat-none-missing", "SEM.caveat-pinned-precedence")
 def test_d11_null_context(oracle_channel):
     scenario = world(FLAG, [edge("spec/doc:1#reader@auth/user:1", caveat="flag")])
     oracle = SpiceDB(oracle_channel)
@@ -461,7 +461,7 @@ def test_d11_null_context(oracle_channel):
         )
 
 
-@pytest.mark.contract("DIV.unlisted-enumeration-definite")
+@pytest.mark.contract("DIV.enumeration-definite")
 def test_d12_definite_enumeration(oracle_channel):
     scenario = world(
         FLAG, [edge("spec/doc:1#reader@auth/user:1", caveat="flag")], [Row("spec/doc", "1")]
@@ -517,7 +517,7 @@ def test_d12_definite_enumeration(oracle_channel):
         ).members == {USER}
 
 
-@pytest.mark.contract("DIV.unlisted-subject-relation-permission")
+@pytest.mark.contract("DIV.subject-relation-permission")
 def test_d13_permission_subject_refused(oracle_channel):
     text = """
     definition auth/user {}
@@ -553,7 +553,11 @@ def test_d13_permission_subject_refused(oracle_channel):
             )
 
 
-@pytest.mark.contract("SEM.wildcard-not-subject-set-actor", "SEM.wildcard-under-exclusion")
+@pytest.mark.contract(
+    "SEM.wildcard-not-subject-set-actor",
+    "SEM.wildcard-under-exclusion",
+    "DIV.wildcard-subject-set-actor",
+)
 def test_d14_qualified_wildcards(oracle_channel):
     actor = Subject("spec/group", "1", "member")
     scenario = world(

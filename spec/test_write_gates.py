@@ -199,7 +199,7 @@ def deny(record_property, call, error=PermissionDenied):
     return caught
 
 
-@pytest.mark.contract("ENF.write-gate-1")
+@pytest.mark.contract("ENF.delete-backed-edge")
 @pytest.mark.parametrize("method", ["instance", "queryset", "base_manager"])
 def test_delete_checks_backing_owner(record_property, method):
     with world(DELETE):
@@ -238,7 +238,7 @@ def reverse_world(*, post_owner=A, post_viewer=None):
     return folder, post
 
 
-@pytest.mark.contract("ENF.write-gate-2")
+@pytest.mark.contract("ENF.reverse-add-moved-row")
 def test_reverse_add_checks_moved_row(record_property):
     with world(REVERSE):
         folder, post = reverse_world(post_owner=B, post_viewer=A)
@@ -252,7 +252,7 @@ def test_reverse_add_checks_moved_row(record_property):
         assert WritePost._base_manager.get(pk=post.pk).folder_id == folder.pk
 
 
-@pytest.mark.contract("ENF.write-gate-3")
+@pytest.mark.contract("ENF.reverse-add-pin")
 def test_reverse_add_uses_pin(record_property):
     with world(REVERSE):
         folder, post = reverse_world()
@@ -268,7 +268,7 @@ def test_reverse_add_uses_pin(record_property):
         assert WritePost._base_manager.get(pk=post.pk).folder_id == folder.pk
 
 
-@pytest.mark.contract("ENF.write-gate-4")
+@pytest.mark.contract("ENF.reverse-add-pin")
 def test_reverse_add_pin_beats_sudo(record_property):
     with world(REVERSE):
         folder, post = reverse_world(post_owner=B)
@@ -282,7 +282,7 @@ def test_reverse_add_pin_beats_sudo(record_property):
         assert WritePost._base_manager.get(pk=post.pk).folder_id == folder.pk
 
 
-@pytest.mark.contract("ENF.write-gate-5")
+@pytest.mark.contract("ENF.cascade-initiating-actor")
 def test_cascade_uses_initiating_actor(record_property):
     with world(CASCADE):
         with sudo(reason="write fixture"):
@@ -317,7 +317,7 @@ def null_world(folder_model, post_model):
     return folder, post
 
 
-@pytest.mark.contract("ENF.write-gate-6")
+@pytest.mark.contract("ENF.cascade-initiating-actor")
 def test_set_null_uses_initiating_actor(record_property):
     with world(SET_NULL):
         folder, post = null_world(WriteFolder, WritePost)
@@ -339,7 +339,7 @@ DB_SET_NULL = SET_NULL.replace("writes/folder", "writes/dbfolder").replace(
 )
 
 
-@pytest.mark.contract("ENF.write-gate-7")
+@pytest.mark.contract("ENF.db-set-null-gated")
 def test_database_set_null_checks_backing_owner(record_property):
     with world(DB_SET_NULL):
         folder, post = null_world(WriteDBFolder, WriteDBPost)
@@ -356,7 +356,7 @@ def test_database_set_null_checks_backing_owner(record_property):
         assert readable("writes/dbpost", post)
 
 
-@pytest.mark.contract("ENF.write-gate-8")
+@pytest.mark.contract("ENF.backed-edge-no-write-permission", "ENF.backed-edge-gate")
 def test_edit_only_resource_has_no_implicit_exemption(record_property):
     with world(EDIT_ONLY):
         with sudo(reason="write fixture"):
@@ -381,7 +381,7 @@ def test_edit_only_resource_has_no_implicit_exemption(record_property):
         assert readable("writes/round", round_, to_subject_ref(user))
 
 
-@pytest.mark.contract("ENF.write-gate-9")
+@pytest.mark.contract("ENF.m2m-watched-edge")
 @pytest.mark.parametrize("method", ["create", "save", "get_or_create", "delete"])
 def test_instance_through_write_checks_owners(record_property, method):
     with world(THROUGH):
@@ -423,7 +423,7 @@ def bad_case(posts, mine, victim, shape):
     return Case(*shadow, *exact, output_field=INT)
 
 
-@pytest.mark.contract("ENF.write-gate-10")
+@pytest.mark.contract("ENF.bulk-update-watched-shape")
 @pytest.mark.parametrize("shape", ["negated", "f_pk", "string_pk", "value_pk"])
 @pytest.mark.parametrize("path", ["scoped", "base"])
 def test_case_checks_database_destination(record_property, shape, path):
@@ -447,7 +447,7 @@ def test_case_checks_database_destination(record_property, shape, path):
         assert set(WritePost._base_manager.values_list("folder_id", flat=True)) == {victim.pk}
 
 
-@pytest.mark.contract("ENF.write-gate-11")
+@pytest.mark.contract("ENF.m2m-watched-edge", "ENF.bulk-update-watched-shape")
 def test_case_checks_through_destination(record_property):
     with world(THROUGH):
         mine, post = reverse_world()
@@ -500,7 +500,7 @@ def opaque(shape):
     }[shape]()
 
 
-@pytest.mark.contract("ENF.write-gate-12")
+@pytest.mark.contract("ENF.write-expression-opaque-refused")
 @pytest.mark.parametrize("shape", ["raw_in", "raw_kwarg", "extra", "template"])
 @pytest.mark.parametrize("method", ["update", "save"])
 def test_opaque_when_is_refused(record_property, shape, method):
@@ -528,7 +528,7 @@ def test_opaque_when_is_refused(record_property, shape, method):
         assert WritePost._base_manager.get(pk=post.pk).title == "allowed"
 
 
-@pytest.mark.contract("ENF.write-gate-13")
+@pytest.mark.contract("ENF.write-expression-opaque-refused")
 @pytest.mark.parametrize("shape", ["annotation", "alias", "template", "subquery"])
 def test_opaque_destination_annotation_is_refused(record_property, shape):
     with world(FIELDS):
@@ -544,7 +544,7 @@ def test_opaque_destination_annotation_is_refused(record_property, shape):
         assert allow(record_property, lambda: safe.update(title=F("destination"))) == 1
 
 
-@pytest.mark.contract("ENF.write-gate-14")
+@pytest.mark.contract("ENF.m2m-watched-edge")
 def test_mti_related_write_checks_declaring_resource(record_property):
     zed = (
         POST.replace(
@@ -576,7 +576,7 @@ definition writes/folder {
         assert WritePost.collections.through.objects.count() == 1
 
 
-@pytest.mark.contract("ENF.write-gate-15")
+@pytest.mark.contract("ENF.m2m-watched-edge")
 @pytest.mark.parametrize("method", ["bulk_create", "update", "delete"])
 def test_through_base_manager_checks_owners(record_property, method):
     with world(THROUGH):
@@ -622,7 +622,7 @@ definition writes/folder {
 """
 
 
-@pytest.mark.contract("ENF.write-gate-16")
+@pytest.mark.contract("ENF.base-manager-fk-edge-gated", "ENF.backed-edge-filtered-const")
 def test_base_manager_scalar_checks_owner(record_property):
     with world(CONST_FILTER):
         with sudo(reason="write fixture"):
@@ -654,7 +654,7 @@ definition writes/dbpost {
 """
 
 
-@pytest.mark.contract("ENF.write-gate-17")
+@pytest.mark.contract("ENF.third-party-db-set-null")
 def test_third_party_database_set_null_checks_backing_owner(record_property):
     with world(REVIEWED):
         with sudo(reason="write fixture"):
@@ -680,7 +680,7 @@ definition writes/dbnote {
 """
 
 
-@pytest.mark.contract("ENF.write-gate-18")
+@pytest.mark.contract("ENF.third-party-db-cascade-refused")
 def test_third_party_database_cascade_into_resources_is_refused(record_property):
     with world(NOTES):
         with sudo(reason="write fixture"):
@@ -714,7 +714,7 @@ definition writes/dbpost {
 """
 
 
-@pytest.mark.contract("ENF.write-gate-19")
+@pytest.mark.contract("ENF.db-set-default-refused")
 def test_watched_database_set_default_is_refused(record_property):
     with world(DEFAULTED):
         with sudo(reason="write fixture"):
@@ -748,7 +748,7 @@ definition writes/child {
 )
 
 
-@pytest.mark.contract("ENF.write-gate-20")
+@pytest.mark.contract("ENF.mti-child-parent-edge")
 @pytest.mark.parametrize("method", ["base_manager", "save"])
 def test_mti_child_write_of_parent_column_checks_declaring_resource(record_property, method):
     with world(CHILD_REVERSE):

@@ -38,6 +38,7 @@ BUILTIN_NAMES = (
 )
 
 
+@pytest.mark.contract("SEM.caveat-builtin-names")
 @given(name=st.sampled_from(BUILTIN_NAMES), pinned=st.booleans())
 @example(name="type", pinned=False)
 @example(name="string", pinned=True)
@@ -57,7 +58,7 @@ def test_builtin_parameter_names(oracle_channel, name, pinned):
         )
 
 
-@pytest.mark.contract("SCHEMA.cel-free-identifiers")
+@pytest.mark.contract("SCHEMA.cel-free-identifiers", "DIV.unbindable-parameter-name")
 def test_unbindable_package_parameter_refused(oracle_channel):
     scenario = world(
         """
@@ -88,6 +89,7 @@ def test_unbindable_package_parameter_refused(oracle_channel):
 MAPS = st.dictionaries(st.sampled_from(("blocked", "k")), st.booleans(), max_size=2)
 
 
+@pytest.mark.contract("SEM.caveat-map-list-values")
 @given(attrs=MAPS, pinned=st.booleans(), as_list=st.booleans())
 @example(attrs={"blocked": True}, pinned=False, as_list=False)
 @example(attrs={"blocked": True}, pinned=True, as_list=True)
@@ -98,6 +100,7 @@ def test_map_and_list_parameters(oracle_channel, attrs, pinned, as_list):
     assert_surfaces(oracle_channel, parameters, expression, provided, pinned)
 
 
+@pytest.mark.contract("SEM.caveat-map-list-values")
 def test_map_presence_keeps_missing_operand(oracle_channel):
     assert_surfaces(
         oracle_channel,
@@ -108,6 +111,7 @@ def test_map_presence_keeps_missing_operand(oracle_channel):
     )
 
 
+@pytest.mark.contract("SEM.caveat-runtime-error")
 @pytest.mark.parametrize("operator,decisive", [("||", True), ("&&", False)])
 @pytest.mark.parametrize("complete", [False, True])
 def test_full_and_partial_macro_short_circuit(oracle_channel, operator, decisive, complete):
@@ -123,7 +127,7 @@ def test_full_and_partial_macro_short_circuit(oracle_channel, operator, decisive
     )
 
 
-@pytest.mark.contract("SEM.caveat-runtime-error")
+@pytest.mark.contract("SEM.caveat-runtime-error", "DIV.error-beside-unknown")
 def test_known_error_beside_unknown(oracle_channel):
     scenario = world(
         """

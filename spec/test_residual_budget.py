@@ -27,6 +27,7 @@ pytestmark = [
         "DIV.depth-check-new",
         "SEM.caveat-through-hops",
         "SEM.nested-groups",
+        "DIV.residual-budget",
     ),
 ]
 
@@ -152,6 +153,7 @@ def test_small_independent_diamond(oracle_channel):
         )
 
 
+@pytest.mark.contract("COST.residual-caveat-budget")
 @pytest.mark.slow
 @pytest.mark.parametrize("nested", [False, True], ids=["readers", "nested-members"])
 def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_property, nested):

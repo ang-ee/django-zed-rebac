@@ -92,10 +92,10 @@ The three original shrunk worlds are explicit `@example` values in
 pin wildcard subtraction and transitive-wildcard schema refusal. Findings
 remain ordinary failing tests; there are no expected-failure or skip markers.
 
-`contracts.toml` is the documentation catalogue draft with its questions table
-removed. Collection requires every test to name an existing catalogue ID; it
-does not yet require a test for every catalogue entry. The existing lookup IDs
-replace the provisional SEM-3 contract and include wildcard class semantics.
+`contracts.toml` is the contract catalogue: every promise the documentation makes,
+with a `priority` (P1, P2, P3) and, where the library does not meet an intended
+rule yet, `status = "known-defect"`. Collection requires every test to name an
+existing catalogue ID; it does not yet require a test for every P1 entry.
 
 L1 adds explicit cases for subject-set exclusion, wildcard set algebra,
 source validation, and stored membership beyond `REBAC_DEPTH_LIMIT`, including
