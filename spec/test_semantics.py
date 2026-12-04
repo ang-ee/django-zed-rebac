@@ -1,110 +1,156 @@
-"""Every generated world's public answers must equal the external oracle."""
+"""One committed world per example; every surface/cell is observed before failure."""
 
+import grpc
 import pytest
-from hypothesis import given, note
+from hypothesis import Phase, example, given, note, settings
 from hypothesis import strategies as st
 
-from spec.scenarios.library import MODELS, materialize
-from spec.scenarios.strategies import SUBJECT_TYPES, scenarios
+from spec.scenarios.examples import (
+    REFLEXIVE,
+    TRANSITIVE_WILDCARD,
+    TUPLE_ARROW,
+    UNRESTRICTED,
+    WILDCARD_EXCLUSION,
+)
+from spec.scenarios.grammar import GRAMMARS
+from spec.scenarios.library import materialize
+from spec.scenarios.liveness import label, measure
+from spec.scenarios.strategies import scenarios
 from spec.surfaces import library
+from spec.surfaces.compare import observe
 from spec.surfaces.spicedb import SpiceDB
 
-pytestmark = [pytest.mark.django_db, pytest.mark.spicedb, pytest.mark.slow]
+pytestmark = [
+    pytest.mark.django_db(transaction=True),
+    pytest.mark.spicedb,
+    pytest.mark.slow,
+    pytest.mark.contract(
+        "SEM.direct-relation",
+        "SEM.tuple-only-objects",
+        "SURF.queryset-row-equals-check",
+        "SURF.lookup-subjects-equals-check",
+        "SURF.lookup-subjects-definite-only",
+        "CFG.vendor-invariant",
+        "CFG.binding-invariant",
+        "CFG.layout-invariant",
+        "CFG.scope-invariant-fresh",
+        "CFG.mechanisms-unchanged-data",
+    ),
+]
 SHAPES = [
-    pytest.param("algebra", marks=pytest.mark.contract("SEM-4")),
-    pytest.param("subject_sets", marks=pytest.mark.contract("SEM-4", "SEM-5")),
-    pytest.param("tuple_arrows", marks=pytest.mark.contract("SEM-4", "SEM-5")),
-    pytest.param("field_arrows", marks=pytest.mark.contract("SEM-4", "SEM-6")),
-    pytest.param("wildcards", marks=pytest.mark.contract("SEM-4", "SEM-7")),
-    pytest.param("mixed", marks=pytest.mark.contract("SEM-4", "SEM-5", "SEM-6", "SEM-7")),
+    pytest.param(
+        "algebra",
+        marks=pytest.mark.contract(
+            "SEM.union", "SEM.intersection", "SEM.exclusion", "SEM.nested-permission"
+        ),
+    ),
+    pytest.param(
+        "subject_sets",
+        marks=pytest.mark.contract("SEM.subject-set", "SEM.nested-groups", "SEM.nested-permission"),
+    ),
+    pytest.param(
+        "tuple_arrows", marks=pytest.mark.contract("SEM.arrow-stored", "SEM.nested-permission")
+    ),
+    pytest.param(
+        "field_arrows",
+        marks=pytest.mark.contract("SEM.field-forward", "SEM.field-null", "SEM.nested-permission"),
+    ),
+    pytest.param(
+        "wildcards",
+        marks=pytest.mark.contract(
+            "SEM.wildcard-concrete", "SEM.wildcard-type-bound", "SEM.nested-permission"
+        ),
+    ),
+    pytest.param(
+        "mixed",
+        marks=pytest.mark.contract(
+            "SEM.union",
+            "SEM.intersection",
+            "SEM.exclusion",
+            "SEM.nested-permission",
+            "SEM.arrow-stored",
+            "SEM.field-forward",
+            "SEM.subject-set",
+            "SEM.wildcard-concrete",
+        ),
+    ),
 ]
 
 
-def world(data, shape, channel):
-    scenario = data.draw(scenarios(shape), label="scenario")
+def assert_world(scenario, channel, *, subject_sets=False):
     note(scenario.describe())
     oracle = SpiceDB(channel)
     oracle.materialize(scenario)
-    return scenario, oracle
+    live = measure(scenario, oracle)
+    if scenario.probes:
+        label(scenario, live)
+    with materialize(scenario), library.observation_scope():
+        differences = observe(scenario, oracle, subject_sets=subject_sets)
+    if scenario.probes and not live["grant"]:
+        differences.append("Generator failed to provide its promised witness grant")
+    assert not differences, "\n".join(differences)
 
 
-@pytest.mark.contract("SEM-1")
 @pytest.mark.parametrize("shape", SHAPES)
 @given(data=st.data())
-def test_single_check(shape, oracle_channel, data):
-    scenario, oracle = world(data, shape, oracle_channel)
-    with materialize(scenario), library.observation_scope():
-        for definition in scenario.definitions:
-            for permission, _ in definition.permissions:
-                for resource_id in scenario.ids(definition.name):
-                    for actor in scenario.actors:
-                        expected = oracle.check(actor, permission, definition.name, resource_id)
-                        observed = library.check(actor, permission, definition.name, resource_id)
-                        assert observed == expected, (
-                            f"CheckPermission {definition.name}:{resource_id}#{permission} "
-                            f"@{actor.wire()}: library={observed}, SpiceDB={expected}"
-                        )
+def test_plain_actors(shape, oracle_channel, data):
+    assert_world(data.draw(scenarios(GRAMMARS[shape]), label="scenario"), oracle_channel)
 
 
-@pytest.mark.contract("SEM-2")
+@pytest.mark.contract("SEM.subject-set-actor-self", "SEM.wildcard-not-subject-set-actor")
 @pytest.mark.parametrize("shape", SHAPES)
 @given(data=st.data())
-def test_queryset_read(shape, oracle_channel, data):
-    scenario, oracle = world(data, shape, oracle_channel)
-    with materialize(scenario), library.observation_scope():
-        for definition in scenario.definitions:
-            if definition.name not in MODELS:
-                continue
-            for permission, _ in definition.permissions:
-                for actor in scenario.actors:
-                    expected = oracle.resources(actor, permission, definition.name)
-                    observed = library.resources(actor, permission, definition.name)
-                    assert observed == expected, (
-                        f"LookupResources {definition.name}#{permission} @{actor.wire()}: "
-                        f"library={sorted(observed)}, SpiceDB={sorted(expected)}"
-                    )
+def test_subject_set_actors(shape, oracle_channel, data):
+    assert_world(
+        data.draw(scenarios(GRAMMARS[shape]), label="scenario"), oracle_channel, subject_sets=True
+    )
 
 
-@pytest.mark.contract("SEM-3")
-@pytest.mark.parametrize("shape", SHAPES)
-@given(data=st.data())
-def test_subject_lookup(shape, oracle_channel, data):
-    scenario, oracle = world(data, shape, oracle_channel)
-    with materialize(scenario), library.observation_scope():
-        for definition in scenario.definitions:
-            for permission, _ in definition.permissions:
-                for resource_id in scenario.ids(definition.name):
-                    for subject_type in SUBJECT_TYPES:
-                        expected, wildcard = set(), None
-                        # The local API filters only by type. SpiceDB additionally
-                        # filters by subject relation (default: concrete), so ask
-                        # for every subject shape in this scenario's universe.
-                        relations = {""} | {
-                            subject.relation
-                            for subject in scenario.subjects
-                            if subject.type == subject_type
-                        }
-                        for relation in sorted(relations):
-                            definite, excluded = oracle.subjects(
-                                permission, definition.name, resource_id, subject_type, relation
-                            )
-                            expected.update(definite)
-                            if excluded is not None:
-                                assert wildcard is None
-                                wildcard = excluded
-                        observed = library.subjects(
-                            permission, definition.name, resource_id, subject_type
-                        )
-                        cell = f"{definition.name}:{resource_id}#{permission} -> {subject_type}"
-                        assert wildcard is None and all(s.id != "*" for s in observed), (
-                            f"UNDOCUMENTED wildcard LookupSubjects representation for {cell}: "
-                            f"library={sorted(s.wire() for s in observed)}, "
-                            f"SpiceDB concrete={sorted(s.wire() for s in expected)}, "
-                            f"wildcard exclusions={None if wildcard is None else sorted(s.wire() for s in wildcard)}. "
-                            "ARCHITECTURE.md does not specify how Iterable[SubjectRef] represents "
-                            "wildcards/exclusions. This is a contract gap, not an assumed semantic difference."
-                        )
-                        assert observed == expected, (
-                            f"LookupSubjects {cell}: library={sorted(s.wire() for s in observed)}, "
-                            f"SpiceDB={sorted(s.wire() for s in expected)}"
-                        )
+@pytest.mark.contract("SEM.subject-set-actor-self", "SEM.arrow-stored")
+@settings(phases=(Phase.explicit,))
+@given(scenario=st.none())
+@example(scenario=REFLEXIVE)
+@example(scenario=TUPLE_ARROW)
+def test_saved_subject_sets(oracle_channel, scenario):
+    assert_world(scenario, oracle_channel, subject_sets=True)
+
+
+@pytest.mark.contract("SEM.wildcard-concrete")
+@settings(phases=(Phase.explicit,))
+@given(scenario=st.none())
+@example(scenario=UNRESTRICTED)
+def test_unrestricted_wildcard(oracle_channel, scenario):
+    assert_world(scenario, oracle_channel)
+
+
+@pytest.mark.contract("SEM.wildcard-under-exclusion")
+@settings(phases=(Phase.explicit,))
+@given(scenario=st.none())
+@example(scenario=WILDCARD_EXCLUSION)
+def test_wildcard_exclusion(oracle_channel, scenario):
+    assert_world(scenario, oracle_channel)
+
+
+@pytest.mark.contract("SCHEMA.spicedb-accepts-same", "SEM.wildcard-through-subject-set")
+def test_transitive_wildcard_schema_acceptance(oracle_channel):
+    scenario = TRANSITIVE_WILDCARD
+    differences = []
+    try:
+        with materialize(scenario):
+            local = True
+    except Exception as error:
+        local = False
+        differences.append(f"Library schema refusal: {type(error).__name__}: {error}")
+    remote, reason = True, "accepted"
+    try:
+        SpiceDB(oracle_channel).materialize(scenario)
+    except grpc.RpcError as error:
+        remote, reason = False, error.details()
+        if (
+            error.code() != grpc.StatusCode.FAILED_PRECONDITION
+            or "wildcard relations cannot be transitively included" not in reason
+        ):
+            differences.append(f"Unexpected SpiceDB schema refusal: {error.code()}: {reason}")
+    if local != remote:
+        differences.append(f"Schema acceptance: library={local}, SpiceDB={remote}: {reason}")
+    assert not differences, scenario.describe() + "\n" + "\n".join(differences)

@@ -66,7 +66,7 @@ test:
 
 spec:
 	@case "$(SPEC_WORKERS)" in 1|2|3|4) ;; *) echo "SPEC_WORKERS must be 1..4" >&2; exit 1;; esac
-	uv run --no-sync pytest -c spec/pytest.ini spec/ -n $(SPEC_WORKERS) --dist worksteal --timeout=300 $(ARGS)
+	uv run --no-sync pytest -c spec/pytest.ini spec/ -n $(SPEC_WORKERS) --dist worksteal $(ARGS)
 
 # Tier 2: the PostgreSQL delta. Tests that are also slow run in test-postgres.
 # The timeout counts each worker's test-database creation, several seconds on

@@ -2,7 +2,14 @@ from contextlib import nullcontext
 
 from django.conf import settings
 
-from rebac import ObjectRef, PermissionResult, SubjectRef, backend, evaluator_scope
+from rebac import (
+    ObjectRef,
+    PermissionResult,
+    SubjectRef,
+    backend,
+    current_evaluator,
+    evaluator_scope,
+)
 from spec.scenarios.data import Subject
 from spec.scenarios.library import MODELS
 
@@ -12,10 +19,16 @@ def observation_scope():
 
 
 def check(actor: Subject, permission: str, resource_type: str, resource_id: str) -> bool:
-    result = backend().check_access(
+    arguments = dict(
         subject=SubjectRef.of(actor.type, actor.id, actor.relation),
         action=permission,
         resource=ObjectRef(resource_type, resource_id),
+    )
+    evaluator = current_evaluator()
+    result = (
+        evaluator.check(backend(), **arguments)
+        if evaluator is not None
+        else backend().check_access(**arguments)
     )
     assert result.result in {PermissionResult.HAS_PERMISSION, PermissionResult.NO_PERMISSION}, (
         result

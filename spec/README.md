@@ -1,15 +1,11 @@
-# Public semantic specification — B1
+# Public semantic specification
 
-Run `make spec`. This root does not load the legacy suite's pytest configuration,
-settings, fixtures, models or oracles. The target schedules tests across at most
-four workers; each property has a 300-second timeout to include database setup
-and shrinking. `ARGS` accepts ordinary pytest selection and Hypothesis options.
-
-The caller supplies the pinned `serve-testing` server. Its image and digest are
-recorded in `surfaces/spicedb.py`; the header states the expected pin, not a
-verification of an externally managed container. Every example, replay and
-shrink gets a new bearer token. Every RPC has a deadline; reads request full
-consistency. An unavailable server is an error.
+Run `make spec` with the external pinned SpiceDB `serve-testing` server available.
+The suite has its own pytest root, settings, Django app and migrations. It imports
+no legacy tests and observes the library only through documented consumer APIs.
+The oracle and grammar import no library code. Each world gives both engines the
+same generated Zed text; the oracle additionally receives the FK tuples implied
+by that world's rows.
 
 | Environment | Default | Choices |
 | --- | --- | --- |
@@ -17,68 +13,75 @@ consistency. An unavailable server is an error.
 | `REBAC_TEST_POSTGRES_URL` | unset (SQLite) | PostgreSQL URL |
 | `REBAC_TEST_POSTGRES_BINDING` | `client` | `client`, `server` (prepare threshold 0) |
 | `REBAC_SPEC_LAYOUT` | `denormalized` | `denormalized`, `registry` |
-| `REBAC_SPEC_MECHANISMS` | `off` | `off`, `on` |
+| `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, one switch name below |
 | `REBAC_SPEC_SCOPE` | `none` | `none`, `request` |
-| `REBAC_SPEC_PROFILE` | `dev` | `dev` (8 examples/property), `pr` (64, derandomized), `nightly` (512) |
+| `REBAC_SPEC_PROFILE` | `dev` | `dev`, `pr`, `nightly` |
 
-Six semantic shapes across three observers give 18 properties and up to 144
-generated examples in a successful dev run. Hypothesis prints actual generation,
-replay and shrink statistics. For the same generated sequence across dimensions,
-pass `ARGS=--hypothesis-seed=20261204`; normally dev/nightly retain their example
-database under `spec/.hypothesis`. Profiles bound examples, not correctness.
+The seven answer-neutral switches are `REBAC_ACTOR_PROFILES`,
+`REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_CHECK_ROW_SCOPE`,
+`REBAC_STRUCTURAL_PREFETCH`, `REBAC_ROW_SCOPE`, and `REBAC_BOUNDED_WALK`.
+`default` leaves the library defaults intact; `off` disables all seven, `on`
+enables them, and a named switch enables only that switch. The header shows the
+effective values, including other read settings, the runtime SQLite version and
+the declared SpiceDB pin. Display fields and trusted IDs retain their defaults:
+they change delivery or malformed-identity behavior. PostgreSQL JIT is disabled
+through connection options, as row scope requires for practical costs.
 
-The generator owns the Zed text, finite resource/subject universe, FK row values
-and tuples. Every model has at least one row, including rows with no tuples;
-subjects are included whether or not any fact names them.
-Permissions have acyclic stages, nested binary operators and permission
-references. Subject-set membership has two levels; tuple and field arrows can
-feed composed permissions. Self-FKs point only to earlier rows. Policies include
-no recursion, caveats, expiration, constants or write-shaped wildcard permissions.
-The oracle uses the same text, plus projected tuples for the generator's FK
-values. Neither the generator nor the oracle imports `rebac` or its parser.
+Profiles and per-test timeouts have one definition in `conftest.py`: dev uses
+8 examples / 900 seconds, pr 64 / 1,800 seconds, nightly 512 / 14,400 seconds.
+The pr profile is derandomized. Dev/nightly retain examples under
+`spec/.hypothesis`. `ARGS` accepts pytest options, including selections and
+`--hypothesis-seed`. `SPEC_WORKERS` accepts 1–4; the default is 4. Hypothesis
+prints its phase counts; liveness sample counts are also printed explicitly.
+Generation, targeting and shrinking are enabled; argument explanation is disabled
+because the collected cell differences already identify each wrong answer.
 
-Local installation uses `rebac.testing.install_schema`; rows use Django's public
-create API inside `system_context`, and stored tuples use `write_relationships`.
-An inner atomic block rolls back every invocation, even a failed materialization;
-`reset_backend` and `zookie_scope` isolate process state. The request dimension
-wraps the observations in `evaluator_scope`. Transactional isolation means the
-documented decision cache may decline retention; this pass does not claim to
-test cache costs or post-commit reuse.
+Every semantic example is one world observed through checks, scoped querysets
+and subject lookup. All cells are collected before one assertion lists every
+difference, including read exceptions. Each example also compares list and
+subject-lookup answers against its own checks. Plain actors and subject-set
+actors have separate properties, so a known subject-set defect does not end a
+plain-actor example. Lookup comparisons preserve wildcard classes and exclusions;
+a redundant concrete member of an unrestricted class is normalized away. Finite
+surface-agreement checks expand classes only within the generated actor universe.
+Oracle subject-relation requests come from schema declarations, not stored facts.
 
-Mechanisms toggles actor profiles, constant-arm reach, even-exclusion facts,
-check row scope, structural prefetch, row scope and bounded walk. Constant-arm,
-prefetch and bounded-walk paths need later families to exercise their specialized
-surfaces. Display-fields and trusted-IDs are excluded because their documented
-contracts change delivery or invalid-identity behavior. PostgreSQL JIT is
-disabled through connection options, as required by row scope.
+The grammar declares relation kinds and a ranked permission graph. Populations
+contain 1–5 IDs per type. Facts are drawn early, separately for each relation,
+with a minimum size and witness facts. Permissions include live union,
+intersection, grant-removing exclusion, tuple/field arrows, nested subject sets,
+wildcards and permission references, plus generated nested expression trees.
+All generated edges are acyclic. The graph's back-edge policy has a central
+recursion switch for future bounded-recursion work; it is zero in every grammar.
+No generated world has caveats, expiration or constants.
 
-Every test names its contracts in `contracts.toml`; collection rejects missing
-or unknown IDs and, for whole-root collection, entries with no test. Tests compare
-all generated permissions, resources and actors, rather than selected grant
-witnesses. `LookupSubjects` has no actor input and is queried per resource,
-permission and subject type. Assertions include the exact differing cell and
-Hypothesis prints the shrunk schema, rows, tuple projection and universe.
+SpiceDB checks the actual witness verdicts before a construct is labelled live.
+`hypothesis.event` records liveness and `target` steers expression size and live
+construct count. A separate sample for each grammar, independent of library
+failures, rejects any required construct below 30% liveness. Its rates and sample
+counts are printed by pytest, including under pr.
 
-**Open contract boundary:** the public subject-lookup documentation specifies
-`Iterable[SubjectRef]` but does not define wildcard or wildcard-minus-exclusions
-representation. SpiceDB returns both a wildcard and its exclusions. The lookup
-test reports this gap as a failure when encountered, preserving the raw answers;
-it does not silently expand a wildcard, omit exclusions or label an unspecified
-representation a library bug. Concrete lookup comparisons and all wildcard
-check/queryset comparisons remain executable. Subject-set actors are checked
-explicitly. The library lookup filters only by type, whereas SpiceDB additionally
-filters by subject relation: the oracle unions concrete lookup with an explicit
-lookup for each relation-qualified subject shape in the generated universe.
+The database fixture allows autocommit. Materialization uses public
+`install_schema`, Django creates, `system_context` and `write_relationships` in a
+transaction that commits before observations. Each example then flushes its
+isolated worker database through Django's public command and resets the backend.
+Every example and shrink has its own SpiceDB bearer token. Request observations
+use `evaluator_scope`, and checks route through `current_evaluator().check`.
+All actual oracle reads request full consistency; immutable per-world check
+responses can be reused for liveness and comparison.
 
-SpiceDB refuses wildcard membership transitively included via a subject set,
-despite the library's Zed guide describing its local propagation. Mixed policies
-therefore keep membership relations concrete and put wildcards directly on the
-resource's reader relation; schema refusals are never caught or discarded.
+`test_read_paths.py` prints statement counts and fingerprints for a repeatable
+committed world. One fixed constant backing supplies the inherited advice that
+check row scope requires; the test-side projector owns its tuples too. This is a
+path diagnostic, not an extension of the generated semantic family. Structural
+prefetch and bounded walk remain configured but need their own observer families.
 
-This pass changes neither production code nor the old test suite. Differences
-are left failing for review. No test is skipped or xfailed to hide one.
+The three original shrunk worlds are explicit `@example` values in
+`scenarios/examples.py`, with no version-bound replay blobs. Separate properties
+pin wildcard subtraction and transitive-wildcard schema acceptance. Findings
+remain ordinary failing tests; there are no expected-failure or skip markers.
 
-`counterexamples/` preserves the complete shrunk schemas and JSON worlds from
-verification, with actual/expected observations and Hypothesis replay blobs.
-These are evidence artifacts; the failing generated properties remain in place.
-See [the B1 report](REPORT.md) for exact commands, results and limitations.
+`contracts.toml` is the documentation catalogue draft with its questions table
+removed. Collection requires every test to name an existing catalogue ID; it
+does not yet require a test for every catalogue entry. The existing lookup IDs
+replace the provisional SEM-3 contract and include wildcard class semantics.

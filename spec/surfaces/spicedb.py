@@ -6,6 +6,7 @@ from authzed.api import v1
 from authzed.api.v1.permission_service_pb2 import LOOKUP_PERMISSIONSHIP_HAS_PERMISSION
 
 from spec.scenarios.data import Scenario, Subject
+from spec.surfaces.audience import Audience
 
 # One pin for the external fixture and future CI provisioning. The caller owns
 # the running server; this suite never starts/stops a container or substitutes an oracle.
@@ -28,6 +29,7 @@ def subject_ref(subject: Subject):
 
 class SpiceDB:
     def __init__(self, channel):
+        self.check_answers = {}
         self.schema = v1.SchemaServiceStub(channel)
         self.permissions = v1.PermissionsServiceStub(channel)
         # serve-testing isolates every bearer token, including shrink invocations.
@@ -58,6 +60,11 @@ class SpiceDB:
             )
 
     def check(self, actor: Subject, permission: str, resource_type: str, resource_id: str) -> bool:
+        # The scenario is immutable after materialization. This shares only RPC
+        # results between liveness probes and observations, never policy logic.
+        key = (actor, permission, resource_type, resource_id)
+        if key in self.check_answers:
+            return self.check_answers[key]
         response = self.permissions.CheckPermission(
             v1.CheckPermissionRequest(
                 consistency=v1.Consistency(fully_consistent=True),
@@ -71,7 +78,9 @@ class SpiceDB:
             v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION,
             v1.CheckPermissionResponse.PERMISSIONSHIP_NO_PERMISSION,
         }, response
-        return response.permissionship == v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION
+        answer = response.permissionship == v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION
+        self.check_answers[key] = answer
+        return answer
 
     def resources(self, actor: Subject, permission: str, resource_type: str) -> set[str]:
         responses = self.permissions.LookupResources(
@@ -97,11 +106,7 @@ class SpiceDB:
         subject_type: str,
         subject_relation: str = "",
     ):
-        """Return (concrete subjects, wildcard exclusions) without losing exclusions.
-
-        None means no wildcard. An empty exclusions set means an unrestricted
-        wildcard. The library's undocumented representation must not be guessed.
-        """
+        """Preserve wildcard classes and their exclusions in the symbolic answer."""
         responses = self.permissions.LookupSubjects(
             v1.LookupSubjectsRequest(
                 consistency=v1.Consistency(fully_consistent=True),
@@ -114,13 +119,12 @@ class SpiceDB:
             **self.rpc,
         )
         concrete = set()
-        wildcard_exclusions = None
+        wildcard_exclusions = set()
         for response in responses:
             assert response.subject.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
             id_ = response.subject.subject_object_id
             if id_ == "*":
-                assert wildcard_exclusions is None, response
-                wildcard_exclusions = set()
+                concrete.add(Subject(subject_type, "*"))
                 for excluded in response.excluded_subjects:
                     assert excluded.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
                     wildcard_exclusions.add(
@@ -129,4 +133,4 @@ class SpiceDB:
             else:
                 assert not response.excluded_subjects, response
                 concrete.add(Subject(subject_type, id_, subject_relation))
-        return concrete, wildcard_exclusions
+        return Audience(frozenset(concrete), frozenset(wildcard_exclusions)).normalized()

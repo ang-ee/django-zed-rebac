@@ -3,7 +3,8 @@
 from contextlib import contextmanager
 
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.core.management import call_command
+from django.db import connection, transaction
 
 from rebac import (
     ObjectRef,
@@ -23,10 +24,11 @@ MODELS = {"spec/doc": Doc, "spec/folder": Folder}
 
 @contextmanager
 def materialize(scenario: Scenario):
-    """A savepoint per Hypothesis invocation, including replay and shrink calls."""
+    """Commit before observing; flush each example's isolated worker database."""
+    assert connection.get_autocommit() and not connection.in_atomic_block
     try:
-        with transaction.atomic(), zookie_scope():
-            try:
+        with zookie_scope():
+            with transaction.atomic():
                 install_schema(scenario.zed)
                 with system_context(reason="spec scenario materialization"):
                     for id_ in scenario.ids("auth/user"):
@@ -46,8 +48,10 @@ def materialize(scenario: Scenario):
                     )
                     for fact in scenario.facts
                 )
-                yield
-            finally:
-                transaction.set_rollback(True)
+            assert connection.get_autocommit() and not connection.in_atomic_block
+            yield
     finally:
         reset_backend()
+        # Django's public command also cleans audit and registry rows; no private
+        # rebac table knowledge or hand-written SQL is needed.
+        call_command("flush", interactive=False, verbosity=0)

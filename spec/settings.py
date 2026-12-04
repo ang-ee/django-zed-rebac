@@ -12,7 +12,29 @@ def choice(name: str, default: str, choices: tuple[str, ...]) -> str:
 
 
 SPEC_LAYOUT = choice("REBAC_SPEC_LAYOUT", "denormalized", ("denormalized", "registry"))
-SPEC_MECHANISMS = choice("REBAC_SPEC_MECHANISMS", "off", ("off", "on"))
+SPEC_READ_SWITCHES = (
+    "REBAC_ACTOR_PROFILES",
+    "REBAC_CONSTANT_ARM_REACH",
+    "REBAC_EVEN_EXCLUSION_FACTS",
+    "REBAC_CHECK_ROW_SCOPE",
+    "REBAC_STRUCTURAL_PREFETCH",
+    "REBAC_ROW_SCOPE",
+    "REBAC_BOUNDED_WALK",
+)
+SPEC_READ_SETTINGS = (
+    *SPEC_READ_SWITCHES,
+    "REBAC_DISPLAY_FIELDS",
+    "REBAC_TRUSTED_IDS",
+    "REBAC_EVALUATOR_CACHE_SIZE",
+    "REBAC_FIELD_READ_MODE",
+    "REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL",
+    "REBAC_ENABLED",
+    "REBAC_STRICT_MODE",
+    "REBAC_DEPTH_LIMIT",
+)
+SPEC_MECHANISMS = choice(
+    "REBAC_SPEC_MECHANISMS", "default", ("default", "off", "on", *SPEC_READ_SWITCHES)
+)
 SPEC_SCOPE = choice("REBAC_SPEC_SCOPE", "none", ("none", "request"))
 SPEC_PROFILE = choice("REBAC_SPEC_PROFILE", "dev", ("dev", "pr", "nightly"))
 SPEC_BINDING = choice("REBAC_TEST_POSTGRES_BINDING", "client", ("client", "server"))
@@ -64,13 +86,9 @@ REBAC_USER_TYPE = "auth/user"
 # ARCHITECTURE.md, Settings catalog / Switchable read mechanisms. Display
 # fields intentionally changes delivery, and trusted IDs changes malformed-ID
 # behavior, so neither belongs to the answer-neutral mechanisms dimension.
-REBAC_ACTOR_PROFILES = SPEC_MECHANISMS == "on"
-REBAC_CONSTANT_ARM_REACH = SPEC_MECHANISMS == "on"
-REBAC_EVEN_EXCLUSION_FACTS = SPEC_MECHANISMS == "on"
-REBAC_CHECK_ROW_SCOPE = SPEC_MECHANISMS == "on"
-REBAC_STRUCTURAL_PREFETCH = SPEC_MECHANISMS == "on"
-REBAC_ROW_SCOPE = SPEC_MECHANISMS == "on"
-REBAC_BOUNDED_WALK = SPEC_MECHANISMS == "on"
+if SPEC_MECHANISMS != "default":
+    for setting_name in SPEC_READ_SWITCHES:
+        globals()[setting_name] = SPEC_MECHANISMS in {"on", setting_name}
 
 SPEC_DIMENSIONS = (
     f"vendor={SPEC_VENDOR}, binding={SPEC_BINDING if database_url else 'n/a'}, "

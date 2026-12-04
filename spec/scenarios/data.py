@@ -1,5 +1,7 @@
 """Scenario values shared by the two materializers; no rebac imports or parser."""
 
+from __future__ import annotations
+
 import json
 from dataclasses import asdict, dataclass
 
@@ -30,13 +32,32 @@ class Relation:
     name: str
     subjects: tuple[str, ...]
     field: str = ""
+    constant: str = ""
+
+
+@dataclass(frozen=True)
+class Expression:
+    """Our grammar's AST; it is neither parsed nor evaluated by library code."""
+
+    kind: str
+    name: str = ""
+    children: tuple[Expression, ...] = ()
+
+    def __str__(self) -> str:
+        if self.kind in {"reference", "arrow"}:
+            return self.name
+        operator = {"union": "+", "intersection": "&", "exclusion": "-"}[self.kind]
+        return f"({self.children[0]} {operator} {self.children[1]})"
+
+    def size(self) -> int:
+        return 1 + sum(child.size() for child in self.children)
 
 
 @dataclass(frozen=True)
 class Definition:
     name: str
     relations: tuple[Relation, ...] = ()
-    permissions: tuple[tuple[str, str], ...] = ()
+    permissions: tuple[tuple[str, str | Expression], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -48,6 +69,14 @@ class Row:
 
 
 @dataclass(frozen=True)
+class Probe:
+    """SpiceDB must observe these verdicts for a construct to count as live."""
+
+    construct: str
+    cells: tuple[tuple[str, str, str, Subject, bool], ...]
+
+
+@dataclass(frozen=True)
 class Scenario:
     definitions: tuple[Definition, ...]
     rows: tuple[Row, ...]
@@ -55,6 +84,7 @@ class Scenario:
     # Includes unreferenced subjects and resources: negative answers matter.
     universe: tuple[tuple[str, tuple[str, ...]], ...]
     actors: tuple[Subject, ...]
+    probes: tuple[Probe, ...] = ()
 
     @property
     def zed(self) -> str:
@@ -68,6 +98,8 @@ class Scenario:
             lines.append(f"definition {definition.name} {{")
             for relation in sorted(definition.relations, key=lambda r: r.name):
                 backing = f" // rebac:field={relation.field}" if relation.field else ""
+                if relation.constant:
+                    backing = f" // rebac:const={relation.constant}"
                 lines.append(
                     f"    relation {relation.name}: {' | '.join(relation.subjects)}{backing}"
                 )
@@ -81,7 +113,27 @@ class Scenario:
 
     @property
     def subjects(self) -> tuple[Subject, ...]:
-        return tuple(sorted({*self.actors, *(fact.subject for fact in self.facts)}))
+        return tuple(
+            sorted({*self.actors, *(f.subject for f in (*self.facts, *self.projected_facts))})
+        )
+
+    def subject_relations(self, subject_type: str) -> tuple[str, ...]:
+        """Allowed subject-set shapes come from declarations, never fact presence."""
+        return tuple(
+            sorted(
+                {""}
+                | {
+                    allowed.partition("#")[2]
+                    for definition in self.definitions
+                    for relation in definition.relations
+                    for allowed in relation.subjects
+                    if allowed.partition("#")[0] == subject_type
+                }
+            )
+        )
+
+    def audience(self, subject_sets: bool) -> tuple[Subject, ...]:
+        return tuple(actor for actor in self.actors if bool(actor.relation) == subject_sets)
 
     @property
     def projected_facts(self) -> tuple[Fact, ...]:
@@ -90,7 +142,10 @@ class Scenario:
         projected = []
         for row in self.rows:
             for relation in definitions[row.type].relations:
-                if relation.field and (target := getattr(row, relation.field)) is not None:
+                target = relation.constant or (
+                    getattr(row, relation.field) if relation.field else None
+                )
+                if target is not None:
                     projected.append(
                         Fact(row.type, row.id, relation.name, Subject(relation.subjects[0], target))
                     )
