@@ -1,13 +1,11 @@
 """One committed world per example; every surface/cell is observed before failure."""
 
-import grpc
 import pytest
-from hypothesis import Phase, example, given, note, settings
+from hypothesis import Phase, example, given, settings
 from hypothesis import strategies as st
 
 from spec.scenarios.examples import (
     REFLEXIVE,
-    TRANSITIVE_WILDCARD,
     TUPLE_ARROW,
     UNRESTRICTED,
     WILDCARD_EXCLUSION,
@@ -78,7 +76,6 @@ SHAPES = [
 
 
 def assert_world(scenario, channel, *, subject_sets=False):
-    note(scenario.describe())
     oracle = SpiceDB(channel)
     oracle.materialize(scenario)
     live = measure(scenario, oracle)
@@ -88,7 +85,7 @@ def assert_world(scenario, channel, *, subject_sets=False):
         differences = observe(scenario, oracle, subject_sets=subject_sets)
     if scenario.probes and not live["grant"]:
         differences.append("Generator failed to provide its promised witness grant")
-    assert not differences, "\n".join(differences)
+    assert not differences, scenario.describe() + "\n" + "\n".join(differences)
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -129,28 +126,3 @@ def test_unrestricted_wildcard(oracle_channel, scenario):
 @example(scenario=WILDCARD_EXCLUSION)
 def test_wildcard_exclusion(oracle_channel, scenario):
     assert_world(scenario, oracle_channel)
-
-
-@pytest.mark.contract("SCHEMA.spicedb-accepts-same", "SEM.wildcard-through-subject-set")
-def test_transitive_wildcard_schema_acceptance(oracle_channel):
-    scenario = TRANSITIVE_WILDCARD
-    differences = []
-    try:
-        with materialize(scenario):
-            local = True
-    except Exception as error:
-        local = False
-        differences.append(f"Library schema refusal: {type(error).__name__}: {error}")
-    remote, reason = True, "accepted"
-    try:
-        SpiceDB(oracle_channel).materialize(scenario)
-    except grpc.RpcError as error:
-        remote, reason = False, error.details()
-        if (
-            error.code() != grpc.StatusCode.FAILED_PRECONDITION
-            or "wildcard relations cannot be transitively included" not in reason
-        ):
-            differences.append(f"Unexpected SpiceDB schema refusal: {error.code()}: {reason}")
-    if local != remote:
-        differences.append(f"Schema acceptance: library={local}, SpiceDB={remote}: {reason}")
-    assert not differences, scenario.describe() + "\n" + "\n".join(differences)

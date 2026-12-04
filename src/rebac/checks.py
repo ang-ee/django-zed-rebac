@@ -23,7 +23,7 @@ from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
 from .schema.ast import Definition
-from .schema.sources import declared_relations
+from .schema.sources import InstalledSources, declared_relations
 
 if TYPE_CHECKING:
     from .schema.ast import Schema
@@ -79,6 +79,31 @@ def _type_hint(entry: _WronglyTyped) -> str:
     else:
         convert = "a setting is a Python value, never parsed from text by the library."
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
+
+
+@_register(ids=("rebac.E029",))
+def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """E029: installed schema sources do not form a valid effective schema.
+
+    Resolve every installed app even when Django limits checks to one app:
+    a fragment may depend on definitions owned by a different app.
+    This validation reads source files only, never database policy.
+    """
+    issues: list[checks.CheckMessage] = []
+    try:
+        for refusal in InstalledSources().refusals():
+            messages = refusal.errors or (
+                str(refusal.cause)
+                if refusal.cause is not None
+                else f"Duplicate {refusal.name} in {refusal.previous} and {refusal.package}",
+            )
+            issues.extend(
+                checks.Error(f"{refusal.package or 'effective schema'}: {message}", id="rebac.E029")
+                for message in messages
+            )
+    except OSError as error:
+        issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
+    return issues
 
 
 @_register(ids=("rebac.E028",))

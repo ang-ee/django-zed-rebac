@@ -39,19 +39,20 @@ def compare(differences, label, observed, expected):
 
 
 def oracle_audience(oracle, scenario, permission, type_, id_, subject_type, subject_sets):
-    members, excluded = set(), set()
+    members, excluded, wildcards = set(), set(), set()
     for relation in scenario.subject_relations(subject_type):
         if bool(relation) != subject_sets:
             continue
         answer = oracle.subjects(permission, type_, id_, subject_type, relation)
         members.update(answer.members)
         excluded.update(answer.exclusions)
-    return Audience(frozenset(members), frozenset(excluded)).normalized()
+        wildcards.update(answer.wildcards)
+    return Audience(frozenset(members), frozenset(excluded), frozenset(wildcards)).normalized()
 
 
 def local_audience(permission, type_, id_, subject_type, subject_sets):
     answer = library.subjects(permission, type_, id_, subject_type)
-    return Audience(frozenset(answer)).for_kind(subject_sets)
+    return answer.for_kind(subject_sets)
 
 
 def observe(scenario, oracle, *, subject_sets=False):
@@ -104,7 +105,9 @@ def observe(scenario, oracle, *, subject_sets=False):
                                 {id_ for id_, answer in cells.items() if answer},
                             )
             for id_ in scenario.ids(type_):
-                for subject_type in SUBJECT_TYPES:
+                for subject_type in sorted(
+                    set(SUBJECT_TYPES) | {actor.type for actor in scenario.actors}
+                ):
                     label = f"subjects {type_}:{id_}#{permission} -> {subject_type} (sets={subject_sets})"
                     local = capture(
                         differences,

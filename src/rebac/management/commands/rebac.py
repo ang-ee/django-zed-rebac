@@ -1374,15 +1374,12 @@ class Command(BaseCommand):
             out_path = Path(out_path)
 
         # Collect AST from every package, dropping per-source comments / headers.
-        # The sources are parsed and their duplicates refused; they are not validated.
-        installed = InstalledSources(
-            sorted(apps.get_app_configs(), key=lambda a: a.name), validate=False
-        )
+        # Validate the combined language before emitting the deployable schema.
+        installed = InstalledSources(sorted(apps.get_app_configs(), key=lambda a: a.name))
         refusal = next(installed.refusals(), None)
         if refusal is not None:
-            if refusal.cause is not None:
-                raise refusal.cause
-            raise CommandError(f"Duplicate {refusal.name} found in {refusal.package}")
+            errors, summary = _worded(refusal)
+            raise CommandError("\n".join([summary, *errors])) from refusal.cause
         schemas = [source.schema for source in installed.sources]
         all_definitions = [definition for schema in schemas for definition in schema.definitions]
         all_caveats = [caveat for schema in schemas for caveat in schema.caveats]

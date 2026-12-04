@@ -22,8 +22,10 @@ from ..schema.ast import (
     PermBinOp,
     PermExpr,
     PermRef,
+    Relation,
     Schema,
     is_builtin_reference,
+    member,
 )
 from ..schema.graph import Dependency, Key, dispatch_graph, strongly_connected_components
 
@@ -41,6 +43,7 @@ class CompileProgram:
     recursive: frozenset[Key]
     alias_cycles: frozenset[Key]
     tagged: TaggedComposition | None = None
+    stored_sets: frozenset[Key] = frozenset()
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
     _questions: dict[
@@ -58,8 +61,17 @@ class CompileProgram:
         components: dict[Key, frozenset[Key]] = {}
         recursive: set[Key] = set()
         alias_cycles: set[Key] = set()
+        stored_sets: set[Key] = set()
         for members in strongly_connected_components(graph):
             component = frozenset(members)
+            stored = all(
+                (definition := schema.get_definition(key[0])) is not None
+                and isinstance(relation := member(definition, key[1]), Relation)
+                and relation.backing is None
+                for key in members
+            )
+            if stored:
+                stored_sets.update(component)
             for key in members:
                 components[key] = component
             if len(members) > 1 or any(key in graph[key] for key in members):
@@ -72,7 +84,7 @@ class CompileProgram:
                             f"Recursive permission component {sorted(component)!r} "
                             "contains an exclusion dependency (rebac.E016)."
                         )
-                    if len(internal) > 1:
+                    if len(internal) > 1 and not stored:
                         raise SchemaError(
                             f"Recursive permission component {sorted(component)!r} is nonlinear (rebac.E016)."
                         )
@@ -85,6 +97,7 @@ class CompileProgram:
             frozenset(recursive),
             frozenset(alias_cycles),
             tagged,
+            stored_sets=frozenset(stored_sets),
         )
 
     def inherited_targets(self, root: Key) -> tuple[Key, ...]:

@@ -17,7 +17,7 @@ from typing import Any, cast
 
 from django.utils import timezone
 
-from rebac.actors import is_anonymous_actor
+from rebac.actors import anonymous_actor, is_anonymous_actor
 from rebac.caveats import evaluate as evaluate_caveat
 from rebac.codec import identity_codec
 from rebac.conf import app_settings
@@ -46,7 +46,7 @@ from rebac.schema.walker import (
     tri_and,
     tri_minus,
 )
-from rebac.types import ObjectRef, SubjectRef
+from rebac.types import ObjectRef, SubjectRef, WildcardSubject
 
 from .program import CompileProgram, Key
 
@@ -299,30 +299,33 @@ class _Evaluator:
         visits: Mapping[Key, int],
     ) -> int:
         dispatch = resource.resource_type, name
+        definition = self.schema.get_definition(resource.resource_type)
+        if definition is None:
+            return 0
+        relation = find_relation(definition, name)
+        if relation is not None and self.actor == SubjectRef(resource, name):
+            return 1
+        exact = dispatch in self.program.stored_sets
         count = visits.get(dispatch, 0)
-        if dispatch in self.program.recursive and count > self.depth_limit:
+        if not exact and dispatch in self.program.recursive and count > self.depth_limit:
             return self._variable(f"depth:{resource}#{name}", depth=True)
         key = resource, name
         if key in seen:
-            if dispatch in self.program.recursive:
+            if not exact and dispatch in self.program.recursive:
                 # A data cycle can keep the bounded SQL upper branch open.
                 # Preserve that uncertainty, including under subtraction.
                 return self._variable(f"depth:{resource}#{name}", depth=True)
-            return 0
-        definition = self.schema.get_definition(resource.resource_type)
-        if definition is None:
             return 0
         seen = seen | {key}
         visits = {**visits, dispatch: count + 1}
         permission = self.schema.get_permission(resource.resource_type, name)
         if permission is not None:
             return self.expression(permission.expression, definition, resource, seen, visits)
-        relation = find_relation(definition, name)
         if relation is None:
             return 0
         result = 0
         for row in self._rows(resource, relation, definition):
-            direct = row.subject == self.actor
+            direct = not row.subject.optional_relation and row.subject == self.actor
             wildcard = (
                 not self.actor.optional_relation
                 and row.subject.subject_type == self.actor.subject_type
@@ -419,55 +422,17 @@ class _Evaluator:
             depth_relevant=bool(relevant & self.depth),
         )
 
-    def named(
-        self,
-        resource: ObjectRef,
-        name: str,
-        candidate: SubjectRef,
-        seen: frozenset[tuple[ObjectRef, str]] = frozenset(),
-    ) -> bool:
-        """Whether a source path names this exact subject.
-
-        Builtins and a wildcard's class match name no concrete actor.  A
-        stored wildcard itself is named, as are subjects reached through
-        userset paths.  Caveat truth is left to the LOWER predicate.
-        """
-
-        key = resource, name
-        if key in seen:
-            return False
-        definition = self.schema.get_definition(resource.resource_type)
-        if definition is None:
-            return False
-        seen = seen | {key}
-        permission = self.schema.get_permission(resource.resource_type, name)
-        if permission is not None:
-            return self._named_expr(permission.expression, definition, resource, candidate, seen)
-        relation = find_relation(definition, name)
-        if relation is None:
-            return False
-        return any(
-            row.subject == candidate
-            or (
-                bool(row.subject.optional_relation)
-                and self.named(
-                    row.subject.object,
-                    row.subject.optional_relation,
-                    candidate,
-                    seen,
-                )
-            )
-            for row in self._rows(resource, relation, definition)
-        )
-
     def subjects(
         self,
         resource: ObjectRef,
         name: str,
         subject_type: str,
         seen: frozenset[tuple[ObjectRef, str]] = frozenset(),
-    ) -> set[SubjectRef]:
-        """Every subject of ``subject_type`` that ``named`` would accept here."""
+    ) -> set[SubjectRef | WildcardSubject]:
+        """Finite identity distinctions and wildcard classes on every source arm.
+
+        This only gathers candidates; the compiled lower bound decides them.
+        """
 
         key = resource, name
         if key in seen:
@@ -484,10 +449,16 @@ class _Evaluator:
         relation = find_relation(definition, name)
         if relation is None:
             return set()
-        found: set[SubjectRef] = set()
+        found: set[SubjectRef | WildcardSubject] = set()
+        if resource.resource_type == subject_type:
+            found.add(SubjectRef(resource, name))
         for row in self._rows(resource, relation, definition):
             if row.subject.subject_type == subject_type and row.subject.subject_id:
-                found.add(row.subject)
+                found.add(
+                    WildcardSubject(row.subject)
+                    if row.subject.subject_id == "*" and not row.subject.optional_relation
+                    else row.subject
+                )
             if row.subject.optional_relation:
                 found |= self.subjects(
                     row.subject.object, row.subject.optional_relation, subject_type, seen
@@ -501,50 +472,30 @@ class _Evaluator:
         resource: ObjectRef,
         subject_type: str,
         seen: frozenset[tuple[ObjectRef, str]],
-    ) -> set[SubjectRef]:
+    ) -> set[SubjectRef | WildcardSubject]:
         if isinstance(expr, PermRef):
-            if expr.name in {"anonymous", "authenticated"}:
-                return set()
+            anonymous = anonymous_actor()
+            if expr.name == "anonymous":
+                return {anonymous} if subject_type == anonymous.subject_type else set()
+            if expr.name == "authenticated":
+                return (
+                    {WildcardSubject(SubjectRef.of(subject_type, "*"))}
+                    if subject_type != anonymous.subject_type
+                    else set()
+                )
             return self.subjects(resource, expr.name, subject_type, seen)
         if isinstance(expr, PermArrow):
             relation = find_relation(definition, expr.via)
             if relation is None:
                 return set()
-            found: set[SubjectRef] = set()
+            found: set[SubjectRef | WildcardSubject] = set()
             for row in self._rows(resource, relation, definition):
                 found |= self.subjects(row.subject.object, expr.target, subject_type, seen)
             return found
         if isinstance(expr, PermBinOp):
             left = self._subjects_expr(expr.left, definition, resource, subject_type, seen)
-            if expr.op == "-":
-                return left
             return left | self._subjects_expr(expr.right, definition, resource, subject_type, seen)
         return set()
-
-    def _named_expr(
-        self,
-        expr: PermExpr,
-        definition: Definition,
-        resource: ObjectRef,
-        candidate: SubjectRef,
-        seen: frozenset[tuple[ObjectRef, str]],
-    ) -> bool:
-        if isinstance(expr, PermRef):
-            return expr.name not in {"anonymous", "authenticated"} and self.named(
-                resource, expr.name, candidate, seen
-            )
-        if isinstance(expr, PermArrow):
-            relation = find_relation(definition, expr.via)
-            return relation is not None and any(
-                self.named(row.subject.object, expr.target, candidate, seen)
-                for row in self._rows(resource, relation, definition)
-            )
-        if isinstance(expr, PermBinOp):
-            left = self._named_expr(expr.left, definition, resource, candidate, seen)
-            if expr.op == "-":
-                return left
-            return left or self._named_expr(expr.right, definition, resource, candidate, seen)
-        return False
 
 
 def residual(
@@ -569,7 +520,7 @@ def named_subjects(
     subject_type: str,
     using: str,
     program: CompileProgram | None = None,
-) -> list[SubjectRef]:
+) -> list[SubjectRef | WildcardSubject]:
     """The subjects of a type that a source path from ``resource`` names.
 
     Only the tuples, backed columns and constants on paths above this one

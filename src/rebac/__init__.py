@@ -70,6 +70,7 @@ from .types import (
     PermissionResult,
     RelationshipTuple,
     SubjectRef,
+    WildcardSubject,
     Zookie,
 )
 
@@ -152,6 +153,7 @@ __all__ = [
     # types
     "ObjectRef",
     "SubjectRef",
+    "WildcardSubject",
     "CheckResult",
     "CheckItem",
     "PermissionResult",

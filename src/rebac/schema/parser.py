@@ -643,12 +643,13 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     ]
 
 
-def validate_schema(schema: Schema) -> list[str]:
+def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> list[str]:
     """Cross-check references inside the schema. Returns a list of error strings.
 
-    Empty list means valid.
+    Empty list means valid. Fragments may defer types supplied by other apps.
     """
-    errors = subject_relation_errors(schema)
+    errors = subject_relation_errors(schema, allow_undefined_types=allow_undefined_types)
+    errors.extend(wildcard_arrow_errors(schema))
     caveat_names = {c.name for c in schema.caveats}
     for caveat in schema.caveats:
         declared = {param.name for param in caveat.params}
@@ -734,23 +735,56 @@ def validate_schema(schema: Schema) -> list[str]:
     return errors
 
 
-def subject_relation_errors(schema: Schema) -> list[str]:
-    """Validate SpiceDB's relation-only relationship-subject contract.
+def _references_wildcard(
+    schema: Schema, type_: str, name: str, seen: frozenset[tuple[str, str]] = frozenset()
+) -> bool:
+    key = type_, name
+    if key in seen:
+        return False
+    definition = schema.get_definition(type_)
+    if definition is None:
+        return False
+    relation = next((item for item in definition.relations if item.name == name), None)
+    return relation is not None and any(
+        subject.wildcard
+        or (
+            bool(subject.relation)
+            and _references_wildcard(schema, subject.type, subject.relation, seen | {key})
+        )
+        for subject in relation.allowed_subjects
+    )
 
-    Source fragments may refer to a type supplied by another package, so an
-    absent target definition is deferred until the effective schema is built.
-    A present target definition owns its relation namespace completely.
+
+def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = False) -> list[str]:
+    """Effective subject types, relation suffixes and transitive wildcards.
+
+    Source fragments may defer absent types until every app has contributed.
+    SpiceDB exempts subject-set references within the declaring type from
+    its transitive-wildcard refusal; cross-type references have no exemption.
     """
     errors: list[str] = []
     for definition in schema.definitions:
         for relation in definition.relations:
             for subject in relation.allowed_subjects:
-                if not subject.relation:
-                    continue
                 target = schema.get_definition(subject.type)
                 if target is None:
+                    if not allow_undefined_types:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            f"undefined subject type {subject.type!r}"
+                        )
+                    continue
+                if not subject.relation:
                     continue
                 if any(item.name == subject.relation for item in target.relations):
+                    if subject.type != definition.resource_type and _references_wildcard(
+                        schema, subject.type, subject.relation
+                    ):
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            f"{subject.type}#{subject.relation} includes a wildcard; "
+                            "wildcard relations cannot be transitively included"
+                        )
                     continue
                 target_kind = (
                     "names a permission"
@@ -764,6 +798,26 @@ def subject_relation_errors(schema: Schema) -> list[str]:
                     "use relation->permission in the resource permission, and migrate existing "
                     "tuples together with the schema"
                 )
+    return errors
+
+
+def wildcard_arrow_errors(schema: Schema) -> list[str]:
+    """No arrow may walk a relation that includes a wildcard, even indirectly."""
+    errors: list[str] = []
+
+    def visit(type_: str, name: str, expr: PermExpr) -> None:
+        if isinstance(expr, PermArrow) and _references_wildcard(schema, type_, expr.via):
+            errors.append(
+                f"{type_}#{name}: relation {expr.via!r} includes a wildcard; "
+                "wildcard relations cannot be used on the left side of arrows"
+            )
+        elif isinstance(expr, PermBinOp):
+            visit(type_, name, expr.left)
+            visit(type_, name, expr.right)
+
+    for definition in schema.definitions:
+        for permission in definition.permissions:
+            visit(definition.resource_type, permission.name, permission.expression)
     return errors
 
 

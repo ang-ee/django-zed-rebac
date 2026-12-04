@@ -52,6 +52,7 @@ from ..types import (
     RelationshipFilter,
     RelationshipTuple,
     SubjectRef,
+    WildcardSubject,
     Zookie,
 )
 
@@ -96,14 +97,14 @@ class _LoadedSchema(tuple[Schema, datetime | None]):
 
 def _enforced_schema_errors(schema: Schema) -> list[str]:
     """Return contracts the local runtime must reject before evaluation."""
-    from ..schema.parser import subject_relation_errors, validate_schema
+    from ..schema.parser import subject_relation_errors, validate_schema, wildcard_arrow_errors
 
     backing_errors = [
         error
         for error in validate_schema(schema)
         if "backed relation" in error or "backing" in error
     ]
-    return backing_errors + subject_relation_errors(schema)
+    return backing_errors + subject_relation_errors(schema) + wildcard_arrow_errors(schema)
 
 
 _UNENFORCED = "permissions are not enforced"
@@ -935,7 +936,7 @@ class LocalBackend:
         context: dict[str, Any] | None = None,
         consistency: Consistency | None = None,
         at_zookie: Zookie | None = None,
-    ) -> Iterable[SubjectRef]:
+    ) -> Iterable[SubjectRef | WildcardSubject]:
         from ..compile.read import lookup_subjects
         from ..models import active_relationship_model
 

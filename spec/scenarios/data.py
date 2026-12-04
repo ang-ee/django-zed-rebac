@@ -123,6 +123,12 @@ class Scenario:
             sorted(
                 {""}
                 | {
+                    relation.name
+                    for definition in self.definitions
+                    if definition.name == subject_type
+                    for relation in definition.relations
+                }
+                | {
                     allowed.partition("#")[2]
                     for definition in self.definitions
                     for relation in definition.relations

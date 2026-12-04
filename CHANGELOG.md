@@ -3,7 +3,27 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [Unreleased]
+## Unreleased
+
+### Corrected contract
+
+- Subject-set actors hold their own declared relation on their own object on
+  every permission path, including arrows and exclusions. Subject lookup also
+  returns that reflexive subject set without requiring a tuple.
+- `lookup_subjects` returns the new public `WildcardSubject(ref, excluded)` for
+  wildcard classes, preserving exclusions through subtraction and intersection.
+  Concrete identities and subject sets remain `SubjectRef`. This changes the
+  result type for callers that previously compared wildcard entries directly
+  with `SubjectRef`. `authenticated` enumerates a class for any requested type
+  except the anonymous type; `anonymous` enumerates its canonical singleton.
+- Schema validation refuses cross-type inclusion of wildcard-bearing subject
+  sets (same-type references remain allowed), undefined subject types after app
+  schemas are assembled, and
+  arrows over wildcard relations, matching SpiceDB. Sync, check and build-zed
+  refuse these sources; the new `rebac.E029` system check reports source errors.
+- Stored subject-set membership follows a typed fixed-point closure across an
+  entire relation component, including multiple types and external subject-set
+  seeds. These components are exact beyond `REBAC_DEPTH_LIMIT`.
 
 ## [0.41.4] — 2026-12-03
 

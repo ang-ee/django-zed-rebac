@@ -76,6 +76,20 @@ class SubjectRef:
         return cls(ObjectRef(type_, "" if id_ is None else str(id_)), relation)
 
 
+@dataclass(frozen=True, slots=True)
+class WildcardSubject:
+    """A subject class returned by ``lookup_subjects``, with excluded identities.
+
+    ``ref`` is ``SubjectRef.of(type, "*")``. The class covers concrete subjects
+    of that type, except ``excluded``; it does not cover subject-set actors.
+    An unrestricted wildcard has an empty ``excluded`` frozenset. The anonymous
+    built-in's singleton remains a ``SubjectRef``, even though its id is ``*``.
+    """
+
+    ref: SubjectRef
+    excluded: frozenset[SubjectRef] = frozenset()
+
+
 class PermissionResult(StrEnum):
     """Three-state check result."""
 

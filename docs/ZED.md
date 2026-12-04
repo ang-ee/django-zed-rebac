@@ -462,6 +462,11 @@ A recursive permission may combine union, arrows, intersection and exclusion.
 - one expression uses permissions of the component more than once:
   `read = parent->read + parent->read`.
 
+A component made only of stored subject-set relations can contain multiple
+internal edges. Its membership is exact at arbitrary depth, including across
+types and when other subject sets supply its seeds. It does not consume
+`REBAC_DEPTH_LIMIT`; the compiler computes the component's fixed point.
+
 Intersection with, and exclusion of, something outside the component is
 accepted: `read = (viewer + parent->read) - blocked` and
 `read = parent->read & member` both compile. A refused schema raises
@@ -496,6 +501,11 @@ excluded side is refused when it is written.
 
 A permission's SQL size follows its expression, times `REBAC_DEPTH_LIMIT` for
 a recursive part. It does not depend on the number of users or rows.
+
+A subject-set actor `T:s#r` holds the declared relation `r` on `T:s` without
+needing a tuple. This base case applies on every path: a computed permission,
+an arrow, an intersection, or either side of an exclusion. `lookup_subjects`
+returns the qualified `SubjectRef` when a relation node admits it.
 
 ### Users and groups
 
@@ -573,8 +583,9 @@ write_relationships([
 **Wildcard rules:**
 
 - Only on read-shaped permissions. Schema authors must ensure wildcard relations never feed `write`/`delete`/`create` permissions; no automated check currently enforces this rule.
-- LocalBackend membership closure includes wildcard members of nested subject sets. A group containing `auth/user:*` matches every concrete user, including one without an interned identity; wildcard grants do not match subject-set actors themselves.
-- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. Prefer narrow shares when listing individual subjects matters.
+- Within one type, relations may include wildcard-bearing subject sets, including themselves. Cross-type inclusion of a wildcard-bearing subject set is refused, as in SpiceDB; use an arrow to the relation instead. An arrow's left-hand relation must not admit a wildcard, directly or transitively.
+- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. `lookup_subjects()` returns `WildcardSubject(ref, excluded)` for each class, including an unrestricted class with an empty `excluded` frozenset. Concrete subjects and subject sets remain `SubjectRef`; subtraction and intersection retain the excluded identities. Prefer narrow shares when listing individual subjects matters.
+- The `authenticated` built-in enumerates a wildcard class for every requested type except `REBAC_ANONYMOUS_TYPE`. The `anonymous` built-in enumerates that type's canonical singleton as a `SubjectRef`, not a wildcard class. Built-in results obey the same intersections and exclusions.
 - Wildcards are subject terms only. A resource ID of `"*"` is refused with `ValueError`; name a singleton resource with a concrete ID such as `"singleton"`.
 
 ### Hierarchical resources (folders → files)
@@ -1189,11 +1200,17 @@ automated check currently enforces this rule.
 relation viewer: auth/user:* | auth/group#member
 ```
 
-Wildcard membership propagates through subject sets in `LocalBackend`.
-Every permission that reaches this relation can therefore become public
-to concrete actors of the wildcard's type. Keep such relations restricted to
-read-shaped permissions, including their transitive dependents. A wildcard
-does not match a subject-set actor.
+Including `auth/group#member` is refused if `member` permits `auth/user:*`,
+directly or through another subject set. This is SpiceDB's rule; references
+between relations of the same type are exempt. Use `relation group: auth/group` and
+`permission read = group->member` instead. The `group` relation itself cannot
+permit `auth/group:*`: wildcard relations cannot be used on the left side of
+arrows. A wildcard does not match a subject-set actor.
+
+Every allowed subject type must have a definition in the effective schema.
+It may be supplied by another installed app, but `rebac sync`, `rebac check`
+and `rebac build-zed` refuse it if no app declares it. Django's `rebac.E029`
+system check reports source validation failures too.
 
 ### 3. Don't write circular `parent` relations in your data
 

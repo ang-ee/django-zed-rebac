@@ -3,9 +3,9 @@
 Run `make spec` with the external pinned SpiceDB `serve-testing` server available.
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.
-The oracle and grammar import no library code. Each world gives both engines the
-same generated Zed text; the oracle additionally receives the FK tuples implied
-by that world's rows.
+The oracle and grammar import no library code. Ordinary worlds give both engines
+the same generated Zed text; the oracle additionally receives the FK tuples
+implied by that world's rows. Built-ins use the explicit translation below.
 
 | Environment | Default | Choices |
 | --- | --- | --- |
@@ -78,10 +78,25 @@ prefetch and bounded walk remain configured but need their own observer families
 
 The three original shrunk worlds are explicit `@example` values in
 `scenarios/examples.py`, with no version-bound replay blobs. Separate properties
-pin wildcard subtraction and transitive-wildcard schema acceptance. Findings
+pin wildcard subtraction and transitive-wildcard schema refusal. Findings
 remain ordinary failing tests; there are no expected-failure or skip markers.
 
 `contracts.toml` is the documentation catalogue draft with its questions table
 removed. Collection requires every test to name an existing catalogue ID; it
 does not yet require a test for every catalogue entry. The existing lookup IDs
 replace the provisional SEM-3 contract and include wildcard class semantics.
+
+L1 adds explicit cases for subject-set exclusion, wildcard set algebra,
+source validation, and stored membership beyond `REBAC_DEPTH_LIMIT`, including
+components spanning types and multiple internal edges. Both observers preserve
+wildcard exclusions. An anonymous singleton whose id is `*` is distinct from a
+wildcard class.
+
+The built-in property uses a test-owned translation: `authenticated` becomes a
+synthetic wildcard relation for every declared non-anonymous type, and
+`anonymous` becomes a synthetic relation to one concrete anonymous singleton
+whose id maps back to `*`. This translation is exact for plain actors and the
+canonical anonymous actor. Qualified actors are excluded from this property:
+SpiceDB wildcards do not admit them, while the documented `authenticated` term
+does. Noncanonical ids of the anonymous type are also outside this translation.
+The existing generated grammar still observes qualified actors directly.

@@ -70,6 +70,11 @@ REBAC_BACKEND = "local"
 // @rebac_package_version: 0.1.0
 // @rebac_schema_revision: 1
 
+definition auth/user {}
+definition auth/group {
+    relation member: auth/user
+}
+
 definition blog/post {
     relation owner:  auth/user
     relation viewer: auth/user | auth/group#member | auth/user:*
@@ -465,7 +470,7 @@ from rebac import (
     # Backend interface
     LocalBackend,
     CheckResult, Consistency, Zookie,
-    ObjectRef, SubjectRef, RelationshipTuple,
+    ObjectRef, SubjectRef, WildcardSubject, RelationshipTuple,
     CheckItem,                          # one item of check_bulk_permissions()
 
     # Errors
@@ -651,6 +656,12 @@ definition knowledge/page {
     permission read = anonymous + authenticated
 }
 ```
+
+`lookup_subjects()` lists `anonymous` as the canonical singleton `SubjectRef`,
+and `authenticated` as a `WildcardSubject` for the requested type unless it is
+`REBAC_ANONYMOUS_TYPE`. An ordinary stored wildcard is also a `WildcardSubject`.
+Each wildcard carries the identities excluded by the complete permission;
+subject sets retain their relation suffix and are separate from that class.
 
 The bare keyword `anonymous` matches only the canonical anonymous SubjectRef;
 `auth/anonymous:*` as a relationship wildcard also matches other concrete IDs
@@ -1371,6 +1382,7 @@ System checks (in `rebac/checks.py`):
 |---|---|---|
 | `rebac.E001` | Error | `REBAC_BACKEND` is not `"local"`, the one backend this release ships. |
 | `rebac.E002` | Retired | Not reused. |
+| `rebac.E029` | Error | An installed schema source is invalid: parsing, duplicate declarations, undefined subject types in the effective schema, transitive wildcards, wildcard arrow sources, or another schema validation refusal. No database read is required. |
 | `rebac.E003` | Error | `rebac.middleware.ActorMiddleware` is in `MIDDLEWARE` and the authentication middleware it reads the user from (`REBAC_AUTHENTICATION_MIDDLEWARE`) is not. |
 | `rebac.E004` | Error | `rebac.middleware.ActorMiddleware` is listed before that authentication middleware, so it would run before the user is known. |
 | `rebac.E005` | Error | `REBAC_UNIVERSAL_ADMIN_ROLE` is not a role reference of the form `<namespace>/role:<name>`. |
@@ -1538,7 +1550,7 @@ class LocalBackend:
         context:      dict | None = None,
         consistency:  Consistency | None = None,
         at_zookie:    Zookie | None = None,
-    ) -> Iterable[SubjectRef]:
+    ) -> Iterable[SubjectRef | WildcardSubject]:
         """Reverse: who has `action` on this resource?
            Powers share-with-user search and audit views."""
 
@@ -2004,8 +2016,12 @@ alternative. Its subject admits the actor when the subject is:
 - the actor itself, for an actor without a relation suffix;
 - the wildcard of the actor's type, when the relation declares it and the
   actor has no relation suffix;
-- a subject set `T:s#rel`, when the actor holds `rel` on `T:s` or is that
-  subject set itself.
+- a subject set `T:s#rel`, when the actor holds `rel` on `T:s`.
+
+A subject-set actor `T:s#rel` holds the declared relation `rel` on `T:s`,
+without a stored tuple. This base case applies on every path: direct checks,
+computed permissions, arrows and exclusions. It does not grant a different
+relation or an object of another type or id.
 
 The third case is the arrow mechanism applied to a relation. Where the set
 is a stored relation, membership is compiled as a tuple-table predicate
@@ -2865,6 +2881,19 @@ policy deadlines. Model-backed enumeration without caveat context uses the
 parametric scope path instead. Neither path refreshes an already bound predicate
 just because time passes.
 
+#### Schema admission
+
+Every allowed subject type must be declared in the effective schema. App
+fragments may refer to definitions in other apps; after assembly, `rebac sync`,
+`rebac check` and `rebac build-zed` refuse unresolved types. Public
+`validate_schema(schema)` validates an effective schema; fragment consumers
+can pass `allow_undefined_types=True` and validate again after assembly.
+Validation also
+refuses wildcard-bearing relations included through another subject set, with
+SpiceDB's exemption for references between relations of the same type, and arrows whose left-hand relation
+admits a wildcard. Use an arrow to a wildcard-bearing relation instead of a
+subject-set inclusion. The source system check reports these as `rebac.E029`.
+
 #### Recursion
 
 A node is recursive when it lies on a cycle of the policy's dependency graph
@@ -2885,7 +2914,7 @@ from the schema as its least fixed point and consumes no depth.
 
 | Recursive shape | Statement | Upper bound adds |
 |---|---|---|
-| A relation whose subject set is itself (nested groups) | A recursive CTE follows the sets that hold the actor directly and every set that contains them, to a fixed point. The closure starts from the actor, so it is the actor's own. | Nothing: the closure is exact, data cycles included. |
+| A component made only of stored subject-set relations (nested groups, including several types) | One recursive CTE carries type, id and relation, starts from direct membership and membership in subject sets outside the component, and follows containment to a fixed point. Multiple internal edges are allowed. | Nothing: the component's closure is exact, data cycles included, independently of `REBAC_DEPTH_LIMIT`. |
 | `p = base + parent->p` over a self foreign key | The row inherits when it, or one of its nearest `REBAC_DEPTH_LIMIT` ancestors, holds `base`: a chain of joins on the parent column, with `base` tested once against all of them. Arrows of `base` to a like-named permission of another type (`drive->read`) are not recursive arms. | The row has more than `REBAC_DEPTH_LIMIT` ancestors. |
 | `p = base + parent->p` over another backed path to the same model (reverse, many-to-many, filtered) | The rows that hold `base`, then the rows whose path reaches the level below. | One more hop reaches a row outside the closure. |
 | `p = base + parent->p` over a stored relation | The resources of the edges whose subject holds `base`, then the resources of the edges above them. | One more hop reaches an object outside the closure. |
@@ -2990,7 +3019,7 @@ needs one is not in its lower bound.
 | `check_bulk_permissions()` | The answers of `check_access()`, with the work shared: see [Bulk checks](#bulk-checks). |
 | Queryset scope (`queryset_filter()`) | `Model.filter(holds(key, At(type, identity column, identity field, row=True), LOWER))`, with every arrow and subject set inline. |
 | `accessible()` | The lower bound over each part of the type's universe: the model's rows, the ids that tuples name at either end, constant targets, attribute containers, and field-backed targets whose model stores no rows. Wildcard and empty ids are excluded and the result is deduplicated. |
-| `lookup_subjects()` | Candidates are the subjects that tuples, backed columns and constants name on a path from the one resource; each is tested by its own point check, so the cost grows with the number of candidates. To ask about subjects already in hand, use `check_bulk_permissions()`. |
+| `lookup_subjects()` | Concrete subjects and subject sets are `SubjectRef` values. Wildcard classes are `WildcardSubject(ref=SubjectRef.of(T, "*"), excluded=frozenset(...))`; the exclusions are concrete `SubjectRef` identities, and the class covers no subject-set actor. Candidate identities include both operands of exclusions and intersections; compiled lower-bound checks decide their membership. A fresh, unnamed concrete identity decides the rest of a wildcard class, never a check of `T:*` as an actor. Conditional members are omitted or excluded. Cost grows with the identities named on paths from this resource; to ask about subjects already in hand, use `check_bulk_permissions()`. |
 | Model-level check (empty resource id) | A row-independent grant, or any accessible identity of the type. |
 | `grants_all()` | The lower bound at the empty id: only a row-independent arm can hold there. False for a permission with an exclusion on the row (in its expression or one it names on the same type): a row-specific fact can take it from one row. |
 | Backed-edge write gate | `write` on the affected declaring rows. More than four ids that are rows of the type's model are tested by one scoped statement per 500 ids; the others by the lower bound, one by one. |
@@ -4905,15 +4934,18 @@ SpiceDB itself. **Planned; not part of the current build.**
   GitHub service containers cannot pass that command), exports
   `REBAC_TEST_SPICEDB_ENDPOINT`, and runs `-m spicedb` in parallel. The job gates
   merges like the SQLite suite does.
-- **Translation.** The generated schema is written with
-  `render_zed(include_backing=False)`, plus `use expiration` when relations
-  expire. Field, attribute and constant backings are projected into ordinary
-  tuples by a test-side projector that reads the same rows the compiler
-  reads; it is the prototype of a roadmap SpiceDB projector.
-  `anonymous` and `authenticated` become synthetic wildcard relations over the
-  generated subject types, with one tuple per resource, which is exact for
-  generated data. Expirations are generated well in the past or future so both
-  sides see the same `now`.
+- **Translation.** The `spec/` generator owns its Zed text and facts; the oracle
+  uses no library parser, renderer, or evaluator. Field and constant backings
+  are projected from the scenario's own rows. `authenticated` becomes a
+  synthetic wildcard relation over each declared non-anonymous type, with one
+  tuple per resource. `anonymous` becomes a relation to one concrete singleton;
+  its oracle id maps back to the canonical anonymous id `*` in observations.
+  This translation covers plain actors and the canonical anonymous actor.
+  Qualified actors are excluded from built-in translation cases because a
+  SpiceDB wildcard cannot admit them; noncanonical anonymous ids are excluded
+  too. Ordinary subject-set scenarios still compare both systems directly.
+  Future expiration cases must use instants well in the past or future so
+  both systems observe the same liveness.
 - **Compared.** Every call uses full consistency.
   - `CheckPermission`: permissionship, and `missing_required_context` for
     conditional results, with no, partial and full caveat context.

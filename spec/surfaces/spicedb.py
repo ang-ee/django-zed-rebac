@@ -118,13 +118,12 @@ class SpiceDB:
             ),
             **self.rpc,
         )
-        concrete = set()
-        wildcard_exclusions = set()
+        concrete, wildcard_exclusions, wildcards = set(), set(), set()
         for response in responses:
             assert response.subject.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
             id_ = response.subject.subject_object_id
             if id_ == "*":
-                concrete.add(Subject(subject_type, "*"))
+                wildcards.add(subject_type)
                 for excluded in response.excluded_subjects:
                     assert excluded.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
                     wildcard_exclusions.add(
@@ -133,4 +132,45 @@ class SpiceDB:
             else:
                 assert not response.excluded_subjects, response
                 concrete.add(Subject(subject_type, id_, subject_relation))
-        return Audience(frozenset(concrete), frozenset(wildcard_exclusions)).normalized()
+        return Audience(
+            frozenset(concrete), frozenset(wildcard_exclusions), frozenset(wildcards)
+        ).normalized()
+
+
+class BuiltinSpiceDB(SpiceDB):
+    """Translate only the documented built-in shape, then make ordinary RPCs."""
+
+    def materialize(self, scenario):
+        from spec.scenarios.builtins import translated
+
+        super().materialize(translated(scenario))
+
+    @staticmethod
+    def actor(actor):
+        from spec.scenarios.builtins import ANONYMOUS, SPICE_ANONYMOUS
+
+        assert not actor.relation
+        return SPICE_ANONYMOUS if actor == ANONYMOUS else actor
+
+    def check(self, actor, permission, resource_type, resource_id):
+        return super().check(self.actor(actor), permission, resource_type, resource_id)
+
+    def resources(self, actor, permission, resource_type):
+        return super().resources(self.actor(actor), permission, resource_type)
+
+    def subjects(self, permission, resource_type, resource_id, subject_type, subject_relation=""):
+        from spec.scenarios.builtins import ANONYMOUS, SPICE_ANONYMOUS
+
+        answer = super().subjects(
+            permission, resource_type, resource_id, subject_type, subject_relation
+        )
+        return Audience(
+            frozenset(
+                ANONYMOUS if subject == SPICE_ANONYMOUS else subject for subject in answer.members
+            ),
+            frozenset(
+                ANONYMOUS if subject == SPICE_ANONYMOUS else subject
+                for subject in answer.exclusions
+            ),
+            answer.wildcards,
+        ).normalized()

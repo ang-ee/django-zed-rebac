@@ -454,6 +454,7 @@ class Compiler:
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
         self._decidable_sets: dict[Key, bool] = {}
+        self._set_components: dict[tuple[Any, ...], QuerySet[Any]] = {}
         self.even_exclusion_facts = even_exclusion_facts
         # Legacy fact placement; De Morgan and diagnostics also increment it,
         # so this counter's parity is not the policy's polarity.
@@ -780,11 +781,20 @@ class Compiler:
             # A positive inherited witness selects the same denial-only
             # statement as an own witness: recheck its constant arms now.
             # Live-target membership remains owned by _subject_rows/the relation.
-            found = self._memo[memo] = (
+            found = (
                 self.constant(key)
                 if bound is Bound.LOWER and not self._converging and key in self.witnessed
                 else self._node(key, at, bound, visits, depth_possible=depth_possible)
             )
+            # A subject set holds its own declared relation at its own object.
+            # This is independent of tuples, backing, traversal and polarity.
+            if (
+                self.shape.type == key[0]
+                and self.shape.relation == key[1]
+                and self._is_relation(*key)
+            ):
+                found = _or(self._wire_equal(at, self._wire()), found)
+            self._memo[memo] = found
         return found
 
     def _path(self, key: Key, visits: Mapping[Key, int]) -> frozenset[tuple[Key, int]]:
@@ -838,7 +848,7 @@ class Compiler:
         recursive = key in self.program.recursive
         if count == 0 and recursive:
             for flatten in (
-                self._flat_self_userset,
+                self._flat_usersets,
                 self._flat_self_fk,
                 self._flat_self_path,
                 self._flat_self_tuple,
@@ -942,12 +952,25 @@ class Compiler:
         """
 
         def body(cte: CTE) -> QuerySet[Any]:
-            step = cte.join(edges, subject_id=cte.col.resource_id).order_by().values("resource_id")
+            step = (
+                cte.join(
+                    edges,
+                    subject_type=cte.col.resource_type,
+                    subject_id=cte.col.resource_id,
+                    subject_relation=cte.col.relation,
+                )
+                .order_by()
+                .values("resource_type", "resource_id", "relation")
+            )
             return seed.union(step)
 
-        cte = CTE.recursive(body, name=self._cte_name("rebac_sets"))
+        cte = CTE.recursive(body, name=self._cte_name(f"rebac_sets_{len(self._set_components)}"))
         return cast(
-            QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte).values("resource_id"))
+            QuerySet[Any],
+            with_cte(
+                cte,
+                select=self._cte_queryset(cte).values("resource_type", "resource_id", "relation"),
+            ),
         )
 
     def _not_converged(self, edges: Any, closure: QuerySet[Any], known: Q) -> Q:
@@ -991,7 +1014,7 @@ class Compiler:
                 found.append(arm)
         return found
 
-    def _flat_self_userset(
+    def _flat_usersets(
         self,
         key: Key,
         at: At,
@@ -999,62 +1022,74 @@ class Compiler:
         *,
         depth_possible: bool,
     ) -> Q | None:
-        """A relation whose subject set is itself: the sets the actor is in.
+        """One exact, typed containment closure for a stored-relation component.
 
-        The closure starts from the sets that hold the actor directly and
-        follows containment upward, so it is the actor's own and small.
+        Subject sets outside the component seed it through their ordinary
+        predicates. Internal edges carry type, id and relation, so equal ids
+        in different types or relations never become the same set.
         """
-        definition = self.schema.get_definition(key[0])
-        if definition is None:
+        if key not in self.program.stored_sets:
             return None
-        relation = next((r for r in definition.relations if r.name == key[1]), None)
-        if relation is None or relation.backing is not None:
-            return None
-        recursive = [
-            allowed
-            for allowed in relation.allowed_subjects
-            if allowed.type == key[0] and allowed.relation == key[1]
-        ]
-        if len(recursive) != 1 or any(
-            allowed.relation and allowed not in recursive for allowed in relation.allowed_subjects
-        ):
-            return None
-        every = self._tuples().filter(resource_type=key[0], relation=key[1])
-        rows = self._live(every, relation, bound)
-        direct = _FALSE
-        for allowed in relation.allowed_subjects:
-            shape = Q(
-                subject_type=allowed.type,
-                subject_relation=allowed.relation,
-                caveat_name=allowed.with_caveat,
+        component = self.program.components[key]
+        memo = component, bound, depth_possible, self._negated > 0, self._converging > 0
+        closure = self._set_components.get(memo)
+        if closure is None:
+            seeds = _FALSE
+            edges = _FALSE
+            for type_, name in sorted(component):
+                definition = self.schema.get_definition(type_)
+                assert definition is not None
+                relation = member(definition, name)
+                assert isinstance(relation, Relation) and relation.backing is None
+                live = Q(resource_type=type_, relation=name) & self._live_q(relation, bound)
+                for allowed in relation.allowed_subjects:
+                    shape = Q(
+                        subject_type=allowed.type,
+                        subject_relation=allowed.relation,
+                        caveat_name=allowed.with_caveat,
+                    )
+                    if allowed.wildcard:
+                        shape &= Q(subject_id="*")
+                        admitted = _truth(
+                            self.shape.type == allowed.type and not self.shape.relation
+                        )
+                    else:
+                        shape &= ~Q(subject_id="*")
+                        if allowed.id:
+                            shape &= Q(subject_id=allowed.id)
+                        target = allowed.type, allowed.relation
+                        if allowed.relation and target not in component:
+                            admitted = self._holds(
+                                target,
+                                At(allowed.type, F("subject_id"), None, False),
+                                bound,
+                                {},
+                                depth_possible=depth_possible,
+                            )
+                        else:
+                            # Direct membership includes a tuple naming the
+                            # actor's set: that set is the closure's starting node.
+                            admitted = _and(
+                                _truth(
+                                    self.shape.type == allowed.type
+                                    and self.shape.relation == allowed.relation
+                                ),
+                                Q(subject_id=self._wire()),
+                            )
+                        if allowed.relation and target in component:
+                            edges = _or(edges, _and(live, shape))
+                    seeds = _or(seeds, _and(live, shape, admitted))
+            if seeds is _FALSE:
+                return _FALSE
+            columns = ("resource_type", "resource_id", "relation")
+            closure = self._sets_closure(
+                self._tuples().filter(seeds).order_by().values(*columns),
+                self._tuples().filter(edges),
             )
-            if allowed.wildcard:
-                shape &= Q(subject_id="*")
-                admitted = self.shape.type == allowed.type and not self.shape.relation
-            else:
-                shape &= ~Q(subject_id="*")
-                if allowed.id:
-                    shape &= Q(subject_id=allowed.id)
-                admitted = (
-                    self.shape.type == allowed.type
-                    and self.shape.relation == allowed.relation
-                    and (not allowed.id or self.shape.named_id == allowed.id)
-                )
-                shape &= Q(subject_id=self._wire())
-            if admitted:
-                direct = _or(direct, shape)
-        if direct is _FALSE:
-            return _FALSE
-        hop = recursive[0]
-        edges = rows.filter(
-            subject_type=key[0],
-            subject_relation=key[1],
-            caveat_name=hop.with_caveat,
-        ).exclude(subject_id="*")
-        if hop.id:
-            edges = edges.filter(subject_id=hop.id)
-        closure = self._sets_closure(rows.filter(direct).order_by().values("resource_id"), edges)
-        return self._wire_membership(at, every, closure)
+            self._set_components[memo] = closure
+        selected = closure.filter(resource_type=key[0], relation=key[1]).values("resource_id")
+        every = self._tuples().filter(resource_type=key[0], relation=key[1])
+        return self._wire_membership(at, every, selected)
 
     def _self_fk(
         self, key: Key
@@ -1888,7 +1923,6 @@ class Compiler:
         self,
         allowed_type: str,
         name: str | None,
-        relation_name: str,
         model: type[models.Model],
         identity: str,
         bound: Bound,
@@ -1898,8 +1932,7 @@ class Compiler:
         """The subject-model rows that admit the actor; ``True`` for every row.
 
         With ``name`` (an arrow target or a subject-set relation) a row admits
-        the actor when the actor holds it there, or, for a bare subject set,
-        when the actor is that very subject set.  Without it the actor must be
+        the actor when the actor holds it there. Without it the actor must be
         the row.  A set decided before the statement comes back as its keys.
         ``_BOUND`` when no row does and only folded constant arms say so: the
         relation through them is then a bound of its own type (``_bounded``).
@@ -1911,7 +1944,6 @@ class Compiler:
                 return False
             return rows.filter(**{identity: self._native(model, identity)})
         _, field = model_identity_fields(model, identity)
-        itself = bool(relation_name and own and self.shape.relation == relation_name)
         member = self._holds(
             (allowed_type, name),
             At(allowed_type, F(identity), field, True),
@@ -1919,8 +1951,6 @@ class Compiler:
             visits,
             depth_possible=depth_possible,
         )
-        if itself:
-            member = _or(member, Q(**{identity: self._native(model, identity)}))
         if member is _FALSE:
             return False
         if member is _BOUND:
@@ -1949,7 +1979,6 @@ class Compiler:
         subjects = self._subject_rows(
             allowed.type,
             name,
-            allowed.relation if target is None else "",
             resolved.target_model,
             resolved.target_id_attr,
             bound,
@@ -2125,7 +2154,6 @@ class Compiler:
         found = self._subject_rows(
             allowed.type,
             name,
-            allowed.relation if target is None else "",
             resolved.target_model,
             resolved.target_id_attr,
             bound,
@@ -2240,18 +2268,12 @@ class Compiler:
                     (allowed_type, target), subject_at, bound, visits, depth_possible=depth_possible
                 )
             elif kind == "set":
-                member = _or(
-                    self._holds(
-                        (allowed_type, detail),
-                        subject_at,
-                        bound,
-                        visits,
-                        depth_possible=depth_possible,
-                    ),
-                    _and(
-                        _truth(self.shape.type == allowed_type and self.shape.relation == detail),
-                        Q(subject_id=self._wire()),
-                    ),
+                member = self._holds(
+                    (allowed_type, detail),
+                    subject_at,
+                    bound,
+                    visits,
+                    depth_possible=depth_possible,
                 )
             elif kind == "wildcard":
                 member = _truth(self.shape.type == allowed_type and not self.shape.relation)
@@ -2384,18 +2406,21 @@ class Compiler:
         )
         return self._in(at.ref, bridge.order_by().values(at.key.name))
 
-    def _wire_equal(self, at: At, wire_id: str) -> Q:
+    def _wire_equal(self, at: At, wire_id: str | Expression) -> Q:
+        wire = (
+            Value(wire_id, output_field=models.TextField()) if isinstance(wire_id, str) else wire_id
+        )
         if at.key is None:
-            return Q(Exact(at.ref, Value(wire_id)))
+            return _and(_not_null(at.ref), Q(Exact(at.ref, wire)))
         model = model_for_resource_type(at.resource_type)
         if model is None:
             return _FALSE
         _, canonical = model_identity_fields(model, resource_id_attr(model))
         if at.key is canonical:
-            return Q(Exact(at.ref, identity_codec(model).to_column(Value(wire_id))))
+            return Q(Exact(at.ref, identity_codec(model).to_column(wire)))
         target = (
             model._base_manager.using(self.using)
-            .filter(**{resource_id_attr(model): wire_id})
+            .filter(**{resource_id_attr(model): identity_codec(model).to_column(wire)})
             .order_by()
             .values(at.key.name)
         )

@@ -63,7 +63,7 @@ from rebac.schema.ast import (
 )
 from rebac.schema.cache import SchemaSnapshot, schema_operation
 from rebac.schema.walker import find_permission, find_relation
-from rebac.types import CheckItem, CheckResult, ObjectRef, SubjectRef
+from rebac.types import CheckItem, CheckResult, ObjectRef, SubjectRef, WildcardSubject
 
 from . import At, Bound, Compiler, ctes
 from .conditions import CaveatVerdicts, caveated_relations
@@ -2529,31 +2529,30 @@ def lookup_subjects(
     subject_type: str,
     using: str,
     context: Mapping[str, Any] | None = None,
-) -> list[SubjectRef]:
-    """The subjects of a type that hold the permission on one resource.
+) -> list[SubjectRef | WildcardSubject]:
+    """Definite subjects, retaining wildcard classes and their finite exclusions.
 
-    Candidates are the subjects that tuples, backed columns and constants
-    name on a path from the resource; each is then tested by the lower bound.
+    All source arms supply identity distinctions, including subtraction's
+    right operand. An ordinary unnamed subject tests the class remainder;
+    checking the literal wildcard as an actor would lose its exclusions.
+    The compiled lower bound is the only authority for either decision.
     """
     policy = _policy(backend)
-    candidates = list(
-        named_subjects(
-            schema=policy.snapshot.schema,
-            resource=resource,
-            action=action,
-            subject_type=subject_type,
-            using=using,
-            program=_subjects_program(policy),
-        )
+    program = _subjects_program(policy)
+    candidates = named_subjects(
+        schema=policy.snapshot.schema,
+        resource=resource,
+        action=action,
+        subject_type=subject_type,
+        using=using,
+        program=program,
     )
     if not candidates:
         return []
-    # One read of the resource's content types serves every candidate.
     types = _key_types(policy, using, (resource.resource_type, action), (resource.resource_id,))
-    return [
-        candidate
-        for candidate in candidates
-        if _point_result(
+
+    def holds(candidate: SubjectRef) -> bool:
+        return _point_result(
             backend=backend,
             resource=resource,
             action=action,
@@ -2563,4 +2562,31 @@ def lookup_subjects(
             lower_only=True,
             types=types,
         )[0]
-    ]
+
+    concrete = [candidate for candidate in candidates if isinstance(candidate, SubjectRef)]
+    answers = {candidate: holds(candidate) for candidate in concrete}
+    if any(isinstance(candidate, WildcardSubject) for candidate in candidates):
+        named_ids = {candidate.subject_id for candidate in concrete} | program.named_ids(
+            subject_type
+        )
+        unnamed = "__rebac_lookup_subjects__"
+        while unnamed in named_ids:
+            unnamed += "_"
+        if holds(SubjectRef.of(subject_type, unnamed)):
+            wildcard = WildcardSubject(
+                SubjectRef.of(subject_type, "*"),
+                frozenset(
+                    candidate
+                    for candidate, allowed in answers.items()
+                    if not allowed and not candidate.optional_relation
+                ),
+            )
+            return [
+                wildcard,
+                *(
+                    candidate
+                    for candidate, allowed in answers.items()
+                    if allowed and candidate.optional_relation
+                ),
+            ]
+    return [candidate for candidate, allowed in answers.items() if allowed]
