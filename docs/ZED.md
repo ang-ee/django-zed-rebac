@@ -1071,7 +1071,18 @@ ambient sudo bypass.
 
 ### DRF viewsets
 
-With `rebac` installed, synchronous DRF API views, viewsets and `@api_view` functions automatically use the configured resolver on the authenticated DRF request, including deferred rendering. Until authentication they use the anonymous actor; explicit queryset actors remain scoped even for superusers. Async and custom authentication/dispatch boundaries are refused (`rebac.E029`). A POST that saves no gated model needs application authorization. See [the DRF contract](ARCHITECTURE.md#drf).
+With `ActorMiddleware`, DRF API views, viewsets and `@api_view` functions start
+anonymous at `process_view`. Add `RebacPermission` or the always-allow
+`RebacIdentity` to the view's permission classes (or `DEFAULT_PERMISSION_CLASSES`)
+to install the configured resolver's answer after DRF authentication. Views without
+either stay anonymous and receive startup warning `rebac.W018`. Identity persists
+through inner middleware, lazy rendering and cache writes until middleware exit;
+streaming after that needs an explicit actor. Custom view methods and streaming
+responses are supported; async resolvers work too. The default resolver uses DRF's
+user; a custom resolver reading session/cookie state can re-open the session
+identity vulnerability. Explicit queryset actors remain scoped even for superusers.
+A POST that saves no gated model needs application authorization.
+See [the DRF contract](ARCHITECTURE.md#drf).
 
 DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 

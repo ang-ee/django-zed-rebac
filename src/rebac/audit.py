@@ -202,8 +202,6 @@ def _audit_alias(using: str | None = None) -> str:
             f"rebac.E030: audit writes route to {alias!r}, but their transaction uses {using!r}. "
             "Co-locate PermissionAuditEvent with its transactional owners."
         )
-    if not router.allow_migrate_model(alias, PermissionAuditEvent):
-        raise ImproperlyConfigured(f"rebac.E030: PermissionAuditEvent cannot migrate on {alias!r}.")
     return alias
 
 

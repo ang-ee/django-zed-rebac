@@ -1,27 +1,34 @@
 """DRF authentication owns every check and save, independent of session auth."""
 
 from base64 import b64encode
+from contextlib import contextmanager
+from functools import partial
+from types import ModuleType
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.test import override_settings
+from django.test import AsyncClient, override_settings
+from django.urls import path
+from django.utils.deprecation import MiddlewareMixin
 from rest_framework.authtoken.models import Token
-from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
+from rest_framework.test import APIClient
 
 from rebac import (
     ObjectRef,
     RelationshipTuple,
     SubjectRef,
     actor_context,
+    anonymous_actor,
     current_actor,
     is_sudo,
     system_context,
     to_subject_ref,
     write_relationships,
 )
+from rebac.models import PermissionAuditEvent
 from spec.app.models import Doc, Folder
 from spec.security import security_world
-from spec.security_views import Tokens
+from spec.security_views import PlainAPI
 
 ZED = """
 definition auth/user {}
@@ -138,30 +145,10 @@ def test_filter_backend_keeps_explicit_superuser_scoped():
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor")
-def test_view_scope_restores_actor_when_handler_raises():
-    class Broken(Tokens):
-        def list(self, request, *args, **kwargs):
-            assert current_actor() == to_subject_ref(request.user)
-            raise RuntimeError("body failed")
-
-    with security_world(ZED), override_settings(**HTTP_SETTINGS):
-        _, api, _ = identities()
-        request = APIRequestFactory().get("/")
-        force_authenticate(request, user=api)
-        ambient = SubjectRef.of("auth/user", "outside")
-        with actor_context(ambient):
-            with pytest.raises(RuntimeError, match="body failed"):
-                Broken.as_view({"get": "list"})(request)
-            assert current_actor() == ambient
-            assert not is_sudo()
-
-
-@pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("INT.drf-no-actor", "INT.drf-filter-backend")
-@pytest.mark.parametrize("path", ["unintegrated", "plain", "function"])
+@pytest.mark.parametrize("path", ["unintegrated", "filter-only", "identity", "plain", "function"])
 @pytest.mark.parametrize("authenticated", [False, True])
-def test_views_without_helpers_use_only_drf_identity(path, authenticated):
+def test_views_install_identity_only_through_permissions(path, authenticated):
     with security_world(ZED), override_settings(**HTTP_SETTINGS, REBAC_STRICT_MODE=False):
         session, api, token = identities()
         client = APIClient(enforce_csrf_checks=True)
@@ -171,8 +158,9 @@ def test_views_without_helpers_use_only_drf_identity(path, authenticated):
         response = client.get(f"/{path}/")
         assert response.status_code == 200
         data = response.json()
-        assert data["actor"] == (str(to_subject_ref(api)) if authenticated else "auth/anonymous:*")
-        assert [r["id"] for r in data["rows"]] == ([2] if authenticated else [])
+        installed = authenticated and path not in {"unintegrated", "filter-only"}
+        assert data["actor"] == (str(to_subject_ref(api)) if installed else "auth/anonymous:*")
+        assert [r["id"] for r in data["rows"]] == ([2] if installed else [])
         if path == "plain":
             assert data["render_actor"] == data["actor"]
         assert client.delete("/unintegrated/1/").status_code == 404
@@ -204,7 +192,7 @@ def test_configured_resolver_preserves_delegated_identity(superuser):
         client = APIClient()
         client.force_login(session)
         credentials(client, "token", token)
-        for path in ("token", "unintegrated", "plain", "function"):
+        for path in ("token", "identity", "plain", "function"):
             response = client.get(f"/{path}/")
             assert response.status_code == 200
             assert response.json()["actor"] == str(actor)
@@ -213,141 +201,10 @@ def test_configured_resolver_preserves_delegated_identity(superuser):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor")
-def test_lazy_render_restores_scope_on_exception():
-    from rest_framework.response import Response
-
-    from spec.security_views import PlainAPI
-
-    class BrokenRender(PlainAPI):
-        def get(self, request):
-            return Response({"raise": True})
-
-    with security_world(ZED):
-        _, api, _ = identities()
-        request = APIRequestFactory().get("/")
-        force_authenticate(request, user=api)
-        outside = SubjectRef.of("auth/user", "outside")
-        with actor_context(outside):
-            response = BrokenRender.as_view()(request)
-            assert current_actor() == outside
-            with pytest.raises(RuntimeError, match=f"render failed as {to_subject_ref(api)}"):
-                response.render()
-            assert current_actor() == outside
-            assert not is_sudo()
-
-
-@pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("INT.drf-create", "INT.drf-method-map")
 def test_plain_post_without_model_save_has_no_create_gate():
     with security_world(ZED), override_settings(**HTTP_SETTINGS):
         assert APIClient().post("/plain/", {}, format="json").status_code == 201
-
-
-@pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced")
-def test_unsupported_drf_boundaries_are_checked_and_refused():
-    from types import ModuleType
-
-    from django.core.checks import run_checks
-    from django.core.exceptions import ImproperlyConfigured
-    from django.urls import path
-    from rest_framework.decorators import api_view
-    from rest_framework.views import APIView
-
-    from spec.security_views import PlainAPI
-
-    class AsyncAPI(APIView):
-        async def get(self, request):
-            raise AssertionError("body must not run")
-
-    class CustomAPI(PlainAPI):
-        def perform_authentication(self, request):
-            raise AssertionError("body must not run")
-
-    @api_view(["GET"])
-    async def async_function(request):
-        raise AssertionError("body must not run")
-
-    callbacks = [AsyncAPI.as_view(), CustomAPI.as_view(), async_function]
-    urlconf = ModuleType("unsupported_drf_urls")
-    urlconf.urlpatterns = [path(str(i), v) for i, v in enumerate(callbacks)]
-    with override_settings(ROOT_URLCONF=urlconf):
-        errors = [e for e in run_checks(tags=["urls"]) if e.id == "rebac.E029"]
-        assert len(errors) == 3
-        for callback in callbacks:
-            with pytest.raises(ImproperlyConfigured, match=r"rebac\.E029"):
-                callback(APIRequestFactory().get("/"))
-        assert current_actor() is None
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor")
-def test_streaming_drf_is_refused():
-    from django.core.exceptions import ImproperlyConfigured
-    from django.http import StreamingHttpResponse
-
-    from spec.security_views import PlainAPI
-
-    class Streaming(PlainAPI):
-        def get(self, request):
-            return StreamingHttpResponse(iter(["body"]))
-
-    with pytest.raises(ImproperlyConfigured, match="streaming DRF"):
-        Streaming.as_view()(APIRequestFactory().get("/"))
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.contract("INT.drf-no-actor")
-def test_authentication_itself_is_anonymous_even_in_non_strict_mode():
-    from rest_framework.authentication import BaseAuthentication
-
-    from rebac import anonymous_actor
-    from spec.security_views import PlainAPI
-
-    class ProbeAuthentication(BaseAuthentication):
-        def authenticate(self, request):
-            assert current_actor() == anonymous_actor()
-            assert list(Doc.objects.values_list("pk", flat=True)) == []
-            return None
-
-    class ProbeAPI(PlainAPI):
-        authentication_classes = (ProbeAuthentication,)
-
-    with (
-        security_world(ZED),
-        override_settings(
-            REBAC_STRICT_MODE=False, REBAC_ACTOR_RESOLVER="spec.security_views.declining_resolver"
-        ),
-    ):
-        identities()
-        with actor_context(SubjectRef.of("auth/user", "outside")):
-            response = ProbeAPI.as_view()(APIRequestFactory().get("/"))
-            assert response.data["actor"] == str(anonymous_actor())
-            response.render()
-            assert current_actor() == SubjectRef.of("auth/user", "outside")
-
-
-@pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced")
-def test_async_viewset_actions_are_checked_and_refused():
-    from types import ModuleType
-
-    from django.core.checks import run_checks
-    from django.core.exceptions import ImproperlyConfigured
-    from django.urls import path
-    from rest_framework.viewsets import ViewSet
-
-    class AsyncList(ViewSet):
-        async def list(self, request):
-            raise AssertionError("async body must not run")
-
-    callback = AsyncList.as_view({"get": "list"})
-    urls = ModuleType("async_viewset_urls")
-    urls.urlpatterns = [path("", callback)]
-    with override_settings(ROOT_URLCONF=urls):
-        assert any(e.id == "rebac.E029" for e in run_checks(tags=["urls"]))
-        with pytest.raises(ImproperlyConfigured, match=r"rebac\.E029"):
-            callback(APIRequestFactory().get("/"))
-    assert current_actor() is None
 
 
 @pytest.mark.django_db(transaction=True)
@@ -368,3 +225,407 @@ def test_authentication_reuses_middleware_boundary(monkeypatch):
         for _ in range(3):
             assert client.get("/token/").status_code == 200
         assert len(initialized) == 1
+
+
+@contextmanager
+def routed(callback, **settings):
+    urls = ModuleType("security_lifetime_urls")
+    urls.urlpatterns = [path("probe/", callback)]
+    urls.handler500 = handler500
+    with override_settings(**{**HTTP_SETTINGS, "ROOT_URLCONF": urls, **settings}):
+        yield
+
+
+def request_get(client, asgi, route, **kwargs):
+    if not asgi:
+        return client.get(route, **kwargs)
+    from threading import current_thread, main_thread
+
+    from asgiref.sync import async_to_sync
+    from django.db import connections
+    from django.db.backends.signals import connection_created
+
+    # Django runs ASGI handler500 in a non-thread-sensitive worker. Test SQLite
+    # deliberately ignores wrapper.close() for memory DBs. Retain those worker
+    # connections until the short-lived async client's executor has stopped, then
+    # close their public DB-API handles; the main fixture connection stays open.
+    opened = []
+    sender = type(connections["default"])
+
+    def remember(sender, connection, **kwargs):
+        if current_thread() is not main_thread():
+            opened.append(connection.connection)
+
+    connection_created.connect(remember, sender=sender)
+    try:
+        return async_to_sync(client.get)(route, **kwargs)
+    finally:
+        connection_created.disconnect(remember, sender=sender)
+        for connection in opened:
+            connection.close()
+
+
+def handler500(request):
+    from django.http import JsonResponse
+
+    return JsonResponse(
+        {"actor": str(current_actor()), "rows": list(Doc.objects.values("id"))}, status=500
+    )
+
+
+# Native middleware extension points: observe lazy data before DRF renders, and
+# the response/exception paths after Django has finished calling the view.
+class ObserveIdentity(MiddlewareMixin):
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        request.before_permission = str(current_actor())
+
+    def process_template_response(self, request, response):
+        if isinstance(response.data, dict):
+            response.data["template_actor"] = str(current_actor())
+            if "rows" in response.data:
+                response.data["rows"] = list(response.data["rows"])
+        return response
+
+    def process_response(self, request, response):
+        response["X-Spec-Actor"] = str(current_actor())
+        response["X-Spec-Sudo"] = str(is_sudo())
+        response["X-Spec-Before"] = getattr(request, "before_permission", "unresolved")
+        return response
+
+
+OBSERVING = [*HTTP_SETTINGS["MIDDLEWARE"], "spec.test_security_drf.ObserveIdentity"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request")
+@pytest.mark.parametrize("asgi", [False, True])
+@pytest.mark.parametrize(
+    "resolver", ["rebac.actors.default_resolver", "spec.security_views.async_resolver"]
+)
+def test_identity_survives_native_request_lifetime(asgi, resolver):
+
+    with (
+        security_world(ZED),
+        routed(PlainAPI.as_view(), MIDDLEWARE=OBSERVING, REBAC_ACTOR_RESOLVER=resolver),
+    ):
+        session, api, token = identities()
+        login = APIClient()
+        login.force_login(session)
+        client = AsyncClient() if asgi else APIClient()
+        client.cookies = login.cookies
+        get = partial(request_get, client, asgi)
+        outside = SubjectRef.of("auth/user", "outside")
+        with actor_context(outside):
+            response = get("/probe/", headers={"authorization": f"Token {token.key}"})
+            assert response.status_code == 200
+            data = response.json()
+            expected = str(to_subject_ref(api))
+            assert data["actor"] == data["render_actor"] == data["template_actor"] == expected
+            assert data["rows"] == [{"id": 2}]
+            assert response["X-Spec-Actor"] == expected
+            assert response["X-Spec-Before"] == str(anonymous_actor())
+            assert response["X-Spec-Sudo"] == "False"
+            assert current_actor() == outside
+            assert not is_sudo()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor")
+@pytest.mark.parametrize("failure", ["handler", "renderer"])
+@pytest.mark.parametrize("asgi", [False, True])
+def test_exception_handler_and_middleware_keep_drf_actor(failure, asgi):
+    from rest_framework.response import Response
+
+    class Broken(PlainAPI):
+        def get(self, request):
+            if failure == "handler":
+                raise RuntimeError("body failed")
+            return Response({"raise": True})
+
+    with security_world(ZED), routed(Broken.as_view(), MIDDLEWARE=OBSERVING, DEBUG=False):
+        _, api, token = identities()
+        client = AsyncClient(raise_request_exception=False) if asgi else APIClient()
+        client.raise_request_exception = False
+        get = partial(request_get, client, asgi)
+        outside = SubjectRef.of("auth/user", "outside")
+        with actor_context(outside):
+            response = get("/probe/", headers={"authorization": f"Token {token.key}"})
+            assert response.status_code == 500
+            assert response.json() == {"actor": str(to_subject_ref(api)), "rows": [{"id": 2}]}
+            assert response["X-Spec-Actor"] == str(to_subject_ref(api))
+            assert current_actor() == outside
+            assert not is_sudo()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request")
+@pytest.mark.parametrize("route", ["token", "unintegrated", "plain", "function"])
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_session_superuser_never_enters_drf_sudo(route, authenticated):
+    with security_world(ZED), override_settings(**HTTP_SETTINGS):
+        session, _, token = identities()
+        client = APIClient()
+        client.force_login(session)
+        if authenticated:
+            credentials(client, "token", token)
+        before = PermissionAuditEvent.objects.filter(kind="sudo.bypass").count()
+        assert client.get(f"/{route}/").status_code == 200
+        assert PermissionAuditEvent.objects.filter(kind="sudo.bypass").count() == before
+        assert not is_sudo()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor")
+def test_native_overrides_and_pre_dispatch_reads_are_anonymous():
+    from django.db import transaction
+    from django.utils.decorators import method_decorator
+    from django.views.decorators.csrf import csrf_exempt
+
+    @method_decorator(csrf_exempt, name="dispatch")
+    class Overrides(PlainAPI):
+        @classmethod
+        def as_view(cls, **kwargs):
+            return transaction.atomic(super().as_view(**kwargs))
+
+        def dispatch(self, request, *args, **kwargs):
+            assert current_actor() == anonymous_actor()
+            assert not is_sudo()
+            assert list(Doc.objects.values_list("pk", flat=True)) == []
+            return super().dispatch(request, *args, **kwargs)
+
+        def initial(self, request, *args, **kwargs):
+            assert current_actor() == anonymous_actor()
+            return super().initial(request, *args, **kwargs)
+
+        def perform_authentication(self, request):
+            # DRF's documented lazy authentication: request.user resolves later.
+            assert current_actor() == anonymous_actor()
+
+    with security_world(ZED), routed(Overrides.as_view(), REBAC_STRICT_MODE=False):
+        session, api, token = identities()
+        client = APIClient()
+        client.force_login(session)
+        credentials(client, "token", token)
+        response = client.get("/probe/")
+        assert response.status_code == 200
+        assert response.json()["actor"] == str(to_subject_ref(api))
+        assert response.json()["rows"] == [{"id": 2}]
+        assert current_actor() is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor")
+def test_authentication_itself_is_anonymous_even_in_non_strict_mode():
+    from rest_framework.authentication import BaseAuthentication
+
+    class ProbeAuthentication(BaseAuthentication):
+        def authenticate(self, request):
+            assert current_actor() == anonymous_actor()
+            assert list(Doc.objects.values_list("pk", flat=True)) == []
+            return None
+
+    class ProbeAPI(PlainAPI):
+        authentication_classes = (ProbeAuthentication,)
+
+    with (
+        security_world(ZED),
+        routed(
+            ProbeAPI.as_view(),
+            REBAC_STRICT_MODE=False,
+            REBAC_ACTOR_RESOLVER="spec.security_views.declining_resolver",
+        ),
+    ):
+        identities()
+        with actor_context(SubjectRef.of("auth/user", "outside")):
+            response = APIClient().get("/probe/")
+            assert response.json()["actor"] == str(anonymous_actor())
+            assert current_actor() == SubjectRef.of("auth/user", "outside")
+
+
+@pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced")
+def test_missing_permission_is_a_url_warning_including_initkwargs_and_defaults():
+    from django.core.checks import Warning, run_checks
+    from django.urls import include
+    from rest_framework.permissions import AllowAny
+    from rest_framework.settings import api_settings
+
+    from rebac.drf import RebacIdentity, RebacPermission
+    from spec.security_views import Unintegrated, function_view
+
+    urls = ModuleType("identity_warning_urls")
+    with override_settings(
+        REST_FRAMEWORK={"DEFAULT_PERMISSION_CLASSES": ["rebac.drf.RebacIdentity"]}
+    ):
+
+        class Defaults(PlainAPI):
+            permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES
+
+        urls.urlpatterns = [
+            path("missing/", Unintegrated.as_view({"get": "list"})),
+            path(
+                "nested/",
+                include(
+                    [
+                        path("overridden/", PlainAPI.as_view(permission_classes=[AllowAny])),
+                    ]
+                ),
+            ),
+            path("identity/", PlainAPI.as_view(permission_classes=[RebacIdentity])),
+            path("permission/", PlainAPI.as_view(permission_classes=[RebacPermission])),
+            path("default/", Defaults.as_view()),
+            path("function/", function_view),
+        ]
+        with override_settings(ROOT_URLCONF=urls):
+            issues = run_checks(tags=["urls"])
+            warnings = [issue for issue in issues if issue.id == "rebac.W018"]
+            assert len(warnings) == 2
+            assert all(isinstance(issue, Warning) for issue in warnings)
+            assert any("missing/" in issue.msg for issue in warnings)
+            assert any("nested/overridden/" in issue.msg for issue in warnings)
+            assert not any(issue.id == "rebac.E029" for issue in issues)
+            with override_settings(REBAC_ENABLED=False):
+                assert not any(issue.id == "rebac.W018" for issue in run_checks(tags=["urls"]))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor")
+@pytest.mark.parametrize("cache_mode", ["page", "site"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_native_drf_response_caches(cache_mode, enabled):
+    from django.core.cache import cache
+    from django.utils.decorators import method_decorator
+    from django.views.decorators.cache import cache_page
+    from django.views.decorators.vary import vary_on_headers
+
+    class Cacheable(PlainAPI):
+        @method_decorator(vary_on_headers("Authorization"))
+        def get(self, request):
+            return super().get(request)
+
+    if cache_mode == "page":
+        Cacheable = method_decorator(cache_page(60), name="get")(Cacheable)
+    middleware = HTTP_SETTINGS["MIDDLEWARE"]
+    if cache_mode == "site":
+        middleware = [
+            "django.middleware.cache.UpdateCacheMiddleware",
+            *middleware,
+            "django.middleware.cache.FetchFromCacheMiddleware",
+        ]
+    with (
+        security_world(ZED),
+        routed(
+            Cacheable.as_view(),
+            MIDDLEWARE=middleware,
+            CACHES={
+                "default": {
+                    "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+                    "LOCATION": f"security-{cache_mode}-{enabled}",
+                }
+            },
+            REBAC_ENABLED=enabled,
+        ),
+    ):
+        _, api, token = identities()
+        client = APIClient()
+        credentials(client, "token", token)
+        cache.clear()
+        try:
+            first = client.get("/probe/")
+            second = client.get("/probe/")
+            assert first.status_code == second.status_code == 200
+            assert first.content == second.content
+            assert first.json()["rows"] == ([{"id": 2}] if enabled else [{"id": 1}, {"id": 2}])
+            assert first.json()["actor"] == (str(to_subject_ref(api)) if enabled else "None")
+            assert APIClient().get("/probe/").json()["rows"] == (
+                [] if enabled else [{"id": 1}, {"id": 2}]
+            )
+            assert current_actor() is None
+        finally:
+            cache.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor")
+@pytest.mark.parametrize("response_type", ["file", "stream"])
+def test_native_streaming_responses_keep_explicit_iterator_actor(response_type):
+    from io import BytesIO
+
+    from django.http import FileResponse, StreamingHttpResponse
+
+    class Streaming(PlainAPI):
+        def get(self, request):
+            rows = Doc.objects.with_actor(current_actor()).values_list("id", flat=True).iterator()
+            if response_type == "file":
+                return FileResponse(BytesIO(",".join(str(pk) for pk in rows).encode()))
+            return StreamingHttpResponse(str(pk) for pk in rows)
+
+    with security_world(ZED), routed(Streaming.as_view()):
+        session, _, token = identities()
+        client = APIClient()
+        client.force_login(session)
+        credentials(client, "token", token)
+        response = client.get("/probe/")
+        assert response.status_code == 200
+        assert response.streaming
+        assert current_actor() is None
+        assert b"".join(response.streaming_content) == b"2"
+        assert current_actor() is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor", "ENF.disabled-other-gates")
+def test_disabled_drf_does_not_resolve_install_or_filter():
+    with (
+        security_world(ZED),
+        override_settings(
+            **HTTP_SETTINGS,
+            REBAC_ENABLED=False,
+            REBAC_ACTOR_RESOLVER="spec.security_views.forbidden_resolver",
+        ),
+    ):
+        identities()
+        outside = SubjectRef.of("auth/user", "outside")
+        with actor_context(outside):
+            for route in ("token", "plain", "unintegrated"):
+                response = APIClient().get(f"/{route}/")
+                assert response.status_code == 200
+                assert response.json()["actor"] == str(outside)
+                assert [r["id"] for r in response.json()["rows"]] == [1, 2]
+            assert current_actor() == outside
+            assert not is_sudo()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request")
+@pytest.mark.parametrize("asgi", [False, True])
+def test_ordinary_django_view_keeps_own_subject_superuser_behavior(asgi):
+    from django.http import JsonResponse
+
+    def view(request):
+        return JsonResponse(
+            {
+                "actor": str(current_actor()),
+                "rows": list(Doc.objects.values("id")),
+                "sudo": is_sudo(),
+            }
+        )
+
+    with security_world(ZED), routed(view, MIDDLEWARE=OBSERVING):
+        session, _, _ = identities()
+        login = APIClient()
+        login.force_login(session)
+        client = AsyncClient() if asgi else APIClient()
+        client.cookies = login.cookies
+        get = partial(request_get, client, asgi)
+        before = PermissionAuditEvent.objects.filter(kind="sudo.bypass").count()
+        response = get("/probe/")
+        assert response.json() == {
+            "actor": str(to_subject_ref(session)),
+            "rows": [{"id": 1}, {"id": 2}],
+            "sudo": True,
+        }
+        assert response["X-Spec-Actor"] == str(to_subject_ref(session))
+        assert response["X-Spec-Sudo"] == "True"
+        assert PermissionAuditEvent.objects.filter(kind="sudo.bypass").count() == before + 1
+        assert current_actor() is None
+        assert not is_sudo()

@@ -97,7 +97,7 @@ reuse catalogue IDs; their statement changes are listed in the L2 pass report.
 
 The L2.1 security regressions also cover unintegrated and function DRF views,
 non-strict anonymous scoping, configured resolver delegation, deferred rendering,
-unsupported async boundaries, caveated revoke counts, stored ID scanning,
+async resolvers, native middleware lifetimes, caveated revoke counts, stored ID scanning,
 transactional TOUCH audit snapshots, cleanup batching, audit routing and anonymous
 MCP transport context. Migration observations check that the old uniqueness rule
 still holds during collapse and that the public log retains full removed rows.
@@ -108,3 +108,16 @@ The run-level `identity` database alias mirrors the selected database without
 creating another database. The routed canonical-ID probe uses it to distinguish
 an owner's integer range from the default connection's range; ordinary cases use
 only `default`. This is an alias-routing check, not a second-vendor matrix.
+
+
+L2.2 replaces automatic DRF wrapping with middleware and permission-hook identity.
+The HTTP regressions exercise ASGI/WSGI, inner/template middleware and error
+handlers, caches with enforcement on/off, native method overrides, streaming and
+FileResponse, anonymous pre-dispatch reads and missing-permission warnings.
+`RebacIdentity` is used where application permissions live elsewhere; deliberately
+unintegrated views remain anonymous. Relationship cost observations cover batch
+snapshots and audit inserts. The disjoint-writer test synchronizes simultaneous
+captures on databases with row locks; SQLite exercises those mutations serially
+and reports that distinction. No skip or expected-failure hides either outcome.
+The registered model subject fixture is fixed at app import, not registered by an
+individual test. Migration logs include readable registry resource/subject IDs.

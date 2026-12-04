@@ -24,12 +24,6 @@ class RebacConfig(AppConfig):
         # Before the receivers: a value REBAC_TRACKED_MODELS does not accept raises there.
         log_wrongly_typed_settings()
         signals.connect_tracked_signals()
-        from importlib.util import find_spec
-
-        if find_spec("rest_framework") is not None:
-            from .drf import _install_actor_boundary
-
-            _install_actor_boundary()
         from .conf import app_settings
 
         if not app_settings.REBAC_ENABLED:

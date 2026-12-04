@@ -272,15 +272,15 @@ def test_touch_audit_records_stored_metadata_before_and_after():
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("AUDIT.follows-transaction", "WRITE.write-atomic")
 def test_relationship_audit_failure_rolls_back_touch():
-    from django.db.models.signals import pre_save
+    from django.db import connection
 
-    def refuse_audit(sender, instance, **kwargs):
-        if instance.kind == "rel.grant":
+    def refuse_audit(execute, sql, params, many, context):
+        if sql.startswith("INSERT INTO") and PermissionAuditEvent._meta.db_table in sql:
             raise RuntimeError("audit unavailable")
+        return execute(sql, params, many, context)
 
     with security_world(ZED):
-        pre_save.connect(refuse_audit, sender=PermissionAuditEvent)
-        try:
+        with connection.execute_wrapper(refuse_audit):
             with pytest.raises(RuntimeError, match="audit unavailable"):
                 write_relationships(
                     [
@@ -289,10 +289,8 @@ def test_relationship_audit_failure_rolls_back_touch():
                         )
                     ]
                 )
-            assert not active_relationship_model().objects.exists()
-            assert not PermissionAuditEvent.objects.filter(kind="rel.grant").exists()
-        finally:
-            pre_save.disconnect(refuse_audit, sender=PermissionAuditEvent)
+        assert not active_relationship_model().objects.exists()
+        assert not PermissionAuditEvent.objects.filter(kind="rel.grant").exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -350,8 +348,152 @@ def test_audit_router_cannot_be_overridden_by_transaction_owner():
     from rebac import emit_audit_event
 
     with override_settings(DATABASE_ROUTERS=[SeparateAuditRouter()]):
-        errors = [e for e in run_checks(tags=["database"]) if e.id == "rebac.E030"]
+        errors = [e for e in run_checks(databases=["default"]) if e.id == "rebac.E030"]
+        assert any(e.id == "rebac.E030" for e in run_checks(databases=[]))
         assert errors and all("audit" in e.msg for e in errors)
         with pytest.raises(ImproperlyConfigured, match=r"rebac\.E030"):
             emit_audit_event("rel.grant", using="default", defer_to_commit=False)
     assert not PermissionAuditEvent.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("AUDIT.tier3-mutation", "AUDIT.follows-transaction")
+def test_relationship_batches_capture_and_audit_in_bounded_statements(record_property):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from rebac import delete_relationships
+    from rebac.types import RelationshipFilter
+
+    with security_world(ZED):
+        tuples = [
+            RelationshipTuple(
+                ObjectRef("spec/doc", str(i)), "owner", SubjectRef.of("spec/person", "1")
+            )
+            for i in range(1, 101)
+        ]
+        write_relationships(tuples)
+        table = active_relationship_model()._meta.db_table
+        with CaptureQueriesContext(connection) as writes:
+            write_relationships(tuples)
+        with CaptureQueriesContext(connection) as deletes:
+            delete_relationships(RelationshipFilter(resource_type="spec/doc"))
+        reads = [
+            q
+            for q in writes.captured_queries
+            if q["sql"].startswith("SELECT") and table in q["sql"]
+        ]
+        assert len(reads) <= 112  # The backend's 100 point reads plus bounded batch work.
+        counts = []
+        for captured in (writes, deletes):
+            inserts = [
+                q
+                for q in captured.captured_queries
+                if q["sql"].startswith("INSERT INTO")
+                and PermissionAuditEvent._meta.db_table in q["sql"]
+            ]
+            assert len(inserts) <= 3  # Includes SQLite's parameter-limited batches.
+            counts.append(len(inserts))
+        assert PermissionAuditEvent.objects.filter(kind="rel.revoke").count() == 100
+        assert not active_relationship_model().objects.exists()
+        record_property(
+            "spec.relationship_batch", {"touch_reads": len(reads), "audit_inserts": counts}
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("AUDIT.follows-transaction", "WRITE.write-atomic")
+def test_audit_router_is_decided_once_per_batch_without_migration_probes():
+    from rebac import delete_relationships, emit_audit_event
+    from rebac.types import RelationshipFilter
+
+    class RuntimeRouter:
+        def __init__(self):
+            self.audit_routes = 0
+
+        def db_for_write(self, model, **hints):
+            if model is PermissionAuditEvent:
+                self.audit_routes += 1
+            return "default"
+
+        def allow_migrate(self, db, app_label, model_name=None, **hints):
+            raise AssertionError("migration routing is only valid at startup")
+
+    with security_world(ZED):
+        route = RuntimeRouter()
+        with override_settings(DATABASE_ROUTERS=[route]):
+            write_relationships(
+                [
+                    RelationshipTuple(
+                        ObjectRef("spec/doc", str(i)), "owner", SubjectRef.of("spec/person", "1")
+                    )
+                    for i in range(1, 26)
+                ]
+            )
+            assert route.audit_routes == 1
+            delete_relationships(RelationshipFilter(resource_type="spec/doc"))
+            assert route.audit_routes == 2
+            emit_audit_event("rel.grant", defer_to_commit=False)
+            assert route.audit_routes == 3
+        assert PermissionAuditEvent.objects.filter(kind="rel.revoke").count() == 25
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("WRITE.write-atomic", "AUDIT.follows-transaction")
+def test_disjoint_relationship_writers_do_not_lock_shared_identities(record_property):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    zed = "definition spec/person {} definition spec/item { relation viewer: spec/person }"
+    batches = [
+        [
+            RelationshipTuple(
+                ObjectRef("spec/item", str(resource)),
+                "viewer",
+                SubjectRef.of("spec/person", subject),
+            )
+            for resource, subject in batch
+        ]
+        for batch in (((1, "a"), (2, "b")), ((3, "b"), (4, "a")))
+    ]
+    with security_world(zed):
+        write_relationships([tup for batch in batches for tup in batch])
+        table = active_relationship_model()._meta.db_table
+        if connection.features.has_select_for_update:
+            barrier = Barrier(2)
+
+            def touch(batch):
+                db = connections["default"]
+                met = False
+
+                def rendezvous(execute, sql, params, many, context):
+                    nonlocal met
+                    result = execute(sql, params, many, context)
+                    if not met and "FOR UPDATE" in sql and table in sql:
+                        met = True
+                        # Each writer must be able to capture its disjoint rows
+                        # while the other holds its locks. No SQL is authored here.
+                        barrier.wait(timeout=5)
+                    return result
+
+                try:
+                    with db.execute_wrapper(rendezvous):
+                        write_relationships(batch)
+                finally:
+                    db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(touch, batch) for batch in batches]
+                for future in futures:
+                    future.result(timeout=15)
+            record_property("spec.writer_overlap", "concurrent row locks")
+        else:
+            # SQLite has a single writer rather than row locks. Exercise the same
+            # disjoint mutation contract sequentially; no vendor is switched here.
+            for batch in batches:
+                write_relationships(batch)
+            record_property("spec.writer_overlap", "serialized: backend has no row locks")
+        assert active_relationship_model().objects.count() == 4
+        assert PermissionAuditEvent.objects.filter(kind="rel.grant").count() == 8

@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from rebac import current_actor
-from rebac.drf import RebacFilterBackend, RebacPermission, RebacViewMixin
+from rebac.drf import RebacFilterBackend, RebacIdentity, RebacPermission, RebacViewMixin
 from spec.app.models import Doc
 
 
@@ -85,7 +85,7 @@ class ActorRenderer(JSONRenderer):
 
 class PlainAPI(APIView):
     authentication_classes = (TokenAuthentication,)
-    permission_classes = (AllowAny,)
+    permission_classes = (RebacIdentity,)
     renderer_classes = (ActorRenderer,)
 
     def get(self, request):
@@ -126,3 +126,29 @@ def delegated_resolver(request):
 
 def declining_resolver(request):
     return None
+
+
+class IdentityOnly(Unintegrated):
+    permission_classes = (RebacIdentity,)
+
+
+class FilterOnly(Tokens):
+    permission_classes = (AllowAny,)
+
+
+urlpatterns += [
+    path("identity/", IdentityOnly.as_view({"get": "list"})),
+    path("filter-only/", FilterOnly.as_view({"get": "list"})),
+]
+
+
+async def async_resolver(request):
+    from asgiref.sync import sync_to_async
+
+    from rebac.actors import default_resolver
+
+    return await sync_to_async(default_resolver)(request)
+
+
+def forbidden_resolver(request):
+    raise AssertionError("disabled enforcement must not resolve actors")

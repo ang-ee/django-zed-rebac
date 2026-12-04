@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from django.db import migrations, models
-from django.db.models import Count
+from django.db.models import Count, F
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,16 @@ def collapse_duplicates(apps: Any, schema_editor: Any) -> None:
                 identity = {field: group[field] for field in fields}
                 copies = rows.filter(**identity).order_by("-written_at_xid", "-pk")
                 keep = copies.values_list("pk", flat=True).first()
+                logged = copies.exclude(pk=keep)
+                if name == "RelationshipRegistry":
+                    logged = logged.annotate(
+                        resource_type=F("resource_fk__resource_type"),
+                        resource_id=F("resource_fk__resource_id"),
+                        subject_type=F("subject_fk__resource_type"),
+                        subject_id=F("subject_fk__resource_id"),
+                    )
                 while True:
-                    removed = list(copies.exclude(pk=keep).values()[:1000])
+                    removed = list(logged.values()[:1000])
                     if not removed:
                         break
                     rows.filter(pk__in=[row["id"] for row in removed]).delete()

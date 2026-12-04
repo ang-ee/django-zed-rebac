@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from itertools import batched
 from typing import Any
 
 from django.db import models, router
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 
 from .resources import model_for_subject_type, stores_rows
 from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
@@ -25,7 +26,7 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
 
 def _capture(rows: QuerySet[Any]) -> list[Any]:
     # RelationshipRegistry's manager already joins both identity foreign keys.
-    return list(rows.select_for_update())
+    return list(rows.order_by("pk").select_for_update(of=("self",)))
 
 
 def _metadata(row: Any) -> dict[str, Any]:
@@ -36,12 +37,57 @@ def _metadata(row: Any) -> dict[str, Any]:
     }
 
 
+def _snapshots(
+    manager: QuerySet[Any], tuples: list[RelationshipTuple]
+) -> dict[tuple[str, ...], Any]:
+    """Bound OR expressions and parameters; capture each batch in one statement."""
+    stored = {}
+    for batch in batched(tuples, 100, strict=False):
+        identities = [_identity(tup) for tup in batch]
+        match = Q()
+        for identity in identities:
+            match |= Q(**identity)
+        for row in _capture(manager.filter(match)):
+            stored[tuple(getattr(row, field) for field in identities[0])] = row
+    return stored
+
+
+def _audit_rows(
+    kind: str,
+    rows: Iterable[tuple[Any, dict[str, Any] | None, dict[str, Any] | None]],
+    *,
+    using: str,
+    actor: SubjectRef | None = None,
+) -> None:
+    from .actors import current_actor
+    from .audit import _row_kwargs
+    from .models import PermissionAuditEvent
+
+    actor = actor if actor is not None else current_actor()
+    PermissionAuditEvent.objects.using(using).bulk_create(
+        [
+            PermissionAuditEvent(
+                **_row_kwargs(
+                    kind=kind,
+                    actor=actor,
+                    origin=current_actor(),
+                    target_repr=str(row),
+                    before=before,
+                    after=after,
+                    reason="",
+                )
+            )
+            for row, before, after in rows
+        ],
+        batch_size=1000,
+    )
+
+
 def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     """Atomically TOUCH relationships and their stored before/after audit records."""
     from django.db import transaction
 
-    from .actors import current_actor
-    from .audit import _audit_alias, emit
+    from .audit import _audit_alias
     from .backends import backend
     from .consistency import record_zookie
     from .models import PermissionAuditEvent, active_relationship_model
@@ -49,26 +95,20 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     rows = list(writes)
     model = active_relationship_model()
     using = router.db_for_write(model)
-    _audit_alias(using)
+    alias = _audit_alias(using)
     with transaction.atomic(using=using):
         manager = model.objects.using(using)
-        before = []
-        for tup in rows:
-            captured = _capture(manager.filter(**_identity(tup)))
-            before.append(_metadata(captured[0]) if captured else None)
+        before = _snapshots(manager, rows)
         zookie = backend().write_relationships(rows)
-        for tup, previous in zip(rows, before, strict=True):
-            stored = _capture(manager.filter(**_identity(tup)))[0]
-            emit(
-                PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
-                actor=current_actor(),
-                origin=current_actor(),
-                target_repr=str(stored),
-                before=previous,
-                after=_metadata(stored),
-                defer_to_commit=False,
-                using=using,
-            )
+        after = _snapshots(manager, rows)
+        _audit_rows(
+            PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
+            (
+                (stored, _metadata(before[key]) if key in before else None, _metadata(stored))
+                for key, stored in after.items()
+            ),
+            using=alias,
+        )
     record_zookie(zookie)
     return zookie
 
@@ -76,27 +116,21 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
 def _delete_relationships(lookups: dict[str, Any], delete: Any) -> Zookie:
     from django.db import transaction
 
-    from .actors import current_actor
-    from .audit import _audit_alias, emit
+    from .audit import _audit_alias
     from .consistency import record_zookie
     from .models import PermissionAuditEvent, active_relationship_model
 
     model = active_relationship_model()
     using = router.db_for_write(model)
-    _audit_alias(using)
+    alias = _audit_alias(using)
     with transaction.atomic(using=using):
         captured = _capture(model.objects.using(using).filter(**lookups))
         zookie: Zookie = delete()
-        for row in captured:
-            emit(
-                PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-                actor=current_actor(),
-                origin=current_actor(),
-                target_repr=str(row),
-                before=_metadata(row),
-                defer_to_commit=False,
-                using=using,
-            )
+        _audit_rows(
+            PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
+            ((row, _metadata(row), None) for row in captured),
+            using=alias,
+        )
     record_zookie(zookie)
     return zookie
 
@@ -159,30 +193,17 @@ def _delete_audited(
     """Capture identities together, delete and bulk-audit in their transaction."""
     from django.db import transaction
 
-    from .actors import current_actor
-    from .audit import _audit_alias, _row_kwargs
+    from .audit import _audit_alias
     from .models import PermissionAuditEvent
 
     alias = _audit_alias(rows.db)
     with transaction.atomic(using=rows.db):
         captured = _capture(rows)
         result = rows.filter(pk__in=[row.pk for row in captured]).delete()
-        actor = actor if actor is not None else current_actor()
-        PermissionAuditEvent.objects.using(alias).bulk_create(
-            [
-                PermissionAuditEvent(
-                    **_row_kwargs(
-                        kind=PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-                        actor=actor,
-                        origin=current_actor(),
-                        target_repr=str(row),
-                        before=_metadata(row),
-                        after=None,
-                        reason="",
-                    )
-                )
-                for row in captured
-            ],
-            batch_size=1000,
+        _audit_rows(
+            PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
+            ((row, _metadata(row), None) for row in captured),
+            using=alias,
+            actor=actor,
         )
         return result

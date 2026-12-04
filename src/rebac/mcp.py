@@ -14,7 +14,8 @@ Actor resolution
 ----------------
 The authenticated ambient transport actor takes precedence. The default resolver
 declines; metadata identity is an explicit opt-in for server-stamped metadata.
-No resolved actor fails closed with NoActorDenied.
+A declined resolver preserves anonymous ambient identity; absent identity fails
+closed with NoActorDenied.
 
 SDK neutrality
 --------------
@@ -133,7 +134,8 @@ def _resolve_actor(ctx: Any) -> SubjectRef | None:
     actor = current_actor()
     if actor is not None and not is_anonymous_actor(actor):
         return actor
-    return get_mcp_actor_resolver()(ctx) if ctx is not None else None
+    resolved = get_mcp_actor_resolver()(ctx) if ctx is not None else None
+    return resolved if resolved is not None else actor
 
 
 def _find_context(bound: inspect.BoundArguments) -> Any:
@@ -182,7 +184,11 @@ def _object_ref(
             if not wire:
                 raise PermissionDenied(f"Empty resource ID for {resource_type}")
             model = model_for_resource_type(resource_type)
-            if model is not None and not identity_codec(model).is_canonical(wire):
+            from django.db import router
+
+            if model is not None and not identity_codec(model).is_canonical(
+                wire, using=router.db_for_write(model)
+            ):
                 raise PermissionDenied(f"Non-canonical resource ID for {resource_type}: {wire!r}")
             return ObjectRef(resource_type, wire)
     if resource_id is not None:

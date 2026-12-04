@@ -440,7 +440,7 @@ Your Django project
 | Surface | Hook | What it does |
 |---|---|---|
 | Django ORM | `RebacMixin` metaclass | Replaces `objects` with `RebacManager`; installs save/delete owners and explicit-sender cascade receivers; stamps actors during queryset materialisation. |
-| DRF | `RebacPermission` (BasePermission) + `RebacFilterBackend` (BaseFilterBackend) | Per-action permission check on viewsets; queryset filter on list endpoints. |
+| DRF | `RebacIdentity` / `RebacPermission` (BasePermission) + `RebacFilterBackend` (BaseFilterBackend) | Authenticated actor installation; per-action permission checks; queryset scoping. |
 | Celery | Explicit `actor_context()` / `.with_actor()` in the task | Carry a trusted actor reference from the producer. Automatic signal propagation is planned. |
 | MCP (FastMCP) | `rebac.mcp.rebac_mcp_tool` decorator | Uses the ambient transport actor first; without one the configured resolver may supply an actor. The default resolver declines. Checks the target permission before running the body inside `actor_context`. See [proposal 0004](./proposals/0004-mcp-tool-integration.md). |
 | GraphQL (strawberry) | `rebac.graphql.strawberry.RebacExtension` + `RebacChannelsConsumerMixin` | Opens evaluator/Zookie scopes per operation and per subscription emission. Use `require_permission` or actor-scoped querysets inside resolvers. |
@@ -543,7 +543,7 @@ from rebac.field_visibility import omitted_fields, redacted_fields        # fiel
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
-from rebac.drf    import RebacPermission, RebacFilterBackend, RebacViewMixin
+from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend, RebacViewMixin
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import parse_zed, validate_schema   # for tooling
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
@@ -895,6 +895,8 @@ returns denormalized wire-shaped dicts (`resource_type`, `resource_id`,
 `resource_fk` / `subject_fk` internally. `rebac.relationships.resolve_subjects`
 is the inverse model lookup for `SubjectRef`s whose object type maps to a
 registered Django model; unknown types and missing rows are omitted.
+`@rebac_subject` model registration also supplies model/identity mapping for
+permission read compilation and canonical subject-ID validation.
 
 **Why registry shape exists.**
 
@@ -1160,7 +1162,7 @@ class PermissionAuditEvent(models.Model):
 Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
-Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. This is not a cross-database transaction protocol.
+Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,
@@ -1408,9 +1410,10 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
-| `rebac.E029` | Error | A DRF URL uses an asynchronous handler or overrides a supported authentication/dispatch boundary. Use the synchronous DRF base implementations; unsupported views raise `ImproperlyConfigured`. |
-| `rebac.E030` | Error | Transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. |
+| `rebac.E029` | Retired | DRF boundary refusals removed; not reused. |
+| `rebac.E030` | Error | Transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
+| `rebac.W018` | Warning | A DRF URL declares neither `RebacIdentity` nor `RebacPermission`. Its ambient actor remains anonymous; install one in the view or `DEFAULT_PERMISSION_CLASSES`. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -4123,7 +4126,20 @@ MIDDLEWARE = [
 ]
 ```
 
-The context variable is exposed as `current_actor()` in sync and async Django views. DRF has its own authentication boundary, installed automatically by `RebacConfig.ready()` when DRF is available; see [DRF](#drf). It starts with the anonymous actor, clears ambient sudo, and restores context on every exit.
+The context variable is exposed as `current_actor()` in sync and async Django
+views. Actor resolution waits until `process_view`, when Django has resolved the
+URL. Ordinary Django views then use the configured resolver and own-subject
+superuser rule. DRF views start anonymous, without consulting session identity or
+entering session sudo; their permission hook installs the authenticated DRF
+identity (see [DRF](#drf)). The middleware owns the actor and sudo reset until its
+response path finishes, including inner middleware, exception handling and
+rendering. Before `process_view` there is no request actor: middleware that reads
+protected rows before URL resolution must supply its own explicit actor. An
+exception before URL resolution has no resolved request actor either.
+
+When `REBAC_ENABLED=False`, the middleware passes through without actor resolution,
+actor/sudo changes, evaluator or Zookie scopes. The DRF permission and filter
+hooks likewise pass through without resolving or installing an identity.
 
 The superuser request bypass applies only when the configured actor resolver
 returns that active superuser's own subject. A resolver returning an agent,
@@ -4335,35 +4351,68 @@ Outside Strawberry-Django, use `rebac_select_related()` and
 
 ### DRF
 
-With `rebac` installed, synchronous DRF `APIView`, viewset and `@api_view`
-callbacks automatically enter an anonymous actor scope before dispatch, regardless
-of whether they use `RebacPermission`, `RebacFilterBackend` or `RebacViewMixin`.
-There is never a no-actor interval, including with `REBAC_STRICT_MODE=False`.
-After DRF authentication, the configured `get_actor_resolver()(request)` resolves
-the **DRF request**; a declined resolver becomes the anonymous actor. API keys,
-agent grants and `chain_resolvers` therefore retain their declared scope. No
-session actor or session sudo enters the callback. The own-subject superuser rule
-is shared with `ActorMiddleware`; explicit queryset actors remain scoped.
-
-The scope covers permissions, handler execution and deferred response rendering,
-including render exceptions, and restores the enclosing context on exit. Streaming
-DRF responses and asynchronous DRF views are refused with `ImproperlyConfigured`;
-use a synchronous, non-streaming DRF view. Startup check `rebac.E029` reports async
-handlers and view bases that override the installed authentication/dispatch
-boundary. Custom `as_view`, `dispatch`, `initial`, or `perform_authentication`
-implementations must use the supported base implementation; otherwise they are
-refused. `ActorMiddleware.process_view` also clears the session identity before
-checking DRF callbacks, without executing them or skipping later view middleware.
-`ActorMiddleware` still supplies evaluator and Zookie scopes when configured.
-`RebacViewMixin` remains an optional compatibility base.
+Install `ActorMiddleware` after authentication middleware and put either
+`RebacPermission` or `RebacIdentity` in the view's permission classes.
+`RebacPermission` installs the actor and performs action/object checks;
+`RebacIdentity` always allows admission and only installs identity, for applications
+whose permissions are implemented elsewhere. A global default also covers views
+without explicit permission classes:
 
 ```python
-class PostViewSet(RebacViewMixin, viewsets.ModelViewSet):
+REST_FRAMEWORK = {
+    "DEFAULT_PERMISSION_CLASSES": ["rebac.drf.RebacIdentity"],
+}
+
+class PostViewSet(viewsets.ModelViewSet):
     queryset           = Post.objects.all()
     serializer_class   = PostSerializer
     permission_classes = [RebacPermission]
     filter_backends    = [RebacFilterBackend]
 ```
+
+At `process_view`, the middleware recognizes DRF callbacks by their `cls`
+(`APIView`, viewsets and `@api_view`) and installs the anonymous actor with no
+sudo. This covers custom `dispatch` code before `super()`, authentication and
+other pre-permission work, even with `REBAC_STRICT_MODE=False`. It never enters
+sudo for an unrelated session superuser and emits no such bypass audit. A view
+whose permission classes include neither integration remains anonymous even if
+DRF authenticated a user. Startup warning `rebac.W018` lists those URLs; it does
+not refuse any view. The warning inspects declared classes and `as_view` kwargs;
+applications choosing permissions dynamically must ensure their identity hook
+runs. Put the identity class first if later permission classes read protected
+rows. `RebacFilterBackend` scopes to the installed DRF identity; it does not install
+one. `RebacViewMixin` is a compatibility marker with no identity behavior.
+
+After authentication, the permission hook calls the configured
+`REBAC_ACTOR_RESOLVER` with the **DRF request**, once per request. A declined
+resolver installs the anonymous actor. Async resolvers are supported through
+`async_to_sync` in DRF's synchronous thread, including under ASGI. API keys,
+agent grants and `chain_resolvers` retain their declared scope. Only a resolver
+returning the authenticated active superuser's own subject may enter the
+middleware's audited superuser bypass; explicit queryset actors remain scoped.
+
+**Custom resolver warning:** DRF views can be CSRF-exempt. A resolver that reads
+session or cookie state instead of DRF's authenticated `request.user` can re-open
+the session identity vulnerability. The default resolver reads the DRF identity.
+
+The actor remains installed until `ActorMiddleware` returns, including lazy
+`Response.data` access in template-response middleware, rendering, cache writes,
+inner response middleware and `handler500`. Django/asgiref context propagation
+preserves it when a synchronous DRF view runs under ASGI. The middleware restores
+the enclosing actor and sudo even on exceptions. Nothing is attached to response
+objects or patched onto DRF classes. `cache_page`, site cache, overridden view
+methods, `FileResponse` and `StreamingHttpResponse` remain supported by their
+native Django/DRF behavior. Applications must configure cache keys appropriately
+for their authentication and authorization policy.
+
+Streaming consumption **after the middleware returns** has no request actor.
+Use explicitly scoped querysets (`.with_actor(actor).iterator()`), or an explicit
+`actor_context` inside the iterator for protected work at that time. Arbitrary
+late generators do not inherit request sudo. Directly calling `as_view()` without
+`ActorMiddleware` does not establish a request lifetime: supply `actor_context`
+yourself for ambient ORM work. Explicit permission decisions still resolve the
+DRF request. No library check refuses custom or asynchronous views; the installed
+DRF version determines which handlers it supports.
 
 Default action map: `list/retrieve/metadata→read`, `create→create`,
 `update/partial_update→write`, `destroy→delete`. A view's `rebac_action_map`
@@ -4423,7 +4472,8 @@ one. Deployers that overwrite metadata with a verified identity server-side may
 explicitly set `REBAC_MCP_ACTOR_RESOLVER = "rebac.mcp.metadata_actor_resolver"`;
 it reads `ctx.request_context.meta["actor_subject"]` and declines missing or
 malformed values. Even that opt-in cannot override an authenticated ambient transport actor.
-No resolved actor raises `NoActorDenied` (both `PermissionDenied` and `NoActorError`).
+When the resolver declines, an anonymous ambient actor is retained, allowing
+tools whose policy admits anonymous callers. No ambient or resolved actor raises `NoActorDenied` (both `PermissionDenied` and `NoActorError`).
 The permission is checked before the body runs inside `actor_context`. Streaming
 tools scope every advancement and cleanup and restore the consumer's actor before
 yielding. `action="create"` uses `check_new`. Authentication remains the transport's

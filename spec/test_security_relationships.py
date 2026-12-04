@@ -288,6 +288,13 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
             assert {row["caveat_name"] for row in deleted} == {"old", "new"}
             assert all(row["caveat_context"] == {"flag": False} for row in deleted)
             assert all("expires_at" in row and "written_at_xid" in row for row in deleted)
+            assert all(
+                row["resource_type"] == "spec/item"
+                and row["resource_id"] == "1"
+                and row["subject_type"] == "spec/person"
+                and row["subject_id"] == "1"
+                for row in deleted
+            )
             with transaction.atomic(), pytest.raises(IntegrityError):
                 model.objects.create(
                     resource_type="spec/item",
@@ -501,12 +508,9 @@ def test_batch_model_discovery_is_bounded_by_distinct_types(monkeypatch):
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("IDENT.non-canonical-wire-id", "WRITE.write-validated")
 def test_registered_model_subject_ids_are_canonical():
-    from django.contrib.auth.models import Permission
+    from rebac import resolve_subjects
+    from spec.app.models import Key
 
-    from rebac import rebac_subject
-
-    # Register an existing model through the public decorator, as a consumer does.
-    rebac_subject(type="spec/key", id_attr="pk")(Permission)
     with security_world("definition spec/key {} definition spec/doc { relation viewer: spec/key }"):
         with pytest.raises(ValueError, match="Non-canonical subject"):
             write_relationships(
@@ -524,6 +528,9 @@ def test_registered_model_subject_ids_are_canonical():
             ]
         )
         assert active_relationship_model().objects.count() == 1
+        key = Key.objects.create(pk=1)
+        ref = SubjectRef.of("spec/key", "1")
+        assert resolve_subjects([ref]) == {ref: key}
 
 
 @pytest.mark.django_db(transaction=True, databases=["default", "identity"])
