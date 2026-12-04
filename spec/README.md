@@ -205,3 +205,13 @@ captures on databases with row locks; SQLite exercises those mutations serially
 and reports that distinction. No skip or expected-failure hides either outcome.
 The registered model subject fixture is fixed at app import, not registered by an
 individual test. Migration logs include readable registry resource/subject IDs.
+
+L3b probes delete 70,000 relationship rows through both object cleanup and schema
+retirement, checking one complete revoke audit per identity. Overlapping
+200-tuple TOUCH batches arrive in opposite order and rendezvous at their first
+lock batch on PostgreSQL, in either layout; SQLite records serial execution.
+Request-entry probes cover strict/non-strict mode under WSGI and ASGI, inner
+middleware and unresolved 404/500 handlers, with inherited actor and sudo scopes.
+Opaque wrappers, class metadata, unwrapped chains, composed identity permissions,
+API roots and suffix aliases exercise middleware and W018 together. Migration
+probes require sensitive duplicate context only in explicitly enabled DEBUG logs.

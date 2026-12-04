@@ -236,6 +236,7 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
 
     from rebac.models import Relationship, RelationshipRegistry
 
+    caplog.set_level(logging.DEBUG, logger="rebac.migrations.0011_relationship_identity")
     old_constraints = []
 
     class ObserveCollapse(logging.Handler):
@@ -266,7 +267,9 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
                     subject_type="spec/person",
                     subject_id="1",
                     caveat_name=name,
-                    caveat_context={"flag": name == "tie"},
+                    caveat_context=(
+                        {"flag": True} if name == "tie" else {"flag": False, "secret": "do-not-log"}
+                    ),
                     written_at_xid=xid,
                 )
                 survivors[model] = row.pk
@@ -281,12 +284,24 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
             deleted = [
                 row
                 for record in caplog.records
-                if record.getMessage().startswith(f"Collapsed {model.__name__} identity")
+                if record.getMessage().startswith(f"Removed {model.__name__} duplicate records")
                 for row in record.args[-1]
             ]
             assert all(isinstance(row, dict) for row in deleted)
             assert {row["caveat_name"] for row in deleted} == {"old", "new"}
-            assert all(row["caveat_context"] == {"flag": False} for row in deleted)
+            assert all(
+                row["caveat_context"] == {"flag": False, "secret": "do-not-log"} for row in deleted
+            )
+            warnings = [
+                record.getMessage()
+                for record in caplog.records
+                if record.levelno >= logging.WARNING
+            ]
+            assert warnings
+            assert all(
+                "do-not-log" not in message and "caveat_context" not in message
+                for message in warnings
+            )
             assert all("expires_at" in row and "written_at_xid" in row for row in deleted)
             assert all(
                 row["resource_type"] == "spec/item"

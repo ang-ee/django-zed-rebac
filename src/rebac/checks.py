@@ -1090,11 +1090,26 @@ def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[c
         or not getattr(settings, "ROOT_URLCONF", None)
     ):
         return []
-    from rest_framework.views import APIView
+    from rest_framework.permissions import AND, OR, OperandHolder
+    from rest_framework.routers import APIRootView
 
+    from ._view_boundary import drf_view_class, view_boundary
     from .drf import RebacIdentity
 
     issues: list[checks.CheckMessage] = []
+    seen: set[int] = set()
+
+    def installs_identity(permission: Any) -> bool:
+        if isinstance(permission, type):
+            return issubclass(permission, RebacIdentity)
+        if isinstance(permission, OperandHolder):
+            left = installs_identity(permission.op1_class)
+            right = installs_identity(permission.op2_class)
+            if permission.operator_class is AND:
+                return left or right
+            if permission.operator_class is OR:
+                return left and right
+        return False
 
     def visit(patterns: Any, prefix: str = "") -> None:
         for pattern in patterns:
@@ -1102,14 +1117,30 @@ def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[c
             if isinstance(pattern, URLResolver):
                 visit(pattern.url_patterns, route)
                 continue
-            cls = getattr(pattern.callback, "cls", None)
-            if not isinstance(cls, type) or not issubclass(cls, APIView):
+            if id(pattern.callback) in seen:
+                continue
+            seen.add(id(pattern.callback))
+            callback, opaque = view_boundary(pattern.callback)
+            cls = drf_view_class(callback)
+            if opaque:
+                issues.append(
+                    checks.Warning(
+                        f"URL {route!r} has an opaque view wrapper; its actor remains anonymous "
+                        "until a DRF identity permission runs.",
+                        obj=pattern,
+                        hint="Preserve the wrapped view's metadata with functools.wraps. "
+                        "For DRF, install RebacIdentity or RebacPermission too.",
+                        id="rebac.W018",
+                    )
+                )
+                continue
+            if cls is None or cls is APIRootView:
                 continue
             view: Any = cls
-            permissions: Any = getattr(pattern.callback, "initkwargs", {}).get(
+            permissions: Any = getattr(callback, "initkwargs", {}).get(
                 "permission_classes", view.permission_classes
             )
-            if not any(isinstance(p, type) and issubclass(p, RebacIdentity) for p in permissions):
+            if not any(installs_identity(p) for p in permissions):
                 issues.append(
                     checks.Warning(
                         f"DRF URL {route!r} ({cls.__name__}) has no REBAC identity permission; "

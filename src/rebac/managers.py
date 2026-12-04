@@ -1167,7 +1167,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         if bypass or actor is None or field not in gated_read_fields(self.model):
             return models.ExpressionWrapper(models.F(field), output_field=output_field)
         readers = (
-            type(self)(model=self.model, using=self._db)
+            type(self)(model=self.model, using=cast(Any, self)._db)
             .with_actor(actor)
             .with_action(f"read__{field}")
             .scoped_for_aggregate()

@@ -34,10 +34,6 @@ _DEFAULT_ACTION_MAP = {
 }
 
 
-class RebacViewMixin:
-    """Compatibility marker. Install RebacIdentity or RebacPermission for identity."""
-
-
 class RebacIdentity(BasePermission):  # type: ignore[misc]  # untyped third-party base
     """Install the resolved DRF identity; leave admission to the application's policy."""
 

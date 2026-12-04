@@ -6,11 +6,20 @@ from collections.abc import Iterable
 from itertools import batched
 from typing import Any
 
-from django.db import models, router
+from django.db import connections, models, router
 from django.db.models import Q, QuerySet
 
 from .resources import model_for_subject_type, stores_rows
 from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
+
+_IDENTITY_FIELDS = (
+    "resource_type",
+    "resource_id",
+    "relation",
+    "subject_type",
+    "subject_id",
+    "optional_subject_relation",
+)
 
 
 def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
@@ -26,7 +35,7 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
 
 def _capture(rows: QuerySet[Any]) -> list[Any]:
     # RelationshipRegistry's manager already joins both identity foreign keys.
-    return list(rows.order_by("pk").select_for_update(of=("self",)))
+    return list(rows.order_by(*_IDENTITY_FIELDS).select_for_update(of=("self",)))
 
 
 def _metadata(row: Any) -> dict[str, Any]:
@@ -42,7 +51,8 @@ def _snapshots(
 ) -> dict[tuple[str, ...], Any]:
     """Bound OR expressions and parameters; capture each batch in one statement."""
     stored = {}
-    for batch in batched(tuples, 100, strict=False):
+    ordered = sorted(tuples, key=lambda tup: tuple(_identity(tup).values()))
+    for batch in batched(ordered, 100, strict=False):
         identities = [_identity(tup) for tup in batch]
         match = Q()
         for identity in identities:
@@ -92,7 +102,8 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     from .consistency import record_zookie
     from .models import PermissionAuditEvent, active_relationship_model
 
-    rows = list(writes)
+    # Missing rows have no snapshot lock; order their inserts consistently too.
+    rows = sorted(writes, key=lambda tup: tuple(_identity(tup).values()))
     model = active_relationship_model()
     using = router.db_for_write(model)
     alias = _audit_alias(using)
@@ -199,11 +210,24 @@ def _delete_audited(
     alias = _audit_alias(rows.db)
     with transaction.atomic(using=rows.db):
         captured = _capture(rows)
-        result = rows.filter(pk__in=[row.pk for row in captured]).delete()
+        # Delete exactly the captured keys, without repeating the caller's
+        # predicates (and their parameters) in every bounded statement.
+        size = min(1000, connections[rows.db].ops.bulk_batch_size([rows.model._meta.pk], captured))
+        total = 0
+        counts: dict[str, int] = {}
+        for batch in batched(captured, max(1, size), strict=False):
+            deleted, labels = (
+                rows.model._default_manager.using(rows.db)
+                .filter(pk__in=[row.pk for row in batch])
+                .delete()
+            )
+            total += deleted
+            for label, count in labels.items():
+                counts[label] = counts.get(label, 0) + count
         _audit_rows(
             PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
             ((row, _metadata(row), None) for row in captured),
             using=alias,
             actor=actor,
         )
-        return result
+        return total, counts

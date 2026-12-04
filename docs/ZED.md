@@ -1082,11 +1082,14 @@ ambient sudo bypass.
 
 ### DRF viewsets
 
-With `ActorMiddleware`, DRF API views, viewsets and `@api_view` functions start
-anonymous at `process_view`. Add `RebacPermission` or the always-allow
+With `ActorMiddleware`, requests start anonymous with no sudo at middleware
+entry, including middleware and error handlers before `process_view`. DRF API
+views, viewsets and `@api_view` functions retain that anonymous scope. Add `RebacPermission` or the always-allow
 `RebacIdentity` to the view's permission classes (or `DEFAULT_PERMISSION_CLASSES`)
 to install the configured resolver's answer after DRF authentication. Views without
-either stay anonymous and receive startup warning `rebac.W018`. Identity persists
+either stay anonymous and receive startup warning `rebac.W018`. Preserve wrapper
+metadata with `functools.wraps`; opaque wrappers also remain anonymous and warn.
+Identity persists
 through inner middleware, lazy rendering and cache writes until middleware exit;
 streaming after that needs an explicit actor. Custom view methods and streaming
 responses are supported; async resolvers work too. The default resolver uses DRF's
