@@ -485,7 +485,7 @@ def deletion_owner(
     token = _delete_scopes.set((*_delete_scopes.get(), scope))
     try:
         yield
-        cleanup_identities(scope.identities, using=using)
+        cleanup_identities(scope.identities, using=using, actor=scope.actor)
     finally:
         _delete_scopes.reset(token)
 
@@ -1416,7 +1416,7 @@ class RebacMixin(RebacTrackedMixin):
         if save_check.get() is not None:
             # Inside a check everything is rolled back: the real save audits it.
             return
-        self._rebac_bypass_entry.audit(self._rebac_sudo_reason)
+        self._rebac_bypass_entry.audit(self._rebac_sudo_reason, actor=self._rebac_actor)
 
     def is_sudo(self) -> bool:
         return self._rebac_sudo_reason is not None

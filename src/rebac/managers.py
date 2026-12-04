@@ -133,7 +133,7 @@ class _BypassEntry:
             | None
         ) = None
 
-    def audit(self, reason: str) -> None:
+    def audit(self, reason: str, *, actor: SubjectRef | None = None) -> None:
         """Write the bypass row unless this actor already has one in this evaluator scope.
 
         A row written inside a transaction counts once the transaction commits,
@@ -143,7 +143,7 @@ class _BypassEntry:
         """
         from .models import PermissionAuditEvent
 
-        actor = _current_actor()
+        actor = actor if actor is not None else _current_actor()
         evaluator = current_evaluator()
         connection = transaction.get_connection(router.db_for_write(PermissionAuditEvent))
         mark = self._mark
@@ -164,7 +164,9 @@ class _BypassEntry:
                     return
             elif same:
                 return
-        _emit_bypass(reason)
+        from .audit import emit_bypass
+
+        emit_bypass(reason, actor=actor)
         scope = weakref.ref(evaluator) if evaluator is not None else None
         if connection.in_atomic_block:
 

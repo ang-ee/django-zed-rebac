@@ -1,6 +1,6 @@
 from django.db import models
 
-from rebac import RebacMixin
+from rebac import RebacMixin, rebac_subject
 
 
 class Folder(RebacMixin, models.Model):
@@ -16,3 +16,8 @@ class Doc(RebacMixin, models.Model):
 
     class Meta:
         rebac_resource_type = "spec/doc"
+
+
+@rebac_subject(type="spec/key", id_attr="pk")
+class Key(models.Model):
+    """A consumer-owned subject, registered once with the fixed model universe."""

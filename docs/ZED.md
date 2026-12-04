@@ -1082,7 +1082,20 @@ ambient sudo bypass.
 
 ### DRF viewsets
 
-DRF integration requires NO additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
+With `ActorMiddleware`, DRF API views, viewsets and `@api_view` functions start
+anonymous at `process_view`. Add `RebacPermission` or the always-allow
+`RebacIdentity` to the view's permission classes (or `DEFAULT_PERMISSION_CLASSES`)
+to install the configured resolver's answer after DRF authentication. Views without
+either stay anonymous and receive startup warning `rebac.W018`. Identity persists
+through inner middleware, lazy rendering and cache writes until middleware exit;
+streaming after that needs an explicit actor. Custom view methods and streaming
+responses are supported; async resolvers work too. The default resolver uses DRF's
+user; a custom resolver reading session/cookie state can re-open the session
+identity vulnerability. Explicit queryset actors remain scoped even for superusers.
+A POST that saves no gated model needs application authorization.
+See [the DRF contract](ARCHITECTURE.md#drf).
+
+DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 
 ```python
 from rebac.drf import RebacPermission, RebacFilterBackend
@@ -1142,7 +1155,8 @@ This makes REBAC available for any resource boundary your project has, not just 
 
 ### Multi-tenant scoping (soft tenants)
 
-For projects where one Django DB serves multiple tenants, set `REBAC_TYPE_PREFIX` per request:
+Set `REBAC_TYPE_PREFIX` once in process configuration; one process uses one prefix.
+For multiple tenants within a process, model the tenant and its membership relations:
 
 ```python
 REBAC_TYPE_PREFIX = "tenant_acme/"

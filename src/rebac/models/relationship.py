@@ -331,7 +331,6 @@ class Relationship(_CaveatedRelationship):
                     "subject_type",
                     "subject_id",
                     "optional_subject_relation",
-                    "caveat_name",
                 ],
                 name="rebac_relationship_uniq",
             ),
@@ -625,11 +624,12 @@ def _owned_tuple_bulk_create[T: Relationship | RelationshipRegistry](
         return []
     if update_conflicts:
         constraint = (
-            {"resource_fk", "relation", "subject_fk", "optional_subject_relation", "caveat_name"}
+            {"resource_fk", "relation", "subject_fk", "optional_subject_relation"}
             if rows.model is RelationshipRegistry
-            else set(WIRE_VALUE_FIELDS)
+            else set(WIRE_VALUE_FIELDS) - {"caveat_name"}
         )
         if set(unique_fields or ()) != constraint or not set(update_fields or ()) <= {
+            "caveat_name",
             "caveat_context",
             "expires_at",
             "written_at_xid",
@@ -637,7 +637,7 @@ def _owned_tuple_bulk_create[T: Relationship | RelationshipRegistry](
             raise ValueError(
                 "Relationship upserts may update tuple metadata only, using the tuple unique constraint"
             )
-        if update_fields and "caveat_context" in update_fields:
+        if update_fields and {"caveat_name", "caveat_context"} & set(update_fields):
             update_fields = [*update_fields, "caveat_key"]
     for row in candidates:
         row.caveat_key = instance_key(row.caveat_name, row.caveat_context)
@@ -827,7 +827,6 @@ class RelationshipRegistry(_CaveatedRelationship):
                     "relation",
                     "subject_fk",
                     "optional_subject_relation",
-                    "caveat_name",
                 ],
                 name="rebac_relationship_reg_uniq",
             ),

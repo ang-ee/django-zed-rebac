@@ -1,6 +1,7 @@
 """Run-level dimensions; never import the legacy test project's settings."""
 
 import os
+from copy import deepcopy
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 
@@ -46,6 +47,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "rest_framework.authtoken",
     "rebac",
     "spec.app.apps.SpecConfig",
 ]
@@ -76,6 +79,10 @@ if database_url:
         # Keep this suite's disposable test databases separate from tests/.
         "TEST": {"NAME": f"test_rebac_spec_{unquote(parsed_url.path.lstrip('/'))}"},
     }
+
+# A run-level alias of the same database for routing-contract probes. No second database.
+DATABASES["identity"] = deepcopy(DATABASES["default"])
+DATABASES["identity"]["TEST"] = {"MIRROR": "default"}
 
 SPEC_VENDOR = "postgresql" if database_url else "sqlite"
 REBAC_LOCAL_BACKEND_STORAGE = SPEC_LAYOUT

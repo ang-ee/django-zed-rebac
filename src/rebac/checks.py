@@ -1074,3 +1074,84 @@ def check_stale_override_references(
         )
         for row in stale
     ]
+
+
+@_register(checks.Tags.urls, ids=("rebac.W018",))
+def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """List DRF URLs whose declared permissions leave their actor anonymous."""
+    from importlib.util import find_spec
+
+    from django.conf import settings
+    from django.urls import URLResolver, get_resolver
+
+    if (
+        not app_settings.REBAC_ENABLED
+        or find_spec("rest_framework") is None
+        or not getattr(settings, "ROOT_URLCONF", None)
+    ):
+        return []
+    from rest_framework.views import APIView
+
+    from .drf import RebacIdentity
+
+    issues: list[checks.CheckMessage] = []
+
+    def visit(patterns: Any, prefix: str = "") -> None:
+        for pattern in patterns:
+            route = prefix + str(pattern.pattern)
+            if isinstance(pattern, URLResolver):
+                visit(pattern.url_patterns, route)
+                continue
+            cls = getattr(pattern.callback, "cls", None)
+            if not isinstance(cls, type) or not issubclass(cls, APIView):
+                continue
+            view: Any = cls
+            permissions: Any = getattr(pattern.callback, "initkwargs", {}).get(
+                "permission_classes", view.permission_classes
+            )
+            if not any(isinstance(p, type) and issubclass(p, RebacIdentity) for p in permissions):
+                issues.append(
+                    checks.Warning(
+                        f"DRF URL {route!r} ({cls.__name__}) has no REBAC identity permission; "
+                        "its actor remains anonymous.",
+                        obj=pattern,
+                        hint="Add RebacIdentity or RebacPermission to permission_classes "
+                        "or REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES.",
+                        id="rebac.W018",
+                    )
+                )
+
+    visit(get_resolver().url_patterns)
+    return issues
+
+
+@_register(ids=("rebac.E030",))
+def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Transactional audits must follow their router on the owner's connection."""
+    from django.db import router
+
+    from .models import (
+        PermissionAuditEvent,
+        SchemaDefinition,
+        SchemaOverride,
+        active_relationship_model,
+    )
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    owners = (active_relationship_model(), SchemaDefinition, SchemaOverride)
+    issues: list[checks.CheckMessage] = []
+    for model in owners:
+        owner_alias = router.db_for_write(model)
+        if owner_alias != alias or not router.allow_migrate_model(
+            owner_alias, PermissionAuditEvent
+        ):
+            issues.append(
+                checks.Error(
+                    f"{model._meta.label} writes to {owner_alias!r}, but PermissionAuditEvent "
+                    f"must route and migrate there (its write alias is {alias!r}).",
+                    hint="Co-locate transactional audit writes with their owners.",
+                    obj=model,
+                    id="rebac.E030",
+                )
+            )
+    return issues

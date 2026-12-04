@@ -219,6 +219,8 @@ def grant(
 def revoke(*, actor: ActorLike, role: str | ObjectRef, caveat_name: str = "") -> int:
     """Revoke ``actor``'s membership in ``role``.
 
+    ``caveat_name`` is deprecated and ignored; a non-empty value warns.
+
     Returns the number of rows deleted (0 if no membership existed, 1
     otherwise — the unique constraint on :class:`Relationship` guarantees
     at most one matching row).
@@ -350,9 +352,10 @@ def unimply(*, parent: str | ObjectRef, child: str | ObjectRef) -> int:
                 subject_type=child_ref.resource_type,
                 subject_id=child_ref.resource_id,
                 optional_subject_relation="",
-                caveat_name="",
             )
-            .exists()
+            .select_for_update()
+            .first()
+            is not None
         )
         delete_relationship(tuple_)
     return 1 if exists else 0

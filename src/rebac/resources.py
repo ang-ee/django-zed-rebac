@@ -76,7 +76,8 @@ def model_for_subject_type(subject_type: str) -> tuple[Any, str] | None:
     ``Meta.rebac_resource_type`` wins (its object identity is its subject
     identity); the configured ``REBAC_USER_TYPE`` / ``REBAC_GROUP_TYPE`` then
     map onto Django's user model and contrib ``Group`` with the actor-side id
-    attribute. ``None`` when nothing maps.
+    attribute; then Django models registered with ``@rebac_subject`` and their
+    declared identity attribute. ``None`` when nothing maps.
     """
     model = model_for_resource_type(subject_type)
     if model is not None:
@@ -90,6 +91,13 @@ def model_for_subject_type(subject_type: str) -> tuple[Any, str] | None:
         from django.contrib.auth.models import Group
 
         return Group, subject_id_attr(Group)
+    from django.db import models
+
+    from .actors import _subject_registry
+
+    for cls, (type_, attr) in _subject_registry.items():
+        if type_with_prefix(type_) == subject_type and issubclass(cls, models.Model):
+            return cls, attr
     return None
 
 

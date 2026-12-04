@@ -300,6 +300,11 @@ def _by_read_alias[M: models.Model](rows: Iterable[M]) -> dict[str | None, list[
     return grouped
 
 
+def omitted_fields(instance: models.Model) -> frozenset[str]:
+    """Fields serializers should omit; reads only the loaded instance's markers."""
+    return frozenset(getattr(instance, "_rebac_omitted_fields", ()) or ())
+
+
 def redacted_fields(instance: models.Model) -> frozenset[str]:
     """Names hidden by field-read enforcement on this loaded instance.
 
