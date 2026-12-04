@@ -8,6 +8,7 @@ from typing import Any
 
 from django.db import connections, models, router
 from django.db.models import Q, QuerySet
+from django.db.models.functions import Collate
 
 from .resources import model_for_subject_type, stores_rows
 from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
@@ -34,8 +35,30 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
 
 
 def _capture(rows: QuerySet[Any]) -> list[Any]:
+    from .models.relationship import _REGISTRY_WIRE_FIELD_MAP, RelationshipRegistry
+
+    # Batch boundaries and row locks must share one order. A locale collation
+    # can reverse two identities that fall on opposite sides of a batch.
+    collation = {
+        "postgresql": "C",
+        "sqlite": "BINARY",
+        "mysql": "utf8mb4_0900_bin",
+    }[connections[rows.db].vendor]
+    fields = (
+        [_REGISTRY_WIRE_FIELD_MAP.get(field, field) for field in _IDENTITY_FIELDS]
+        if issubclass(rows.model, RelationshipRegistry)
+        else _IDENTITY_FIELDS
+    )
     # RelationshipRegistry's manager already joins both identity foreign keys.
-    return list(rows.order_by(*_IDENTITY_FIELDS).select_for_update(of=("self",)))
+    return list(
+        rows.order_by(*(Collate(field, collation) for field in fields)).select_for_update(
+            of=("self",)
+        )
+    )
+
+
+def _identity_order(tuple_: RelationshipTuple) -> tuple[bytes, ...]:
+    return tuple(value.encode("utf-8") for value in _identity(tuple_).values())
 
 
 def _metadata(row: Any) -> dict[str, Any]:
@@ -51,7 +74,7 @@ def _snapshots(
 ) -> dict[tuple[str, ...], Any]:
     """Bound OR expressions and parameters; capture each batch in one statement."""
     stored = {}
-    ordered = sorted(tuples, key=lambda tup: tuple(_identity(tup).values()))
+    ordered = sorted(tuples, key=_identity_order)
     for batch in batched(ordered, 100, strict=False):
         identities = [_identity(tup) for tup in batch]
         match = Q()
@@ -103,7 +126,7 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     from .models import PermissionAuditEvent, active_relationship_model
 
     # Missing rows have no snapshot lock; order their inserts consistently too.
-    rows = sorted(writes, key=lambda tup: tuple(_identity(tup).values()))
+    rows = sorted(writes, key=_identity_order)
     model = active_relationship_model()
     using = router.db_for_write(model)
     alias = _audit_alias(using)

@@ -1120,20 +1120,8 @@ def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[c
             if id(pattern.callback) in seen:
                 continue
             seen.add(id(pattern.callback))
-            callback, opaque = view_boundary(pattern.callback)
+            callback = view_boundary(pattern.callback)
             cls = drf_view_class(callback)
-            if opaque:
-                issues.append(
-                    checks.Warning(
-                        f"URL {route!r} has an opaque view wrapper; its actor remains anonymous "
-                        "until a DRF identity permission runs.",
-                        obj=pattern,
-                        hint="Preserve the wrapped view's metadata with functools.wraps. "
-                        "For DRF, install RebacIdentity or RebacPermission too.",
-                        id="rebac.W018",
-                    )
-                )
-                continue
             if cls is None or cls is APIRootView:
                 continue
             view: Any = cls

@@ -164,3 +164,88 @@ def test_overlapping_touch_batches_lock_in_identity_order(record_property):
         assert events.count() == 600
         assert events.filter(before__isnull=False).count() == 400
         assert events.values("target_repr").distinct().count() == 200
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.slow
+@pytest.mark.contract("WRITE.write-atomic", "AUDIT.follows-transaction", "AUDIT.tier3-mutation")
+@pytest.mark.parametrize("pair", [("B", "a"), ("user_2", "user-1")], ids=["case", "punctuation"])
+def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
+    first, second = sorted(pair, key=lambda value: value.encode("utf-8"))
+    # Writer 0 locks `first` in its first batch and `second` in its next.
+    # Writer 1 has both in its first batch. A locale ORDER BY can lock
+    # `second` before `first`, forming a cycle across the batch boundary.
+    subjects = [
+        [first, second, *(f"0{i:03}" for i in range(99)), *(f"z0{i:03}" for i in range(99))],
+        [first, second, *(f"z1{i:03}" for i in range(198))],
+    ]
+
+    def tuples(ids):
+        return [
+            RelationshipTuple(
+                ObjectRef("spec/doc", "1"), "viewer", SubjectRef.of("spec/person", id_)
+            )
+            for id_ in ids
+        ]
+
+    with security_world(ZED):
+        write_relationships(tuples(sorted(set(subjects[0] + subjects[1]))))
+        model = active_relationship_model()
+        natural = list(
+            model.objects.filter(subject_id__in=pair)
+            .order_by("subject_id")
+            .values_list("subject_id", flat=True)
+        )
+        record_property(
+            "spec.identity_collation", f"database={natural!r}; binary={[first, second]!r}"
+        )
+        if connection.features.has_select_for_update:
+            first_locked = Event()
+            second_started = Event()
+            second_locked = Event()
+
+            def touch(index):
+                db = connections["default"]
+                met = False
+
+                def meet(execute, sql, params, many, context):
+                    nonlocal met
+                    initial = not met and "FOR UPDATE" in sql and model._meta.db_table in sql
+                    if initial:
+                        met = True
+                        if index == 1:
+                            assert first_locked.wait(timeout=10)
+                            second_started.set()
+                    result = execute(sql, params, many, context)
+                    if initial:
+                        if index == 0:
+                            first_locked.set()
+                            assert second_started.wait(timeout=10)
+                            # The second writer blocks on the shared row in
+                            # either order. Give it time to take its preceding
+                            # locks before the first writer starts batch two.
+                            second_locked.wait(timeout=1)
+                        else:
+                            second_locked.set()
+                    return result
+
+                try:
+                    with db.execute_wrapper(meet):
+                        write_relationships(tuples(reversed(subjects[index])))
+                finally:
+                    db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(touch, index) for index in range(2)]
+                for job in jobs:
+                    job.result(timeout=30)
+            record_property("spec.writer_overlap", "different batches, concurrent row locks")
+        else:
+            for ids in subjects:
+                write_relationships(tuples(reversed(ids)))
+            record_property("spec.writer_overlap", "serialized: backend has no row locks")
+        assert model.objects.count() == 398
+        events = PermissionAuditEvent.objects.filter(kind="rel.grant")
+        assert events.count() == 798
+        assert events.filter(before__isnull=False).count() == 400
+        assert events.values("target_repr").distinct().count() == 398

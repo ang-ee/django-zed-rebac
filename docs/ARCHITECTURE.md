@@ -1441,7 +1441,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
-| `rebac.W018` | Warning | A DRF URL lacks identity on an admitted permission branch, or a URL has an opaque wrapper. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. |
+| `rebac.W018` | Warning | An identified DRF URL lacks identity on an admitted permission branch. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. Dynamically hidden targets cannot be reported. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -4241,9 +4241,9 @@ views. Actor resolution waits until `process_view`, when Django has resolved the
 URL. Ordinary Django views then use the configured resolver and own-subject
 superuser rule. DRF views start anonymous, without consulting session identity or
 entering session sudo; their permission hook installs the authenticated DRF
-identity (see [DRF](#drf)). The middleware owns the actor and sudo reset until its
-response path finishes, including inner middleware, exception handling and
-rendering. From middleware entry until `process_view`, the actor is anonymous
+identity (see [DRF](#drf)). Once installed, the identity persists through
+rendering, response middleware and exception handling; the middleware resets
+the actor and sudo when its response path finishes. From middleware entry until `process_view`, the actor is anonymous
 and sudo is cleared, including inherited ambient authority. Inner middleware and
 `handler404`/`handler500` before view resolution use anonymous policy in both
 strict and non-strict mode. Middleware outside `ActorMiddleware` must provide
@@ -4484,8 +4484,9 @@ class PostViewSet(viewsets.ModelViewSet):
 
 Requests start anonymous with no sudo at middleware entry. At `process_view`,
 the middleware recognizes DRF callbacks by `cls` or `view_class` (`APIView`,
-viewsets and `@api_view`), following `__wrapped__` chains, and installs the
-anonymous actor with no sudo for those callbacks. This covers custom `dispatch` code before `super()`, authentication and
+viewsets and `@api_view`), following `__wrapped__` chains, bound methods
+(`__func__`), partials (`func`) and directly referenced DRF callbacks or classes.
+It installs the anonymous actor with no sudo for those callbacks. This covers custom `dispatch` code before `super()`, authentication and
 other pre-permission work, even with `REBAC_STRICT_MODE=False`. It never enters
 sudo for an unrelated session superuser and emits no such bypass audit. A view
 whose permission classes include neither integration remains anonymous even if
@@ -4499,16 +4500,21 @@ contain either identity class; an OR must include identity on both branches.
 DRF's unmodified `APIRootView` needs no identity warning, and format-suffix
 aliases of the same callback produce only one warning.
 
-Preserve callback metadata with `functools.wraps`. Closures capturing a callable instance or function,
-variadic functions, partials and callable objects are treated as opaque wrappers:
-they remain anonymous and produce `rebac.W018`, even when the wrapped view is
-ordinary Django. A forwarding function naming a DRF callback globally or through an imported
-module is treated
-the same way. An identity permission can still install the DRF actor; no view is
-refused. Plain Django functions and callbacks with ordinary Django `view_class`
-metadata retain normal resolver behavior. A dynamically dispatched view must
-expose its target's metadata; callback classification cannot inspect future
-control flow.
+Ordinary Django views, including stock admin pages, bound methods, partials,
+callable objects and functions declaring `*args`/`**kwargs`, retain the configured
+resolver's identity and own-subject superuser bypass at `process_view`. A
+callable's signature alone does not identify it as DRF. The check follows
+callable closures and direct global references, including callbacks named on an
+imported module, without executing the view.
+
+Preserve callback metadata with `functools.wraps`, or expose the DRF target's
+`cls` or `view_class`. Static detection cannot see every forwarding pattern:
+a view calling a DRF callback through an arbitrary object's attribute or a dict,
+or selecting its target dynamically, may appear to be ordinary Django. In that
+case its pre-permission work runs with the resolved Django identity, including
+an applicable session superuser bypass, and W018 cannot warn about the hidden
+target. Such applications must expose their DRF target's metadata and install
+an identity permission; the middleware cannot infer future control flow.
 
 After authentication, the permission hook calls the configured
 `REBAC_ACTOR_RESOLVER` with the **DRF request**, once per request. A declined

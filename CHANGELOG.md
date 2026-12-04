@@ -7,101 +7,121 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 Planned release: **0.42.0**. The package version is unchanged until release.
 
-## Breaking / Upgrading
+### Breaking / Upgrading
 
-- **Schema validation:** stored schemas with undefined subject types, cross-type
-  wildcard-bearing subject sets, or wildcard arrow sources are refused. Declare
-  every subject type, including `auth/user` and `auth/group` when used. Arrow
-  source relations must not permit wildcards. `manage.py check` reports refused
-  stored schemas as `rebac.E029`.
-- **No-outage schema rewrite:** before upgrading, while running **0.41.4**, replace
-  a wildcard-bearing `relation viewer: group#member` in stages:
-  1. Add `relation grp: group`, keep `viewer`, and set
+Upgrade in this order. The policy preparation can be done without an outage on
+**0.41.4**; the database migrations still require maintenance.
+
+1. **Prepare backed-edge write permissions on 0.41.4.** For each declaring
+   resource type with permissions, prepare the relations or roles that a
+   permission literally named `write` will use. Populate their grants on the
+   affected rows for actors that delete, re-parent or relink them, and update
+   callers to pin the intended actor or use administrative `sudo(reason=...)`.
+   Then publish `permission write` and sync, before upgrading: adding `write`
+   already enables the existing backed-edge gates on 0.41.4, so its grants and
+   callers must be ready first. `edit` or `update` does not substitute for `write`.
+   Types with no permissions, third-party queryset writes and raw SQL remain
+   outside these gates. Library-owned deletes now collect rows Django could
+   otherwise fast-delete or leave to `DB_CASCADE`, including M2M through rows.
+   This loads those rows and adds statements, memory use and latency; measure
+   large deletions before deployment. A watched `DB_SET_DEFAULT`, or a
+   third-party delete whose `DB_CASCADE` would remove resource or watched rows,
+   is refused while dependants exist: change those rows through the ORM first,
+   or use an explicit administrative sudo scope.
+2. **Repair schemas on 0.41.4.** Declare every referenced subject type, including
+   `auth/user` and `auth/group` when used. Undefined types, cross-type
+   wildcard-bearing subject sets and wildcard arrow sources are now refused;
+   `rebac.E029` reports refused stored schemas. Replace a wildcard-bearing
+   `relation viewer: group#member` without interrupting access:
+
+   - Add `relation grp: group`, keep `viewer`, and set
      `permission read = viewer + grp->member`; run `manage.py rebac sync`.
-  2. Rewrite each `X#viewer@group:G#member` tuple as `X#grp@group:G`. The union
-     preserves access while the tuples move. Coordinate writers to use `grp`.
-  3. Remove `viewer`, set `permission read = grp->member`, and sync again.
-  4. Upgrade the library, run the migrations below, then `manage.py check`.
-  Apply equivalent staged rewrites to every affected permission. Sync does not
-  rewrite relationship data. Run sync without `--skip-checks`; admin-edited rows
-  require the documented `--force-overwrite` workflow. The policy rewrite can be
-  done without an outage; the database migrations still need maintenance.
-- **Subject lookup:** `lookup_subjects()` returns
-  `WildcardSubject(subject_type, excluded)` instead of bare wildcard `SubjectRef`
-  values. Use `covers(subject)` for concrete membership and inspect explicit
-  `SubjectRef` entries for qualified actors. Wildcard classes never cover
-  qualified actors, including the class enumerated for `authenticated`; check
-  `authenticated` directly for a qualified actor.
-- **DRF identity:** requests start with the anonymous actor and no sudo. DRF's
-  permission hook installs the configured resolver's authenticated identity.
-  Add `rebac.drf.RebacIdentity` to `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]`,
-  keeping existing admission permissions, or use `RebacPermission` for
-  action/object checks.
-  Explicit view permission lists must include one too. Views without either
-  remain anonymous and receive `rebac.W018`. Preserve wrapper metadata with
-  `functools.wraps`; opaque wrappers remain anonymous and warn. API keys and
-  grants keep their resolved scope. Custom resolvers must use DRF authentication,
-  not substitute session/cookie identity. Explicit superuser querysets remain
-  scoped; ambient bypass requires the authenticated user's own subject. Streaming
-  after middleware exit needs an explicit actor.
-- **MCP identity:** authenticated ambient transport identity takes precedence
-  over a custom resolver. Anonymous context permits the resolver to run and is
-  retained if it declines. Client metadata is ignored by default. Applications
-  using verified, server-stamped metadata must explicitly configure
-  `metadata_actor_resolver`; never opt in for unverified client metadata.
-- **Relationship identity and IDs:** caveats and expiry are mutable metadata.
-  TOUCH replaces them; exact revoke ignores them. Non-empty revoke
-  `caveat_name`/`--caveat` is deprecated and warns. Duplicate batch identities and
-  non-canonical model-backed resource/subject IDs are refused. Run
-  `unset-ids --noncanonical --check` after migrating, before resuming service;
-  trusted-ID behavior on malformed storage depends on the read mechanisms.
-- **Migrations 0011 and 0012:** back up the database and schedule maintenance with
-  relationship writers stopped. 0011 collapses duplicate identities, retaining
-  the highest write witness (highest primary key on ties), then replaces the
-  unique constraints. This can narrow access, including replacing an
-  unconditional row with a conditional one. WARNING logs identify retained and
-  removed row IDs; full removed records, including potentially sensitive caveat
-  context, are logged only at DEBUG. If needed, securely retain that debug log
-  alongside the backup. 0012 adds audit actor/origin fields and audit kinds.
-  Allow time for both migrations' table/constraint DDL; PostgreSQL takes exclusive
-  locks until each migration commits. Reverse migration cannot restore collapsed
-  data; restoration requires the backup. Resume writers after migrations and
-  checks succeed.
-- **Audit routing:** audit events now record decided and ambient actors and cover
-  relationship metadata changes, override updates, identity cleanup, policy
-  writes and sync retirement. Transactional mutations and their audit events
-  commit together. `PermissionAuditEvent` and each transactional owner must route
-  to the same database; correct router configuration reported by `rebac.E030`
-  before resuming service.
+   - Rewrite each `X#viewer@group:G#member` tuple as `X#grp@group:G`. The union
+     preserves access while tuples move. Coordinate writers to use `grp`.
+   - Remove `viewer`, set `permission read = grp->member`, and sync again.
 
-Writes that changed a backed edge without the check invariant 5d asks for now
-raise. A resource type with permissions but none named `write` (one that
-names it `edit` or `update`) refuses every write that changes its backed
-edges, M2M writes through its through tables included: declare
-`permission write`. Grant `write` on the declaring rows to the actors that
-delete, re-parent or relink rows, pin the intended actor on related managers;
-administrative writes use `sudo(reason=...)`. A delete is refused
-while a watched `DB_SET_DEFAULT` would change a dependant row, and a
-third-party row's delete while `DB_CASCADE` would remove resource or watched
-rows: update or delete those rows through the ORM first, or delete under
-`sudo()`. A `RebacMixin` model's base-manager `delete()` needs an actor or
-`sudo()` when it changes a backed edge.
+   Apply equivalent staged rewrites to every affected permission. Sync does not
+   rewrite relationship data. Run it without `--skip-checks`; admin-edited rows
+   require the documented `--force-overwrite` workflow.
+3. **Rename unbindable caveat parameters before upgrading.** Names such as
+   `google` are refused at schema load. Update the parameter declaration, CEL
+   expression, pinned relationship context and context supplied by callers.
+   For live traffic, introduce a replacement caveat with the new name, move its
+   relationships and callers, then remove the old caveat. Partial contexts now
+   short-circuit decided branches and report only remaining missing inputs;
+   former CONDITIONAL answers may become HAS or NO. Pinned context still wins.
+4. **Update subject-lookup consumers.** `lookup_subjects()` returns
+   `WildcardSubject(subject_type, excluded)` instead of bare wildcard
+   `SubjectRef` values. Use `covers(subject)` for concrete membership and inspect
+   explicit `SubjectRef` entries for qualified actors. Wildcard classes never
+   cover qualified actors, including the class enumerated for `authenticated`;
+   check `authenticated` directly for a qualified actor.
+5. **Configure HTTP identity.** Add `rebac.drf.RebacIdentity` to
+   `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]`, keeping existing admission
+   permissions, or use `RebacPermission` for action/object checks. Explicit view
+   permission lists must include one too. Identified DRF views stay anonymous
+   until their permission hook installs the configured resolver's authenticated
+   identity; views without either permission receive `rebac.W018`. API keys and
+   grants retain their scope. Custom resolvers must use DRF authentication,
+   not substitute session/cookie identity.
+   All requests, including ordinary Django requests, start anonymous with no sudo
+   until `process_view`. Inner middleware and unresolved error handlers now use
+   anonymous policy even in non-strict mode, instead of unscoped reads. At
+   `process_view`, ordinary Django views, including admin, bound methods,
+   partials and functions with `*args`/`**kwargs`, retain their configured identity
+   and own-subject superuser bypass. Explicit queryset actors remain scoped.
+   Preserve DRF wrapper metadata with `functools.wraps` or expose its `cls` /
+   `view_class`: forwarding through an arbitrary object's attribute or a dict,
+   or choosing a target dynamically, cannot be detected reliably. Such hidden
+   targets use the Django session identity, including its superuser bypass,
+   before a DRF identity hook runs, and W018 cannot report them. Review custom
+   forwarding views before deployment. Streaming after middleware exit needs an
+   explicit actor.
+6. **Configure MCP identity.** Authenticated ambient transport identity takes
+   precedence over a custom resolver. Anonymous context permits the resolver to
+   run and is retained if it declines. Client metadata is ignored by default.
+   Applications using verified, server-stamped metadata must explicitly configure
+   `metadata_actor_resolver`; never opt in for unverified client metadata.
+7. **Prepare relationship writers and audit routing.** Caveats and expiry are
+   mutable metadata: TOUCH replaces them; exact revoke ignores them. Non-empty
+   revoke `caveat_name`/`--caveat` is deprecated and warns. Duplicate batch
+   identities and non-canonical model-backed resource/subject IDs are refused.
+   Transactional mutations and their audit events commit together.
+   `PermissionAuditEvent` and each transactional owner must route to the same
+   database; prepare router configuration for the new `rebac.E030` check.
+8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
+   collapses duplicate identities, retaining the highest write witness (highest
+   primary key on ties), then replaces the unique constraints. This can narrow
+   access, including replacing an unconditional row with a conditional one.
+   WARNING logs identify retained and removed row IDs; full removed records,
+   including potentially sensitive caveat context, appear only at DEBUG. If
+   needed, securely retain that debug log alongside the backup. Migration 0012
+   adds audit actor/origin fields and audit kinds. Allow time for both migrations'
+   table/constraint DDL; PostgreSQL takes exclusive locks until each migration
+   commits. Reverse migration cannot restore collapsed data; restoration requires
+   the backup.
+9. **Check before resuming service.** Run `manage.py check` and
+   `manage.py rebac unset-ids --noncanonical --check` after migrating. Resolve
+   E029 schema and E030 audit-routing errors before resuming writers. Trusted-ID
+   behavior on malformed storage depends on the read mechanisms.
 
-- Partial CEL contexts short-circuit decided branches and report only remaining
-  missing inputs: former CONDITIONAL answers may become HAS or NO. Pinned context
-  keeps precedence. Full contexts use the same evaluator, including macro errors.
+### Corrected contract
+
+- Ordinary Django views, including admin, bound methods, partials and variadic
+  callbacks, retain their configured identity at `process_view`. Identified DRF
+  wrappers stay anonymous until their identity permission runs; W018 reports
+  missing identity permissions without warning on ordinary Django views.
 - Residual caveat evaluation refuses after 100,000 nonterminal diagram nodes or
   200,000 distinct uncached Boolean reductions with `PermissionDepthExceeded`.
   Ordinary row counts do not consume the budget; independently caveated data
   written by others on a reached path can. Point, bulk and preflight checks raise;
   enumeration keeps the definite lower bound and DRF object checks deny (403).
-- The caveats extra requires `cel-python>=0.4,<0.6` for its evaluator and activation
-  internals. Unbindable parameter names such as `google` are refused at schema load.
-
-### Corrected contract
-
-- A write never widens what anyone can do (invariant 5d, proposal 0011). A
-  delete checks `write` on the declaring rows of every edge its collection
+  Full and partial contexts use the same evaluator, including macro errors.
+- Audit events record decided and ambient actors and cover relationship metadata
+  changes, override updates, identity cleanup, policy writes and sync retirement.
+- Backed-edge writes through the documented ORM owners are gated (invariant 5d,
+  proposal 0011); types with no permissions, third-party queryset writes and raw
+  SQL are exempt. A delete checks `write` on the declaring rows of every edge its collection
   changes, under the delete's own actor, for CASCADE, SET_NULL and the
   database-level options too; a reverse FK `add(bulk=True)` checks the moved
   row and uses the manager's pin over an ambient `sudo()`; through-model
@@ -145,11 +165,13 @@ rows: update or delete those rows through the ORM first, or delete under
 - Expiration modifiers are accepted on alternatives before `|`.
 
 - Create admission defers to the candidate model save gate, allowing creation in
-  an authorized empty parent. Requests preserve their resolved identity through
-  inner middleware, rendering and error handling, and reset it at middleware exit.
+  an authorized empty parent. Requests begin anonymous; once the view or DRF
+  permission hook installs an identity, it persists through rendering, response
+  middleware and error handling until middleware exit.
 - Audited object cleanup and schema retirement delete captured relationship IDs
   in bounded batches. Overlapping relationship TOUCH batches acquire snapshot
-  locks in relationship identity order.
+  locks and choose batches in the same binary relationship-identity order,
+  independent of the database's locale collation.
 - Registered `@rebac_subject` Django models supply identity mappings for canonical subject validation, reverse subject lookup and permission read compilation.
 - Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`. Added `omitted_fields()` for serializers.
 

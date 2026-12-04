@@ -786,7 +786,7 @@ Supplying deciding context can avoid that residual. Enumeration continues to
 return only definite grants; DRF object permission checks deny (HTTP 403 for
 authenticated callers), while an object excluded by queryset scoping is 404.
 For the known-error-beside-unknown CEL difference from SpiceDB,
-see [the residual budget](./ARCHITECTURE.md#compiled-permissions--the-localbackend-read-path).
+see [the deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite-planned).
 
 **`LocalBackend` caveat support.** Backed by [`cel-python`](https://pypi.org/project/cel-python/). Most CEL types work out of the box (`int`, `string`, `bool`, `list`, `map`, `timestamp`, `duration`). The `ipaddress` type is **not** in `cel-python`'s built-ins — `LocalBackend` raises `CaveatUnsupportedError`. Rewrite the caveat to take strings and do CIDR matching server-side, or move to the future `SpiceDBBackend` once it lands.
 Schema checks parse CEL with cel-python and validate only free identifiers
@@ -1113,9 +1113,15 @@ views, viewsets and `@api_view` functions retain that anonymous scope. Add `Reba
 `RebacIdentity` to the view's permission classes (or `DEFAULT_PERMISSION_CLASSES`)
 to install the configured resolver's answer after DRF authentication. Views without
 either stay anonymous and receive startup warning `rebac.W018`. Preserve wrapper
-metadata with `functools.wraps`; opaque wrappers also remain anonymous and warn.
-Identity persists
-through inner middleware, lazy rendering and cache writes until middleware exit;
+metadata with `functools.wraps`, or expose its DRF `cls` / `view_class`. Ordinary
+Django views, including admin, methods, partials and variadic functions, receive
+the configured identity at `process_view`. Forwarding through an arbitrary object
+attribute or a dict can hide a DRF target: it then receives the Django identity
+(including an applicable superuser bypass) before the DRF permission hook, and
+W018 cannot warn. Such wrappers must expose their target metadata.
+Before view resolution, inner middleware remains anonymous. Once installed,
+identity persists through lazy rendering, response middleware and cache writes
+until middleware exit;
 streaming after that needs an explicit actor. Custom view methods and streaming
 responses are supported; async resolvers work too. The default resolver uses DRF's
 user; a custom resolver reading session/cookie state can re-open the session
