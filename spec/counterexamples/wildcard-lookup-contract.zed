@@ -1,0 +1,28 @@
+use typechecking
+// @rebac_package: spec
+// @rebac_package_version: 1.0.0
+// @rebac_schema_revision: 1
+definition auth/user {
+}
+definition spec/doc {
+    relation blocker: auth/user
+    relation reader: auth/user | auth/user:*
+    permission base = reader
+    permission inspect = base
+    permission read = base
+}
+definition spec/folder {
+    relation blocker: auth/user
+    relation reader: auth/user | auth/user:*
+    permission base = reader
+    permission inspect = base
+    permission read = base
+}
+definition spec/group {
+    relation member: auth/user | auth/user:*
+    permission read = member
+}
+definition spec/org {
+    relation member: auth/user | auth/user:*
+    permission read = member
+}

@@ -1,0 +1,67 @@
+{
+  "actors": [
+    "auth/user:1",
+    "spec/group:1",
+    "spec/group:1#member",
+    "spec/org:1",
+    "spec/org:1#member"
+  ],
+  "facts": [
+    "spec/doc:1#link@spec/group:1",
+    "spec/group:1#member@auth/user:1"
+  ],
+  "hypothesis_seed": 20261204,
+  "hypothesis_version": "6.170.28",
+  "observations": {
+    "queryset": {
+      "actor": "spec/group:1#member",
+      "library": [],
+      "permission": "read",
+      "resource_type": "spec/doc",
+      "spicedb": [
+        "1"
+      ]
+    }
+  },
+  "projected_facts": [],
+  "reproduce_failure_blob": "AXicc2R0hEAmBkcUyOjIgOAxo4gzOsowAADA7gaC",
+  "rows": [
+    {
+      "folder": null,
+      "id": "1",
+      "parent": null,
+      "type": "spec/folder"
+    },
+    {
+      "folder": null,
+      "id": "1",
+      "parent": null,
+      "type": "spec/doc"
+    },
+    {
+      "folder": null,
+      "id": "2",
+      "parent": null,
+      "type": "spec/doc"
+    }
+  ],
+  "test": "test_queryset_read[mixed]",
+  "universe": {
+    "auth/user": [
+      "1"
+    ],
+    "spec/doc": [
+      "1",
+      "2"
+    ],
+    "spec/folder": [
+      "1"
+    ],
+    "spec/group": [
+      "1"
+    ],
+    "spec/org": [
+      "1"
+    ]
+  }
+}

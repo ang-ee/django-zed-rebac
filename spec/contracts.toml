@@ -1,0 +1,8 @@
+[contracts]
+SEM-1 = "Every concrete public check equals SpiceDB CheckPermission, with no conditional result without caveats."
+SEM-2 = "Every actor-scoped model queryset equals SpiceDB LookupResources for its permission."
+SEM-3 = "Public subject lookup returns the same definite subjects as SpiceDB LookupSubjects; unspecified wildcard representation is reported."
+SEM-4 = "Union, intersection, exclusion and nested permission references follow SpiceDB's algebra."
+SEM-5 = "Direct subjects, nonrecursive subject sets and tuple arrows follow SpiceDB's semantics."
+SEM-6 = "Field arrows read exactly the edges implied by the generated foreign-key rows."
+SEM-7 = "Wildcard subjects grant read-shaped permissions exactly as in SpiceDB."

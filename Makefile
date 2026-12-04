@@ -2,7 +2,7 @@
 	test test-fast test-pg \
 	test-slow test-postgres test-reference \
 	test-schema-vendors test-random test-release \
-	pg-up pg-down require-postgres require-docker require-vendor-drivers
+	pg-up pg-down require-postgres require-docker require-vendor-drivers spec
 
 # Test tiers: docs/ARCHITECTURE.md § Test tiers. Commands: CONTRIBUTING.md § Commands.
 
@@ -15,6 +15,9 @@ PG := --ds=tests.settings_postgres
 PG_WORKERS ?= 4
 # Extra pytest arguments for any test target: make test-pg ARGS=tests/test_read_contract.py
 ARGS ?=
+
+# Greenfield public-contract suite: independent root, four workers maximum.
+SPEC_WORKERS ?= 4
 
 # An explicit -m replaces the addopts expression in pyproject.toml, so each
 # expression below is written in full. Targets without -m use the addopts one:
@@ -60,6 +63,10 @@ check: lint format-check typecheck
 # The tier 1 selection, serial, for debugging.
 test:
 	$(PYTEST) $(ARGS)
+
+spec:
+	@case "$(SPEC_WORKERS)" in 1|2|3|4) ;; *) echo "SPEC_WORKERS must be 1..4" >&2; exit 1;; esac
+	uv run --no-sync pytest -c spec/pytest.ini spec/ -n $(SPEC_WORKERS) --dist worksteal --timeout=300 $(ARGS)
 
 # Tier 2: the PostgreSQL delta. Tests that are also slow run in test-postgres.
 # The timeout counts each worker's test-database creation, several seconds on

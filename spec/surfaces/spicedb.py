@@ -1,0 +1,132 @@
+"""An external oracle. No Django or rebac code participates in its answers."""
+
+from uuid import uuid4
+
+from authzed.api import v1
+from authzed.api.v1.permission_service_pb2 import LOOKUP_PERMISSIONSHIP_HAS_PERMISSION
+
+from spec.scenarios.data import Scenario, Subject
+
+# One pin for the external fixture and future CI provisioning. The caller owns
+# the running server; this suite never starts/stops a container or substitutes an oracle.
+SPICEDB_IMAGE = (
+    "authzed/spicedb:v1.57.1@"
+    "sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba"
+)
+RPC_TIMEOUT = 10
+
+
+def object_ref(type_: str, id_: str):
+    return v1.ObjectReference(object_type=type_, object_id=id_)
+
+
+def subject_ref(subject: Subject):
+    return v1.SubjectReference(
+        object=object_ref(subject.type, subject.id), optional_relation=subject.relation
+    )
+
+
+class SpiceDB:
+    def __init__(self, channel):
+        self.schema = v1.SchemaServiceStub(channel)
+        self.permissions = v1.PermissionsServiceStub(channel)
+        # serve-testing isolates every bearer token, including shrink invocations.
+        self.rpc = {
+            "metadata": (("authorization", f"Bearer spec-{uuid4().hex}"),),
+            "timeout": RPC_TIMEOUT,
+        }
+
+    def materialize(self, scenario: Scenario) -> None:
+        self.schema.WriteSchema(v1.WriteSchemaRequest(schema=scenario.zed), **self.rpc)
+        facts = (*scenario.facts, *scenario.projected_facts)
+        if facts:
+            self.permissions.WriteRelationships(
+                v1.WriteRelationshipsRequest(
+                    updates=[
+                        v1.RelationshipUpdate(
+                            operation=v1.RelationshipUpdate.OPERATION_CREATE,
+                            relationship=v1.Relationship(
+                                resource=object_ref(fact.type, fact.id),
+                                relation=fact.relation,
+                                subject=subject_ref(fact.subject),
+                            ),
+                        )
+                        for fact in facts
+                    ]
+                ),
+                **self.rpc,
+            )
+
+    def check(self, actor: Subject, permission: str, resource_type: str, resource_id: str) -> bool:
+        response = self.permissions.CheckPermission(
+            v1.CheckPermissionRequest(
+                consistency=v1.Consistency(fully_consistent=True),
+                subject=subject_ref(actor),
+                permission=permission,
+                resource=object_ref(resource_type, resource_id),
+            ),
+            **self.rpc,
+        )
+        assert response.permissionship in {
+            v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION,
+            v1.CheckPermissionResponse.PERMISSIONSHIP_NO_PERMISSION,
+        }, response
+        return response.permissionship == v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION
+
+    def resources(self, actor: Subject, permission: str, resource_type: str) -> set[str]:
+        responses = self.permissions.LookupResources(
+            v1.LookupResourcesRequest(
+                consistency=v1.Consistency(fully_consistent=True),
+                subject=subject_ref(actor),
+                permission=permission,
+                resource_object_type=resource_type,
+            ),
+            **self.rpc,
+        )
+        ids = set()
+        for response in responses:
+            assert response.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
+            ids.add(response.resource_object_id)
+        return ids
+
+    def subjects(
+        self,
+        permission: str,
+        resource_type: str,
+        resource_id: str,
+        subject_type: str,
+        subject_relation: str = "",
+    ):
+        """Return (concrete subjects, wildcard exclusions) without losing exclusions.
+
+        None means no wildcard. An empty exclusions set means an unrestricted
+        wildcard. The library's undocumented representation must not be guessed.
+        """
+        responses = self.permissions.LookupSubjects(
+            v1.LookupSubjectsRequest(
+                consistency=v1.Consistency(fully_consistent=True),
+                resource=object_ref(resource_type, resource_id),
+                permission=permission,
+                subject_object_type=subject_type,
+                optional_subject_relation=subject_relation,
+                wildcard_option=v1.LookupSubjectsRequest.WILDCARD_OPTION_INCLUDE_WILDCARDS,
+            ),
+            **self.rpc,
+        )
+        concrete = set()
+        wildcard_exclusions = None
+        for response in responses:
+            assert response.subject.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
+            id_ = response.subject.subject_object_id
+            if id_ == "*":
+                assert wildcard_exclusions is None, response
+                wildcard_exclusions = set()
+                for excluded in response.excluded_subjects:
+                    assert excluded.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
+                    wildcard_exclusions.add(
+                        Subject(subject_type, excluded.subject_object_id, subject_relation)
+                    )
+            else:
+                assert not response.excluded_subjects, response
+                concrete.add(Subject(subject_type, id_, subject_relation))
+        return concrete, wildcard_exclusions
