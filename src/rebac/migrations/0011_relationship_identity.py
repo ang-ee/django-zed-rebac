@@ -61,6 +61,11 @@ def collapse_duplicates(apps: Any, schema_editor: Any) -> None:
                         name,
                         identity,
                         keep,
+                        [row["id"] for row in removed],
+                    )
+                    logger.debug(
+                        "Removed %s duplicate records: %s",
+                        name,
                         removed,
                     )
 

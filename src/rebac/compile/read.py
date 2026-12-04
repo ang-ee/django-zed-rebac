@@ -1498,7 +1498,7 @@ def _denial(schema: Schema, actor: SubjectRef) -> CheckResult:
     # changing their type-independent semantics.
     reason = (
         f"unknown subject type: {actor.subject_type}"
-        if schema.get_definition(actor.subject_type) is None
+        if not is_anonymous_actor(actor) and schema.get_definition(actor.subject_type) is None
         else None
     )
     return CheckResult.no(reason=reason)
@@ -1520,8 +1520,9 @@ def _answer(
     """The three-state answer of one point check from its bounds."""
     if lower:
         return CheckResult.has()
-    if not upper:
-        return _denial(policy.schema, actor)
+    denial = _denial(policy.schema, actor)
+    if not upper or (deep and denial.reason is not None):
+        return denial
     # The residual evaluator is deliberately separate from the authority:
     # only the SQL lower bound above may allow.  A reduced Boolean formula
     # reports only the caveat instances that can still change this result.

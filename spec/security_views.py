@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from rebac import current_actor
-from rebac.drf import RebacFilterBackend, RebacIdentity, RebacPermission, RebacViewMixin
+from rebac.drf import RebacFilterBackend, RebacIdentity, RebacPermission
 from spec.app.models import Doc
 
 
@@ -27,7 +27,7 @@ class DocSerializer(serializers.ModelSerializer):
         fields = ("id", "folder")
 
 
-class Docs(RebacViewMixin, viewsets.ModelViewSet):
+class Docs(viewsets.ModelViewSet):
     queryset = Doc.objects.all()
     serializer_class = DocSerializer
     permission_classes = (RebacPermission,)

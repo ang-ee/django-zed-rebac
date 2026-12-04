@@ -544,7 +544,7 @@ from rebac.field_visibility import omitted_fields, redacted_fields        # fiel
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
-from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend, RebacViewMixin
+from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import parse_zed, validate_schema   # for tooling
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
@@ -567,10 +567,11 @@ bases:
 | `NoActorResolvedError` | `to_subject_ref()` for a value that is not a subject, and `check_permission()` / `@require_permission` with no actor in scope | `RebacError` |
 | `rebac.errors.NoActorDenied` | `rebac_mcp_tool`, for a tool call with no actor | `PermissionDenied` (Django's too), `RebacError` |
 
-The surfaces that answer "no actor" without raising are unchanged: the DRF
-classes refuse the request or return no rows, and the middleware and the
-Channels mixin install no actor, so that in strict mode the first scoped read
-raises `MissingActorError`.
+`ActorMiddleware` starts requests with the anonymous actor and no sudo. DRF
+identity hooks also install the anonymous actor when their resolver declines;
+protected reads then apply the anonymous policy, in strict and non-strict mode.
+A declined ordinary Django resolver and the Channels mixin can install no actor;
+the first scoped read then raises `MissingActorError` in strict mode.
 
 `rebac.testing.install_schema(schema, *, backend=None, using=None)` is the
 supported way for a dependent project's tests to run against a schema of
@@ -850,7 +851,7 @@ class Relationship(models.Model):
 
 **Frozen contract.** The shape mirrors `authzed.api.v1.Relationship` exactly. Renames are breaking. Indexes are critical (every permission statement that reads tuples uses them) and ship in the initial migration — never as a documentation step.
 
-**Identity and TOUCH.** A relationship is identified by resource type/id, relation, subject type/id and optional subject relation. Caveat name, context and expiration are metadata. `write_relationships` replaces all three on an existing identity (SpiceDB TOUCH); a repeated identity in one batch raises `ValueError`. `delete_relationship` removes that identity regardless of caveat. The migration collapses old duplicates to the highest `written_at_xid` (highest primary key breaks ties) before dropping the old unique constraint and logs every removed row in full, including caveat, context and expiration. The retained row can narrow access; back up the database, stop relationship writers and schedule a maintenance window for the constraint locks. Writes refuse non-canonical model-backed resource and subject IDs under every setting, exempting wildcard subjects. Validation uses the relationship write alias for native integer bounds and bounds model discovery by distinct types in a batch.
+**Identity and TOUCH.** A relationship is identified by resource type/id, relation, subject type/id and optional subject relation. Caveat name, context and expiration are metadata. `write_relationships` replaces all three on an existing identity (SpiceDB TOUCH); a repeated identity in one batch raises `ValueError`. `delete_relationship` removes that identity regardless of caveat. The migration collapses old duplicates to the highest `written_at_xid` (highest primary key breaks ties) before dropping the old unique constraint and logs retained/deleted row IDs at WARNING. Full removed records, including caveat, context and expiration, are available only at DEBUG; store those logs securely. The retained row can narrow access; back up the database, stop relationship writers and schedule a maintenance window for the constraint locks. Writes refuse non-canonical model-backed resource and subject IDs under every setting, exempting wildcard subjects. Validation uses the relationship write alias for native integer bounds and bounds model discovery by distinct types in a batch.
 
 **`caveat_key`.** A library-owned digest of the caveat name and the pinned context, empty for a tuple without a caveat. It is not part of the wire shape. Every supported write path writes it with the tuple, and statements select caveated tuples by it (see [Caveats](#caveats)).
 
@@ -1440,7 +1441,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
-| `rebac.W018` | Warning | A DRF URL declares neither `RebacIdentity` nor `RebacPermission`. Its ambient actor remains anonymous; install one in the view or `DEFAULT_PERMISSION_CLASSES`. |
+| `rebac.W018` | Warning | A DRF URL lacks identity on an admitted permission branch, or a URL has an opaque wrapper. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -1624,9 +1625,19 @@ uses `queryset_filter()` and its compiled predicate.
 `CheckResult` carries the three-state result, missing caveat parameters and an
 optional `reason`. Unknown resource types and actions, and denials for unknown
 subject types, preserve their diagnostic reason. Callers may retry conditional results with additional context.
+The built-in anonymous actor is not an unknown type. An undeclared subject type
+on a cyclic row receives the diagnostic denial instead of a depth error.
 For caveats, a declared parameter with a `None` value is missing even when
-its key exists. A CEL lookup or function failure after all declared parameters
-are supplied raises `CaveatUnsupportedError`; it is not a missing parameter.
+its key exists. Missing parameters are explicitly bound as unknown, even when
+their names also denote CEL types or functions (`type`, `int`, `size`, etc.).
+Parameters that cel-python cannot bind, such as the package prefix `google`,
+are refused at schema load with an error naming the parameter. Map and list
+parameters, including nested values, are converted from JSON to CEL values.
+With all inputs supplied, a CEL lookup or function failure raises
+`CaveatUnsupportedError` unless a decided Boolean branch discards it; it is not
+a missing parameter. Full and partial
+contexts use the same evaluator: a decided `&&`/`||` branch discards errors in
+the other branch, including errors inside macros.
 Schema validation compiles CEL with cel-python and walks its syntax tree to
 reject free identifier roots absent from the caveat's declared parameter list,
 leading-dot identifiers, non-bare macro binders, and unsupported `reduce`.
@@ -3078,19 +3089,33 @@ set does not depend on the order of arms, rows or tuples. When nothing is
 left undecided the answer is `NO`: a change observed between the statements
 cannot become an allow.
 
-Each residual has a hard budget of 20,000 Boolean diagram nodes and 100,000
-work steps (diagram operations and graph visits). Exhaustion raises
+Each residual has a hard budget of 100,000 nonterminal Boolean diagram nodes
+and 200,000 distinct uncached Boolean reductions. Only new nodes and new
+reductions consume these limits; row reads, graph visits, terminal operations
+and cached reductions do not. Ordinary data volume cannot exhaust this budget.
+Stored membership walks read only the actor, its wildcard and subject sets; arrows
+and subject enumeration read all their source rows in a separate cache.
+Exhaustion raises
 `PermissionDepthExceeded`, in point checks, bulk checks and preflight hops
 alike; it never becomes an allow or a guessed denial. This bound also applies
-to exact stored subject-set components with many independent caveats. It is
+to intermediate diagrams in exact stored subject-set components with many
+independent caveats. Data other users write on a reached path can enlarge those
+diagrams and trigger the refusal; this is not a schema-only limit. It is
 independent of `REBAC_DEPTH_LIMIT` and the read mechanism settings. Enumeration
 still returns its compiled definite lower bound without running a residual.
+The Boolean row helper used by Django auth and DRF catches this refusal and
+returns `False`. `RebacPermission.has_object_permission` therefore denies;
+an authenticated DRF detail request checked this way receives HTTP 403, not a
+server error. A resource omitted earlier by queryset scoping receives HTTP 404.
 
 Partial CEL contexts are evaluated before classifying a caveat as conditional.
 For example, `a && b` with `a=false` denies, and `a || b` with `a=true` allows
 without `b`. Missing names come only from the remaining undecided expression:
 `(a && b) || c` with `a=false` needs `c`, not `b`. Pinned context still wins,
 and a pinned or supplied `None` still means missing.
+The evaluator uses cel-python's `Evaluator`, activation and macro internals;
+the caveats extra requires `cel-python>=0.4,<0.6`. The upper bound excludes
+the next unverified minor release after 0.5.
 
 A type whose model is unmanaged has no table the library reads without being
 asked to: its objects are the ones that tuples, constants and backings name,
@@ -4193,9 +4218,9 @@ write permission; save/delete owner checks and collector child gates still run.
 ```python
 class ActorMiddleware:
     """
-    Reads request.user through REBAC_ACTOR_RESOLVER and
-    populates a ContextVar consulted by RebacManager when no explicit
-    .with_actor()/.sudo() is set on the queryset.
+    Starts anonymous with no sudo; resolves ordinary Django views at process_view.
+    DRF's permission hook resolves its authenticated request. RebacManager uses
+    the resulting ContextVar when no explicit .with_actor()/.sudo() is set.
     """
 ```
 
@@ -4218,9 +4243,11 @@ superuser rule. DRF views start anonymous, without consulting session identity o
 entering session sudo; their permission hook installs the authenticated DRF
 identity (see [DRF](#drf)). The middleware owns the actor and sudo reset until its
 response path finishes, including inner middleware, exception handling and
-rendering. Before `process_view` there is no request actor: middleware that reads
-protected rows before URL resolution must supply its own explicit actor. An
-exception before URL resolution has no resolved request actor either.
+rendering. From middleware entry until `process_view`, the actor is anonymous
+and sudo is cleared, including inherited ambient authority. Inner middleware and
+`handler404`/`handler500` before view resolution use anonymous policy in both
+strict and non-strict mode. Middleware outside `ActorMiddleware` must provide
+its own actor when reading protected rows.
 
 When `REBAC_ENABLED=False`, the middleware passes through without actor resolution,
 actor/sudo changes, evaluator or Zookie scopes. The DRF permission and filter
@@ -4455,9 +4482,10 @@ class PostViewSet(viewsets.ModelViewSet):
     filter_backends    = [RebacFilterBackend]
 ```
 
-At `process_view`, the middleware recognizes DRF callbacks by their `cls`
-(`APIView`, viewsets and `@api_view`) and installs the anonymous actor with no
-sudo. This covers custom `dispatch` code before `super()`, authentication and
+Requests start anonymous with no sudo at middleware entry. At `process_view`,
+the middleware recognizes DRF callbacks by `cls` or `view_class` (`APIView`,
+viewsets and `@api_view`), following `__wrapped__` chains, and installs the
+anonymous actor with no sudo for those callbacks. This covers custom `dispatch` code before `super()`, authentication and
 other pre-permission work, even with `REBAC_STRICT_MODE=False`. It never enters
 sudo for an unrelated session superuser and emits no such bypass audit. A view
 whose permission classes include neither integration remains anonymous even if
@@ -4466,7 +4494,21 @@ not refuse any view. The warning inspects declared classes and `as_view` kwargs;
 applications choosing permissions dynamically must ensure their identity hook
 runs. Put the identity class first if later permission classes read protected
 rows. `RebacFilterBackend` scopes to the installed DRF identity; it does not install
-one. `RebacViewMixin` is a compatibility marker with no identity behavior.
+one. Composed permissions are checked on every admitted branch: an AND can
+contain either identity class; an OR must include identity on both branches.
+DRF's unmodified `APIRootView` needs no identity warning, and format-suffix
+aliases of the same callback produce only one warning.
+
+Preserve callback metadata with `functools.wraps`. Closures capturing a callable instance or function,
+variadic functions, partials and callable objects are treated as opaque wrappers:
+they remain anonymous and produce `rebac.W018`, even when the wrapped view is
+ordinary Django. A forwarding function naming a DRF callback globally or through an imported
+module is treated
+the same way. An identity permission can still install the DRF actor; no view is
+refused. Plain Django functions and callbacks with ordinary Django `view_class`
+metadata retain normal resolver behavior. A dynamically dispatched view must
+expose its target's metadata; callback classification cannot inspect future
+control flow.
 
 After authentication, the permission hook calls the configured
 `REBAC_ACTOR_RESOLVER` with the **DRF request**, once per request. A declined
@@ -5116,8 +5158,15 @@ SpiceDB itself. **Planned; not part of the current build.**
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises
     `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit). The same
-    refusal applies when an uncertain residual exceeds 20,000 Boolean nodes or
-    100,000 work steps, including caveated stored subject-set components;
+    refusal applies when an uncertain residual exceeds 100,000 nonterminal
+    Boolean nodes or 200,000 distinct uncached reductions, including intermediate
+    diagrams in caveated stored subject-set components;
+  - CEL package-prefix parameter names that cel-python cannot bind (currently
+    `google`) are refused at schema load, although SpiceDB accepts them;
+  - a known CEL operand that errors beside an unknown operand can remain
+    `CONDITIONAL_PERMISSION` locally where SpiceDB reports an evaluation error.
+    For example, `(1 / n) > m` with only `n=0` needs `m` locally. This
+    conservative result never grants; supplying `m` raises the runtime error;
   - data cycles: a closure over tuples, a backed path or nested sets that
     converges within the bound answers exactly, where SpiceDB fails at its
     dispatch limit; a row on a cycle of a self foreign key is too deep in an

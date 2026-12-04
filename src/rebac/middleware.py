@@ -1,4 +1,4 @@
-"""ActorMiddleware — populates `current_actor()` from `request.user`.
+"""ActorMiddleware — starts anonymous, then installs the resolved view identity.
 
 Also brackets each request with an evaluator scope
 (per-request permission check cache) and a Zookie scope (write-then-read
@@ -54,7 +54,7 @@ _request_identity: ContextVar[tuple[Any, SubjectRef | None] | None] = ContextVar
 
 @contextmanager
 def _request_scope() -> Iterator[None]:
-    actor_token = _current_actor.set(None)
+    actor_token = _current_actor.set(anonymous_actor())
     sudo_token = _sudo_state.set(None)
     identity_token = _request_identity.set((None, None))
     try:
@@ -92,14 +92,15 @@ def _install_actor(request: Any, actor: SubjectRef | None) -> None:
 
 
 class ActorMiddleware:
-    """Reads `request.user` (via the configured resolver) and sets the
-    `current_actor()` ContextVar for the duration of the request. Also
+    """Starts each request with the anonymous actor and no sudo, then resolves
+    its view identity into the `current_actor()` ContextVar. Also
     opens per-request evaluator + Zookie scopes, handles the superuser
     bypass, and (opt-in) rehydrates / persists a Zookie via header or
     session transport.
 
-    Resolution starts in process_view. DRF starts anonymous; its permission
-    hook installs the DRF request's resolved identity after authentication.
+    Resolution starts in process_view for ordinary Django views. DRF and
+    opaque wrappers remain anonymous; a DRF permission hook installs the
+    configured resolver's identity after authentication.
 
     Add to MIDDLEWARE *after* the middleware named by
     ``REBAC_AUTHENTICATION_MIDDLEWARE``.
@@ -152,9 +153,9 @@ class ActorMiddleware:
     ----------------
 
     When ``REBAC_SUPERUSER_BYPASS`` and ``REBAC_ALLOW_SUDO`` are both
-    True (the defaults) and the request user is an active superuser,
-    the request runs inside a ``sudo(reason="superuser-bypass")``
-    bracket. This mirrors the bypass that
+    True (the defaults) and the resolver returns the active superuser's own
+    subject, the resolved view scope runs inside a
+    ``sudo(reason="superuser-bypass")`` bracket. This mirrors the bypass that
     ``rebac.backends.auth.RebacBackend.has_perm`` already applies to
     ``user.has_perm(perm, obj)`` checks, but at the QuerySet layer:
     ``Model.objects.all()`` returns every row. Explicit
@@ -207,19 +208,20 @@ class ActorMiddleware:
     def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
         if not enforcing():
             return
+        from importlib.util import find_spec
+
+        from ._view_boundary import drf_view_class, view_boundary
+
+        if find_spec("rest_framework") is None:
+            _install_actor(request, _resolve_actor(request))
+            return
         # Never resolve the Django session user for a DRF callback. This hook
         # precedes even custom dispatch/authentication and runs once per request.
-        cls = getattr(view_func, "cls", None)
-        if cls is not None:
-            from importlib.util import find_spec
-
-            if find_spec("rest_framework") is not None:
-                from rest_framework.views import APIView
-
-                if isinstance(cls, type) and issubclass(cls, APIView):
-                    _current_actor.set(anonymous_actor())
-                    _sudo_state.set(None)
-                    return
+        callback, opaque = view_boundary(view_func)
+        if opaque or drf_view_class(callback) is not None:
+            _current_actor.set(anonymous_actor())
+            _sudo_state.set(None)
+            return
         _install_actor(request, _resolve_actor(request))
 
     @staticmethod

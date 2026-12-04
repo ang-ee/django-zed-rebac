@@ -568,7 +568,8 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     from ..errors import CaveatUnsupportedError
 
     try:
-        tree = _load_celpy().Environment().compile(expression)
+        environment = _load_celpy().Environment()
+        tree = environment.compile(expression)
     except CaveatUnsupportedError as exc:
         return [f"caveat {caveat_name}: {exc}"]
     except Exception as exc:
@@ -593,6 +594,14 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     }
     free: set[str] = set()
     invalid: set[str] = set()
+    # Use the evaluator's binding path, without evaluating caller expressions.
+    # Package containers can win over values even when the name is declared.
+    activation = environment.program(tree).new_activation()
+    sentinel = object()
+    activation.identifiers.load_values(dict.fromkeys(sorted(declared), sentinel))
+    for name in sorted(declared):
+        if activation.resolve_variable(name) is not sentinel:
+            invalid.add(f"parameter {name!r} cannot be bound by CEL (reserved package prefix)")
 
     def bare_binding(node: Any) -> str | None:
         if getattr(node, "data", None) == "ident":

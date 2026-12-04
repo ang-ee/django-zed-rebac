@@ -21,21 +21,12 @@ class _Unknown(CELEvalError):
 
 
 class _Partial(Evaluator):
-    def __init__(self, ast: Any, activation: Activation, missing: frozenset[str]) -> None:
+    def __init__(self, ast: Any, activation: Activation) -> None:
         super().__init__(ast, activation)
-        self.missing = missing
         self.dependencies: list[set[str]] = []
 
     def sub_evaluator(self, ast: Any) -> _Partial:
-        return _Partial(ast, self.activation, self.missing)
-
-    def ident_value(self, name: str, root_scope: bool = False) -> Any:
-        try:
-            return super().ident_value(name, root_scope)
-        except KeyError:
-            if name in self.missing:
-                return _Unknown(frozenset({name}))
-            raise
+        return _Partial(ast, self.activation)
 
     def visit_children(self, tree: Any) -> list[Any]:
         # Lark's default bypasses visit(). Include grammar wrappers in the
@@ -126,7 +117,10 @@ class _Partial(Evaluator):
 def evaluate_partial(
     program: Runner, activation: dict[str, Any], missing: frozenset[str]
 ) -> tuple[Any, tuple[str, ...]]:
-    evaluator = _Partial(program.ast, program.new_activation(), missing)
+    # Bind absent parameters too: otherwise CEL resolves names such as `type`
+    # to its built-ins. Macro binders can still shadow these ordinary bindings.
+    activation = {**activation, **{name: _Unknown(frozenset({name})) for name in sorted(missing)}}
+    evaluator = _Partial(program.ast, program.new_activation())
     try:
         return evaluator.evaluate(activation), ()
     except _Unknown as unresolved:

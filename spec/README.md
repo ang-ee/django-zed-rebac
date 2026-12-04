@@ -1,5 +1,12 @@
 # Public semantic specification
 
+The caveat value regressions generate CEL built-in parameter names and nested
+JSON map/list values and compare no, partial and full contexts with SpiceDB.
+Package-prefix binding refusal and the conservative known-error-beside-unknown
+case pin the documented local differences. Residual cases compare 30,000 direct
+readers and nested group members, bound independently caveated diamonds at 16
+and 22 levels, and observe DRF's HTTP 403 through its public object gate.
+
 Run `make spec` with the external pinned SpiceDB `serve-testing` server available.
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.
@@ -214,3 +221,13 @@ captures on databases with row locks; SQLite exercises those mutations serially
 and reports that distinction. No skip or expected-failure hides either outcome.
 The registered model subject fixture is fixed at app import, not registered by an
 individual test. Migration logs include readable registry resource/subject IDs.
+
+L3b probes delete 70,000 relationship rows through both object cleanup and schema
+retirement, checking one complete revoke audit per identity. Overlapping
+200-tuple TOUCH batches arrive in opposite order and rendezvous at their first
+lock batch on PostgreSQL, in either layout; SQLite records serial execution.
+Request-entry probes cover strict/non-strict mode under WSGI and ASGI, inner
+middleware and unresolved 404/500 handlers, with inherited actor and sudo scopes.
+Opaque wrappers, class metadata, unwrapped chains, composed identity permissions,
+API roots and suffix aliases exercise middleware and W018 together. Migration
+probes require sensitive duplicate context only in explicitly enabled DEBUG logs.
