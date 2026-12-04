@@ -50,13 +50,17 @@ class SpiceDB:
 
     def materialize(self, scenario: Scenario) -> None:
         self.schema.WriteSchema(v1.WriteSchemaRequest(schema=scenario.zed), **self.rpc)
-        facts = (*scenario.facts, *scenario.projected_facts)
+        self.write((*scenario.facts, *scenario.projected_facts), operation="CREATE")
+
+    def write(self, facts, *, operation="TOUCH"):
+        """Apply the same committed mutation as the library, then observe afresh."""
+        self.check_answers.clear()
         for batch in batched(facts, 1000, strict=False):
             self.permissions.WriteRelationships(
                 v1.WriteRelationshipsRequest(
                     updates=[
                         v1.RelationshipUpdate(
-                            operation=v1.RelationshipUpdate.OPERATION_CREATE,
+                            operation=getattr(v1.RelationshipUpdate, f"OPERATION_{operation}"),
                             relationship=v1.Relationship(
                                 resource=object_ref(fact.type, fact.id),
                                 relation=fact.relation,
@@ -76,6 +80,35 @@ class SpiceDB:
                 ),
                 **self.rpc,
             )
+
+    def bulk(self, questions):
+        """Normalize the public CheckBulkPermissions RPC, preserving input order."""
+        requests = [
+            v1.CheckBulkPermissionsRequestItem(
+                subject=subject_ref(actor),
+                permission=permission,
+                resource=object_ref(type_, id_),
+                context=context,
+            )
+            for actor, permission, type_, id_, context in questions
+        ]
+        response = self.permissions.CheckBulkPermissions(
+            v1.CheckBulkPermissionsRequest(
+                consistency=v1.Consistency(fully_consistent=True), items=requests
+            ),
+            **self.rpc,
+        )
+        results = {}
+        assert len(response.pairs) == len(requests)
+        for pair in response.pairs:
+            assert not pair.HasField("error"), pair.error
+            results[pair.request.SerializeToString(deterministic=True)] = (
+                v1.CheckPermissionResponse.Permissionship.Name(
+                    pair.item.permissionship
+                ).removeprefix("PERMISSIONSHIP_"),
+                tuple(sorted(pair.item.partial_caveat_info.missing_required_context)),
+            )
+        return [results[request.SerializeToString(deterministic=True)] for request in requests]
 
     def check(self, actor: Subject, permission: str, resource_type: str, resource_id: str) -> bool:
         # The scenario is immutable after materialization. This shares only RPC

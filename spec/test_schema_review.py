@@ -34,6 +34,7 @@ pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
     "SCHEMA.sync-applies-declaration",
     "SCHEMA.undefined-reference",
 )
+@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_stored_schema_check_and_repair(tmp_path, monkeypatch, oracle_channel):
     source = tmp_path / "permissions.zed"
     original = """// @rebac_package: spec.app

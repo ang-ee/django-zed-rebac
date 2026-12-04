@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.db import connection, transaction
+from django.db import connections, transaction
 
 from rebac import (
     ObjectRef,
@@ -17,19 +17,21 @@ from rebac import (
 from rebac.backends import reset_backend
 from rebac.testing import install_schema
 from spec.app.models import Doc, Folder
+from spec.databases import route_to
 from spec.scenarios.data import Scenario
 
 MODELS = {"spec/doc": Doc, "spec/folder": Folder}
 
 
 @contextmanager
-def materialize(scenario: Scenario):
+def materialize(scenario: Scenario, *, using="default"):
     """Commit before observing; flush each example's isolated worker database."""
+    connection = connections[using]
     assert connection.get_autocommit() and not connection.in_atomic_block
     try:
-        with zookie_scope():
-            with transaction.atomic():
-                install_schema(scenario.zed)
+        with zookie_scope(), route_to(using):
+            with transaction.atomic(using=using):
+                install_schema(scenario.zed, using=using)
                 with system_context(reason="spec scenario materialization"):
                     for id_ in scenario.ids("auth/user"):
                         get_user_model().objects.create(pk=int(id_), username=f"spec-user-{id_}")
@@ -37,6 +39,7 @@ def materialize(scenario: Scenario):
                         values = {"pk": int(row.id), "parent_id": row.parent}
                         if row.type == "spec/doc":
                             values["folder_id"] = row.folder
+                            values["label"] = f"doc-{row.id}"
                         MODELS[row.type].objects.create(**values)
                 # Backed edges are deliberately absent: their only local source
                 # is the FK column. The other materializer projects the rows.
@@ -52,9 +55,9 @@ def materialize(scenario: Scenario):
                     for fact in scenario.facts
                 )
             assert connection.get_autocommit() and not connection.in_atomic_block
-            yield
+        yield
     finally:
         reset_backend()
         # Django's public command also cleans audit and registry rows; no private
         # rebac table knowledge or hand-written SQL is needed.
-        call_command("flush", interactive=False, verbosity=0)
+        call_command("flush", database=using, interactive=False, verbosity=0)

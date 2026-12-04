@@ -110,7 +110,7 @@ def test_schema_refusal(oracle_channel, tmp_path, monkeypatch, text, reason):
         with pytest.raises(CommandError) as local:
             call_command("rebac", command, stdout=output, stderr=output, **arguments)
         assert reason in output.getvalue() + str(local.value)
-    issues = checks.run_checks(tags=["rebac"])
+    issues = checks.run_checks(tags=["rebac"], databases=["default"])
     assert any(issue.id == "rebac.E029" and reason in str(issue) for issue in issues), issues
     assert not (tmp_path / "effective.zed").exists()
 
@@ -130,7 +130,9 @@ def test_cross_app_type_definition(oracle_channel, tmp_path, monkeypatch):
             arguments = {"out": str(tmp_path / "effective.zed")} if command == "build-zed" else {}
             call_command("rebac", command, stdout=StringIO(), **arguments)
         assert not [
-            issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.E029"
+            issue
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+            if issue.id == "rebac.E029"
         ]
         oracle = SpiceDB(oracle_channel)
         oracle.schema.WriteSchema(

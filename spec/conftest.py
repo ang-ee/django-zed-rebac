@@ -71,6 +71,10 @@ def pytest_collection_modifyitems(config, items):
                 errors.append(f"{item.nodeid}: unknown contract {id_!r}")
     if errors:
         raise pytest.UsageError("Contract catalogue errors:\n" + "\n".join(errors))
+    if settings.SPEC_SECOND_DATABASE == "none":
+        deselected = [item for item in items if item.get_closest_marker("second_database")]
+        items[:] = [item for item in items if item not in deselected]
+        config.hook.pytest_deselected(items=deselected)
     return (yield)
 
 

@@ -130,24 +130,25 @@ def test_anonymous_tool_remains_available_when_resolver_declines(with_context):
             tool(ctx if with_context else None)
 
 
-@pytest.mark.django_db(transaction=True, databases=["default", "identity"])
+@pytest.mark.second_database
+@pytest.mark.django_db(transaction=True, databases=["default", "second"])
 @pytest.mark.contract("INT.mcp-check-then-body", "IDENT.non-canonical-wire-id")
 def test_mcp_canonical_id_uses_resource_write_alias(monkeypatch):
     from django.db import connections
 
     class ResourceRouter:
         def db_for_write(self, model, **hints):
-            return "identity"
+            return "second"
 
         def db_for_read(self, model, **hints):
-            return "identity"
+            return "second"
 
     zed = "definition spec/person {} definition spec/doc { relation viewer: spec/person permission read = viewer }"
     actor = SubjectRef.of("spec/person", "1")
     from rebac import system_context
     from spec.app.models import Doc
 
-    with security_world(zed):
+    with security_world(zed, using="second"):
         with system_context(reason="MCP routed identity fixture"):
             Doc.objects.create(pk=1)
         write_relationships([RelationshipTuple(ObjectRef("spec/doc", "1"), "viewer", actor)])

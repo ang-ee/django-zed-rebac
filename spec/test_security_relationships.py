@@ -533,19 +533,23 @@ def test_registered_model_subject_ids_are_canonical():
         assert resolve_subjects([ref]) == {ref: key}
 
 
-@pytest.mark.django_db(transaction=True, databases=["default", "identity"])
+@pytest.mark.second_database
+@pytest.mark.django_db(transaction=True, databases=["default", "second"])
 @pytest.mark.contract("WRITE.write-validated", "IDENT.non-canonical-wire-id")
 def test_canonical_validation_uses_relationship_write_alias(monkeypatch):
     from django.db import connections
 
     class OwnerRouter:
         def db_for_write(self, model, **hints):
-            return "identity"
+            return "second"
 
-    with security_world(MODEL_ZED), override_settings(DATABASE_ROUTERS=[OwnerRouter()]):
+    with (
+        security_world(MODEL_ZED, using="second"),
+        override_settings(DATABASE_ROUTERS=[OwnerRouter()]),
+    ):
         with monkeypatch.context() as patch:
             # Different backend ranges make asking the wrong connection observable.
-            # Both aliases are configured at run level and mirror the run's database.
+            # The aliases are distinct databases, configured at run level.
             patch.setattr(connections["default"].ops, "integer_field_range", lambda kind: (0, 0))
             write_relationships(
                 [
@@ -554,4 +558,4 @@ def test_canonical_validation_uses_relationship_write_alias(monkeypatch):
                     )
                 ]
             )
-            assert active_relationship_model().objects.using("identity").get().resource_id == "1"
+            assert active_relationship_model().objects.using("second").get().resource_id == "1"
