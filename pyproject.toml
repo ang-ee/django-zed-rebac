@@ -62,6 +62,7 @@ dev = [
     "strawberry-graphql-django>=0.86.0",
     "hypothesis>=6.140",
     "authzed>=1.20",
+    "pytest-split>=0.10",
 ]
 # Database drivers for tier 2 and the vendor contracts (make test-pg,
 # make test-schema-vendors); mysqlclient builds against libmysqlclient.
