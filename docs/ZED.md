@@ -766,10 +766,22 @@ Already decided branches need no further input: `a && b` with `a=false`
 denies, and `a || b` with `a=true` allows. Conditional answers name only
 inputs still needed by the remaining expression.
 
+Missing parameters remain unknown even when named `type`, `string`, `int` or
+another CEL built-in. Unbindable package-prefix names such as `google` are
+refused when loading the schema. Map and list context is converted recursively
+to CEL values: `!has(attrs.blocked)` with `attrs={"blocked": true}` denies.
+Full and partial contexts share branch evaluation, so a decided Boolean branch
+can discard a macro error in the other branch.
+
 A check with a large undecided caveat expression can raise
-`PermissionDepthExceeded` when its residual reaches 20,000 Boolean nodes or
-100,000 work steps, including nested groups. Supplying deciding caveat context
-can avoid that residual. Enumeration continues to return only definite grants;
+`PermissionDepthExceeded` after 100,000 nonterminal Boolean nodes or 200,000
+distinct uncached Boolean reductions, including intermediate diagrams in nested
+groups. Row counts and repeated or already-decided work do not consume this
+budget. Independent caveats in data others write on the path can trigger it.
+Supplying deciding context can avoid that residual. Enumeration continues to
+return only definite grants; DRF object permission checks deny (HTTP 403 for
+authenticated callers), while an object excluded by queryset scoping is 404.
+For the known-error-beside-unknown CEL difference from SpiceDB,
 see [the residual budget](./ARCHITECTURE.md#compiled-permissions--the-localbackend-read-path).
 
 **`LocalBackend` caveat support.** Backed by [`cel-python`](https://pypi.org/project/cel-python/). Most CEL types work out of the box (`int`, `string`, `bool`, `list`, `map`, `timestamp`, `duration`). The `ipaddress` type is **not** in `cel-python`'s built-ins — `LocalBackend` raises `CaveatUnsupportedError`. Rewrite the caveat to take strings and do CIDR matching server-side, or move to the future `SpiceDBBackend` once it lands.

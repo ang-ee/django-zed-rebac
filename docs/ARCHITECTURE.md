@@ -1628,9 +1628,19 @@ uses `queryset_filter()` and its compiled predicate.
 `CheckResult` carries the three-state result, missing caveat parameters and an
 optional `reason`. Unknown resource types and actions, and denials for unknown
 subject types, preserve their diagnostic reason. Callers may retry conditional results with additional context.
+The built-in anonymous actor is not an unknown type. An undeclared subject type
+on a cyclic row receives the diagnostic denial instead of a depth error.
 For caveats, a declared parameter with a `None` value is missing even when
-its key exists. A CEL lookup or function failure after all declared parameters
-are supplied raises `CaveatUnsupportedError`; it is not a missing parameter.
+its key exists. Missing parameters are explicitly bound as unknown, even when
+their names also denote CEL types or functions (`type`, `int`, `size`, etc.).
+Parameters that cel-python cannot bind, such as the package prefix `google`,
+are refused at schema load with an error naming the parameter. Map and list
+parameters, including nested values, are converted from JSON to CEL values.
+With all inputs supplied, a CEL lookup or function failure raises
+`CaveatUnsupportedError` unless a decided Boolean branch discards it; it is not
+a missing parameter. Full and partial
+contexts use the same evaluator: a decided `&&`/`||` branch discards errors in
+the other branch, including errors inside macros.
 Schema validation compiles CEL with cel-python and walks its syntax tree to
 reject free identifier roots absent from the caveat's declared parameter list,
 leading-dot identifiers, non-bare macro binders, and unsupported `reduce`.
@@ -3082,19 +3092,33 @@ set does not depend on the order of arms, rows or tuples. When nothing is
 left undecided the answer is `NO`: a change observed between the statements
 cannot become an allow.
 
-Each residual has a hard budget of 20,000 Boolean diagram nodes and 100,000
-work steps (diagram operations and graph visits). Exhaustion raises
+Each residual has a hard budget of 100,000 nonterminal Boolean diagram nodes
+and 200,000 distinct uncached Boolean reductions. Only new nodes and new
+reductions consume these limits; row reads, graph visits, terminal operations
+and cached reductions do not. Ordinary data volume cannot exhaust this budget.
+Stored membership walks read only the actor, its wildcard and subject sets; arrows
+and subject enumeration read all their source rows in a separate cache.
+Exhaustion raises
 `PermissionDepthExceeded`, in point checks, bulk checks and preflight hops
 alike; it never becomes an allow or a guessed denial. This bound also applies
-to exact stored subject-set components with many independent caveats. It is
+to intermediate diagrams in exact stored subject-set components with many
+independent caveats. Data other users write on a reached path can enlarge those
+diagrams and trigger the refusal; this is not a schema-only limit. It is
 independent of `REBAC_DEPTH_LIMIT` and the read mechanism settings. Enumeration
 still returns its compiled definite lower bound without running a residual.
+The Boolean row helper used by Django auth and DRF catches this refusal and
+returns `False`. `RebacPermission.has_object_permission` therefore denies;
+an authenticated DRF detail request checked this way receives HTTP 403, not a
+server error. A resource omitted earlier by queryset scoping receives HTTP 404.
 
 Partial CEL contexts are evaluated before classifying a caveat as conditional.
 For example, `a && b` with `a=false` denies, and `a || b` with `a=true` allows
 without `b`. Missing names come only from the remaining undecided expression:
 `(a && b) || c` with `a=false` needs `c`, not `b`. Pinned context still wins,
 and a pinned or supplied `None` still means missing.
+The evaluator uses cel-python's `Evaluator`, activation and macro internals;
+the caveats extra requires `cel-python>=0.4,<0.6`. The upper bound excludes
+the next unverified minor release after 0.5.
 
 A type whose model is unmanaged has no table the library reads without being
 asked to: its objects are the ones that tuples, constants and backings name,
@@ -5088,8 +5112,15 @@ SpiceDB itself. **Planned; not part of the current build.**
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises
     `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit). The same
-    refusal applies when an uncertain residual exceeds 20,000 Boolean nodes or
-    100,000 work steps, including caveated stored subject-set components;
+    refusal applies when an uncertain residual exceeds 100,000 nonterminal
+    Boolean nodes or 200,000 distinct uncached reductions, including intermediate
+    diagrams in caveated stored subject-set components;
+  - CEL package-prefix parameter names that cel-python cannot bind (currently
+    `google`) are refused at schema load, although SpiceDB accepts them;
+  - a known CEL operand that errors beside an unknown operand can remain
+    `CONDITIONAL_PERMISSION` locally where SpiceDB reports an evaluation error.
+    For example, `(1 / n) > m` with only `n=0` needs `m` locally. This
+    conservative result never grants; supplying `m` raises the runtime error;
   - data cycles: a closure over tuples, a backed path or nested sets that
     converges within the bound answers exactly, where SpiceDB fails at its
     dispatch limit; a row on a cycle of a self foreign key is too deep in an

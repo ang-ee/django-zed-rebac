@@ -25,14 +25,23 @@ and inspect explicit `SubjectRef` entries for qualified actors. Wildcard classes
 never cover qualified actors, including the class enumerated for `authenticated`;
 check `authenticated` directly for a qualified actor.
 
+- Partial CEL contexts short-circuit decided branches and report only remaining
+  missing inputs: former CONDITIONAL answers may become HAS or NO. Pinned context
+  keeps precedence. Full contexts use the same evaluator, including macro errors.
+- Residual caveat evaluation refuses after 100,000 nonterminal diagram nodes or
+  200,000 distinct uncached Boolean reductions with `PermissionDepthExceeded`.
+  Ordinary row counts do not consume the budget; independently caveated data
+  written by others on a reached path can. Point, bulk and preflight checks raise;
+  enumeration keeps the definite lower bound and DRF object checks deny (403).
+- The caveats extra requires `cel-python>=0.4,<0.6` for its evaluator and activation
+  internals. Unbindable parameter names such as `google` are refused at schema load.
+
 ### Corrected contract
 
-- Residual caveat evaluation limits work and Boolean diagram size; exhaustion raises
-  `PermissionDepthExceeded`. Independent caveats cannot expand without a limit.
+- Missing parameters named like CEL built-ins remain unknown. Map and list values
+  are converted recursively to CEL values, fixing map field-presence checks.
 - Candidate preflight carries wildcard constraint semantics through subject sets
   and arrows, including exclusions and the right side of intersections.
-- Partial CEL contexts short-circuit decided branches and report only remaining
-  missing inputs. Pinned context keeps precedence.
 - Self-FK cycles retain their documented depth refusal with every read mechanism.
   Point and bulk denials for unknown subject types include a diagnostic reason.
 

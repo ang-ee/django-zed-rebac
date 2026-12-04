@@ -1,5 +1,12 @@
 # Public semantic specification
 
+The caveat value regressions generate CEL built-in parameter names and nested
+JSON map/list values and compare no, partial and full contexts with SpiceDB.
+Package-prefix binding refusal and the conservative known-error-beside-unknown
+case pin the documented local differences. Residual cases compare 30,000 direct
+readers and nested group members, bound independently caveated diamonds at 16
+and 22 levels, and observe DRF's HTTP 403 through its public object gate.
+
 Run `make spec` with the external pinned SpiceDB `serve-testing` server available.
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.

@@ -8,6 +8,7 @@ from typing import Any, cast
 
 from ._id import resource_id_attr, subject_id_attr, type_with_prefix
 from .conf import app_settings
+from .errors import PermissionDepthExceeded
 from .types import CheckResult, ObjectRef, SubjectRef
 
 
@@ -201,12 +202,15 @@ def check_row(
 def has_row(
     active: Any, obj: Any, *, subject: SubjectRef, action: str, resource: ObjectRef
 ) -> bool:
-    """``check_row`` as a Boolean, through the backend's ``has_access``."""
+    """A Boolean row gate; an undecidable depth/residual budget denies."""
     alias = row_alias(obj, action)
     decide_on = getattr(active, "_has_on", None)
-    if alias is None or decide_on is None:
-        return bool(active.has_access(subject=subject, action=action, resource=resource))
-    return bool(decide_on(alias, subject=subject, action=action, resource=resource))
+    try:
+        if alias is None or decide_on is None:
+            return bool(active.has_access(subject=subject, action=action, resource=resource))
+        return bool(decide_on(alias, subject=subject, action=action, resource=resource))
+    except PermissionDepthExceeded:
+        return False
 
 
 def to_object_ref(obj: Any) -> ObjectRef:

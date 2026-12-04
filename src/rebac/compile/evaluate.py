@@ -16,6 +16,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
+from django.db.models import Q
 from django.utils import timezone
 
 from rebac.actors import anonymous_actor, is_anonymous_actor
@@ -60,22 +61,17 @@ class _BDD:
         self.nodes: list[tuple[int, int, int]] = [(-1, 0, 0), (-1, 1, 1)]
         self.unique: dict[tuple[int, int, int], int] = {}
         self.apply_cache: dict[tuple[str, int, int], int] = {}
-        self.remaining = 100_000
-
-    def step(self) -> None:
-        self.remaining -= 1
-        if self.remaining < 0 or len(self.nodes) >= 20_000:
-            raise PermissionDepthExceeded("Permission residual work budget exceeded")
 
     def atom(self, variable: int) -> int:
         return self._node(variable, 0, 1)
 
     def _node(self, variable: int, low: int, high: int) -> int:
-        self.step()
         if low == high:
             return low
         key = variable, low, high
         if key not in self.unique:
+            if len(self.unique) >= 100_000:
+                raise PermissionDepthExceeded("Permission residual node budget exceeded")
             self.unique[key] = len(self.nodes)
             self.nodes.append(key)
         return self.unique[key]
@@ -104,7 +100,6 @@ class _BDD:
         # bounds a diagram with many independent variables.
         pending = [(left, right)]
         while pending:
-            self.step()
             a, b = pending[-1]
             known = self._known(operator, a, b)
             if known is not None:
@@ -126,6 +121,8 @@ class _BDD:
             elif high is None:
                 pending.append(high_pair)
             else:
+                if len(self.apply_cache) >= 200_000:
+                    raise PermissionDepthExceeded("Permission residual reduction budget exceeded")
                 self.apply_cache[operator, min(a, b), max(a, b)] = self._node(variable, low, high)
                 pending.pop()
         result = self._known(operator, left, right)
@@ -137,7 +134,6 @@ class _BDD:
         visited: set[int] = set()
         pending = [root]
         while pending:
-            self.step()
             node = pending.pop()
             if node <= 1 or node in visited:
                 continue
@@ -171,7 +167,6 @@ class _Evaluator:
         using: str,
         now: datetime,
         program: CompileProgram | None = None,
-        bounded: bool = True,
     ) -> None:
         self.schema = schema
         self.actor = actor
@@ -179,7 +174,6 @@ class _Evaluator:
         self.using = using
         self.now = now
         self.diagram = _BDD()
-        self.bounded = bounded
         self.variables: dict[str, int] = {}
         self.missing: dict[int, frozenset[str]] = {}
         self.depth: set[int] = set()
@@ -187,7 +181,8 @@ class _Evaluator:
         # The caller's program of this schema, when it keeps one: building it walks the
         # whole schema.
         self.program = program if program is not None else CompileProgram.build(schema)
-        self.rows_cache: dict[tuple[ObjectRef, str], tuple[_Edge, ...]] = {}
+        self.rows_cache: dict[tuple[ObjectRef, str, bool], tuple[_Edge, ...]] = {}
+        self.conditions: dict[str, int] = {}
         self.exact: dict[tuple[ObjectRef, str, bool], int] = {}
 
     def _variable(
@@ -201,25 +196,37 @@ class _Evaluator:
         return self.diagram.atom(variable)
 
     def _condition(self, edge: _Edge) -> int:
-        self.diagram.step()
         if not edge.caveat_name:
             return 1
+        if edge.caveat_key in self.conditions:
+            return self.conditions[edge.caveat_key]
         caveat = self.schema.get_caveat(edge.caveat_name)
         if caveat is None:
             return 0
         verdict, names = evaluate_caveat(
             caveat, dict(edge.caveat_context or {}), dict(self.context or {})
         )
-        if verdict is not None:
-            return int(verdict)
         # The key is an opaque write-owned identity.  Recomputing it from a
         # JSONB round trip can merge distinct original numeric payloads.
-        return self._variable(f"caveat:{edge.caveat_key}", missing=frozenset(names))
+        value = (
+            int(verdict)
+            if verdict is not None
+            else self._variable(f"caveat:{edge.caveat_key}", missing=frozenset(names))
+        )
+        self.conditions[edge.caveat_key] = value
+        return value
 
     def _rows(
-        self, resource: ObjectRef, relation: Relation, definition: Definition
+        self,
+        resource: ObjectRef,
+        relation: Relation,
+        definition: Definition,
+        *,
+        membership: bool = False,
     ) -> tuple[_Edge, ...]:
-        cache_key = resource, relation.name
+        # Arrows and enumeration need every target; membership needs only
+        # direct actor/wildcard rows and sets that may contain the actor.
+        cache_key = resource, relation.name, membership
         if cache_key in self.rows_cache:
             return self.rows_cache[cache_key]
         result: list[_Edge] = []
@@ -235,8 +242,6 @@ class _Evaluator:
                     .distinct()
                 )
                 for value in target_ids.iterator(chunk_size=1000):
-                    if self.bounded:
-                        self.diagram.step()
                     if value is not None:
                         allowed = relation.allowed_subjects[0]
                         result.append(
@@ -254,8 +259,6 @@ class _Evaluator:
                 for value in resolved_attribute.subject_ids(
                     resource.resource_id, using=self.using
                 ).iterator(chunk_size=1000):
-                    if self.bounded:
-                        self.diagram.step()
                     allowed = relation.allowed_subjects[0]
                     result.append(
                         _Edge(
@@ -282,19 +285,25 @@ class _Evaluator:
                 .for_resource(resource.resource_type, resource.resource_id)
                 .filter(relation=relation.name)
                 .wire_projection()
-                .values(
-                    "subject_type",
-                    "subject_id",
-                    "subject_relation",
-                    "caveat_name",
-                    "caveat_context",
-                    "caveat_key",
-                    "expires_at",
+            )
+            if membership:
+                rows = rows.filter(
+                    ~Q(subject_relation="")
+                    | Q(
+                        subject_type=self.actor.subject_type,
+                        subject_id__in=[self.actor.subject_id, "*"],
+                    )
                 )
+            rows = rows.values(
+                "subject_type",
+                "subject_id",
+                "subject_relation",
+                "caveat_name",
+                "caveat_context",
+                "caveat_key",
+                "expires_at",
             )
             for row in rows.iterator(chunk_size=1000):
-                if self.bounded:
-                    self.diagram.step()
                 if row["expires_at"] is not None and row["expires_at"] <= self.now:
                     continue
                 source = _Edge(
@@ -329,7 +338,6 @@ class _Evaluator:
         visits: Mapping[Key, int],
         constraint: bool = False,
     ) -> int:
-        self.diagram.step()
         dispatch = resource.resource_type, name
         definition = self.schema.get_definition(resource.resource_type)
         if definition is None:
@@ -362,7 +370,7 @@ class _Evaluator:
         if relation is None:
             return 0
         result = 0
-        for row in self._rows(resource, relation, definition):
+        for row in self._rows(resource, relation, definition, membership=True):
             direct = not row.subject.optional_relation and row.subject == self.actor
             wildcard = (
                 (constraint or not self.actor.optional_relation)
@@ -402,7 +410,6 @@ class _Evaluator:
             tuple[ObjectRef, str, bool], list[tuple[tuple[ObjectRef, str, bool], int]]
         ] = {}
         while pending:
-            self.diagram.step()
             key = pending.pop()
             if key in values:
                 continue
@@ -415,7 +422,7 @@ class _Evaluator:
             relation = find_relation(definition, relation_name)
             assert relation is not None
             value = int(self.actor == SubjectRef(obj, relation_name))
-            for row in self._rows(obj, relation, definition):
+            for row in self._rows(obj, relation, definition, membership=True):
                 condition = self._condition(row)
                 if not condition:
                     continue
@@ -445,7 +452,6 @@ class _Evaluator:
         changed = deque(key for key, value in values.items() if value)
         queued = set(changed)
         while changed:
-            self.diagram.step()
             child = changed.popleft()
             queued.remove(child)
             for parent, condition in parents.get(child, ()):
@@ -660,6 +666,5 @@ def named_subjects(
         using,
         timezone.now(),
         program=program,
-        bounded=False,
     )
     return sorted(evaluator.subjects(resource, action, subject_type), key=str)

@@ -163,6 +163,10 @@ def _coerce_param(value: Any, type_name: str, cel: Any) -> Any:
         return ct.StringType(value)
     if base == "bytes":
         return ct.BytesType(value)
+    if base in {"map", "list"}:
+        from celpy.adapter import json_to_cel
+
+        return json_to_cel(value)
     # Unknown / unsupported (e.g. ipaddress) — let CEL surface its own error
     # if used. Returning the raw value is the safest fallback.
     return value
@@ -194,8 +198,8 @@ def evaluate(
         if (static[name] if name in static else dynamic.get(name)) is None:
             missing.append(name)
 
-    # Only supplied values enter the activation. CEL decides which absent
-    # parameters still matter after boolean short-circuiting.
+    # The evaluator binds absent declared names as unknowns. CEL decides which
+    # ones still matter after boolean short-circuiting.
     cel = _load_celpy()
     activation: dict[str, Any] = {}
     for name, type_name in declared.items():
@@ -223,14 +227,11 @@ def evaluate(
     evaluation_failed = False
     result: Any = None
     try:
-        if missing:
-            from ._caveat_partial import evaluate_partial
+        from ._caveat_partial import evaluate_partial
 
-            result, required = evaluate_partial(program, activation, frozenset(missing))
-            if required:
-                return None, required
-        else:
-            result = program.evaluate(activation)
+        result, required = evaluate_partial(program, activation, frozenset(missing))
+        if required:
+            return None, required
     except cel.CELEvalError:
         evaluation_failed = True
     if evaluation_failed:
