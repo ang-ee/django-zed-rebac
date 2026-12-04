@@ -26,6 +26,7 @@ pytestmark = [
         "SEM.direct-relation",
         "SEM.tuple-only-objects",
         "SURF.queryset-row-equals-check",
+        "SURF.check-new-equals-persisted",
         "SURF.lookup-subjects-equals-check",
         "SURF.lookup-subjects-definite-only",
         "CFG.vendor-invariant",
@@ -83,6 +84,33 @@ def assert_world(scenario, channel, *, subject_sets=False):
         label(scenario, live)
     with materialize(scenario), library.observation_scope():
         differences = observe(scenario, oracle, subject_sets=subject_sets)
+        if scenario.probes:
+            # B1's graph is acyclic; no subject has the candidate's identity.
+            # Its top-level tuples are uncaveated. Overlaying our own facts
+            # therefore asks the same question about a not-yet-persisted row.
+            from rebac import SubjectRef, check_new
+            from spec.surfaces.compare import compare
+
+            facts = (*scenario.facts, *scenario.projected_facts)
+            proposed = {}
+            for fact in facts:
+                if (fact.type, fact.id) == ("spec/doc", "1"):
+                    proposed.setdefault(fact.relation, []).append(
+                        SubjectRef.of(fact.subject.type, fact.subject.id, fact.subject.relation)
+                    )
+            for actor in scenario.audience(subject_sets):
+                result = check_new(
+                    subject=SubjectRef.of(actor.type, actor.id, actor.relation),
+                    resource_type="spec/doc",
+                    action="read",
+                    relationships=proposed,
+                )
+                compare(
+                    differences,
+                    f"preflight @{actor.wire()}",
+                    (result.result.value, tuple(sorted(result.conditional_on))),
+                    oracle.decision(actor, "read", "spec/doc", "1"),
+                )
     if scenario.probes and not live["grant"]:
         differences.append("Generator failed to provide its promised witness grant")
     assert not differences, scenario.describe() + "\n" + "\n".join(differences)

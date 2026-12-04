@@ -22,6 +22,7 @@ from rebac.actors import anonymous_actor, is_anonymous_actor
 from rebac.caveats import evaluate as evaluate_caveat
 from rebac.codec import identity_codec
 from rebac.conf import app_settings
+from rebac.errors import PermissionDepthExceeded
 from rebac.field_backing import (
     resolve_attribute_backing,
     resolve_const_backing,
@@ -59,11 +60,18 @@ class _BDD:
         self.nodes: list[tuple[int, int, int]] = [(-1, 0, 0), (-1, 1, 1)]
         self.unique: dict[tuple[int, int, int], int] = {}
         self.apply_cache: dict[tuple[str, int, int], int] = {}
+        self.remaining = 100_000
+
+    def step(self) -> None:
+        self.remaining -= 1
+        if self.remaining < 0 or len(self.nodes) >= 20_000:
+            raise PermissionDepthExceeded("Permission residual work budget exceeded")
 
     def atom(self, variable: int) -> int:
         return self._node(variable, 0, 1)
 
     def _node(self, variable: int, low: int, high: int) -> int:
+        self.step()
         if low == high:
             return low
         key = variable, low, high
@@ -72,7 +80,7 @@ class _BDD:
             self.nodes.append(key)
         return self.unique[key]
 
-    def apply(self, operator: str, left: int, right: int) -> int:
+    def _known(self, operator: str, left: int, right: int) -> int | None:
         if operator == "and":
             if left == 0 or right == 0:
                 return 0
@@ -89,36 +97,47 @@ class _BDD:
                 return left
         if left == right:
             return left
-        key = operator, min(left, right), max(left, right)
-        cached = self.apply_cache.get(key)
-        if cached is not None:
-            return cached
-        lv = self.nodes[left][0] if left > 1 else float("inf")
-        rv = self.nodes[right][0] if right > 1 else float("inf")
-        variable = int(min(lv, rv))
+        return self.apply_cache.get((operator, min(left, right), max(left, right)))
 
-        def branch(node: int, high: bool) -> int:
-            if node <= 1 or self.nodes[node][0] != variable:
-                return node
-            return self.nodes[node][2 if high else 1]
+    def apply(self, operator: str, left: int, right: int) -> int:
+        # Iterative postorder: the budget, rather than Python's stack size,
+        # bounds a diagram with many independent variables.
+        pending = [(left, right)]
+        while pending:
+            self.step()
+            a, b = pending[-1]
+            known = self._known(operator, a, b)
+            if known is not None:
+                pending.pop()
+                continue
+            variable = min(self.nodes[a][0], self.nodes[b][0])
 
-        low = self.apply(operator, branch(left, False), branch(right, False))
-        high = self.apply(operator, branch(left, True), branch(right, True))
-        result = self._node(variable, low, high)
-        self.apply_cache[key] = result
+            def branch(node: int, high: bool, variable: int) -> int:
+                if self.nodes[node][0] != variable:
+                    return node
+                return self.nodes[node][2 if high else 1]
+
+            low_pair = branch(a, False, variable), branch(b, False, variable)
+            high_pair = branch(a, True, variable), branch(b, True, variable)
+            low = self._known(operator, *low_pair)
+            high = self._known(operator, *high_pair)
+            if low is None:
+                pending.append(low_pair)
+            elif high is None:
+                pending.append(high_pair)
+            else:
+                self.apply_cache[operator, min(a, b), max(a, b)] = self._node(variable, low, high)
+                pending.pop()
+        result = self._known(operator, left, right)
+        assert result is not None
         return result
-
-    def negate(self, node: int) -> int:
-        if node <= 1:
-            return 1 - node
-        variable, low, high = self.nodes[node]
-        return self._node(variable, self.negate(low), self.negate(high))
 
     def relevant(self, root: int) -> frozenset[int]:
         found: set[int] = set()
         visited: set[int] = set()
         pending = [root]
         while pending:
+            self.step()
             node = pending.pop()
             if node <= 1 or node in visited:
                 continue
@@ -152,6 +171,7 @@ class _Evaluator:
         using: str,
         now: datetime,
         program: CompileProgram | None = None,
+        bounded: bool = True,
     ) -> None:
         self.schema = schema
         self.actor = actor
@@ -159,6 +179,7 @@ class _Evaluator:
         self.using = using
         self.now = now
         self.diagram = _BDD()
+        self.bounded = bounded
         self.variables: dict[str, int] = {}
         self.missing: dict[int, frozenset[str]] = {}
         self.depth: set[int] = set()
@@ -180,6 +201,7 @@ class _Evaluator:
         return self.diagram.atom(variable)
 
     def _condition(self, edge: _Edge) -> int:
+        self.diagram.step()
         if not edge.caveat_name:
             return 1
         caveat = self.schema.get_caveat(edge.caveat_name)
@@ -213,6 +235,8 @@ class _Evaluator:
                     .distinct()
                 )
                 for value in target_ids.iterator(chunk_size=1000):
+                    if self.bounded:
+                        self.diagram.step()
                     if value is not None:
                         allowed = relation.allowed_subjects[0]
                         result.append(
@@ -230,6 +254,8 @@ class _Evaluator:
                 for value in resolved_attribute.subject_ids(
                     resource.resource_id, using=self.using
                 ).iterator(chunk_size=1000):
+                    if self.bounded:
+                        self.diagram.step()
                     allowed = relation.allowed_subjects[0]
                     result.append(
                         _Edge(
@@ -267,6 +293,8 @@ class _Evaluator:
                 )
             )
             for row in rows.iterator(chunk_size=1000):
+                if self.bounded:
+                    self.diagram.step()
                 if row["expires_at"] is not None and row["expires_at"] <= self.now:
                     continue
                 source = _Edge(
@@ -301,6 +329,7 @@ class _Evaluator:
         visits: Mapping[Key, int],
         constraint: bool = False,
     ) -> int:
+        self.diagram.step()
         dispatch = resource.resource_type, name
         definition = self.schema.get_definition(resource.resource_type)
         if definition is None:
@@ -373,6 +402,7 @@ class _Evaluator:
             tuple[ObjectRef, str, bool], list[tuple[tuple[ObjectRef, str, bool], int]]
         ] = {}
         while pending:
+            self.diagram.step()
             key = pending.pop()
             if key in values:
                 continue
@@ -415,6 +445,7 @@ class _Evaluator:
         changed = deque(key for key, value in values.items() if value)
         queued = set(changed)
         while changed:
+            self.diagram.step()
             child = changed.popleft()
             queued.remove(child)
             for parent, condition in parents.get(child, ()):
@@ -501,8 +532,8 @@ class _Evaluator:
             depth=bool(relevant & self.depth),
         )
 
-    def residual(self, resource: ObjectRef, action: str) -> Residual:
-        root = self.node(resource, action, frozenset(), {})
+    def residual(self, resource: ObjectRef, action: str, constraint: bool = False) -> Residual:
+        root = self.node(resource, action, frozenset(), {}, constraint)
         relevant = self.diagram.relevant(root)
         return Residual(
             missing=frozenset().union(
@@ -598,10 +629,13 @@ def residual(
     actor: SubjectRef,
     context: Mapping[str, Any] | None,
     using: str,
+    constraint: bool = False,
 ) -> Residual:
     """Report inputs that may change an uncertain SQL result; never allow."""
 
-    return _Evaluator(schema, actor, context, using, timezone.now()).residual(resource, action)
+    return _Evaluator(schema, actor, context, using, timezone.now()).residual(
+        resource, action, constraint
+    )
 
 
 def named_subjects(
@@ -620,6 +654,12 @@ def named_subjects(
     """
 
     evaluator = _Evaluator(
-        schema, SubjectRef.of("rebac/internal", ""), None, using, timezone.now(), program=program
+        schema,
+        SubjectRef.of("rebac/internal", ""),
+        None,
+        using,
+        timezone.now(),
+        program=program,
+        bounded=False,
     )
     return sorted(evaluator.subjects(resource, action, subject_type), key=str)

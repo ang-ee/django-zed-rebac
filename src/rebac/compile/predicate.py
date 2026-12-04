@@ -417,6 +417,7 @@ class Compiler:
         actor_identity: ActorOperands | None = None,
         even_exclusion_facts: bool = False,
         subject_set_constraints: bool = True,
+        constraint: bool = False,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
         self.actor = actor
@@ -460,7 +461,7 @@ class Compiler:
         # Legacy fact placement; De Morgan and diagnostics also increment it,
         # so this counter's parity is not the policy's polarity.
         self._negated = 0
-        self._wildcard_constraint = False
+        self._wildcard_constraint = constraint
         self.subject_set_constraints = subject_set_constraints
         # Non-monotone UPPER flat convergence inputs accept no advisory facts.
         self._converging = 0
@@ -1198,6 +1199,7 @@ class Compiler:
         if any(part is _TRUE for part in parts):
             return _TRUE
         source = model._base_manager.using(self.using)
+        inherits = _FALSE
         if base_row is not _FALSE:
             # The parent column holds a value of the key's target field, at
             # every level of the chain.  The chain starts at the row itself.
@@ -1216,11 +1218,13 @@ class Compiler:
             # refuses an expression.
             ancestors = Q(In(F(target), chain))
             inherits = Q(Exists(source.filter(ancestors).filter(base_row)))
-            if bound is Bound.UPPER and depth_possible:
-                deep_path = "__".join([resolved.path] * (self.depth_limit + 1))
-                inherits = inherits | Q(**{f"{deep_path}__isnull": False})
-            if own_row:
-                return inherits
+        # A profile can erase every grant, but not the undecided frontier.
+        if bound is Bound.UPPER and depth_possible:
+            deep_path = "__".join([resolved.path] * (self.depth_limit + 1))
+            inherits = inherits | Q(**{f"{deep_path}__isnull": False})
+        if own_row:
+            return inherits
+        if inherits is not _FALSE:
             parts.append(self._model_membership(at, source.filter(inherits), model, identity))
         return self._union(at, parts)
 
@@ -2163,6 +2167,7 @@ class Compiler:
                 depth_limit=self.depth_limit,
                 program=self.program,
                 parametric=self.parametric,
+                constraint=self._wildcard_constraint,
             )
         full = self._unprofiled._holds(key, fixed, bound, visits, depth_possible=depth_possible)
         return full is not _FALSE

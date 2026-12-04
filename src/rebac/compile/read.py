@@ -394,6 +394,7 @@ class _Operation:
     profile: frozenset[Key] | None = None
     # ``shape`` without the profile: what every actor of this shape shares.
     unprofiled: tuple[Any, ...] = ()
+    constraint: bool = False
 
     @classmethod
     def begin(
@@ -406,6 +407,7 @@ class _Operation:
         *,
         fresh: bool = False,
         use_profile: bool = True,
+        constraint: bool = False,
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
         profile = (
@@ -423,6 +425,7 @@ class _Operation:
             connections[using].vendor,
             app_settings.REBAC_DEPTH_LIMIT,
             active_relationship_model()._meta.label_lower,
+            constraint,
         )
         return cls(
             backend,
@@ -434,6 +437,7 @@ class _Operation:
             (*unprofiled, profile),
             profile=profile,
             unprofiled=unprofiled,
+            constraint=constraint,
         )
 
     def verdicts(self, key: Key) -> CaveatVerdicts:
@@ -483,6 +487,7 @@ class _Operation:
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
             subject_set_constraints=subject_set_constraints,
+            constraint=self.constraint,
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
@@ -1292,13 +1297,14 @@ def _point_result(
     witness: bool = False,
     fresh: bool = False,
     profile_read: bool = False,
+    constraint: bool = False,
 ) -> tuple[bool, bool, bool, _Policy]:
     """``types`` are the row types already read for the resource's id
     (``_key_types``); without them, they are read here. ``witness`` decides
     the permission's constant arms first (``_constant_witness``); ``fresh``
     keeps nothing of that decision. ``profile_read`` marks the decision made
     again after the actor's profile was read anew."""
-    operation = _Operation.begin(backend, actor, using, context, fresh=fresh)
+    operation = _Operation.begin(backend, actor, using, context, fresh=fresh, constraint=constraint)
     key = resource.resource_type, action
     if witness and _constant_witness(operation, key, recheck=True, fresh=fresh):
         # Decided by its own statement just now: a lower bound.
@@ -1332,6 +1338,7 @@ def _point_result(
             witness=witness,
             fresh=fresh,
             profile_read=True,
+            constraint=constraint,
         )
     recursive = _recursive(operation, key)
     # The bounds differ only where a caveat or a recursion is in reach.
@@ -1403,6 +1410,7 @@ def check(
     context: Mapping[str, Any] | None,
     using: str,
     fresh: bool = False,
+    constraint: bool = False,
 ) -> CheckResult:
     """The three-state answer of one point check.
 
@@ -1429,6 +1437,7 @@ def check(
             context=context,
             using=using,
             lower_only=True,
+            constraint=constraint,
         )[0]:
             return CheckResult.has()
         ids = accessible_ids(
@@ -1439,13 +1448,14 @@ def check(
             context=context,
             using=using,
         )
-        return CheckResult.has() if ids.exists() else CheckResult.no()
+        return CheckResult.has() if ids.exists() else _denial(schema, actor)
 
     from rebac.backends.local import uncommitted_relationship_writes
 
     policy = None
     if (
-        app_settings.REBAC_CHECK_ROW_SCOPE
+        not constraint
+        and app_settings.REBAC_CHECK_ROW_SCOPE
         and current_evaluator() is not None
         and context is None
         and not fresh
@@ -1465,8 +1475,9 @@ def check(
             actor=actor,
             context=context,
             using=using,
-            witness=True,
+            witness=not constraint,
             fresh=fresh,
+            constraint=constraint,
         )
     return _answer(
         lower,
@@ -1478,7 +1489,19 @@ def check(
         actor=actor,
         context=context,
         using=using,
+        constraint=constraint,
     )
+
+
+def _denial(schema: Schema, actor: SubjectRef) -> CheckResult:
+    # Built-ins may grant an undeclared actor type. Diagnose a denial without
+    # changing their type-independent semantics.
+    reason = (
+        f"unknown subject type: {actor.subject_type}"
+        if schema.get_definition(actor.subject_type) is None
+        else None
+    )
+    return CheckResult.no(reason=reason)
 
 
 def _answer(
@@ -1492,12 +1515,13 @@ def _answer(
     actor: SubjectRef,
     context: Mapping[str, Any] | None,
     using: str,
+    constraint: bool = False,
 ) -> CheckResult:
     """The three-state answer of one point check from its bounds."""
     if lower:
         return CheckResult.has()
     if not upper:
-        return CheckResult.no()
+        return _denial(policy.schema, actor)
     # The residual evaluator is deliberately separate from the authority:
     # only the SQL lower bound above may allow.  A reduced Boolean formula
     # reports only the caveat instances that can still change this result.
@@ -1508,6 +1532,7 @@ def _answer(
         actor=actor,
         context=context,
         using=using,
+        constraint=constraint,
     )
     if uncertainty.depth_relevant or deep:
         raise PermissionDepthExceeded("Permission path exceeds REBAC_DEPTH_LIMIT")
@@ -1515,7 +1540,7 @@ def _answer(
         return CheckResult.conditional(tuple(sorted(uncertainty.missing)))
     # The metadata pass may have observed a concurrent change after the SQL
     # authority.  It cannot upgrade the result to HAS.
-    return CheckResult.no()
+    return _denial(policy.schema, actor)
 
 
 # ---------- Bulk checks ----------

@@ -687,6 +687,7 @@ class LocalBackend:
         context: dict[str, Any] | None = None,
         consistency: Consistency | None = None,
         at_zookie: Zookie | None = None,
+        constraint: bool = False,
     ) -> CheckResult:
         if not _enforcing():
             return CheckResult.has(reason=_UNENFORCED)
@@ -701,6 +702,7 @@ class LocalBackend:
             context=context,
             using=using,
             fresh=consistency is not None or at_zookie is not None,
+            constraint=constraint,
         )
 
     def check_bulk_permissions(

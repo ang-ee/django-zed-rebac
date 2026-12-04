@@ -27,6 +27,15 @@ check `authenticated` directly for a qualified actor.
 
 ### Corrected contract
 
+- Residual caveat evaluation limits work and Boolean diagram size; exhaustion raises
+  `PermissionDepthExceeded`. Independent caveats cannot expand without a limit.
+- Candidate preflight carries wildcard constraint semantics through subject sets
+  and arrows, including exclusions and the right side of intersections.
+- Partial CEL contexts short-circuit decided branches and report only remaining
+  missing inputs. Pinned context keeps precedence.
+- Self-FK cycles retain their documented depth refusal with every read mechanism.
+  Point and bulk denials for unknown subject types include a diagnostic reason.
+
 - Subject-set actors hold their own declared relation or permission on their own object on
   every permission path, including arrows and exclusions. Subject lookup also
   returns that reflexive subject set without requiring a tuple.

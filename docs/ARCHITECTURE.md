@@ -1626,8 +1626,8 @@ path. A depth-uncertain candidate counts as not held rather than raising as
 uses `queryset_filter()` and its compiled predicate.
 
 `CheckResult` carries the three-state result, missing caveat parameters and an
-optional `reason`. Unknown resource types and actions preserve their diagnostic
-reason. Callers may retry conditional results with additional context.
+optional `reason`. Unknown resource types and actions, and denials for unknown
+subject types, preserve their diagnostic reason. Callers may retry conditional results with additional context.
 For caveats, a declared parameter with a `None` value is missing even when
 its key exists. A CEL lookup or function failure after all declared parameters
 are supplied raises `CaveatUnsupportedError`; it is not a missing parameter.
@@ -1670,7 +1670,10 @@ overlay::
 
 Arrow hops walk into the (real) target via the active backend's
 ``check_access`` (answered by the compiled predicate), so all post-hop evaluation reuses the canonical
-semantics — caveat-conditional outcomes propagate as
+semantics. The right operand of an intersection and the whole excluded
+expression carry constraint mode across virtual relations, subject sets and
+arrows: their wildcards cover qualified actors of the same type. A granting
+wildcard still excludes qualified actors. Caveat-conditional outcomes propagate as
 ``CONDITIONAL_PERMISSION`` with the union of missing caveat
 parameters. The dispatch (operator precedence, sub-permission cycle
 detection, ``anonymous`` / ``authenticated`` built-ins, tri-state
@@ -3078,6 +3081,20 @@ answer. If a depth cut is among them the check raises
 set does not depend on the order of arms, rows or tuples. When nothing is
 left undecided the answer is `NO`: a change observed between the statements
 cannot become an allow.
+
+Each residual has a hard budget of 20,000 Boolean diagram nodes and 100,000
+work steps (diagram operations and graph visits). Exhaustion raises
+`PermissionDepthExceeded`, in point checks, bulk checks and preflight hops
+alike; it never becomes an allow or a guessed denial. This bound also applies
+to exact stored subject-set components with many independent caveats. It is
+independent of `REBAC_DEPTH_LIMIT` and the read mechanism settings. Enumeration
+still returns its compiled definite lower bound without running a residual.
+
+Partial CEL contexts are evaluated before classifying a caveat as conditional.
+For example, `a && b` with `a=false` denies, and `a || b` with `a=true` allows
+without `b`. Missing names come only from the remaining undecided expression:
+`(a && b) || c` with `a=false` needs `c`, not `b`. Pinned context still wins,
+and a pinned or supplied `None` still means missing.
 
 A type whose model is unmanaged has no table the library reads without being
 asked to: its objects are the ones that tuples, constants and backings name,
@@ -5070,7 +5087,9 @@ SpiceDB itself. **Planned; not part of the current build.**
   - the depth bound: a recursive permission other than stored subject-set
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises
-    `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit);
+    `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit). The same
+    refusal applies when an uncertain residual exceeds 20,000 Boolean nodes or
+    100,000 work steps, including caveated stored subject-set components;
   - data cycles: a closure over tuples, a backed path or nested sets that
     converges within the bound answers exactly, where SpiceDB fails at its
     dispatch limit; a row on a cycle of a self foreign key is too deep in an

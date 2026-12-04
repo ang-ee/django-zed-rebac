@@ -187,9 +187,6 @@ def evaluate(
     static = static_context or {}
     dynamic = dynamic_context or {}
 
-    # Determine the set of params actually referenced. We use the declared
-    # `caveat.params` as the contract: if the schema says a param is part of
-    # the caveat signature, the caller must supply it (or accept CONDITIONAL).
     declared = {p.name: p.type for p in caveat.params}
 
     missing: list[str] = []
@@ -197,14 +194,13 @@ def evaluate(
         if (static[name] if name in static else dynamic.get(name)) is None:
             missing.append(name)
 
-    if missing:
-        # Sorted for deterministic surfaces (tests, audit logs).
-        return None, tuple(sorted(missing))
-
-    # All declared params are present somewhere; build the CEL activation.
+    # Only supplied values enter the activation. CEL decides which absent
+    # parameters still matter after boolean short-circuiting.
     cel = _load_celpy()
     activation: dict[str, Any] = {}
     for name, type_name in declared.items():
+        if name in missing:
+            continue
         # Stored policy wins when both supply.
         raw = static[name] if name in static else dynamic[name]
         failure: str | None = None
@@ -227,7 +223,14 @@ def evaluate(
     evaluation_failed = False
     result: Any = None
     try:
-        result = program.evaluate(activation)
+        if missing:
+            from ._caveat_partial import evaluate_partial
+
+            result, required = evaluate_partial(program, activation, frozenset(missing))
+            if required:
+                return None, required
+        else:
+            result = program.evaluate(activation)
     except cel.CELEvalError:
         evaluation_failed = True
     if evaluation_failed:

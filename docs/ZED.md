@@ -762,6 +762,15 @@ result = backend().check_access(
 If you check WITHOUT supplying `ip`, the result is `CONDITIONAL_PERMISSION(missing=["ip"])`. The application can re-check with the missing field — useful for two-pass evaluation (cheap relationship check + expensive context resolution).
 A supplied `None` is also missing, including when stored relationship context
 pins the parameter to `None`; stored context still takes precedence.
+Already decided branches need no further input: `a && b` with `a=false`
+denies, and `a || b` with `a=true` allows. Conditional answers name only
+inputs still needed by the remaining expression.
+
+A check with a large undecided caveat expression can raise
+`PermissionDepthExceeded` when its residual reaches 20,000 Boolean nodes or
+100,000 work steps, including nested groups. Supplying deciding caveat context
+can avoid that residual. Enumeration continues to return only definite grants;
+see [the residual budget](./ARCHITECTURE.md#compiled-permissions--the-localbackend-read-path).
 
 **`LocalBackend` caveat support.** Backed by [`cel-python`](https://pypi.org/project/cel-python/). Most CEL types work out of the box (`int`, `string`, `bool`, `list`, `map`, `timestamp`, `duration`). The `ipaddress` type is **not** in `cel-python`'s built-ins — `LocalBackend` raises `CaveatUnsupportedError`. Rewrite the caveat to take strings and do CIDR matching server-side, or move to the future `SpiceDBBackend` once it lands.
 Schema checks parse CEL with cel-python and validate only free identifiers

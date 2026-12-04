@@ -103,6 +103,14 @@ def test_d2_data_cycles(oracle_channel):
                     differences.append(
                         f"self-FK cycle: expected PermissionDepthExceeded, got {answer}"
                     )
+                with pytest.raises(PermissionDepthExceeded):
+                    backend().check_bulk_permissions(
+                        [
+                            CheckItem(
+                                subject=ref(STRANGER), action="read", resource=ObjectRef(type_, "1")
+                            )
+                        ]
+                    )
             else:
                 assert library.decision(STRANGER, "read", type_, "1") == NO
             assert accessible(STRANGER, type_=type_) == set()
