@@ -45,7 +45,9 @@ def _stored_policy_errors(using: str) -> list[str] | None:
 
 
 @contextmanager
-def schema_index_write(using: str, *, audit_target: str = "policy") -> Iterator[None]:
+def schema_index_write(
+    using: str, *, audit_target: str = "policy", publish: bool = False
+) -> Iterator[None]:
     """One transaction that owns policy writes on ``using``.
 
     Policy writers serialize on the generation row.  When the outermost owner
@@ -77,8 +79,11 @@ def schema_index_write(using: str, *, audit_target: str = "policy") -> Iterator[
             elif errors:
                 raise SchemaError("; ".join(errors))
 
+        changed = SchemaGeneration.objects.revision(using) != before
+        if publish:
+            SchemaGeneration.objects.advance(using=using)
         after = SchemaGeneration.objects.revision(using)
-        if after != before:
+        if changed:
             from ..actors import current_actor
             from ..audit import emit
             from .audit import PermissionAuditEvent

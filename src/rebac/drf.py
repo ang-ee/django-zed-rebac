@@ -1,28 +1,33 @@
 """DRF integration: RebacPermission + RebacFilterBackend.
 
 Requires ``djangorestframework`` (the ``[drf]`` extra). This module is
-never imported by ``rebac/__init__.py`` — only consumers wiring the DRF
-integration import it, and they are expected to have DRF installed. A
-missing dependency therefore surfaces as a plain ``ImportError`` naming
-``rest_framework`` at the point of import, which is the correct
-fail-fast behaviour.
+loaded by AppConfig.ready when DRF is installed. Every supported DRF callback
+then owns its authentication and response-rendering scope.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import inspect
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from typing import Any, cast
 
 from django.core.exceptions import ImproperlyConfigured
 from rest_framework.filters import BaseFilterBackend
 from rest_framework.permissions import BasePermission
-from rest_framework.request import Request
 
-from .actors import _current_actor, _sudo_state, enforcing, is_sudo, sudo, to_subject_ref
+from .actors import (
+    _current_actor,
+    _sudo_state,
+    anonymous_actor,
+    current_actor,
+    enforcing,
+    get_actor_resolver,
+    sudo,
+)
 from .backends import backend
-from .errors import NoActorResolvedError
 from .resources import _resource_registry, model_resource_type, to_object_ref
 from .types import ObjectRef, SubjectRef
 
@@ -54,7 +59,7 @@ _view_scope: ContextVar[_ViewScope | None] = ContextVar("rebac_drf_view", defaul
 @contextmanager
 def _view_actor_scope() -> Iterator[None]:
     """Own every actor/sudo change made during one DRF callback."""
-    actor_token = _current_actor.set(None)
+    actor_token = _current_actor.set(anonymous_actor())
     sudo_token = _sudo_state.set(None)
     try:
         with _ViewScope() as stack:
@@ -69,18 +74,117 @@ def _view_actor_scope() -> Iterator[None]:
 
 
 class RebacViewMixin:
-    """Scope DRF authentication, permissions, view execution and serializer saves.
+    """Optional compatibility base; DRF authentication scoping is automatic."""
 
-    Put this before APIView or a viewset base in the inheritance list.
-    """
 
-    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-        with _view_actor_scope():
-            return cast(Any, super()).dispatch(request, *args, **kwargs)
+_original_dispatch: Any = None
+_original_authentication: Any = None
+_original_initial: Any = None
+_factories: set[Any] = set()
 
-    def perform_authentication(self, request: Any) -> None:
-        cast(Any, super()).perform_authentication(request)
-        _subject_from_request(request)
+
+def _view_problem(cls: Any, actions: Any = ()) -> str | None:
+    """Identify boundaries whose authentication lifetime we cannot own."""
+    from rest_framework.views import APIView
+
+    if not isinstance(cls, type) or not issubclass(cls, APIView):
+        return None
+    view: Any = cls
+    for name in ("dispatch", *view.http_method_names, *actions):
+        handler = getattr(cls, name, None)
+        # @api_view wraps the original function in a synchronous closure.
+        enclosed = [cell.cell_contents for cell in (getattr(handler, "__closure__", None) or ())]
+        if inspect.iscoroutinefunction(handler) or any(
+            inspect.iscoroutinefunction(f) for f in enclosed
+        ):
+            return "asynchronous DRF views are unsupported"
+    if (
+        view.dispatch is not _dispatch
+        or view.perform_authentication is not _authenticate
+        or view.initial is not _original_initial
+        or getattr(view.as_view, "__func__", None) not in _factories
+    ):
+        return "custom DRF as_view/dispatch/initial/perform_authentication boundary is unsupported"
+    return None
+
+
+def _validate_view(cls: Any, actions: Any = ()) -> None:
+    problem = _view_problem(cls, actions)
+    if problem:
+        raise ImproperlyConfigured(f"rebac.E029: {cls.__name__}: {problem}.")
+
+
+def _capture_response(response: Any) -> Any:
+    if getattr(response, "streaming", False):
+        raise ImproperlyConfigured("REBAC does not support streaming DRF responses.")
+    render = getattr(response, "render", None)
+    if callable(render):
+        actor, bypass = current_actor(), _sudo_state.get()
+
+        @wraps(render)
+        def scoped_render(*args: Any, **kwargs: Any) -> Any:
+            actor_token = _current_actor.set(actor)
+            sudo_token = _sudo_state.set(bypass)
+            try:
+                return render(*args, **kwargs)
+            finally:
+                _sudo_state.reset(sudo_token)
+                _current_actor.reset(actor_token)
+
+        response.render = scoped_render
+    return response
+
+
+def _run_view(callback: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    if _view_scope.get() is not None:
+        return callback(*args, **kwargs)
+    with _view_actor_scope():
+        return _capture_response(callback(*args, **kwargs))
+
+
+def _dispatch(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+    _validate_view(type(self), getattr(self, "action_map", {}).values())
+    return _run_view(_original_dispatch, self, request, *args, **kwargs)
+
+
+def _authenticate(self: Any, request: Any) -> None:
+    _original_authentication(self, request)
+    _subject_from_request(request)
+
+
+def _install_actor_boundary() -> None:
+    """Install once at app-ready; no database or backend access."""
+    global _original_dispatch, _original_authentication, _original_initial
+    from rest_framework.views import APIView
+    from rest_framework.viewsets import ViewSetMixin
+
+    if _original_dispatch is not None:
+        return
+    _original_dispatch = APIView.dispatch
+    _original_authentication = APIView.perform_authentication
+    _original_initial = APIView.initial
+    APIView.dispatch = _dispatch
+    APIView.perform_authentication = _authenticate
+
+    def factory(original: Any) -> Any:
+        @wraps(original)
+        def as_view(cls: Any, *args: Any, **kwargs: Any) -> Any:
+            callback = original(cls, *args, **kwargs)
+
+            @wraps(callback)
+            def view(*args: Any, **kwargs: Any) -> Any:
+                # Validate at request time too, even when checks were not run.
+                with _view_actor_scope():
+                    _validate_view(cls, getattr(callback, "actions", {}).values())
+                    return _capture_response(callback(*args, **kwargs))
+
+            return view
+
+        _factories.add(as_view)
+        return classmethod(as_view)
+
+    APIView.as_view = factory(APIView.as_view.__func__)
+    ViewSetMixin.as_view = factory(ViewSetMixin.as_view.__func__)
 
 
 class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-party base
@@ -164,27 +268,25 @@ class RebacFilterBackend(BaseFilterBackend):  # type: ignore[misc]  # untyped th
         subject = _subject_from_request(request)
         if subject is None:
             return queryset.none()
-        if _view_scope.get() is not None and is_sudo():
-            return queryset.sudo(reason="superuser-bypass")
         return queryset.with_actor(subject)
 
 
-def _subject_from_request(request: Any) -> SubjectRef | None:
-    user = getattr(request, "user", None)
-    try:
-        subject = to_subject_ref(user) if user is not None else None
-    except NoActorResolvedError:
-        subject = None
+def _subject_from_request(request: Any) -> SubjectRef:
     scope = _view_scope.get()
-    if isinstance(request, Request) and scope is None and enforcing():
-        raise ImproperlyConfigured("DRF REBAC requires RebacViewMixin to scope the view.")
-    if scope is not None and scope.request is not request:
-        # No ambient session identity or sudo can survive DRF authentication.
+    if scope is not None and scope.request is request:
+        return cast(SubjectRef, current_actor())
+    subject = get_actor_resolver()(request)
+    if inspect.isawaitable(subject):
+        if inspect.iscoroutine(subject):
+            subject.close()
+        raise ImproperlyConfigured("Synchronous DRF views require a synchronous actor resolver.")
+    subject = subject if subject is not None else anonymous_actor()
+    if scope is not None:
         _current_actor.set(subject)
         _sudo_state.set(None)
         scope.request = request
         from .middleware import ActorMiddleware
 
-        if ActorMiddleware(lambda r: None)._should_sudo(request, subject):
+        if ActorMiddleware._should_sudo(request, subject):
             scope.enter_context(sudo(reason="superuser-bypass"))
     return subject

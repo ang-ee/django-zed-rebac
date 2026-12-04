@@ -76,3 +76,25 @@ def test_metadata_requires_explicit_server_side_opt_in(metadata):
                 with pytest.raises(NoActorDenied):
                     tool(ctx)
         assert current_actor() is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("INT.mcp-no-actor", "INT.mcp-resolver-first")
+def test_anonymous_transport_allows_explicit_metadata_resolver():
+    from rebac import anonymous_actor
+
+    allowed = SubjectRef.of("spec/person", "allowed")
+    ctx = SimpleNamespace(request_context=SimpleNamespace(meta={"actor_subject": str(allowed)}))
+    with security_world(ZED):
+        write_relationships([RelationshipTuple(ObjectRef("spec/tool", "1"), "runner", allowed)])
+
+        @rebac_mcp_tool(resource_type="spec/tool", resource_id="1", action="use")
+        def tool(ctx):
+            return current_actor()
+
+        with actor_context(anonymous_actor()):
+            with pytest.raises(NoActorDenied):
+                tool(ctx)
+            with override_settings(REBAC_MCP_ACTOR_RESOLVER="rebac.mcp.metadata_actor_resolver"):
+                assert tool(ctx) == allowed
+            assert current_actor() == anonymous_actor()

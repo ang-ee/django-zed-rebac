@@ -94,3 +94,17 @@ The migration case seeds duplicate identities through the documented low-level
 managers at the old migration state, upgrades through Django's command, and checks
 both physical relationship tables and the collapse log. Corrected expectations
 reuse catalogue IDs; their statement changes are listed in the L2 pass report.
+
+The L2.1 security regressions also cover unintegrated and function DRF views,
+non-strict anonymous scoping, configured resolver delegation, deferred rendering,
+unsupported async boundaries, caveated revoke counts, stored ID scanning,
+transactional TOUCH audit snapshots, cleanup batching, audit routing and anonymous
+MCP transport context. Migration observations check that the old uniqueness rule
+still holds during collapse and that the public log retains full removed rows.
+Sync publication is observed through the documented `SchemaGeneration.revision`
+model field; unchanged publication emits no policy-change audit row.
+
+The run-level `identity` database alias mirrors the selected database without
+creating another database. The routed canonical-ID probe uses it to distinguish
+an owner's integer range from the default connection's range; ordinary cases use
+only `default`. This is an alias-routing check, not a second-vendor matrix.

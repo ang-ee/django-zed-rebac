@@ -405,7 +405,9 @@ class Command(BaseCommand):
         p_revoke = sub.add_parser("revoke", help="Revoke exact direct membership.")
         p_revoke.add_argument("container", help="Container or role as TYPE:ID.")
         p_revoke.add_argument("subject", help="Subject as TYPE:ID[#relation].")
-        p_revoke.add_argument("--caveat", default="", help="Caveat name.")
+        p_revoke.add_argument(
+            "--caveat", default="", help="Deprecated and ignored; revoke uses identity."
+        )
         p_revoke.add_argument("--strict", action="store_true", help="Fail if no membership exists.")
 
         p_rels = sub.add_parser("relationships", help="List stored relationship tuples.")
@@ -421,6 +423,11 @@ class Command(BaseCommand):
         )
         p_unset = sub.add_parser(
             "unset-ids", help=unset_help, description=f"{unset_help} {_REMOVE_EXACTLY}"
+        )
+        p_unset.add_argument(
+            "--noncanonical",
+            action="store_true",
+            help="Also scan model-backed stored relationship IDs for non-canonical values.",
         )
         p_unset.add_argument(
             "--check",
@@ -505,12 +512,14 @@ class Command(BaseCommand):
         container = _container_ref(options["container"])
         subject = _subject_ref(options["subject"])
         _require_known_types(container.resource_type, subject.subject_type)
-        if roles.is_role_type(container.resource_type):
-            count = roles.revoke(actor=subject, role=container, caveat_name=options["caveat"])
-        else:
-            count = memberships.revoke(
-                subject=subject, container=container, caveat_name=options["caveat"]
+        if options["caveat"]:
+            self.stderr.write(
+                "--caveat is deprecated and ignored; revoke uses relationship identity."
             )
+        if roles.is_role_type(container.resource_type):
+            count = roles.revoke(actor=subject, role=container)
+        else:
+            count = memberships.revoke(subject=subject, container=container)
         if options["strict"] and count == 0:
             raise CommandError(
                 f"No membership found: {container}#{memberships.MEMBER_RELATION} @ {subject}"
@@ -563,10 +572,17 @@ class Command(BaseCommand):
         stored field) it says on standard error, and ``--check`` does not pass.
         """
         from ..._id import subject_id_attr
+        from ...codec import identity_codec
         from ...conf import _WrongSettingType
+        from ...errors import SchemaError
         from ...models import RelationshipRegistry, active_relationship_model
-        from ...resources import model_resource_type
+        from ...resources import (
+            model_for_resource_type,
+            model_for_subject_type,
+            model_resource_type,
+        )
 
+        codecs: dict[tuple[str, str], Any] = {}
         listed = rows_listed = 0
         not_examined: list[str] = []
         try:
@@ -584,22 +600,49 @@ class Command(BaseCommand):
                 )
             rows = cast(
                 "RelationshipQuerySet | RelationshipRegistryQuerySet",
-                relationship_model.objects.filter(
-                    Q(resource_id__in=_UNSET_IDS) | Q(subject_id__in=_UNSET_IDS)
-                ),
+                relationship_model.objects.using(router.db_for_write(relationship_model)).all(),
             ).order_by_resource()
+            if not options["noncanonical"]:
+                rows = rows.filter(Q(resource_id__in=_UNSET_IDS) | Q(subject_id__in=_UNSET_IDS))
             if relationship_model is RelationshipRegistry:
                 rows = cast("RelationshipRegistryQuerySet", rows).select_related(
                     "resource_fk", "subject_fk"
                 )
-            for row in rows.iterator():
+            for row in rows.iterator(chunk_size=1000):
                 unset = [
                     f"{side} id is {value!r}"
                     for side, value in (("resource", row.resource_id), ("subject", row.subject_id))
                     if value in _UNSET_IDS
                 ]
-                self.stdout.write(f"{row}\t{', '.join(unset)}")
-                rows_listed += 1
+                if options["noncanonical"]:
+                    for side, type_, value in (
+                        ("resource", row.resource_type, row.resource_id),
+                        ("subject", row.subject_type, row.subject_id),
+                    ):
+                        if value in _UNSET_IDS or (side == "subject" and value == "*"):
+                            continue
+                        key = (side, type_)
+                        if key not in codecs:
+                            try:
+                                if side == "resource":
+                                    model = model_for_resource_type(type_)
+                                    codecs[key] = (
+                                        identity_codec(model) if model is not None else None
+                                    )
+                                else:
+                                    mapping = model_for_subject_type(type_)
+                                    codecs[key] = (
+                                        identity_codec(*mapping) if mapping is not None else None
+                                    )
+                            except SchemaError as exc:
+                                codecs[key] = None
+                                not_examined.append(f"{side} {type_}: {exc}")
+                        codec = codecs[key]
+                        if codec is not None and not codec.is_canonical(value, using=rows.db):
+                            unset.append(f"{side} id is non-canonical: {value!r}")
+                if unset:
+                    self.stdout.write(f"{row}\t{', '.join(unset)}")
+                    rows_listed += 1
         listed += rows_listed
         for label, model, registered in _principal_models():
             try:
@@ -640,7 +683,8 @@ class Command(BaseCommand):
             return
         if listed:
             raise CommandError(
-                f"{listed} relationship rows and principals have an unset id.", returncode=_LISTED
+                f"{listed} relationship rows and principals have an unset or non-canonical id.",
+                returncode=_LISTED,
             )
         if not_examined:
             raise CommandError(
@@ -713,7 +757,7 @@ class Command(BaseCommand):
 
             # One owner: the policy lock is held and the composed policy is
             # validated once, when every package's rows are written.
-            with schema_index_write(alias, audit_target="rebac sync"):
+            with schema_index_write(alias, audit_target="rebac sync", publish=True):
                 self._apply_schema_sources(
                     sources,
                     check_only=False,
@@ -736,7 +780,7 @@ class Command(BaseCommand):
         source_owners: dict[str, str] | None = None,
     ) -> None:
         from ...models import SchemaCaveat, SchemaDefinition, SchemaPermission, SchemaRelation
-        from ...models.generation import SchemaGeneration, schema_write_atomic
+        from ...models.generation import schema_write_atomic
 
         any_drift = False
         expected_by_package: dict[str, set[str]] = {}
@@ -846,12 +890,9 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS("OK — no drift."))
             return
 
-        # Row owners publish actual changes. Publish an initially empty policy
-        # once, without creating a new revision for an unchanged sync.
+        # The outer owner publishes even when no rows changed.
         from ...backends import reset_backend
 
-        if SchemaGeneration.objects.revision(using) is None:
-            SchemaGeneration.objects.advance(using=using)
         reset_backend()
         self.stdout.write(self.style.SUCCESS("Sync complete."))
 

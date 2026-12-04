@@ -1,16 +1,17 @@
 # Changelog
 
-## Unreleased
-
-- Corrected contract: DRF decisions and serializer saves use the identity DRF authenticated, including Token and Basic authentication. Add `RebacViewMixin` before the DRF view base alongside `RebacPermission` and `RebacFilterBackend`; missing view scope now fails closed.
-- Corrected contract: MCP uses the authenticated ambient transport actor. The default resolver ignores client metadata. Deployers using verified server-stamped metadata must explicitly configure `rebac.mcp.metadata_actor_resolver`.
-- Relationship TOUCH and delete use identity without caveats; duplicate batch identities and non-canonical model resource IDs are refused. Migrate to collapse existing duplicates, retaining the highest write witness.
-- Audit events preserve decided and ambient actors, and cover override updates, identity cleanup, policy writes and sync retirement. Added `omitted_fields()` for serializers.
-
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
+
+- **Breaking:** DRF views automatically use an anonymous actor until their DRF request has authenticated, including views without REBAC helpers. The configured actor resolver then determines the identity, preserving API key and agent grant scope. Deferred rendering retains that actor. Async, streaming and unsupported custom DRF boundaries are refused; system check `rebac.E029` reports unsupported URL callbacks. `RebacViewMixin` is optional.
+- **Breaking:** Explicit superuser queryset actors, including DRF filter backend lists, remain scoped. Ambient superuser bypass requires the authenticated user's own subject. Create admission defers to the candidate model save gate, allowing creation in an authorized empty parent.
+- **Breaking:** MCP uses authenticated ambient transport identity before any custom resolver. Anonymous ambient context allows the configured resolver to run. Client metadata is ignored by default; verified server-stamped metadata requires explicit `metadata_actor_resolver` configuration.
+- **Breaking:** Relationship caveats and expiry are mutable metadata. TOUCH replaces them; exact revoke ignores them, including membership, role and CLI revoke counts. Non-empty revoke `caveat_name`/`--caveat` is deprecated and warns. Duplicate batch identities and non-canonical model-backed resource and subject IDs are refused. `unset-ids --noncanonical --check` scans existing stored IDs; trusted-ID behavior on malformed storage depends on the read mechanisms.
+- **Breaking:** Migration 0011 retains the highest write witness (highest primary key on ties) for each duplicate identity, logging every removed row in full. This can narrow access, including replacing an unconditional row with a conditional one. Back up the database and retain the migration log before upgrading; schedule a maintenance window with relationship writers stopped. Duplicate collapse precedes constraint replacement; PostgreSQL constraint DDL takes exclusive locks until the migration commits.
+- Audit events preserve decided and ambient actors, cover override updates, identity cleanup, policy writes and sync retirement, and include TOUCH before/after metadata. Relationship mutations and audit inserts commit together; cleanup uses bounded bulk inserts. Audit routing follows `PermissionAuditEvent`; transactional owners must share that alias (`rebac.E030`).
+- Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`. Added `omitted_fields()` for serializers.
 
 ## [0.41.4] — 2026-12-03
 

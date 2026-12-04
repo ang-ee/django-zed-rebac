@@ -24,6 +24,7 @@ from rebac import (
 from rebac.backends import reset_backend
 from rebac.models import (
     PermissionAuditEvent,
+    RebacResource,
     SchemaDefinition,
     SchemaOverride,
     SchemaPermission,
@@ -187,7 +188,11 @@ def test_identity_cleanup_audits_deleted_tuples_and_rolls_back():
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.contract(
-    "AUDIT.sync-row", "AUDIT.tier3-mutation", "SCHEMA.prune-stale", "SCHEMA.sync-check"
+    "AUDIT.sync-row",
+    "AUDIT.tier3-mutation",
+    "SCHEMA.prune-stale",
+    "SCHEMA.sync-check",
+    "SCHEMA.sync-publishes",
 )
 def test_sync_and_prune_audit_only_applied_changes(tmp_path, monkeypatch):
     path = tmp_path / "permissions.zed"
@@ -208,8 +213,13 @@ definition spec/item {
                 kind="schema.sync", target_repr="rebac sync"
             )
             assert events.count() == 1
+            generation = apps.get_model("rebac", "SchemaGeneration")
+            before = generation.objects.get(pk=1).revision
             call_command("rebac", "sync", stdout=output)
+            published = generation.objects.get(pk=1).revision
+            assert published != before
             call_command("rebac", "sync", "--check", stdout=output)
+            assert generation.objects.get(pk=1).revision == published
             assert events.count() == 1
             tup = RelationshipTuple(ObjectRef("spec/item", "1"), "viewer", actor)
             write_relationships([tup])
@@ -222,3 +232,126 @@ definition spec/item {
             assert not active_relationship_model().objects.exists()
     finally:
         reset_backend()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("AUDIT.tier3-mutation", "AUDIT.follows-transaction")
+def test_touch_audit_records_stored_metadata_before_and_after():
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from spec.test_security_relationships import ZED as CAVEATED_ZED
+
+    with security_world(CAVEATED_ZED):
+        original = RelationshipTuple(
+            ObjectRef("spec/item", "1"),
+            "viewer",
+            SubjectRef.of("spec/person", "1"),
+            expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        )
+        write_relationships([original])
+        changed = replace(
+            original, caveat_name="first", caveat_context={"flag": False}, expires_at=None
+        )
+        write_relationships([changed])
+        events = list(PermissionAuditEvent.objects.filter(kind="rel.grant").order_by("pk"))
+        assert events[0].before is None
+        assert events[0].after == {
+            "caveat_name": "",
+            "caveat_context": None,
+            "expires_at": original.expires_at.isoformat(),
+        }
+        assert events[1].before == events[0].after
+        assert events[1].after == {
+            "caveat_name": "first",
+            "caveat_context": {"flag": False},
+            "expires_at": None,
+        }
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("AUDIT.follows-transaction", "WRITE.write-atomic")
+def test_relationship_audit_failure_rolls_back_touch():
+    from django.db.models.signals import pre_save
+
+    def refuse_audit(sender, instance, **kwargs):
+        if instance.kind == "rel.grant":
+            raise RuntimeError("audit unavailable")
+
+    with security_world(ZED):
+        pre_save.connect(refuse_audit, sender=PermissionAuditEvent)
+        try:
+            with pytest.raises(RuntimeError, match="audit unavailable"):
+                write_relationships(
+                    [
+                        RelationshipTuple(
+                            ObjectRef("spec/doc", "1"), "owner", SubjectRef.of("spec/person", "1")
+                        )
+                    ]
+                )
+            assert not active_relationship_model().objects.exists()
+            assert not PermissionAuditEvent.objects.filter(kind="rel.grant").exists()
+        finally:
+            pre_save.disconnect(refuse_audit, sender=PermissionAuditEvent)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("WRITE.deleted-object-cleanup", "AUDIT.tier3-mutation")
+def test_cleanup_audit_batches_identity_reads_and_inserts():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with security_world(ZED):
+        with system_context(reason="bulk cleanup fixture"):
+            doc = Doc.objects.create(pk=1)
+        write_relationships(
+            [
+                RelationshipTuple(
+                    ObjectRef("spec/doc", "1"), "owner", SubjectRef.of("spec/person", str(i))
+                )
+                for i in range(1, 26)
+            ]
+        )
+        with system_context(reason="bulk cleanup"), CaptureQueriesContext(connection) as captured:
+            doc.delete()
+        events = PermissionAuditEvent.objects.filter(kind="rel.revoke")
+        assert events.count() == 25
+        assert all(
+            row.before == {"caveat_name": "", "caveat_context": None, "expires_at": None}
+            for row in events
+        )
+        audit_inserts = [
+            q
+            for q in captured.captured_queries
+            if q["sql"].startswith("INSERT INTO")
+            and PermissionAuditEvent._meta.db_table in q["sql"]
+        ]
+        assert len(audit_inserts) == 1
+        # A registry cleanup must not lazy-load two identities per captured tuple.
+        registry_reads = [
+            q
+            for q in captured.captured_queries
+            if q["sql"].startswith("SELECT") and RebacResource._meta.db_table in q["sql"]
+        ]
+        assert len(registry_reads) <= 4
+
+
+class SeparateAuditRouter:
+    def db_for_write(self, model, **hints):
+        return "audit" if model is PermissionAuditEvent else "default"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("AUDIT.follows-transaction", "SCHEMA.checks-silenced")
+def test_audit_router_cannot_be_overridden_by_transaction_owner():
+    from django.core.checks import run_checks
+    from django.core.exceptions import ImproperlyConfigured
+
+    from rebac import emit_audit_event
+
+    with override_settings(DATABASE_ROUTERS=[SeparateAuditRouter()]):
+        errors = [e for e in run_checks(tags=["database"]) if e.id == "rebac.E030"]
+        assert errors and all("audit" in e.msg for e in errors)
+        with pytest.raises(ImproperlyConfigured, match=r"rebac\.E030"):
+            emit_audit_event("rel.grant", using="default", defer_to_commit=False)
+    assert not PermissionAuditEvent.objects.exists()

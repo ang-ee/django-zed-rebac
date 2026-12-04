@@ -72,10 +72,21 @@ def revoke(
     container: Any,
     caveat_name: str = "",
 ) -> int:
-    """Revoke one direct membership identity, regardless of its caveat metadata."""
+    """Revoke one direct membership identity, regardless of its caveat metadata.
+
+    ``caveat_name`` is deprecated and ignored; a non-empty value warns.
+    """
     from .models import active_relationship_model
     from .relationships import delete_relationship
 
+    if caveat_name:
+        import warnings
+
+        warnings.warn(
+            "revoke(caveat_name=...) is deprecated and ignored; revoke uses relationship identity.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     relationship_model = active_relationship_model()
     subject_ref = to_subject_ref(subject)
     container_ref = _container_ref(container)
@@ -96,9 +107,10 @@ def revoke(
                 subject_type=subject_ref.subject_type,
                 subject_id=subject_ref.subject_id,
                 optional_subject_relation=subject_ref.optional_relation,
-                caveat_name=caveat_name,
             )
-            .exists()
+            .select_for_update()
+            .first()
+            is not None
         )
         delete_relationship(tuple_)
     return int(exists)

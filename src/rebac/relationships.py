@@ -9,169 +9,114 @@ from django.db import models, router
 from django.db.models import QuerySet
 
 from .resources import model_for_subject_type, stores_rows
-from .types import ObjectRef, RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
+from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
 
 
-def _format_target(tup: RelationshipTuple) -> str:
-    """Render a relationship's canonical wire string for audit rows."""
-    return str(tup)
+def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
+    return {
+        "resource_type": tuple_.resource.resource_type,
+        "resource_id": tuple_.resource.resource_id,
+        "relation": tuple_.relation,
+        "subject_type": tuple_.subject.subject_type,
+        "subject_id": tuple_.subject.subject_id,
+        "optional_subject_relation": tuple_.subject.optional_relation,
+    }
+
+
+def _capture(rows: QuerySet[Any]) -> list[Any]:
+    # RelationshipRegistry's manager already joins both identity foreign keys.
+    return list(rows.select_for_update())
+
+
+def _metadata(row: Any) -> dict[str, Any]:
+    return {
+        "caveat_name": row.caveat_name,
+        "caveat_context": row.caveat_context,
+        "expires_at": row.expires_at.isoformat() if row.expires_at is not None else None,
+    }
 
 
 def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
-    """Atomically commit relationship rows. Returns a consistency token."""
+    """Atomically TOUCH relationships and their stored before/after audit records."""
+    from django.db import transaction
+
     from .actors import current_actor
-    from .audit import emit as emit_audit
+    from .audit import _audit_alias, emit
     from .backends import backend
     from .consistency import record_zookie
-    from .models import PermissionAuditEvent
+    from .models import PermissionAuditEvent, active_relationship_model
 
-    # Materialise so we can both pass to the backend and audit.
     rows = list(writes)
-    zookie = backend().write_relationships(rows)
-    # Stash the post-write Zookie in the ambient ContextVar so subsequent
-    # reads in this scope auto-upgrade to ``at_least_as_fresh`` — closes
-    # the SpiceDB write-then-read staleness window. No-op outside a
-    # zookie_scope (e.g. management commands, Celery without the actor
-    # propagator hook).
+    model = active_relationship_model()
+    using = router.db_for_write(model)
+    _audit_alias(using)
+    with transaction.atomic(using=using):
+        manager = model.objects.using(using)
+        before = []
+        for tup in rows:
+            captured = _capture(manager.filter(**_identity(tup)))
+            before.append(_metadata(captured[0]) if captured else None)
+        zookie = backend().write_relationships(rows)
+        for tup, previous in zip(rows, before, strict=True):
+            stored = _capture(manager.filter(**_identity(tup)))[0]
+            emit(
+                PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
+                actor=current_actor(),
+                origin=current_actor(),
+                target_repr=str(stored),
+                before=previous,
+                after=_metadata(stored),
+                defer_to_commit=False,
+                using=using,
+            )
     record_zookie(zookie)
+    return zookie
 
-    actor = current_actor()
-    for tup in rows:
-        emit_audit(
-            PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
-            actor=actor,
-            origin=actor,
-            target_repr=_format_target(tup),
-            defer_to_commit=True,
-        )
+
+def _delete_relationships(lookups: dict[str, Any], delete: Any) -> Zookie:
+    from django.db import transaction
+
+    from .actors import current_actor
+    from .audit import _audit_alias, emit
+    from .consistency import record_zookie
+    from .models import PermissionAuditEvent, active_relationship_model
+
+    model = active_relationship_model()
+    using = router.db_for_write(model)
+    _audit_alias(using)
+    with transaction.atomic(using=using):
+        captured = _capture(model.objects.using(using).filter(**lookups))
+        zookie: Zookie = delete()
+        for row in captured:
+            emit(
+                PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
+                actor=current_actor(),
+                origin=current_actor(),
+                target_repr=str(row),
+                before=_metadata(row),
+                defer_to_commit=False,
+                using=using,
+            )
+    record_zookie(zookie)
     return zookie
 
 
 def delete_relationships(filter_: RelationshipFilter) -> Zookie:
-    """Atomically delete matching relationship rows."""
-    from .actors import current_actor
-    from .audit import emit as emit_audit
+    """Atomically delete and audit rows selected by a relationship filter."""
     from .backends import backend
-    from .consistency import record_zookie
-    from .models import PermissionAuditEvent, active_relationship_model
 
-    # Snapshot the matched rows BEFORE the delete so we can audit each row's
-    # canonical wire string. RelationshipFilter owns the matcher shared with
-    # LocalBackend.delete_relationships. The audit projection always uses the
-    # denormalized field names (``resource_type``, ``subject_id``, etc.) —
-    # the registry manager translates filters internally and the property
-    # accessors expose the same names on instances, but for ``.values()``
-    # in registry mode we have to project through the FK rows explicitly.
-    RelationshipModel = active_relationship_model()
-    # ``active_relationship_model`` returns a union of the two storage
-    # models; the FK-side lookups below only apply in registry mode
-    # (guarded by ``is_registry``). Type as ``QuerySet[Any]`` so the
-    # runtime-dispatched field names don't trip static field validation.
-    qs: QuerySet[Any] = RelationshipModel.objects.using(
-        router.db_for_write(RelationshipModel)
-    ).all()
-    qs = qs.filter(**filter_.lookups())
-    is_registry = RelationshipModel.__name__ == "RelationshipRegistry"
-    if is_registry:
-        snapshot = [
-            {
-                "resource_type": row["resource_fk__resource_type"],
-                "resource_id": row["resource_fk__resource_id"],
-                "relation": row["relation"],
-                "subject_type": row["subject_fk__resource_type"],
-                "subject_id": row["subject_fk__resource_id"],
-                "optional_subject_relation": row["optional_subject_relation"],
-                "caveat_name": row["caveat_name"],
-            }
-            for row in qs.values(
-                "resource_fk__resource_type",
-                "resource_fk__resource_id",
-                "relation",
-                "subject_fk__resource_type",
-                "subject_fk__resource_id",
-                "optional_subject_relation",
-                "caveat_name",
-            )
-        ]
-    else:
-        snapshot = list(
-            qs.values(
-                "resource_type",
-                "resource_id",
-                "relation",
-                "subject_type",
-                "subject_id",
-                "optional_subject_relation",
-                "caveat_name",
-            )
-        )
-
-    zookie = backend().delete_relationships(filter_)
-    # Delete is a write — the new state matters for freshness, same as
-    # write_relationships above. Record so subsequent reads in scope
-    # honour the post-delete state.
-    record_zookie(zookie)
-
-    actor = current_actor()
-    for row in snapshot:
-        tuple_ = RelationshipTuple(
-            resource=ObjectRef(row["resource_type"], row["resource_id"]),
-            relation=row["relation"],
-            subject=SubjectRef.of(
-                row["subject_type"], row["subject_id"], row["optional_subject_relation"]
-            ),
-            caveat_name=row["caveat_name"],
-        )
-        emit_audit(
-            PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-            actor=actor,
-            origin=actor,
-            target_repr=_format_target(tuple_),
-            defer_to_commit=True,
-        )
-    return zookie
+    return _delete_relationships(filter_.lookups(), lambda: backend().delete_relationships(filter_))
 
 
 def delete_relationship(tuple_: RelationshipTuple) -> Zookie:
-    """Atomically delete exactly one relationship tuple shape.
+    """Delete and audit exactly one identity, including the exact subject relation.
 
-    The optional subject relation is exact, including empty. Caveat metadata
-    does not participate in identity and is ignored.
-
-    No direct SpiceDB equivalent: SpiceDB expresses the same intent through
-    ``WriteRelationships`` with an ``OPERATION_DELETE`` update. See
-    ``docs/ARCHITECTURE.md``.
+    Caveat and expiry metadata are ignored. This is SpiceDB WriteRelationships
+    with OPERATION_DELETE, exposed as a single-identity convenience method.
     """
-    from .actors import current_actor
-    from .audit import emit as emit_audit
     from .backends import backend
-    from .consistency import record_zookie
-    from .models import PermissionAuditEvent, active_relationship_model
 
-    RelationshipModel = active_relationship_model()
-    snapshot = list(
-        RelationshipModel.objects.using(router.db_for_write(RelationshipModel)).filter(
-            resource_type=tuple_.resource.resource_type,
-            resource_id=tuple_.resource.resource_id,
-            relation=tuple_.relation,
-            subject_type=tuple_.subject.subject_type,
-            subject_id=tuple_.subject.subject_id,
-            optional_subject_relation=tuple_.subject.optional_relation,
-        )
-    )
-    zookie = backend().delete_relationship(tuple_)
-    record_zookie(zookie)
-
-    actor = current_actor()
-    for _row in snapshot:
-        emit_audit(
-            PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-            actor=actor,
-            origin=actor,
-            target_repr=str(_row),
-            defer_to_commit=True,
-        )
-    return zookie
+    return _delete_relationships(_identity(tuple_), lambda: backend().delete_relationship(tuple_))
 
 
 def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, models.Model]:
@@ -211,24 +156,33 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
 def _delete_audited(
     rows: QuerySet[Any], *, actor: SubjectRef | None = None
 ) -> tuple[int, dict[str, int]]:
-    """Delete captured identities and their audit rows in the same transaction."""
+    """Capture identities together, delete and bulk-audit in their transaction."""
     from django.db import transaction
 
     from .actors import current_actor
-    from .audit import emit
+    from .audit import _audit_alias, _row_kwargs
     from .models import PermissionAuditEvent
 
+    alias = _audit_alias(rows.db)
     with transaction.atomic(using=rows.db):
-        captured = list(rows.select_for_update())
+        captured = _capture(rows)
         result = rows.filter(pk__in=[row.pk for row in captured]).delete()
         actor = actor if actor is not None else current_actor()
-        for row in captured:
-            emit(
-                PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-                actor=actor,
-                origin=current_actor(),
-                target_repr=str(row),
-                defer_to_commit=False,
-                using=rows.db,
-            )
+        PermissionAuditEvent.objects.using(alias).bulk_create(
+            [
+                PermissionAuditEvent(
+                    **_row_kwargs(
+                        kind=PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
+                        actor=actor,
+                        origin=current_actor(),
+                        target_repr=str(row),
+                        before=_metadata(row),
+                        after=None,
+                        reason="",
+                    )
+                )
+                for row in captured
+            ],
+            batch_size=1000,
+        )
         return result

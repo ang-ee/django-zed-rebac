@@ -190,6 +190,23 @@ def _row_kwargs(
     }
 
 
+def _audit_alias(using: str | None = None) -> str:
+    """Resolve audit routing; a transactional owner cannot silently override it."""
+    from django.core.exceptions import ImproperlyConfigured
+
+    from .models import PermissionAuditEvent
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    if using is not None and using != alias:
+        raise ImproperlyConfigured(
+            f"rebac.E030: audit writes route to {alias!r}, but their transaction uses {using!r}. "
+            "Co-locate PermissionAuditEvent with its transactional owners."
+        )
+    if not router.allow_migrate_model(alias, PermissionAuditEvent):
+        raise ImproperlyConfigured(f"rebac.E030: PermissionAuditEvent cannot migrate on {alias!r}.")
+    return alias
+
+
 def emit(
     kind: str,
     *,
@@ -224,6 +241,7 @@ def emit(
 
     Async callers should prefer :func:`aemit`.
     """
+    using = _audit_alias(using)
     kwargs = _row_kwargs(
         kind=kind,
         actor=actor,
@@ -542,6 +560,7 @@ async def aemit(
     on_commit hook itself is sync, but it fires at transaction-commit
     time, which is also when sync code unwinds — no async/sync mismatch).
     """
+    using = _audit_alias(using)
     kwargs = _row_kwargs(
         kind=kind,
         actor=actor,

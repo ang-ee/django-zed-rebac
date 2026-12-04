@@ -44,10 +44,10 @@ def collapse_duplicates(apps: Any, schema_editor: Any) -> None:
                 copies = rows.filter(**identity).order_by("-written_at_xid", "-pk")
                 keep = copies.values_list("pk", flat=True).first()
                 while True:
-                    removed = list(copies.exclude(pk=keep).values_list("pk", flat=True)[:1000])
+                    removed = list(copies.exclude(pk=keep).values()[:1000])
                     if not removed:
                         break
-                    rows.filter(pk__in=removed).delete()
+                    rows.filter(pk__in=[row["id"] for row in removed]).delete()
                     logger.warning(
                         "Collapsed %s identity %s: retained row %s; deleted rows %s",
                         name,
@@ -60,11 +60,11 @@ def collapse_duplicates(apps: Any, schema_editor: Any) -> None:
 class Migration(migrations.Migration):
     dependencies = [("rebac", "0010_caveat_key_database_default")]
     operations = [
+        migrations.RunPython(collapse_duplicates, migrations.RunPython.noop),
         migrations.RemoveConstraint(model_name="relationship", name="rebac_relationship_uniq"),
         migrations.RemoveConstraint(
             model_name="relationshipregistry", name="rebac_relationship_reg_uniq"
         ),
-        migrations.RunPython(collapse_duplicates, migrations.RunPython.noop),
         migrations.AddConstraint(
             model_name="relationship",
             constraint=models.UniqueConstraint(

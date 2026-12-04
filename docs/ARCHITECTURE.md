@@ -611,7 +611,7 @@ and adds role-spec parsing and role hierarchy; both are first-class, semver-stab
 public APIs.
 
 Role `grant` forwards optional `caveat_name` and `caveat_context` to memberships;
-role `revoke` removes the relationship identity regardless of caveat metadata.
+role `revoke` removes the relationship identity regardless of caveat metadata. Its returned count, `memberships.revoke`, `roles.unimply` and CLI `revoke --strict` all use that identity. The retained `caveat_name` revoke argument and CLI `--caveat` option are deprecated and ignored, with a `DeprecationWarning` or CLI warning when non-empty; remove them from revoke calls.
 `rebac.roles.is_role_type(resource_type)` recognises the role convention using
 `ROLE_TYPE_SUFFIX`; SQL convention filters use the same constant.
 
@@ -836,7 +836,7 @@ class Relationship(models.Model):
 
 **Frozen contract.** The shape mirrors `authzed.api.v1.Relationship` exactly. Renames are breaking. Indexes are critical (every permission statement that reads tuples uses them) and ship in the initial migration — never as a documentation step.
 
-**Identity and TOUCH.** A relationship is identified by resource type/id, relation, subject type/id and optional subject relation. Caveat name, context and expiration are metadata. `write_relationships` replaces all three on an existing identity (SpiceDB TOUCH); a repeated identity in one batch raises `ValueError`. `delete_relationship` removes that identity regardless of caveat. The migration collapses old duplicates to the highest `written_at_xid` (highest primary key breaks ties) and reports the identities and deleted row IDs. Writes refuse non-canonical model-backed resource IDs under every setting.
+**Identity and TOUCH.** A relationship is identified by resource type/id, relation, subject type/id and optional subject relation. Caveat name, context and expiration are metadata. `write_relationships` replaces all three on an existing identity (SpiceDB TOUCH); a repeated identity in one batch raises `ValueError`. `delete_relationship` removes that identity regardless of caveat. The migration collapses old duplicates to the highest `written_at_xid` (highest primary key breaks ties) before dropping the old unique constraint and logs every removed row in full, including caveat, context and expiration. The retained row can narrow access; back up the database, stop relationship writers and schedule a maintenance window for the constraint locks. Writes refuse non-canonical model-backed resource and subject IDs under every setting, exempting wildcard subjects. Validation uses the relationship write alias for native integer bounds and bounds model discovery by distinct types in a batch.
 
 **`caveat_key`.** A library-owned digest of the caveat name and the pinned context, empty for a tuple without a caveat. It is not part of the wire shape. Every supported write path writes it with the tuple, and statements select caveated tuples by it (see [Caveats](#caveats)).
 
@@ -1160,7 +1160,7 @@ class PermissionAuditEvent(models.Model):
 Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
-Audit emitters accept `using=` to write and defer on the owning database alias.
+Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. This is not a cross-database transaction protocol.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,
@@ -1172,7 +1172,7 @@ transaction, including a `schema_changes()` block. `rebac sync` emits one such r
 when it changes policy, none for `--check` or an unchanged sync. These events are
 written inside the policy transaction and roll back with it. Backend relationship
 methods and direct relationship model writes are low-level, unaudited entry points;
-use the top-level helpers for an audit trail.
+use the top-level helpers for an audit trail. Top-level relationship helpers write audit rows inside the relationship transaction, so an audit failure rolls back the mutation. TOUCH records the stored before/after caveat name, context and expiration; revoke records the removed metadata. Cleanup captures both identities in one query and inserts audit events in bounded batches.
 Queryset bypasses are audited at the first evaluation or write of any
 queryset derived from the `sudo()` or `system_context()` call, once per actor
 and evaluator scope; instance bypasses at the first validation, check or write
@@ -1290,7 +1290,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
 | `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising. `True`: always, without the check. |
-| `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical resource IDs. Out-of-band numeric spellings such as `01`, `+1` and ` 1` name row 1 on both vendors when trusted IDs are enabled; non-numeric text casts to a numeric prefix or zero on SQLite and raises on PostgreSQL. With the default setting these malformed IDs match no row. |
+| `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
 | `REBAC_ZOOKIE_TRANSPORT` | `"none"` | `"none"` \| `"header"` \| `"session"` | Optional cross-request transport for the current Zookie. |
 | `REBAC_ZOOKIE_HEADER_NAME` | `"X-Rebac-Zookie"` | `str` | Header name used when `REBAC_ZOOKIE_TRANSPORT = "header"`. |
 | `REBAC_ZOOKIE_SESSION_KEY` | `"_rebac_zookie"` | `str` | Session key used when `REBAC_ZOOKIE_TRANSPORT = "session"`. |
@@ -1408,6 +1408,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
+| `rebac.E029` | Error | A DRF URL uses an asynchronous handler or overrides a supported authentication/dispatch boundary. Use the synchronous DRF base implementations; unsupported views raise `ImproperlyConfigured`. |
+| `rebac.E030` | Error | Transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
@@ -1490,7 +1492,7 @@ No permission statement is issued on any of these paths, and no bypass audit row
 **Superuser bypass.** Preserved by default for operational ergonomics. When `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
 
 1. `RebacBackend.has_perm(user, perm[, obj])` returns `True` immediately (this section's existing behaviour). Used by Django admin's "can the user see this row / use this app" probes.
-2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so `Model.objects.with_actor(superuser).filter(...)` returns every row instead of being narrowed by `accessible()`. This matches the legacy contrib.auth contract that admin sees everything *at the QuerySet layer*, not just at the `has_perm` layer — without it, admin changelist queries would silently filter to "rows the superuser has an explicit relationship to", which is almost never what's wanted.
+2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so ambient querysets such as `Model.objects.all()` bypass row scoping. An explicit `Model.objects.with_actor(superuser)` remains scoped to that actor, as does `RebacFilterBackend`; an explicit actor takes priority over ambient sudo.
 
 The middleware path routes through the public `sudo()` API, so each elevated request emits a `KIND_SUDO_BYPASS` audit row (consistent with the strict-mode invariant that bypasses are auditable) and obeys `REBAC_ALLOW_SUDO` — when sudo is globally disabled, the middleware short-circuit is suppressed too (fail-closed: a tenant that turned sudo off shouldn't get an implicit superuser elevation). Strict tenants disable both surfaces by setting `REBAC_SUPERUSER_BYPASS = False`.
 
@@ -4121,7 +4123,7 @@ MIDDLEWARE = [
 ]
 ```
 
-The context variable is exposed as `current_actor()` in sync and async views. DRF authenticates later than Django middleware: `RebacViewMixin` opens a separate view scope, initially without an actor or sudo, then installs the identity authenticated by DRF for permission checks, queryset reads and serializer saves; the scope restores context even on exceptions. A session cookie that the view did not authenticate grants no authority.
+The context variable is exposed as `current_actor()` in sync and async Django views. DRF has its own authentication boundary, installed automatically by `RebacConfig.ready()` when DRF is available; see [DRF](#drf). It starts with the anonymous actor, clears ambient sudo, and restores context on every exit.
 
 The superuser request bypass applies only when the configured actor resolver
 returns that active superuser's own subject. A resolver returning an agent,
@@ -4333,7 +4335,27 @@ Outside Strawberry-Django, use `rebac_select_related()` and
 
 ### DRF
 
-Put `rebac.drf.RebacViewMixin` before the DRF view base, with `RebacPermission` and `RebacFilterBackend`. `ActorMiddleware` still supplies evaluator and Zookie scopes when configured. Missing view scoping raises `ImproperlyConfigured` rather than allowing serializer saves under an unrelated ambient actor. The DRF user replaces the session actor, including for Token- and Basic-only views. Session middleware sudo never carries into a DRF view. Active superusers follow the same middleware carve-out after DRF authentication.
+With `rebac` installed, synchronous DRF `APIView`, viewset and `@api_view`
+callbacks automatically enter an anonymous actor scope before dispatch, regardless
+of whether they use `RebacPermission`, `RebacFilterBackend` or `RebacViewMixin`.
+There is never a no-actor interval, including with `REBAC_STRICT_MODE=False`.
+After DRF authentication, the configured `get_actor_resolver()(request)` resolves
+the **DRF request**; a declined resolver becomes the anonymous actor. API keys,
+agent grants and `chain_resolvers` therefore retain their declared scope. No
+session actor or session sudo enters the callback. The own-subject superuser rule
+is shared with `ActorMiddleware`; explicit queryset actors remain scoped.
+
+The scope covers permissions, handler execution and deferred response rendering,
+including render exceptions, and restores the enclosing context on exit. Streaming
+DRF responses and asynchronous DRF views are refused with `ImproperlyConfigured`;
+use a synchronous, non-streaming DRF view. Startup check `rebac.E029` reports async
+handlers and view bases that override the installed authentication/dispatch
+boundary. Custom `as_view`, `dispatch`, `initial`, or `perform_authentication`
+implementations must use the supported base implementation; otherwise they are
+refused. `ActorMiddleware.process_view` also clears the session identity before
+checking DRF callbacks, without executing them or skipping later view middleware.
+`ActorMiddleware` still supplies evaluator and Zookie scopes when configured.
+`RebacViewMixin` remains an optional compatibility base.
 
 ```python
 class PostViewSet(RebacViewMixin, viewsets.ModelViewSet):
@@ -4351,7 +4373,7 @@ viewset action, HTTP methods map as `GET/HEAD/OPTIONS→read`, `POST→create`,
 `PUT/PATCH→write`, `DELETE→delete`. Unknown methods are denied unless the
 action map explicitly maps the lowercase method name.
 
-Create admission requires a resolved actor and defers candidate authorization to the model save gate (`check_new`); a save denial is an HTTP 403.
+Create admission requires a resolved actor and defers candidate authorization to the model save gate (`check_new`); a save denial is an HTTP 403. A user who owns only an empty authorized parent can create its first child. A POST on a non-viewset `APIView` that saves no gated model has no library create gate; the application must authorize that operation explicitly.
 
 Read admission requires a resolved actor, but does not require any accessible
 row at the model level. `RebacFilterBackend` applies row scoping and
@@ -4396,11 +4418,11 @@ async def edit_post(post_id: str, body: str, ctx: Context = CurrentContext()) ->
 
 `rebac_mcp_tool` uses the authenticated transport's ambient `current_actor()`
 first. The default `REBAC_MCP_ACTOR_RESOLVER` declines (`None`): client `_meta`
-never supplies an identity. With no ambient actor, a configured resolver may supply
+never supplies an identity. With no authenticated ambient actor (including anonymous ambient context), a configured resolver may supply
 one. Deployers that overwrite metadata with a verified identity server-side may
 explicitly set `REBAC_MCP_ACTOR_RESOLVER = "rebac.mcp.metadata_actor_resolver"`;
 it reads `ctx.request_context.meta["actor_subject"]` and declines missing or
-malformed values. Even that opt-in cannot override an ambient transport actor.
+malformed values. Even that opt-in cannot override an authenticated ambient transport actor.
 No resolved actor raises `NoActorDenied` (both `PermissionDenied` and `NoActorError`).
 The permission is checked before the body runs inside `actor_context`. Streaming
 tools scope every advancement and cleanup and restore the consumer's actor before
@@ -4480,7 +4502,7 @@ python manage.py rebac check                      # doctor: refuses the sources 
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON
-python manage.py rebac revoke storage/role:viewer auth/user:42 # print deleted count; --caveat NAME; --strict fails on 0
+python manage.py rebac revoke storage/role:viewer auth/user:42 # print identity deletion count; --strict fails on 0 (--caveat is deprecated)
 python manage.py rebac relationships --resource storage/role:viewer # tuple listing; --subject TYPE:ID[#rel] --relation NAME --limit N
 python manage.py rebac unset-ids                  # rows and principals whose id is unset; --check fails if any
 ```
@@ -4503,6 +4525,8 @@ empty subject relation), omitted filters match all rows. An omitted limit lists
 all rows; zero lists none and negative limits are errors. Reference parse errors
 fail with a command error. Grant/revoke reject types absent from the loaded schema;
 listing accepts them so orphaned tuples remain inspectable after schema changes.
+
+`unset-ids --noncanonical` additionally scans stored relationship resource and subject IDs against the mapped model identity codec, using the relationship write alias. It skips wildcard subjects and unknown non-model types, reports unsupported mapped identity fields as not examined, and uses the same `--check` exit codes. It does not rewrite IDs: inspect the reported exact tuples and restore intended grants explicitly.
 
 `unset-ids` lists, read only, what an unset id leaves behind: each relationship
 row whose resource or subject id is `""` or the text `"None"`, with which id it

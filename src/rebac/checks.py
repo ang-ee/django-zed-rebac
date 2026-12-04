@@ -1043,3 +1043,72 @@ def check_stale_override_references(
         )
         for row in stale
     ]
+
+
+@_register(checks.Tags.urls, ids=("rebac.E029",))
+def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Refuse URL callbacks whose DRF authentication lifetime is unsupported."""
+    from importlib.util import find_spec
+
+    from django.conf import settings
+    from django.urls import URLResolver, get_resolver
+
+    if find_spec("rest_framework") is None or not getattr(settings, "ROOT_URLCONF", None):
+        return []
+    from .drf import _view_problem
+
+    issues: list[checks.CheckMessage] = []
+
+    def visit(patterns: Any) -> None:
+        for pattern in patterns:
+            if isinstance(pattern, URLResolver):
+                visit(pattern.url_patterns)
+            else:
+                cls = getattr(
+                    pattern.callback, "cls", getattr(pattern.callback, "view_class", None)
+                )
+                problem = _view_problem(cls, getattr(pattern.callback, "actions", {}).values())
+                if problem and cls is not None:
+                    issues.append(
+                        checks.Error(
+                            f"{cls.__name__}: {problem}.",
+                            obj=pattern,
+                            hint="Use synchronous DRF base authentication and dispatch methods.",
+                            id="rebac.E029",
+                        )
+                    )
+
+    visit(get_resolver().url_patterns)
+    return issues
+
+
+@_register(checks.Tags.database, ids=("rebac.E030",))
+def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Transactional audits must follow their router on the owner's connection."""
+    from django.db import router
+
+    from .models import (
+        PermissionAuditEvent,
+        SchemaDefinition,
+        SchemaOverride,
+        active_relationship_model,
+    )
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    owners = (active_relationship_model(), SchemaDefinition, SchemaOverride)
+    issues: list[checks.CheckMessage] = []
+    for model in owners:
+        owner_alias = router.db_for_write(model)
+        if owner_alias != alias or not router.allow_migrate_model(
+            owner_alias, PermissionAuditEvent
+        ):
+            issues.append(
+                checks.Error(
+                    f"{model._meta.label} writes to {owner_alias!r}, but PermissionAuditEvent "
+                    f"must route and migrate there (its write alias is {alias!r}).",
+                    hint="Co-locate transactional audit writes with their owners.",
+                    obj=model,
+                    id="rebac.E030",
+                )
+            )
+    return issues

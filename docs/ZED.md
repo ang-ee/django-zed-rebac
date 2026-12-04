@@ -1071,7 +1071,9 @@ ambient sudo bypass.
 
 ### DRF viewsets
 
-DRF integration requires NO additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
+With `rebac` installed, synchronous DRF API views, viewsets and `@api_view` functions automatically use the configured resolver on the authenticated DRF request, including deferred rendering. Until authentication they use the anonymous actor; explicit queryset actors remain scoped even for superusers. Async and custom authentication/dispatch boundaries are refused (`rebac.E029`). A POST that saves no gated model needs application authorization. See [the DRF contract](ARCHITECTURE.md#drf).
+
+DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 
 ```python
 from rebac.drf import RebacPermission, RebacFilterBackend

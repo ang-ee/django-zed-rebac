@@ -965,8 +965,9 @@ class LocalBackend:
         with transaction.atomic(using=using):
             schema = self._write_schema(using)
             identities = set()
+            codecs: dict[tuple[str, str], Any] = {}
             for tup in rows:
-                self._validate_relationship_tuple(tup, schema=schema)
+                self._validate_relationship_tuple(tup, schema=schema, using=using, codecs=codecs)
                 identity = (tup.resource, tup.relation, tup.subject)
                 if identity in identities:
                     raise ValueError(f"Duplicate relationship identity in batch: {identity}")
@@ -1094,26 +1095,45 @@ class LocalBackend:
         del using
         return self._schema_snapshot().schema
 
-    def _validate_relationship_tuple(self, tup: RelationshipTuple, *, schema: Schema) -> None:
+    def _validate_relationship_tuple(
+        self,
+        tup: RelationshipTuple,
+        *,
+        schema: Schema,
+        using: str,
+        codecs: dict[tuple[str, str], Any],
+    ) -> None:
         from django.conf import settings
         from django.utils import timezone
 
         from ..clock import time_max, time_min
         from ..codec import identity_codec
-        from ..resources import model_for_resource_type
+        from ..resources import model_for_resource_type, model_for_subject_type
 
         if not tup.resource.resource_id:
             raise ValueError("Resource IDs cannot be empty.")
         if tup.resource.resource_id == "*":
             raise ValueError("'*' is reserved for wildcard subjects, not resource IDs.")
-        resource_model = model_for_resource_type(tup.resource.resource_type)
-        if resource_model is not None and not identity_codec(resource_model).is_canonical(
-            tup.resource.resource_id
-        ):
-            raise ValueError(f"Non-canonical resource ID: {tup.resource.resource_id!r}")
         if not tup.subject.subject_id:
-            # A wildcard subject is ``*``; an empty id names no subject.
             raise ValueError("Subject IDs cannot be empty.")
+        # Resolve model mappings once per distinct type in the batch, not per tuple.
+        for side, type_, id_ in (
+            ("resource", tup.resource.resource_type, tup.resource.resource_id),
+            ("subject", tup.subject.subject_type, tup.subject.subject_id),
+        ):
+            if side == "subject" and id_ == "*":
+                continue
+            key = (side, type_)
+            if key not in codecs:
+                if side == "resource":
+                    model = model_for_resource_type(type_)
+                    codecs[key] = identity_codec(model) if model is not None else None
+                else:
+                    mapping = model_for_subject_type(type_)
+                    codecs[key] = identity_codec(*mapping) if mapping is not None else None
+            codec = codecs[key]
+            if codec is not None and not codec.is_canonical(id_, using=using):
+                raise ValueError(f"Non-canonical {side} ID: {id_!r}")
         expires_at = tup.expires_at
         if expires_at is not None:
             if (

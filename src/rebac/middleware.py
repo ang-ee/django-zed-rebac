@@ -42,8 +42,8 @@ class ActorMiddleware:
     bypass, and (opt-in) rehydrates / persists a Zookie via header or
     session transport.
 
-    DRF authenticates inside its view, after this middleware. Use
-    ``RebacViewMixin`` so DRF decisions and saves run under that identity.
+    DRF authenticates inside its view. Its automatically installed boundary
+    owns that identity; process_view clears the session actor before dispatch.
 
     Add to MIDDLEWARE *after* the middleware named by
     ``REBAC_AUTHENTICATION_MIDDLEWARE``.
@@ -101,9 +101,8 @@ class ActorMiddleware:
     bracket. This mirrors the bypass that
     ``rebac.backends.auth.RebacBackend.has_perm`` already applies to
     ``user.has_perm(perm, obj)`` checks, but at the QuerySet layer:
-    ``Model.objects.with_actor(superuser).filter(...)`` returns every
-    row instead of ``accessible()``-scoped, matching the legacy
-    contrib.auth contract that admin sees everything.
+    ``Model.objects.all()`` returns every row. Explicit
+    ``Model.objects.with_actor(superuser)`` remains scoped to that actor.
 
     Routing through the public ``sudo()`` context manager means each
     superuser request emits a ``KIND_SUDO_BYPASS`` audit row — that's
@@ -195,7 +194,25 @@ class ActorMiddleware:
         finally:
             _current_actor.reset(actor_token)
 
-    def _should_sudo(self, request: Any, actor_ref: Any) -> bool:
+    def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
+        # Do not call the callback here: later view middleware must still run.
+        cls = getattr(view_func, "cls", getattr(view_func, "view_class", None))
+        if cls is not None:
+            from importlib.util import find_spec
+
+            if find_spec("rest_framework") is not None:
+                from rest_framework.views import APIView
+
+                if isinstance(cls, type) and issubclass(cls, APIView):
+                    from .actors import _sudo_state, anonymous_actor
+                    from .drf import _validate_view
+
+                    _current_actor.set(anonymous_actor())
+                    _sudo_state.set(None)
+                    _validate_view(cls, getattr(view_func, "actions", {}).values())
+
+    @staticmethod
+    def _should_sudo(request: Any, actor_ref: Any) -> bool:
         """Whether the superuser bypass applies for this request."""
         user = getattr(request, "user", None)
         return bool(
@@ -204,7 +221,7 @@ class ActorMiddleware:
             and user is not None
             and getattr(user, "is_active", False)
             and getattr(user, "is_superuser", False)
-            and self._is_own_superuser_actor(actor_ref, user)
+            and ActorMiddleware._is_own_superuser_actor(actor_ref, user)
         )
 
     @staticmethod

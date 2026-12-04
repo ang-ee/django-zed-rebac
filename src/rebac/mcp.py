@@ -39,7 +39,7 @@ from typing import Any, TypeVar, cast
 from asgiref.sync import sync_to_async
 from django.utils.module_loading import import_string
 
-from .actors import actor_context, current_actor, enforcing
+from .actors import actor_context, current_actor, enforcing, is_anonymous_actor
 from .backends import backend
 from .codec import identity_codec
 from .conf import app_settings
@@ -131,7 +131,7 @@ def get_mcp_actor_resolver() -> Callable[[Any], SubjectRef | None]:
 def _resolve_actor(ctx: Any) -> SubjectRef | None:
     """Authenticated transport first, then the explicitly configured resolver."""
     actor = current_actor()
-    if actor is not None:
+    if actor is not None and not is_anonymous_actor(actor):
         return actor
     return get_mcp_actor_resolver()(ctx) if ctx is not None else None
 
