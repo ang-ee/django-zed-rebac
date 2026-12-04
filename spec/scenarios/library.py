@@ -45,6 +45,9 @@ def materialize(scenario: Scenario):
                         ObjectRef(fact.type, fact.id),
                         fact.relation,
                         SubjectRef.of(fact.subject.type, fact.subject.id, fact.subject.relation),
+                        caveat_name=fact.caveat,
+                        caveat_context=dict(fact.context),
+                        expires_at=fact.expires_at,
                     )
                     for fact in scenario.facts
                 )

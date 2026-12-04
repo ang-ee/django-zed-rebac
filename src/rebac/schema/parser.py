@@ -321,26 +321,24 @@ class _Parser:
         relation_tok = self.expect("keyword", "relation")
         name = self.expect_name().value
         self.expect("punct", ":")
-        subjects = self._parse_subject_union()
+        subjects = []
         with_expiration = False
-        if self.at("keyword", "with"):
+        while True:
+            subjects.append(self._parse_subject_term())
+            if self.at("keyword", "with"):
+                self.consume()
+                ident = self.consume()
+                if ident.value != "expiration":
+                    raise ParseError(
+                        f"Expected 'expiration' after 'with' at line {ident.line}; got {ident.value!r}"
+                    )
+                with_expiration = True
+            if not self.at("punct", "|"):
+                break
             self.consume()
-            ident = self.consume()
-            if ident.value != "expiration":
-                raise ParseError(
-                    f"Expected 'expiration' after 'with' at line {ident.line}; got {ident.value!r}"
-                )
-            with_expiration = True
         last_token = self.tokens[self.pos - 1]
         backing = self._backing_between(start_line=relation_tok.line, end_line=last_token.line)
         return Relation(name, tuple(subjects), with_expiration, backing)
-
-    def _parse_subject_union(self) -> list[AllowedSubject]:
-        subjects = [self._parse_subject_term()]
-        while self.at("punct", "|"):
-            self.consume()
-            subjects.append(self._parse_subject_term())
-        return subjects
 
     def _parse_subject_term(self) -> AllowedSubject:
         type_tok = self.consume()
@@ -650,6 +648,7 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
     """
     errors = subject_relation_errors(schema, allow_undefined_types=allow_undefined_types)
     errors.extend(wildcard_arrow_errors(schema))
+    errors.extend(backing_errors(schema))
     caveat_names = {c.name for c in schema.caveats}
     for caveat in schema.caveats:
         declared = {param.name for param in caveat.params}
@@ -674,33 +673,7 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
                     f"{definition.resource_type}#{relation.name}: "
                     "reserved built-in actors cannot be declared as relations"
                 )
-            if relation.backing is not None:
-                try:
-                    backing_from_dict(backing_to_dict(relation.backing))
-                except (ValueError, TypeError) as exc:
-                    errors.append(f"{definition.resource_type}#{relation.name}: {exc}")
-                if len(relation.allowed_subjects) != 1:
-                    errors.append(
-                        f"{definition.resource_type}#{relation.name}: "
-                        "backed relation must declare exactly one subject type"
-                    )
-                if relation.with_expiration:
-                    errors.append(
-                        f"{definition.resource_type}#{relation.name}: "
-                        "backed relation cannot use expiration"
-                    )
             for sub in relation.allowed_subjects:
-                if relation.backing is not None:
-                    if sub.wildcard or sub.relation or sub.id:
-                        errors.append(
-                            f"{definition.resource_type}#{relation.name}: "
-                            "backed relation must point at one concrete type"
-                        )
-                    if sub.with_caveat:
-                        errors.append(
-                            f"{definition.resource_type}#{relation.name}: "
-                            "backed relation cannot use a caveat"
-                        )
                 if sub.type in BUILTIN_ACTOR_TYPES:
                     errors.append(
                         f"{definition.resource_type}#{relation.name}: "
@@ -735,24 +708,63 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
     return errors
 
 
+def backing_errors(schema: Schema) -> list[str]:
+    """Runtime and source validation share the same backing contracts."""
+    errors: list[str] = []
+    for definition in schema.definitions:
+        for relation in definition.relations:
+            if relation.backing is not None:
+                try:
+                    backing_from_dict(backing_to_dict(relation.backing))
+                except (ValueError, TypeError) as exc:
+                    errors.append(f"{definition.resource_type}#{relation.name}: {exc}")
+                if len(relation.allowed_subjects) != 1:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: "
+                        "backed relation must declare exactly one subject type"
+                    )
+                if relation.with_expiration:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: "
+                        "backed relation cannot use expiration"
+                    )
+            for sub in relation.allowed_subjects:
+                if relation.backing is not None:
+                    if sub.wildcard or sub.relation or sub.id:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            "backed relation must point at one concrete type"
+                        )
+                    if sub.with_caveat:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            "backed relation cannot use a caveat"
+                        )
+    return errors
+
+
 def _references_wildcard(
-    schema: Schema, type_: str, name: str, seen: frozenset[tuple[str, str]] = frozenset()
+    schema: Schema, type_: str, name: str, memo: dict[tuple[str, str], bool]
 ) -> bool:
-    key = type_, name
-    if key in seen:
-        return False
-    definition = schema.get_definition(type_)
-    if definition is None:
-        return False
-    relation = next((item for item in definition.relations if item.name == name), None)
-    return relation is not None and any(
-        subject.wildcard
-        or (
-            bool(subject.relation)
-            and _references_wildcard(schema, subject.type, subject.relation, seen | {key})
-        )
-        for subject in relation.allowed_subjects
-    )
+    """Memoize the least fixed point once, including cycles and shared diamonds."""
+    if not memo:
+        parents: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        pending = []
+        for definition in schema.definitions:
+            for relation in definition.relations:
+                key = definition.resource_type, relation.name
+                memo[key] = any(subject.wildcard for subject in relation.allowed_subjects)
+                if memo[key]:
+                    pending.append(key)
+                for subject in relation.allowed_subjects:
+                    if subject.relation:
+                        parents.setdefault((subject.type, subject.relation), set()).add(key)
+        while pending:
+            for parent in sorted(parents.get(pending.pop(), ())):
+                if not memo[parent]:
+                    memo[parent] = True
+                    pending.append(parent)
+    return memo.get((type_, name), False)
 
 
 def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = False) -> list[str]:
@@ -763,6 +775,7 @@ def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = Fal
     its transitive-wildcard refusal; cross-type references have no exemption.
     """
     errors: list[str] = []
+    wildcard_memo: dict[tuple[str, str], bool] = {}
     for definition in schema.definitions:
         for relation in definition.relations:
             for subject in relation.allowed_subjects:
@@ -778,7 +791,7 @@ def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = Fal
                     continue
                 if any(item.name == subject.relation for item in target.relations):
                     if subject.type != definition.resource_type and _references_wildcard(
-                        schema, subject.type, subject.relation
+                        schema, subject.type, subject.relation, wildcard_memo
                     ):
                         errors.append(
                             f"{definition.resource_type}#{relation.name}: "
@@ -804,9 +817,12 @@ def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = Fal
 def wildcard_arrow_errors(schema: Schema) -> list[str]:
     """No arrow may walk a relation that includes a wildcard, even indirectly."""
     errors: list[str] = []
+    wildcard_memo: dict[tuple[str, str], bool] = {}
 
     def visit(type_: str, name: str, expr: PermExpr) -> None:
-        if isinstance(expr, PermArrow) and _references_wildcard(schema, type_, expr.via):
+        if isinstance(expr, PermArrow) and _references_wildcard(
+            schema, type_, expr.via, wildcard_memo
+        ):
             errors.append(
                 f"{type_}#{name}: relation {expr.via!r} includes a wildcard; "
                 "wildcard relations cannot be used on the left side of arrows"

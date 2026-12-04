@@ -5,12 +5,32 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## Unreleased
 
+### Breaking / Upgrading
+
+The runtime now refuses stored schemas with undefined subject types, cross-type
+wildcard-bearing subject sets, or wildcard arrow sources. Run `manage.py check`
+before deploying; `rebac.E029` reports refused stored schemas without crashing.
+Declare every subject type, including `auth/user` and `auth/group` when used.
+Replace `relation viewer: group#member` when `member` permits a wildcard with
+`relation grp: group` and `permission read = grp->member`. Rewrite tuples from
+`X#viewer@group:G#member` to `X#grp@group:G` together with the policy change.
+Arrow source relations must not permit wildcards. After correcting the source,
+run `manage.py rebac sync` without `--skip-checks`, then `manage.py check`.
+Admin-edited rows still require the documented `--force-overwrite` workflow;
+sync does not silently overwrite them or rewrite relationship data.
+
+`lookup_subjects()` returns `WildcardSubject(subject_type, excluded)` instead of
+bare wildcard `SubjectRef` values. Use `covers(subject)` for concrete membership
+and inspect explicit `SubjectRef` entries for qualified actors. Wildcard classes
+never cover qualified actors, including the class enumerated for `authenticated`;
+check `authenticated` directly for a qualified actor.
+
 ### Corrected contract
 
-- Subject-set actors hold their own declared relation on their own object on
+- Subject-set actors hold their own declared relation or permission on their own object on
   every permission path, including arrows and exclusions. Subject lookup also
   returns that reflexive subject set without requiring a tuple.
-- `lookup_subjects` returns the new public `WildcardSubject(ref, excluded)` for
+- `lookup_subjects` returns the new public `WildcardSubject(subject_type, excluded)` for
   wildcard classes, preserving exclusions through subtraction and intersection.
   Concrete identities and subject sets remain `SubjectRef`. This changes the
   result type for callers that previously compared wildcard entries directly
@@ -23,7 +43,15 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   refuse these sources; the new `rebac.E029` system check reports source errors.
 - Stored subject-set membership follows a typed fixed-point closure across an
   entire relation component, including multiple types and external subject-set
-  seeds. These components are exact beyond `REBAC_DEPTH_LIMIT`.
+  seeds. These components are exact beyond `REBAC_DEPTH_LIMIT`. `rebac.E016` now accepts
+  nonlinear nested-group components. Conditional checks use an iterative fixed
+  point: diamonds do not expand paths and deep chains do not exhaust Python's
+  stack. Wildcard reach validation is memoized too.
+- A wildcard grant excludes qualified actors, following LookupResources. The
+  right intersection operand and excluded expressions cover them as Check does;
+  the left intersection operand remains a grant. Subject lookup also respects
+  LookupSubjects' narrower qualified-wildcard rule and removes every Check denial.
+- Expiration modifiers are accepted on alternatives before `|`.
 
 ## [0.41.4] — 2026-12-03
 

@@ -70,11 +70,11 @@ class CompileProgram:
                 and relation.backing is None
                 for key in members
             )
-            if stored:
-                stored_sets.update(component)
             for key in members:
                 components[key] = component
             if len(members) > 1 or any(key in graph[key] for key in members):
+                if stored:
+                    stored_sets.update(component)
                 traverses = False
                 for key in members:
                     internal = [dep for dep in dependencies[key] if dep.target in component]

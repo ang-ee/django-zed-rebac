@@ -462,6 +462,7 @@ class _Operation:
         answers: Mapping[tuple[str, str, str], bool] | None = None,
         actor_identity: ActorOperands | None = None,
         even_exclusion_facts: bool = False,
+        subject_set_constraints: bool = True,
     ) -> Compiler:
         return Compiler(
             self.policy.schema,
@@ -481,6 +482,7 @@ class _Operation:
             fence=self.policy.fence,
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
+            subject_set_constraints=subject_set_constraints,
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
@@ -1120,11 +1122,15 @@ def _point_statement(
         # Bound to an ObjectRef's id, which is a string, never None.
         at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False)
         point = PointRow(at.ref, row_types) if row_types is not None else None
-        compiler = operation.compiler(verdicts, point=point)
+        compiler = operation.compiler(
+            verdicts, point=point, subject_set_constraints=which != "subjects"
+        )
         if which == "depth":
             condition = compiler.depth_unknown(key, at)
         else:
-            condition = compiler.holds(key, at, Bound(which))
+            condition = compiler.holds(
+                key, at, Bound.LOWER if which == "subjects" else Bound(which)
+            )
         if is_false(condition):
             return False
         if point is not None:
@@ -2551,8 +2557,10 @@ def lookup_subjects(
         return []
     types = _key_types(policy, using, (resource.resource_type, action), (resource.resource_id,))
 
+    has_wildcard = any(isinstance(candidate, WildcardSubject) for candidate in candidates)
+
     def holds(candidate: SubjectRef) -> bool:
-        return _point_result(
+        safe = _point_result(
             backend=backend,
             resource=resource,
             action=action,
@@ -2562,6 +2570,19 @@ def lookup_subjects(
             lower_only=True,
             types=types,
         )[0]
+        if not safe or not candidate.optional_relation or not has_wildcard:
+            return safe
+        # SpiceDB's subject lookup does not expand a wildcard into qualified
+        # identities, even in an intersection. Intersect its compiled lower
+        # bound with the safe Check answer (which covers wildcard exclusions).
+        operation = _Operation.begin(backend, candidate, using, context, use_profile=False)
+        return _point(
+            operation,
+            (resource.resource_type, action),
+            resource.resource_id,
+            "subjects",
+            types.get(resource.resource_id),
+        )
 
     concrete = [candidate for candidate in candidates if isinstance(candidate, SubjectRef)]
     answers = {candidate: holds(candidate) for candidate in concrete}
@@ -2574,7 +2595,7 @@ def lookup_subjects(
             unnamed += "_"
         if holds(SubjectRef.of(subject_type, unnamed)):
             wildcard = WildcardSubject(
-                SubjectRef.of(subject_type, "*"),
+                subject_type,
                 frozenset(
                     candidate
                     for candidate, allowed in answers.items()

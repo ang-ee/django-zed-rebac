@@ -9,6 +9,7 @@ regardless of the order in which schema arms or tuples were read.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -166,6 +167,7 @@ class _Evaluator:
         # whole schema.
         self.program = program if program is not None else CompileProgram.build(schema)
         self.rows_cache: dict[tuple[ObjectRef, str], tuple[_Edge, ...]] = {}
+        self.exact: dict[tuple[ObjectRef, str, bool], int] = {}
 
     def _variable(
         self, identity: str, *, missing: frozenset[str] = frozenset(), depth: bool = False
@@ -297,15 +299,20 @@ class _Evaluator:
         name: str,
         seen: frozenset[tuple[ObjectRef, str]],
         visits: Mapping[Key, int],
+        constraint: bool = False,
     ) -> int:
         dispatch = resource.resource_type, name
         definition = self.schema.get_definition(resource.resource_type)
         if definition is None:
             return 0
         relation = find_relation(definition, name)
-        if relation is not None and self.actor == SubjectRef(resource, name):
+        if (
+            relation is not None or self.schema.get_permission(*dispatch) is not None
+        ) and self.actor == SubjectRef(resource, name):
             return 1
         exact = dispatch in self.program.stored_sets
+        if exact:
+            return self._component(resource, name, seen, visits, constraint)
         count = visits.get(dispatch, 0)
         if not exact and dispatch in self.program.recursive and count > self.depth_limit:
             return self._variable(f"depth:{resource}#{name}", depth=True)
@@ -320,20 +327,24 @@ class _Evaluator:
         visits = {**visits, dispatch: count + 1}
         permission = self.schema.get_permission(resource.resource_type, name)
         if permission is not None:
-            return self.expression(permission.expression, definition, resource, seen, visits)
+            return self.expression(
+                permission.expression, definition, resource, seen, visits, constraint
+            )
         if relation is None:
             return 0
         result = 0
         for row in self._rows(resource, relation, definition):
             direct = not row.subject.optional_relation and row.subject == self.actor
             wildcard = (
-                not self.actor.optional_relation
+                (constraint or not self.actor.optional_relation)
                 and row.subject.subject_type == self.actor.subject_type
                 and row.subject.subject_id == "*"
                 and not row.subject.optional_relation
             )
             member = (
-                self.node(row.subject.object, row.subject.optional_relation, seen, visits)
+                self.node(
+                    row.subject.object, row.subject.optional_relation, seen, visits, constraint
+                )
                 if row.subject.optional_relation
                 else 0
             )
@@ -343,6 +354,81 @@ class _Evaluator:
             result = self.diagram.apply("or", result, arm)
         return result
 
+    def _component(
+        self,
+        resource: ObjectRef,
+        name: str,
+        seen: frozenset[tuple[ObjectRef, str]],
+        visits: Mapping[Key, int],
+        constraint: bool,
+    ) -> int:
+        """Reach nodes once, then propagate monotone BDD answers to a fixed point."""
+        root = resource, name, constraint
+        if root in self.exact:
+            return self.exact[root]
+        component = self.program.components[(resource.resource_type, name)]
+        pending = [root]
+        values: dict[tuple[ObjectRef, str, bool], int] = {}
+        parents: dict[
+            tuple[ObjectRef, str, bool], list[tuple[tuple[ObjectRef, str, bool], int]]
+        ] = {}
+        while pending:
+            key = pending.pop()
+            if key in values:
+                continue
+            if key in self.exact:
+                values[key] = self.exact[key]
+                continue
+            obj, relation_name, _ = key
+            definition = self.schema.get_definition(obj.resource_type)
+            assert definition is not None
+            relation = find_relation(definition, relation_name)
+            assert relation is not None
+            value = int(self.actor == SubjectRef(obj, relation_name))
+            for row in self._rows(obj, relation, definition):
+                condition = self._condition(row)
+                if not condition:
+                    continue
+                subject = row.subject
+                target = subject.subject_type, subject.optional_relation
+                if subject.optional_relation and target in component:
+                    child = subject.object, subject.optional_relation, constraint
+                    parents.setdefault(child, []).append((key, condition))
+                    pending.append(child)
+                    continue
+                member = (
+                    self.node(subject.object, subject.optional_relation, seen, visits, constraint)
+                    if subject.optional_relation
+                    else int(
+                        subject == self.actor
+                        or (
+                            subject.subject_type == self.actor.subject_type
+                            and subject.subject_id == "*"
+                            and (constraint or not self.actor.optional_relation)
+                        )
+                    )
+                )
+                value = self.diagram.apply(
+                    "or", value, self.diagram.apply("and", condition, member)
+                )
+            values[key] = value
+        changed = deque(key for key, value in values.items() if value)
+        queued = set(changed)
+        while changed:
+            child = changed.popleft()
+            queued.remove(child)
+            for parent, condition in parents.get(child, ()):
+                value = self.diagram.apply(
+                    "or", values[parent], self.diagram.apply("and", condition, values[child])
+                )
+                if value != values[parent]:
+                    values[parent] = value
+                    if parent not in queued:
+                        changed.append(parent)
+                        queued.add(parent)
+        self.exact.update(values)
+        return values[root]
+
     def expression(
         self,
         expr: PermExpr,
@@ -350,6 +436,7 @@ class _Evaluator:
         resource: ObjectRef,
         seen: frozenset[tuple[ObjectRef, str]],
         visits: Mapping[Key, int],
+        constraint: bool = False,
     ) -> int:
         if isinstance(expr, PermNil):
             return 0
@@ -358,20 +445,22 @@ class _Evaluator:
                 return int(is_anonymous_actor(self.actor))
             if expr.name == "authenticated":
                 return int(not is_anonymous_actor(self.actor) and bool(self.actor.subject_id))
-            return self.node(resource, expr.name, seen, visits)
+            return self.node(resource, expr.name, seen, visits, constraint)
         if isinstance(expr, PermArrow):
             relation = find_relation(definition, expr.via)
             if relation is None:
                 return 0
             result = 0
             for row in self._rows(resource, relation, definition):
-                target = self.node(row.subject.object, expr.target, seen, visits)
+                target = self.node(row.subject.object, expr.target, seen, visits, constraint)
                 arm = self.diagram.apply("and", self._condition(row), target)
                 result = self.diagram.apply("or", result, arm)
             return result
         if isinstance(expr, PermBinOp):
-            left = self.expression(expr.left, definition, resource, seen, visits)
-            right = self.expression(expr.right, definition, resource, seen, visits)
+            left = self.expression(expr.left, definition, resource, seen, visits, constraint)
+            right = self.expression(
+                expr.right, definition, resource, seen, visits, constraint or expr.op in {"&", "-"}
+            )
             if expr.op == "+":
                 return self.diagram.apply("or", left, right)
             if expr.op == "&":
@@ -443,9 +532,12 @@ class _Evaluator:
         seen = seen | {key}
         permission = self.schema.get_permission(resource.resource_type, name)
         if permission is not None:
-            return self._subjects_expr(
+            permission_subjects = self._subjects_expr(
                 permission.expression, definition, resource, subject_type, seen
             )
+            if resource.resource_type == subject_type:
+                permission_subjects.add(SubjectRef(resource, name))
+            return permission_subjects
         relation = find_relation(definition, name)
         if relation is None:
             return set()
@@ -455,7 +547,7 @@ class _Evaluator:
         for row in self._rows(resource, relation, definition):
             if row.subject.subject_type == subject_type and row.subject.subject_id:
                 found.add(
-                    WildcardSubject(row.subject)
+                    WildcardSubject(row.subject.subject_type)
                     if row.subject.subject_id == "*" and not row.subject.optional_relation
                     else row.subject
                 )
@@ -479,7 +571,7 @@ class _Evaluator:
                 return {anonymous} if subject_type == anonymous.subject_type else set()
             if expr.name == "authenticated":
                 return (
-                    {WildcardSubject(SubjectRef.of(subject_type, "*"))}
+                    {WildcardSubject(subject_type)}
                     if subject_type != anonymous.subject_type
                     else set()
                 )

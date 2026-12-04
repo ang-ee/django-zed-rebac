@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from django.core import checks
@@ -32,6 +33,8 @@ type _Check = Callable[..., list[checks.CheckMessage]]
 
 # The ids each registered check reports, by function name.
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
+# Only sync may defer the stored-policy error; source validation still runs.
+_repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
 
 
 def _register(*tags: str, ids: tuple[str, ...]) -> Callable[[_Check], _Check]:
@@ -87,7 +90,7 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
 
     Resolve every installed app even when Django limits checks to one app:
     a fragment may depend on definitions owned by a different app.
-    This validation reads source files only, never database policy.
+    Stored policy is checked once here; dependent checks defer a refused schema.
     """
     issues: list[checks.CheckMessage] = []
     try:
@@ -103,6 +106,8 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             )
     except OSError as error:
         issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
+    if not _repairing_schema.get():
+        _schema_for_checks(issues)
     return issues
 
 
@@ -161,11 +166,12 @@ def check_unknown_settings(app_configs: Any = None, **kwargs: Any) -> list[check
     return issues
 
 
-def _schema_for_checks() -> Schema | None:
+def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schema | None:
     """Load current schema, allowing Django to migrate an older stored format.
 
-    Runtime permission evaluation remains strict. Only schema-dependent system
-    checks defer unreadable data while the owning app has pending migrations.
+    Runtime permission evaluation remains strict. Dependent checks defer a
+    refused schema; the E029 owner passes its issue list for one diagnostic.
+    Pending migrations still defer that diagnostic.
     """
     from django.db import DEFAULT_DB_ALIAS, connections
     from django.db.migrations.executor import MigrationExecutor
@@ -177,11 +183,19 @@ def _schema_for_checks() -> Schema | None:
     try:
         try:
             return backend().schema()
-        except SchemaError:
+        except SchemaError as error:
             executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
             targets = executor.loader.graph.leaf_nodes("rebac")
             if not executor.migration_plan(targets):
-                raise
+                if issues is not None:
+                    issues.append(
+                        checks.Error(
+                            f"Stored REBAC schema is refused: {error}",
+                            hint="Correct the schema sources and run manage.py rebac sync, then manage.py check.",
+                            id="rebac.E029",
+                        )
+                    )
+                return None
             logging.getLogger("rebac.checks").debug(
                 "Schema checks deferred until pending REBAC migrations are applied"
             )
@@ -267,9 +281,6 @@ def check_caveat_dependency(app_configs: Any = None, **kwargs: Any) -> list[chec
 
 def _schema_on_alias(using: str) -> Schema | None:
     """Alias-specific loading, deferring checks until the schema is readable."""
-    from django.db import connections
-    from django.db.migrations.executor import MigrationExecutor
-
     from .backends import backend
 
     try:
@@ -284,13 +295,8 @@ def _schema_on_alias(using: str) -> Schema | None:
             schema, _deadline = active._load_schema_from_db(using)
             return schema
         except SchemaError:
-            executor = MigrationExecutor(connections[using])
-            targets = executor.loader.graph.leaf_nodes("rebac")
-            if not executor.migration_plan(targets):
-                raise
-            logging.getLogger("rebac.checks").debug(
-                "Schema checks deferred on %s until REBAC migrations are applied", using
-            )
+            # E029 owns the diagnostic; dependent checks cannot inspect this policy.
+            return None
     except (DatabaseError, RuntimeError) as exc:
         logging.getLogger("rebac.checks").debug(
             "Schema checks skipped on %s: schema unavailable (%s)", using, exc

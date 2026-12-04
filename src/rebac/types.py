@@ -78,16 +78,49 @@ class SubjectRef:
 
 @dataclass(frozen=True, slots=True)
 class WildcardSubject:
-    """A subject class returned by ``lookup_subjects``, with excluded identities.
+    """An enumerated class of concrete subjects, minus finite exclusions.
 
-    ``ref`` is ``SubjectRef.of(type, "*")``. The class covers concrete subjects
-    of that type, except ``excluded``; it does not cover subject-set actors.
-    An unrestricted wildcard has an empty ``excluded`` frozenset. The anonymous
-    built-in's singleton remains a ``SubjectRef``, even though its id is ``*``.
+    Qualified actors are represented separately by ``SubjectRef`` values, even
+    when enumerating ``authenticated`` (whose point check admits them).
     """
 
-    ref: SubjectRef
+    subject_type: str
     excluded: frozenset[SubjectRef] = frozenset()
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.subject_type, str)
+            or not self.subject_type
+            or any(character.isspace() or character in ":#*" for character in self.subject_type)
+        ):
+            raise ValueError("WildcardSubject requires a nonempty subject type")
+        if not isinstance(self.excluded, frozenset) or any(
+            not isinstance(subject, SubjectRef)
+            or subject.subject_type != self.subject_type
+            or not subject.subject_id
+            or subject.subject_id == "*"
+            or subject.optional_relation
+            for subject in self.excluded
+        ):
+            raise ValueError("Wildcard exclusions must be concrete subjects of the same type")
+
+    def covers(self, subject: SubjectRef) -> bool:
+        """Whether this class covers one concrete, unqualified identity."""
+        return (
+            subject.subject_type == self.subject_type
+            and bool(subject.subject_id)
+            and subject.subject_id != "*"
+            and not subject.optional_relation
+            and subject not in self.excluded
+        )
+
+    def __str__(self) -> str:
+        wildcard = f"{self.subject_type}:*"
+        return (
+            f"{wildcard} - {{{', '.join(sorted(map(str, self.excluded)))}}}"
+            if self.excluded
+            else wildcard
+        )
 
 
 class PermissionResult(StrEnum):

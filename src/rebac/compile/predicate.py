@@ -416,6 +416,7 @@ class Compiler:
         fence: tuple[tuple[datetime, bool], ...] = (),
         actor_identity: ActorOperands | None = None,
         even_exclusion_facts: bool = False,
+        subject_set_constraints: bool = True,
     ) -> None:
         self.schema = tagged.schema if tagged is not None else schema
         self.actor = actor
@@ -459,6 +460,8 @@ class Compiler:
         # Legacy fact placement; De Morgan and diagnostics also increment it,
         # so this counter's parity is not the policy's polarity.
         self._negated = 0
+        self._wildcard_constraint = False
+        self.subject_set_constraints = subject_set_constraints
         # Non-monotone UPPER flat convergence inputs accept no advisory facts.
         self._converging = 0
         # This compiler without the profile, built when first asked (``_left_out``).
@@ -775,6 +778,7 @@ class Compiler:
             depth_possible,
             self._negated > 0,
             self._converging > 0,
+            self._wildcard_constraint,
         )
         found = self._memo.get(memo)
         if found is None:
@@ -786,16 +790,15 @@ class Compiler:
                 if bound is Bound.LOWER and not self._converging and key in self.witnessed
                 else self._node(key, at, bound, visits, depth_possible=depth_possible)
             )
-            # A subject set holds its own declared relation at its own object.
-            # This is independent of tuples, backing, traversal and polarity.
-            if (
-                self.shape.type == key[0]
-                and self.shape.relation == key[1]
-                and self._is_relation(*key)
-            ):
-                found = _or(self._wire_equal(at, self._wire()), found)
+            found = _or(self._reflexive(key, at), found)
             self._memo[memo] = found
         return found
+
+    def _reflexive(self, key: Key, at: At) -> Q:
+        """Reflexive relation/permission identity, also a seed in flattened paths."""
+        if self.shape.type == key[0] and self.shape.relation == key[1]:
+            return self._wire_equal(at, self._wire())
+        return _FALSE
 
     def _path(self, key: Key, visits: Mapping[Key, int]) -> frozenset[tuple[Key, int]]:
         """What of the path to ``key`` its predicate depends on.
@@ -1031,7 +1034,25 @@ class Compiler:
         if key not in self.program.stored_sets:
             return None
         component = self.program.components[key]
-        memo = component, bound, depth_possible, self._negated > 0, self._converging > 0
+        if (
+            self.profile is not None
+            and not self._negated
+            and all(
+                node not in self.profile
+                and (PROFILE_ANY, node[1]) not in self.profile
+                and self._decidable_set(node)
+                for node in component
+            )
+        ):
+            return _FALSE
+        memo = (
+            component,
+            bound,
+            depth_possible,
+            self._negated > 0,
+            self._converging > 0,
+            self._wildcard_constraint,
+        )
         closure = self._set_components.get(memo)
         if closure is None:
             seeds = _FALSE
@@ -1051,7 +1072,11 @@ class Compiler:
                     if allowed.wildcard:
                         shape &= Q(subject_id="*")
                         admitted = _truth(
-                            self.shape.type == allowed.type and not self.shape.relation
+                            self.shape.type == allowed.type
+                            and (
+                                (self._wildcard_constraint and self.subject_set_constraints)
+                                or not self.shape.relation
+                            )
                         )
                     else:
                         shape &= ~Q(subject_id="*")
@@ -1157,7 +1182,10 @@ class Compiler:
         inside = {key: 1}
 
         def base_at(where: At) -> list[Q]:
-            return self._arms(definition, base, where, bound, inside, depth_possible)
+            return [
+                self._reflexive(key, where),
+                *self._arms(definition, base, where, bound, inside, depth_possible),
+            ]
 
         own_row = at.row and model_for_resource_type(at.resource_type) is model and at.key is field
         # The holders are looked up by key, a row and its ancestors at a time,
@@ -1240,10 +1268,13 @@ class Compiler:
 
         def base_at(where: At) -> list[Q]:
             return [
-                self._expression(
-                    definition, other, where, bound, inside, depth_possible=depth_possible
-                )
-                for other in base
+                self._reflexive(key, where),
+                *[
+                    self._expression(
+                        definition, other, where, bound, inside, depth_possible=depth_possible
+                    )
+                    for other in base
+                ],
             ]
 
         parts = base_at(at)
@@ -1420,6 +1451,7 @@ class Compiler:
                 )
                 for other in base
             ]
+            parts.append(self._reflexive(key, where))
             if other_types:
                 parts.append(
                     self._stored_relation(
@@ -1719,12 +1751,17 @@ class Compiler:
                     at, self._arms(definition, arms, at, bound, visits, depth_possible)
                 )
             elif expr.op == "&":
-                left = self._expression(
-                    definition, expr.left, at, bound, visits, depth_possible=depth_possible
-                )
-                right = self._expression(
-                    definition, expr.right, at, bound, visits, depth_possible=depth_possible
-                )
+                previous_constraint = self._wildcard_constraint
+                try:
+                    left = self._expression(
+                        definition, expr.left, at, bound, visits, depth_possible=depth_possible
+                    )
+                    self._wildcard_constraint = True
+                    right = self._expression(
+                        definition, expr.right, at, bound, visits, depth_possible=depth_possible
+                    )
+                finally:
+                    self._wildcard_constraint = previous_constraint
                 result = _and(left, _or(right, _not(live)) if live is not None else right)
             elif expr.op == "-":
                 left = self._expression(
@@ -1799,10 +1836,13 @@ class Compiler:
     ) -> Q:
         """De Morgan's rule gives one anti-join per disjunct, never NOT IN."""
         self._negated += 1
+        previous_constraint = self._wildcard_constraint
+        self._wildcard_constraint = True
         try:
             return self._negation(definition, expr, at, bound, visits, depth_possible)
         finally:
             self._negated -= 1
+            self._wildcard_constraint = previous_constraint
 
     def _negation(
         self,
@@ -2049,22 +2089,12 @@ class Compiler:
         if target is not None or allowed.relation:
             name = target if target is not None else allowed.relation
             target_key = (allowed.type, name)
-            if (
-                target is None
-                and self.shape.type == allowed.type
-                and self.shape.relation == allowed.relation
-                and self.shape.named_id == resolved.target_id
+            fixed = At(allowed.type, Value(resolved.target_id), None, False)
+            target_q = self._holds(target_key, fixed, bound, visits, depth_possible=depth_possible)
+            if target_q is _FALSE and self._left_out(
+                target_key, fixed, at, bound, visits, depth_possible
             ):
-                target_q = _TRUE
-            else:
-                fixed = At(allowed.type, Value(resolved.target_id), None, False)
-                target_q = self._holds(
-                    target_key, fixed, bound, visits, depth_possible=depth_possible
-                )
-                if target_q is _FALSE and self._left_out(
-                    target_key, fixed, at, bound, visits, depth_possible
-                ):
-                    target_q = _BOUND
+                target_q = _BOUND
         else:
             target_q = _truth(
                 self.shape.type == allowed.type
@@ -2276,7 +2306,13 @@ class Compiler:
                     depth_possible=depth_possible,
                 )
             elif kind == "wildcard":
-                member = _truth(self.shape.type == allowed_type and not self.shape.relation)
+                member = _truth(
+                    self.shape.type == allowed_type
+                    and (
+                        (self._wildcard_constraint and self.subject_set_constraints)
+                        or not self.shape.relation
+                    )
+                )
             else:
                 member = _and(
                     _truth(

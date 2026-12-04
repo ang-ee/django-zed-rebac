@@ -97,6 +97,33 @@ synthetic wildcard relation for every declared non-anonymous type, and
 `anonymous` becomes a synthetic relation to one concrete anonymous singleton
 whose id maps back to `*`. This translation is exact for plain actors and the
 canonical anonymous actor. Qualified actors are excluded from this property:
-SpiceDB wildcards do not admit them, while the documented `authenticated` term
-does. Noncanonical ids of the anonymous type are also outside this translation.
+SpiceDB Check admits them through wildcards, but Lookups do not; the documented
+`authenticated` term admits them on point checks. Noncanonical ids of the
+anonymous type are also outside this translation.
 The existing generated grammar still observes qualified actors directly.
+
+The L1.1 examples compare conditional checks (including missing parameter names),
+expiration, backed and reflexive paths, and nested stored components. A 44-group
+diamond has a five-second point-check budget. A 3000-group chain pins the local
+exact answer and the oracle's documented dispatch-depth refusal. Schema wildcard
+reach has a three-second diamond validation budget. Public SQL capture bounds
+profile-pruned statements without inspecting compiler structures.
+
+Generated group wildcards include qualified actors. A plain wildcard grant is
+NO locally (SpiceDB Lookups), even when SpiceDB Check says HAS. The required right
+intersection operand and excluded expressions use Check's wildcard coverage,
+including nested expressions. All local enumeration members must satisfy that
+safe Check decision. Subject lookup also applies SpiceDB LookupSubjects'
+absence of qualified wildcard identities inside intersections; LookupResources
+can include that actor. The differences between the three RPCs are compared
+explicitly, never treated as a general license for differences.
+
+The upgrade example uses Django's historical-model API to seed data predating
+the stricter schema writer. It observes refusal and repair through public
+commands, with startup checks enabled. There are no private rebac imports.
+
+LookupResources uses the left intersection operand to find candidates: a
+qualified viewer is listed for `viewer & public`, but not `public & viewer`,
+though Check admits both. The local granting/constraint distinction follows
+that ordering. LookupSubjects excludes qualified wildcard identities in either
+order, then the local safe Check bound removes any wildcard-banned identity.

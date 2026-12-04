@@ -97,14 +97,9 @@ class _LoadedSchema(tuple[Schema, datetime | None]):
 
 def _enforced_schema_errors(schema: Schema) -> list[str]:
     """Return contracts the local runtime must reject before evaluation."""
-    from ..schema.parser import subject_relation_errors, validate_schema, wildcard_arrow_errors
+    from ..schema.parser import backing_errors, subject_relation_errors, wildcard_arrow_errors
 
-    backing_errors = [
-        error
-        for error in validate_schema(schema)
-        if "backed relation" in error or "backing" in error
-    ]
-    return backing_errors + subject_relation_errors(schema) + wildcard_arrow_errors(schema)
+    return backing_errors(schema) + subject_relation_errors(schema) + wildcard_arrow_errors(schema)
 
 
 _UNENFORCED = "permissions are not enforced"

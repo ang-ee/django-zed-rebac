@@ -1,9 +1,11 @@
 """An external oracle. No Django or rebac code participates in its answers."""
 
+from itertools import batched
 from uuid import uuid4
 
 from authzed.api import v1
 from authzed.api.v1.permission_service_pb2 import LOOKUP_PERMISSIONSHIP_HAS_PERMISSION
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from spec.scenarios.data import Scenario, Subject
 from spec.surfaces.audience import Audience
@@ -27,6 +29,14 @@ def subject_ref(subject: Subject):
     )
 
 
+def expiration(instant):
+    if instant is None:
+        return None
+    value = Timestamp()
+    value.FromDatetime(instant)
+    return value
+
+
 class SpiceDB:
     def __init__(self, channel):
         self.check_answers = {}
@@ -41,7 +51,7 @@ class SpiceDB:
     def materialize(self, scenario: Scenario) -> None:
         self.schema.WriteSchema(v1.WriteSchemaRequest(schema=scenario.zed), **self.rpc)
         facts = (*scenario.facts, *scenario.projected_facts)
-        if facts:
+        for batch in batched(facts, 1000, strict=False):
             self.permissions.WriteRelationships(
                 v1.WriteRelationshipsRequest(
                     updates=[
@@ -51,9 +61,17 @@ class SpiceDB:
                                 resource=object_ref(fact.type, fact.id),
                                 relation=fact.relation,
                                 subject=subject_ref(fact.subject),
+                                optional_caveat=(
+                                    v1.ContextualizedCaveat(
+                                        caveat_name=fact.caveat, context=dict(fact.context)
+                                    )
+                                    if fact.caveat
+                                    else None
+                                ),
+                                optional_expires_at=expiration(fact.expires_at),
                             ),
                         )
-                        for fact in facts
+                        for fact in batch
                     ]
                 ),
                 **self.rpc,
@@ -65,37 +83,47 @@ class SpiceDB:
         key = (actor, permission, resource_type, resource_id)
         if key in self.check_answers:
             return self.check_answers[key]
+        result, missing = self.decision(actor, permission, resource_type, resource_id)
+        assert result != "CONDITIONAL_PERMISSION", missing
+        answer = result == "HAS_PERMISSION"
+        self.check_answers[key] = answer
+        return answer
+
+    def decision(self, actor, permission, resource_type, resource_id, context=None):
         response = self.permissions.CheckPermission(
             v1.CheckPermissionRequest(
                 consistency=v1.Consistency(fully_consistent=True),
                 subject=subject_ref(actor),
                 permission=permission,
                 resource=object_ref(resource_type, resource_id),
+                context=context,
             ),
             **self.rpc,
         )
-        assert response.permissionship in {
-            v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION,
-            v1.CheckPermissionResponse.PERMISSIONSHIP_NO_PERMISSION,
-        }, response
-        answer = response.permissionship == v1.CheckPermissionResponse.PERMISSIONSHIP_HAS_PERMISSION
-        self.check_answers[key] = answer
-        return answer
+        return (
+            v1.CheckPermissionResponse.Permissionship.Name(response.permissionship).removeprefix(
+                "PERMISSIONSHIP_"
+            ),
+            tuple(sorted(response.partial_caveat_info.missing_required_context)),
+        )
 
-    def resources(self, actor: Subject, permission: str, resource_type: str) -> set[str]:
+    def resources(
+        self, actor: Subject, permission: str, resource_type: str, context=None
+    ) -> set[str]:
         responses = self.permissions.LookupResources(
             v1.LookupResourcesRequest(
                 consistency=v1.Consistency(fully_consistent=True),
                 subject=subject_ref(actor),
                 permission=permission,
                 resource_object_type=resource_type,
+                context=context,
             ),
             **self.rpc,
         )
         ids = set()
         for response in responses:
-            assert response.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
-            ids.add(response.resource_object_id)
+            if response.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION:
+                ids.add(response.resource_object_id)
         return ids
 
     def subjects(
@@ -105,6 +133,7 @@ class SpiceDB:
         resource_id: str,
         subject_type: str,
         subject_relation: str = "",
+        context=None,
     ):
         """Preserve wildcard classes and their exclusions in the symbolic answer."""
         responses = self.permissions.LookupSubjects(
@@ -114,18 +143,19 @@ class SpiceDB:
                 permission=permission,
                 subject_object_type=subject_type,
                 optional_subject_relation=subject_relation,
+                context=context,
                 wildcard_option=v1.LookupSubjectsRequest.WILDCARD_OPTION_INCLUDE_WILDCARDS,
             ),
             **self.rpc,
         )
         concrete, wildcard_exclusions, wildcards = set(), set(), set()
         for response in responses:
-            assert response.subject.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
+            if response.subject.permissionship != LOOKUP_PERMISSIONSHIP_HAS_PERMISSION:
+                continue
             id_ = response.subject.subject_object_id
             if id_ == "*":
                 wildcards.add(subject_type)
                 for excluded in response.excluded_subjects:
-                    assert excluded.permissionship == LOOKUP_PERMISSIONSHIP_HAS_PERMISSION, response
                     wildcard_exclusions.add(
                         Subject(subject_type, excluded.subject_object_id, subject_relation)
                     )

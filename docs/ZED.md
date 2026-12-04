@@ -502,7 +502,7 @@ excluded side is refused when it is written.
 A permission's SQL size follows its expression, times `REBAC_DEPTH_LIMIT` for
 a recursive part. It does not depend on the number of users or rows.
 
-A subject-set actor `T:s#r` holds the declared relation `r` on `T:s` without
+A subject-set actor `T:s#r` holds the declared relation or permission `r` on `T:s` without
 needing a tuple. This base case applies on every path: a computed permission,
 an arrow, an intersection, or either side of an exclusion. `lookup_subjects`
 returns the qualified `SubjectRef` when a relation node admits it.
@@ -584,7 +584,7 @@ write_relationships([
 
 - Only on read-shaped permissions. Schema authors must ensure wildcard relations never feed `write`/`delete`/`create` permissions; no automated check currently enforces this rule.
 - Within one type, relations may include wildcard-bearing subject sets, including themselves. Cross-type inclusion of a wildcard-bearing subject set is refused, as in SpiceDB; use an arrow to the relation instead. An arrow's left-hand relation must not admit a wildcard, directly or transitively.
-- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. `lookup_subjects()` returns `WildcardSubject(ref, excluded)` for each class, including an unrestricted class with an empty `excluded` frozenset. Concrete subjects and subject sets remain `SubjectRef`; subtraction and intersection retain the excluded identities. Prefer narrow shares when listing individual subjects matters.
+- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. `lookup_subjects()` returns `WildcardSubject(subject_type, excluded)` for each class, including an unrestricted class with an empty `excluded` frozenset. Concrete subjects and subject sets remain `SubjectRef`; subtraction and intersection retain the excluded identities. Prefer narrow shares when listing individual subjects matters.
 - The `authenticated` built-in enumerates a wildcard class for every requested type except `REBAC_ANONYMOUS_TYPE`. The `anonymous` built-in enumerates that type's canonical singleton as a `SubjectRef`, not a wildcard class. Built-in results obey the same intersections and exclusions.
 - Wildcards are subject terms only. A resource ID of `"*"` is refused with `ValueError`; name a singleton resource with a concrete ID such as `"singleton"`.
 
@@ -1205,7 +1205,16 @@ directly or through another subject set. This is SpiceDB's rule; references
 between relations of the same type are exempt. Use `relation group: auth/group` and
 `permission read = group->member` instead. The `group` relation itself cannot
 permit `auth/group:*`: wildcard relations cannot be used on the left side of
-arrows. A wildcard does not match a subject-set actor.
+arrows. A wildcard grant excludes subject-set actors, narrowing SpiceDB Check
+and matching its Lookups. Inside the required right intersection operand or excluded
+expressions it covers qualified actors of its type, as SpiceDB Check does.
+For example, `viewer - banned` denies `group:1#member` when `banned` contains
+`group:*`. The left intersection operand remains the granting path:
+`viewer & public` can admit a qualified viewer while `public & viewer` cannot,
+matching SpiceDB LookupResources (Check admits both). A required operand uses
+Check semantics throughout nested expressions. LookupSubjects additionally
+omits qualified identities supplied only by a wildcard constraint, as SpiceDB
+LookupSubjects does, and always removes identities Check denies.
 
 Every allowed subject type must have a definition in the effective schema.
 It may be supplied by another installed app, but `rebac sync`, `rebac check`

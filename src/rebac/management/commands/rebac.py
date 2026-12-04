@@ -436,6 +436,14 @@ class Command(BaseCommand):
         if options.get("cmd") == "unset-ids":
             # The finder is for an upgrade in progress, which a check error can be part of.
             options["skip_checks"] = True
+        if options.get("cmd") == "sync":
+            from ...checks import _repairing_schema
+
+            token = _repairing_schema.set(True)
+            try:
+                return super().execute(*args, **options)
+            finally:
+                _repairing_schema.reset(token)
         return super().execute(*args, **options)
 
     def handle(self, *args: Any, **options: Any) -> None:

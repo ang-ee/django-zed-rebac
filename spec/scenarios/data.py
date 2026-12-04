@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+from datetime import datetime
 
 
 @dataclass(frozen=True, order=True)
@@ -22,9 +23,16 @@ class Fact:
     id: str
     relation: str
     subject: Subject
+    caveat: str = ""
+    context: tuple[tuple[str, bool], ...] = ()
+    expires_at: datetime | None = None
 
     def wire(self) -> str:
-        return f"{self.type}:{self.id}#{self.relation}@{self.subject.wire()}"
+        return (
+            f"{self.type}:{self.id}#{self.relation}@{self.subject.wire()}"
+            + (f"[{self.caveat}{dict(self.context)}]" if self.caveat else "")
+            + (f"[expiration:{self.expires_at.isoformat()}]" if self.expires_at else "")
+        )
 
 
 @dataclass(frozen=True)
@@ -85,9 +93,12 @@ class Scenario:
     universe: tuple[tuple[str, tuple[str, ...]], ...]
     actors: tuple[Subject, ...]
     probes: tuple[Probe, ...] = ()
+    schema_text: str = ""  # Literal schemas for explicit adversarial examples.
 
     @property
     def zed(self) -> str:
+        if self.schema_text:
+            return self.schema_text
         lines = [
             "use typechecking",
             "// @rebac_package: spec",
@@ -127,6 +138,12 @@ class Scenario:
                     for definition in self.definitions
                     if definition.name == subject_type
                     for relation in definition.relations
+                }
+                | {
+                    name
+                    for definition in self.definitions
+                    if definition.name == subject_type
+                    for name, _ in definition.permissions
                 }
                 | {
                     allowed.partition("#")[2]

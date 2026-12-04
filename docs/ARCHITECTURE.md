@@ -660,6 +660,13 @@ definition knowledge/page {
 `lookup_subjects()` lists `anonymous` as the canonical singleton `SubjectRef`,
 and `authenticated` as a `WildcardSubject` for the requested type unless it is
 `REBAC_ANONYMOUS_TYPE`. An ordinary stored wildcard is also a `WildcardSubject`.
+`WildcardSubject(subject_type, excluded=frozenset())` validates a nonempty type
+and a frozenset of nonempty concrete identities of that type (no `*` or suffix).
+`covers(SubjectRef)` tests concrete membership and returns false for qualified,
+wildcard or empty identities. `str(value)` is `T:*`, or `T:* - {T:a, T:b}` with
+sorted exclusions. The class returned for `authenticated` also covers concrete
+identities only; its point check additionally admits qualified actors, which
+cannot be exhaustively enumerated from a type alone.
 Each wildcard carries the identities excluded by the complete permission;
 subject sets retain their relation suffix and are separate from that class.
 
@@ -1382,7 +1389,6 @@ System checks (in `rebac/checks.py`):
 |---|---|---|
 | `rebac.E001` | Error | `REBAC_BACKEND` is not `"local"`, the one backend this release ships. |
 | `rebac.E002` | Retired | Not reused. |
-| `rebac.E029` | Error | An installed schema source is invalid: parsing, duplicate declarations, undefined subject types in the effective schema, transitive wildcards, wildcard arrow sources, or another schema validation refusal. No database read is required. |
 | `rebac.E003` | Error | `rebac.middleware.ActorMiddleware` is in `MIDDLEWARE` and the authentication middleware it reads the user from (`REBAC_AUTHENTICATION_MIDDLEWARE`) is not. |
 | `rebac.E004` | Error | `rebac.middleware.ActorMiddleware` is listed before that authentication middleware, so it would run before the user is known. |
 | `rebac.E005` | Error | `REBAC_UNIVERSAL_ADMIN_ROLE` is not a role reference of the form `<namespace>/role:<name>`. |
@@ -1400,6 +1406,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
+| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals produce one error with an upgrade hint. `rebac sync` validates sources and defers the stored-schema check to repair the baseline without `--skip-checks`; other errors still block it. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -2015,10 +2022,11 @@ alternative. Its subject admits the actor when the subject is:
 
 - the actor itself, for an actor without a relation suffix;
 - the wildcard of the actor's type, when the relation declares it and the
-  actor has no relation suffix;
+  actor has no relation suffix, except in the required right intersection operand or excluded
+  expressions, where it also covers qualified actors of the same type;
 - a subject set `T:s#rel`, when the actor holds `rel` on `T:s`.
 
-A subject-set actor `T:s#rel` holds the declared relation `rel` on `T:s`,
+A subject-set actor `T:s#rel` holds the declared relation or permission `rel` on `T:s`,
 without a stored tuple. This base case applies on every path: direct checks,
 computed permissions, arrows and exclusions. It does not grant a different
 relation or an object of another type or id.
@@ -2026,7 +2034,11 @@ relation or an object of another type or id.
 The third case is the arrow mechanism applied to a relation. Where the set
 is a stored relation, membership is compiled as a tuple-table predicate
 inside the same statement; nested sets are a recursive CTE followed to a fixed
-point.
+point. Residual caveat provenance uses an iterative worklist over reached
+(object, relation) nodes, memoizing each node and propagating changes to its
+predecessors. Chain length does not grow the Python stack. A profile prunes a
+component only if it has no key for it and all external seeds are decidable
+from stored membership.
 
 The compiler reads model rows through `_base_manager` and applies no
 application filter, so soft-deleted rows are read like any other.
@@ -3019,7 +3031,7 @@ needs one is not in its lower bound.
 | `check_bulk_permissions()` | The answers of `check_access()`, with the work shared: see [Bulk checks](#bulk-checks). |
 | Queryset scope (`queryset_filter()`) | `Model.filter(holds(key, At(type, identity column, identity field, row=True), LOWER))`, with every arrow and subject set inline. |
 | `accessible()` | The lower bound over each part of the type's universe: the model's rows, the ids that tuples name at either end, constant targets, attribute containers, and field-backed targets whose model stores no rows. Wildcard and empty ids are excluded and the result is deduplicated. |
-| `lookup_subjects()` | Concrete subjects and subject sets are `SubjectRef` values. Wildcard classes are `WildcardSubject(ref=SubjectRef.of(T, "*"), excluded=frozenset(...))`; the exclusions are concrete `SubjectRef` identities, and the class covers no subject-set actor. Candidate identities include both operands of exclusions and intersections; compiled lower-bound checks decide their membership. A fresh, unnamed concrete identity decides the rest of a wildcard class, never a check of `T:*` as an actor. Conditional members are omitted or excluded. Cost grows with the identities named on paths from this resource; to ask about subjects already in hand, use `check_bulk_permissions()`. |
+| `lookup_subjects()` | Concrete subjects and subject sets are `SubjectRef` values. Wildcard classes are `WildcardSubject(subject_type=T, excluded=frozenset(...))`; the exclusions are concrete `SubjectRef` identities, and the class covers no subject-set actor. Candidate identities include both operands of exclusions and intersections; compiled lower-bound checks decide their membership. For qualified identities, the additional subject-lookup bound in the divergence list also applies. A fresh, unnamed concrete identity decides the rest of a wildcard class, never a check of `T:*` as an actor. Conditional members are omitted or excluded. Cost grows with the identities named on paths from this resource; to ask about subjects already in hand, use `check_bulk_permissions()`. |
 | Model-level check (empty resource id) | A row-independent grant, or any accessible identity of the type. |
 | `grants_all()` | The lower bound at the empty id: only a row-independent arm can hold there. False for a permission with an exclusion on the row (in its expression or one it names on the same type): a row-specific fact can take it from one row. |
 | Backed-edge write gate | `write` on the affected declaring rows. More than four ids that are rows of the type's model are tested by one scoped statement per 500 ids; the others by the lower bound, one by one. |
@@ -4942,8 +4954,8 @@ SpiceDB itself. **Planned; not part of the current build.**
   its oracle id maps back to the canonical anonymous id `*` in observations.
   This translation covers plain actors and the canonical anonymous actor.
   Qualified actors are excluded from built-in translation cases because a
-  SpiceDB wildcard cannot admit them; noncanonical anonymous ids are excluded
-  too. Ordinary subject-set scenarios still compare both systems directly.
+  plain SpiceDB wildcard admits them in Check but not in Lookups; noncanonical
+  anonymous ids are excluded too. Ordinary subject-set scenarios still compare both systems directly.
   Future expiration cases must use instants well in the past or future so
   both systems observe the same liveness.
 - **Compared.** Every call uses full consistency.
@@ -4969,6 +4981,23 @@ SpiceDB itself. **Planned; not part of the current build.**
     `-`, or in which one expression uses permissions of the component more
     than once. Intersection with, and exclusion of, something outside the
     component is accepted. Tests pin the refusal;
+  - a wildcard grant excludes qualified actors (`T:s#r`), matching SpiceDB
+    LookupResources and narrowing Check. An intersection grants from its left
+    operand and constrains with its right, matching LookupResources' traversal.
+    Inside the right intersection operand or an excluded expression (right of `-`), wildcards cover qualified actors of their type as
+    SpiceDB Check does. This constraint mode propagates through the operand,
+    including nested exclusions. For a qualified actor and a wildcard `public`,
+    `viewer & public` can grant while `public & viewer` cannot, although SpiceDB
+    Check grants both. LookupResources follows this decision.
+    LookupSubjects additionally intersects the decision with a compiled bound
+    where wildcards never supply qualified identities, even in intersections,
+    matching SpiceDB LookupSubjects. Thus a qualified `viewer & public` can
+    pass Check and LookupResources but be absent from LookupSubjects. A qualified
+    `viewer - public` is absent locally even when SpiceDB LookupSubjects lists
+    it: no local subject result exceeds either Check or LookupSubjects;
+  - permission names as stored subject-set suffixes (`viewer: group#view`) are
+    refused even though SpiceDB accepts them. Use a concrete relation and an arrow
+    to the permission. Reflexive permission-qualified checks are supported;
   - expiring schema overrides (compared as two effective schemas, before and
     after the deadline);
   - `check_new` (no SpiceDB equivalent);
