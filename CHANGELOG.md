@@ -25,7 +25,33 @@ and inspect explicit `SubjectRef` entries for qualified actors. Wildcard classes
 never cover qualified actors, including the class enumerated for `authenticated`;
 check `authenticated` directly for a qualified actor.
 
+Writes that changed a backed edge without the check invariant 5d asks for now
+raise. A resource type with permissions but none named `write` (one that
+names it `edit` or `update`) refuses every write that changes its backed
+edges, M2M writes through its through tables included: declare
+`permission write`. Grant `write` on the declaring rows to the actors that
+delete, re-parent or relink rows, pin the intended actor on related managers;
+administrative writes use `sudo(reason=...)`. A delete is refused
+while a watched `DB_SET_DEFAULT` would change a dependant row, and a
+third-party row's delete while `DB_CASCADE` would remove resource or watched
+rows: update or delete those rows through the ORM first, or delete under
+`sudo()`. A `RebacMixin` model's base-manager `delete()` needs an actor or
+`sudo()` when it changes a backed edge.
+
 ### Corrected contract
+
+- A write never widens what anyone can do (invariant 5d, proposal 0011). A
+  delete checks `write` on the declaring rows of every edge its collection
+  changes, under the delete's own actor, for CASCADE, SET_NULL and the
+  database-level options too; a reverse FK `add(bulk=True)` checks the moved
+  row and uses the manager's pin over an ambient `sudo()`; through-model
+  instances, both through managers and base-manager updates of watched
+  columns are gated; a multi-table child's writes are gated on its parent.
+- An expression assigned to a watched column is decided on the value the
+  database computes for each row, and that value is written (proposal 0013):
+  any `Case` is accepted and decided on its result. Write-expression guards
+  read the resolved expression, so literal SQL in a `When` or behind an
+  annotation is refused on models with gated fields.
 
 - Residual caveat evaluation limits work and Boolean diagram size; exhaustion raises
   `PermissionDepthExceeded`. Independent caveats cannot expand without a limit.

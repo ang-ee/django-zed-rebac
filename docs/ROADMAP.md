@@ -13,9 +13,10 @@ touches a row: patched related managers, a replaced through-model manager,
 signals on third-party models, collector hooks, twelve `ContextVar`s. Four
 fix rounds in 0.24.0 each closed some write paths and opened others, because
 the gate re-implements Django's query semantics in Python and the engine
-never sees the statement Django is about to run. The remaining holes are
-pinned as strict expected failures (`tests/test_security_proposal_0011.py`,
-`_0012.py`, `_0013.py`) and are the acceptance suite for this release.
+never sees the statement Django is about to run. Since 0.42.0 the owners
+close the write paths proposals 0011 and 0013 listed, deciding a watched
+expression on the value the database computes (`spec/test_write_gates.py`);
+the holes `tests/test_security_proposal_0012.py` pins remain.
 
 1.0 moves the integration to the one place every ORM statement passes
 through, Django's SQL compilers, and removes everything that existed to
@@ -42,11 +43,9 @@ so the storage and identity changes ride with it.
    Delete the related-manager patches, the through-manager swap, the
    `_base_manager` injection, the tracked signals, `RebacTrackedMixin`,
    `REBAC_TRACKED_MODELS` and the write overrides on `RebacMixin` and
-   `RebacQuerySet`. Each pinned test in
-   `test_security_proposal_0011.py` and `_0013.py` turns green as its path
-   moves; that is the progress meter. Nothing is maintained after a write, so
-   this step exists for the gates alone; how far it goes follows the decision
-   on the gates (proposal 0015 § 13).
+   `RebacQuerySet`. `spec/test_write_gates.py` is its acceptance suite.
+   Nothing is maintained after a write, so this step exists for the gates
+   alone: invariant 5d stays (proposal 0015 § 13 is decided).
 4. **The actor carrier.** Open. The review of proposal 0013 after 0.25.0
    ([0013-review-engine-shape](./proposals/0013-review-engine-shape.md))
    found that `Query._hints` does not exist and that Django builds a fresh

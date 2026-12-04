@@ -60,6 +60,10 @@ def pytest_collection_modifyitems(config, items):
     with (SPEC_ROOT / "contracts.toml").open("rb") as stream:
         catalogue = tomllib.load(stream)
     contracts = {f"{family}.{name}" for family, entries in catalogue.items() for name in entries}
+    # The provisional ids of test_write_gates.py, until the catalogue lists them.
+    with (SPEC_ROOT / "contracts_write_gates.toml").open("rb") as stream:
+        pending = tomllib.load(stream)
+    contracts.update(f"{family}.{name}" for family, entries in pending.items() for name in entries)
     errors = []
     for item in items:
         item.add_marker(pytest.mark.timeout(PROFILES[settings.SPEC_PROFILE][1]))

@@ -1,10 +1,18 @@
 # Proposal 0013: integrate at the ORM's SQL compilers, not at the models
 
 **Status:** open, narrowed by
-[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10. The read
-half stands. The write half is not needed for maintenance; how far it is
-needed for the gates follows § 13 of that proposal. The expected failures in
-`tests/test_security_proposal_0013.py` stay pinned.
+[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10: nothing is
+maintained after a write. The read half, the database backend wrappers, the
+compilers and `rebac.E022` are not implemented. The write-gate cases are met
+in 0.42.0 by the current owners: an expression assigned to a watched column
+is decided on the value the database computes for each row, and that value is
+what the `UPDATE` writes, with no reading of a `Case` in Python; write
+expressions are inspected as Django resolved them (a `Q` in a `When`, an
+`F()` over an annotation or alias); a multi-table child's related-manager
+calls and writes of its parent's columns are gated on the declaring parent;
+a through model's `_base_manager` and a base-manager `update()` of a watched
+scalar column are gated. `spec/test_write_gates.py` asserts each case
+`tests/test_security_proposal_0013.py` pins.
 
 ## Problem
 

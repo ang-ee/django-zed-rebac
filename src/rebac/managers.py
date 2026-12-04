@@ -866,6 +866,9 @@ def _has_opaque_write_expression(expression: Any) -> bool:
     ``RawSQL``, a ``Func`` with a caller-supplied template, and a query that
     carries ``extra()`` SQL all splice literal SQL into the statement, so the
     columns they read cannot be enumerated by :func:`_expression_columns`.
+    The expression is inspected as Django resolved it: a ``When`` condition is
+    a ``WhereNode`` of lookups, and an ``F()`` over an annotation or alias is
+    that annotation.
     """
     if isinstance(expression, (RawSQL, ExtraWhere)):
         return True
@@ -2311,8 +2314,8 @@ class RebacQuerySet(models.QuerySet[_M]):
 
     def update(self, **kwargs: Any) -> int:
         from .audit import audit_denials
-        from .signals import _gate_backed_rows
-        from .watch import by_key, model_write, statement_keys
+        from .signals import _gate_backed_update
+        from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
         if self.query.combinator or self.query.is_sliced:
             # Django refuses these before it reads a row.
@@ -2333,23 +2336,30 @@ class RebacQuerySet(models.QuerySet[_M]):
                 raise TypeError("Cannot call update() after .distinct(*fields) under an actor.")
             # Before any row is selected: a refusal must not depend on a match.
             with self._refusing(actor, "write"):
+                refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
                 self._guard_clause_field_reads(actor, bypass, query=self._update_query())
             # The statement acts on the rows the actor's scope admits: exactly
             # those are gated and written, by key.
             keys = statement_keys(
                 self._rows_in_scope(self._writing_actor(actor), reason="rebac.write.rows")
             )
-            if watched:
-                for rows in by_key(self.model._base_manager.using(self.db), keys):
-                    _gate_backed_rows(
-                        rows,
-                        using=self.db,
-                        names=kwargs,
-                        proposed=kwargs,
-                        actor=actor,
-                        bypass=bypass,
-                    )
-            written = sum(rows._rebac_update(**kwargs) for rows in by_key(self, keys))
+            # Every part is decided before any is written; a watched part
+            # writes the values its gate decided on (``_gate_backed_update``).
+            writer = self._writing_actor(actor)
+            parts = []
+            for chunk, rows in by_key(self, keys):
+                if model_resource_type(self.model):
+                    with rows._refusing(actor, "write"):
+                        rows._guard_bulk_action(writer, "write")
+                        rows._guard_bulk_field_writes(writer, kwargs)
+                        rows._guard_bulk_expression_reads(writer, kwargs)
+                values = (
+                    _gate_backed_update(rows, kwargs, keys=chunk, actor=actor)
+                    if watched
+                    else kwargs
+                )
+                parts.append((rows, values))
+            written = sum(models.QuerySet.update(rows, **values) for rows, values in parts)
             self._result_cache = None
             return written
 
@@ -2426,7 +2436,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             # reaches are checked by the collector, one batch per model.
             actor = self._writing_actor(actor)
             keys = statement_keys(self._rows_in_scope(actor, reason="rebac.delete.rows"))
-            parts = list(by_key(self, keys))
+            parts = [rows for _, rows in by_key(self, keys)]
             for rows in parts:
                 rows._guard_bulk_action(actor, "delete")
             deleted: Counter[str] = Counter()
@@ -2537,7 +2547,14 @@ class RebacQuerySet(models.QuerySet[_M]):
         gated = gated_read_fields(self.model)
         rebac_type = model_resource_type(self.model)
         assert rebac_type is not None
-        if gated and any(_has_opaque_write_expression(value) for value in kwargs.values()):
+        query = self.query.clone()
+        resolved_values = [
+            value.resolve_expression(query)
+            if callable(getattr(value, "resolve_expression", None))
+            else value
+            for value in kwargs.values()
+        ]
+        if gated and any(_has_opaque_write_expression(value) for value in resolved_values):
             raise PermissionDenied(
                 "Write expression has opaque SQL over a model with gated fields.",
                 actor=actor,
@@ -2548,13 +2565,8 @@ class RebacQuerySet(models.QuerySet[_M]):
             return
         from .backends import backend
 
-        query = self.query.clone()
         required: set[str] = set()
-        for value in kwargs.values():
-            resolver = getattr(value, "resolve_expression", None)
-            if not callable(resolver):
-                continue
-            resolved = resolver(query)
+        for resolved in resolved_values:
             if _has_gated_subquery(resolved):
                 raise PermissionDenied(
                     "Write expression reads a subquery over gated fields.",
@@ -2716,93 +2728,89 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
             query.__class__ = _BypassAuditQuery
 
     def update(self, **kwargs: Any) -> int:
-        from .actors import bypassing, current_actor
+        """Django's, gating a statement that writes a column the policy reads.
+
+        An automatically created through table is always gated: a pair it
+        writes needs ``write`` on its owner. The ambient actor decides; a
+        related manager's pin reaches here as that actor
+        (``signals._wrap_related_fk_writes``). The statement's primary keys
+        are selected first and exactly those rows are gated and written. A
+        resource row whose watched column changes is a resource whose edges
+        change, so it needs its own ``write`` as well.
+        """
+        from .actors import bypassing
         from .audit import audit_denials, naming_denial
-        from .mixins import RebacMixin
-        from .signals import _edge_actor, _gate_backed_rows
+        from .signals import _check_edge_writes, _gate_backed_update
         from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
         self._for_write = True
-        with (
-            audit_denials(),
-            model_write(model=self.model, using=self.db, names=kwargs) as watched,
-        ):
-            related_owner = cast(Any, self)._hints.get("instance")
-            if not bypassing() and (related_owner is not None or current_actor() is not None):
-                # A generic related manager re-points edges through here. The
-                # refusal is the statement's, for the actor the edge gate
-                # would decide for: the owner's pin, else the ambient actor.
-                pinned = related_owner.actor() if isinstance(related_owner, RebacMixin) else None
-                edge_type = model_resource_type(self.model)
-                with naming_denial(
-                    pinned or current_actor(),
-                    "write",
-                    ObjectRef(edge_type, "") if edge_type else None,
-                ):
-                    refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
-            related_fk_write = any(
-                isinstance(field, (models.ForeignKey, models.OneToOneField))
-                and {field.name, field.attname} & kwargs.keys()
-                for field in self.model._meta.concrete_fields
-            )
+        with audit_denials(), model_write(model=self.model, using=self.db, names=kwargs) as watched:
             if (
-                not watched
-                or self.query.is_sliced
-                or not (
-                    not issubclass(self.model, RebacMixin)
-                    or related_owner is not None
-                    or related_fk_write
-                )
+                self.query.is_sliced
+                or self.query.combinator
+                or bypassing()
+                or not (watched or self.model._meta.auto_created)
             ):
                 return super().update(**kwargs)
-            actor, bypass = (
-                _edge_actor(related_owner, relation=True)
-                if related_owner is not None
-                else (None, bypassing())
+            # Not strict yet: a statement whose rows need no gate needs no actor.
+            actor, bypass = resolve(
+                mode="ambient", strict=False, subject_label="Backed relation write"
             )
             if bypass:
                 return super().update(**kwargs)
-            # The gate decides on the statement's rows, and exactly those rows
-            # are written.
-            keys = statement_keys(self)
-            for rows in by_key(self.model._base_manager.using(self.db), keys):
-                _gate_backed_rows(
-                    rows, using=self.db, names=kwargs, proposed=kwargs, actor=actor, bypass=bypass
-                )
-            return sum(models.QuerySet.update(rows, **kwargs) for rows in by_key(self, keys))
+            policy = gate_policy(self.db)
+            edge_type = model_resource_type(self.model)
+            with naming_denial(actor, "write", ObjectRef(edge_type, "") if edge_type else None):
+                refuse_moving_edges(policy, self.model, kwargs)
+            moved = edge_type if watched else None
+            if policy is None or (moved is not None and not policy.gates_edges(moved)):
+                moved = None
+            parts = []
+            for chunk, rows in by_key(self, statement_keys(self)):
+                if moved is not None and chunk:
+                    if actor is None:
+                        # Strict mode raises here: the moved rows need an actor.
+                        actor, _ = resolve(
+                            mode="ambient", strict=True, subject_label="Backed relation write"
+                        )
+                    assert actor is not None
+                    ids = {
+                        str(value)
+                        for value in self.model._base_manager.using(self.db)
+                        .filter(pk__in=chunk)
+                        .values_list(resource_id_attr(self.model), flat=True)
+                    }
+                    if ids:
+                        _check_edge_writes(actor, moved, ids, using=self.db, bulk=True)
+                parts.append((rows, _gate_backed_update(rows, kwargs, keys=chunk, actor=actor)))
+            return sum(models.QuerySet.update(rows, **values) for rows, values in parts)
 
     def delete(self) -> tuple[int, dict[str, int]]:
-        from .actors import bypassing
+        """Django's, through the collection owner (``mixins.delete_collected``).
+
+        The collection's backed-edge gate decides on every row it removes or
+        updates, under the ambient actor. A ``RebacMixin`` model's base
+        manager deletes without the ``delete`` check, as Django's
+        infrastructure does; a tracked root's cascade keeps it.
+        """
         from .audit import audit_denials
         from .mixins import RebacMixin, delete_collected, deletion_owner
-        from .signals import _gate_backed_rows
-        from .watch import by_key, model_write, statement_keys
+        from .watch import model_write
 
         self._for_write = True
-        actor, ambient_unscoped = resolve(
-            mode="ambient", strict=False, subject_label="Tracked delete"
-        )
-        # Resource base-manager writes are intentionally unscoped infrastructure
-        # operations. Plain tracked roots retain ambient scope for resource cascades.
-        unscoped = issubclass(self.model, RebacMixin) or ambient_unscoped
-        with audit_denials(), model_write(model=self.model, using=self.db) as watched:
-            if (
-                not watched
-                or issubclass(self.model, RebacMixin)
-                or bypassing()
-                or self.query.is_sliced
-            ):
-                with deletion_owner(self, self.db, actor, unscoped):
-                    return delete_collected(self, origin=self, using=self.db)
-            keys = statement_keys(self)
-            for rows in by_key(self.model._base_manager.using(self.db), keys):
-                _gate_backed_rows(rows, using=self.db, deleting=True)
-            deleted: Counter[str] = Counter()
-            for rows in by_key(self, keys):
-                with deletion_owner(rows, self.db, actor, unscoped):
-                    deleted.update(delete_collected(rows, origin=rows, using=self.db)[1])
-            self._result_cache = None
-            return sum(deleted.values()), dict(deleted)
+        actor, unscoped = resolve(mode="ambient", strict=False, subject_label="Tracked delete")
+        with (
+            audit_denials(),
+            model_write(model=self.model, using=self.db),
+            deletion_owner(
+                self,
+                self.db,
+                actor,
+                unscoped,
+                checks_delete=not issubclass(self.model, RebacMixin),
+            ),
+        ):
+            return delete_collected(self, origin=self, using=self.db)
 
     def get_or_create(
         self, defaults: Mapping[str, Any] | None = None, **kwargs: Any
@@ -2846,7 +2854,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         from .audit import audit_denials
         from .mixins import RebacMixin
         from .signals import _gate_backed_rows
-        from .watch import gate_policy, model_write
+        from .watch import gate_policy, lineage_watch, model_write
 
         self._for_write = True
         candidates = list(objs)
@@ -2854,7 +2862,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
             if not issubclass(self.model, RebacMixin):
                 policy = gate_policy(self.db) if watched else None
                 if update_conflicts and update_fields and not bypassing() and policy is not None:
-                    watch = policy.watched.get(self.model._meta.label_lower)
+                    watch = lineage_watch(policy.watched, self.model)
                     if watch is not None and any(
                         {field.name, field.attname} & set(update_fields) & watch.fields
                         for field in self.model._meta.concrete_fields

@@ -193,6 +193,15 @@ writes without runtime hooks or raw SQL; both grants and revokes must be seen
 at those boundaries. No-scope runs must see them immediately. The observed
 before/during/required-after answers are printed as `spec.od2` diagnostics.
 
+`test_write_gates.py` holds invariant 5d: a write never widens what anyone can
+do. Each test makes a public ORM write the rule refuses (a delete that lifts an
+exclusion, a reverse FK move, a crafted `Case`, literal SQL behind a `When` or
+an annotation, a through-model or base-manager write, a database-level
+`on_delete`), checks through public reads that nothing changed, then makes the
+same write once the actor holds what the rule asks, so a refusal of every such
+write fails. The statements each denied and each authorized call issued are
+printed as `spec.denied_statements` and `spec.allowed_statements`.
+
 
 L2.2 replaces automatic DRF wrapping with middleware and permission-hook identity.
 The HTTP regressions exercise ASGI/WSGI, inner/template middleware and error

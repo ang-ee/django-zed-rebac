@@ -444,6 +444,9 @@ class DeleteScope:
     using: str
     actor: SubjectRef | None
     unscoped: bool
+    # False for a resource model's base manager: Django's infrastructure path
+    # deletes without the ``delete`` check; the backed-edge gate still applies.
+    checks_delete: bool = True
     identities: set[ObjectRef] = dataclass_field(default_factory=set)
     root_pks: frozenset[Any] = frozenset()
     # The collected rows whose delete was authorized, by model.
@@ -469,12 +472,17 @@ def delete_scope(origin: Any, using: str) -> DeleteScope | None:
 
 @contextmanager
 def deletion_owner(
-    origin: Any, using: str, actor: SubjectRef | None, unscoped: bool
+    origin: Any,
+    using: str,
+    actor: SubjectRef | None,
+    unscoped: bool,
+    *,
+    checks_delete: bool = True,
 ) -> Iterator[None]:
     from .managers import RebacQuerySet
     from .signals import cleanup_identities
 
-    scope = DeleteScope(origin, using, actor, unscoped)
+    scope = DeleteScope(origin, using, actor, unscoped, checks_delete)
     if isinstance(origin, models.QuerySet):
         roots = (
             origin._system_capture(reason="rebac.delete.roots")
@@ -498,16 +506,21 @@ def delete_collected(
     Django's collector gathers the root and its cascade first. Every resource
     model in the collection is then checked for ``delete`` in one batch for the
     owner's actor, before any row is removed; the root rows its owner already
-    checked are covered. ``pre_delete`` skips the rows covered here.
+    checked are covered. ``pre_delete`` skips the rows covered here. The
+    backed-edge gate decides on the whole collection first, under the same
+    actor (``signals._gate_collection``). The collection is forced, so that
+    ``DB_CASCADE`` dependants are collected rather than removed by the
+    database past the gates, and no row is fast-deleted unseen.
     """
     from django.db.models.deletion import Collector
 
     from .backends import backend
     from .errors import MissingActorError, PermissionDenied
+    from .signals import _gate_collection
 
     scope = delete_scope(origin, using)
     assert scope is not None
-    collector = Collector(using=using, origin=origin)
+    collector = Collector(using=using, origin=origin, force_collection=True)
     if isinstance(rows, models.QuerySet):
         cast(Any, rows)._not_support_combined_queries("delete")
         if rows.query.is_sliced:
@@ -530,6 +543,7 @@ def delete_collected(
                 f"{rows._meta.pk.attname} attribute is set to None."
             )
         collector.collect(cast(Any, [rows]), keep_parents=keep_parents)
+    _gate_collection(collector, actor=scope.actor, bypass=scope.unscoped)
     for model, instances in sorted(
         collector.data.items(), key=lambda item: item[0]._meta.label_lower
     ):
@@ -547,7 +561,7 @@ def delete_collected(
         candidates = [instance for instance in instances if instance.pk not in covered]
         if not candidates:
             continue
-        if scope.unscoped:
+        if scope.unscoped or not scope.checks_delete:
             covered.update(instance.pk for instance in candidates)
             continue
         if scope.actor is None:
@@ -571,7 +585,14 @@ def delete_collected(
                 resource=resource,
             )
         covered.update(identities.values())
-    result = collector.delete()
+    # The writes Django makes for the collection (an unwatched SET_NULL, a
+    # consumer's pre_delete receiver) run under the actor that started it.
+    with (
+        _as_actor_only(scope.actor)
+        if scope.actor is not None and not scope.unscoped
+        else nullcontext()
+    ):
+        result = collector.delete()
     if isinstance(rows, models.QuerySet):
         rows._result_cache = None
     return result
@@ -732,16 +753,18 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
                 return delete_collected(self, origin=self, using=alias, keep_parents=keep_parents)
             return super().delete(using=alias, keep_parents=keep_parents)
         actor, unscoped = resolve(mode="ambient", strict=False, subject_label=type(self).__name__)
-        with audit_denials(), model_write(model=type(self), using=alias):
+        with (
+            audit_denials(),
+            model_write(model=type(self), using=alias),
+            deletion_owner(self, alias, actor, unscoped),
+        ):
+            if _next_delete_is_model(self, RebacTrackedMixin):
+                # The collection's gate covers this row too.
+                return delete_collected(self, origin=self, using=alias, keep_parents=keep_parents)
             from .signals import _gate_backed_field_change
 
             _gate_backed_field_change(type(self), self, alias, None, deleting=True)
-            with deletion_owner(self, alias, actor, unscoped):
-                if _next_delete_is_model(self, RebacTrackedMixin):
-                    return delete_collected(
-                        self, origin=self, using=alias, keep_parents=keep_parents
-                    )
-                return super().delete(using=alias, keep_parents=keep_parents)
+            return super().delete(using=alias, keep_parents=keep_parents)
 
 
 class RebacMixin(RebacTrackedMixin):
@@ -1934,7 +1957,8 @@ def _enforce_expression_reads(
         resolver = getattr(value, "resolve_expression", None)
         if not callable(resolver):
             continue
-        if gated and _has_opaque_write_expression(value):
+        resolved = resolver(query)
+        if gated and _has_opaque_write_expression(resolved):
             raise PermissionDenied(
                 "Write expression has opaque SQL over a model with gated fields.",
                 actor=actor,
@@ -1946,7 +1970,6 @@ def _enforce_expression_reads(
             == "allow"
         ):
             continue
-        resolved = resolver(query)
         if _has_gated_subquery(resolved):
             raise PermissionDenied(
                 "Write expression reads a subquery over gated fields.",

@@ -1,10 +1,19 @@
 # Proposal 0011: write gating for backed edges
 
-**Status:** open, narrowed by
-[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10 and § 13.
-Writes are no longer maintained, so every statement below about maintenance
-or drift is moot; the gate questions stay open and the expected failures in
-`tests/test_security_proposal_0011.py` stay pinned.
+**Status:** implemented in 0.42.0, on the compiled predicate. Invariant 5d
+stays (proposal 0015 § 13 is decided). Deletes, collector and database
+`on_delete` updates, reverse FK and M2M related managers, through-model
+instances and both through managers, and base-manager writes check `write` on
+every affected declaring row, under the actor the Rule names; a moved
+resource row checks its own `write`. The current contract is ARCHITECTURE.md
+§ Writes (backed-edge gates); `spec/test_write_gates.py` asserts each case
+`tests/test_security_proposal_0011.py` pins. Not implemented: the
+`// rebac:write_permission` directive and `rebac.E020` (Rule, Design 4). A
+type that has permissions but none named `write` refuses its backed-edge
+writes meanwhile (`PermissionDenied` naming the missing permission, or
+`MissingActorError` without an actor). Design 1 and 2, one change function
+shared with maintenance, are moot: nothing is maintained after a write
+(proposal 0015 § 10).
 
 ## Problem
 

@@ -179,7 +179,11 @@ the next read: instance saves, queryset and M2M writes, bulk writes and
 fixtures alike.
 
 **Write owners for backing-path models.** A write to a column a backing reads
-changes who can read what, so it is gated (ARCHITECTURE.md § Writes).
+changes who can read what, so it is gated (ARCHITECTURE.md § Writes): the
+actor needs `write` on every row of the declaring type whose edge changes. A
+type that declares permissions but no `write` (one that calls it `edit`)
+refuses those writes, so declare `permission write` on every type with a
+backed relation.
 `RebacMixin` and `RebacTrackedMixin` write owners run the gate and the write in
 one transaction, including their unscoped base-manager bulk paths. First-party
 non-resource models on backing paths should inherit `RebacTrackedMixin`.

@@ -1,0 +1,41 @@
+# Provisional ids of spec/test_write_gates.py, for the coordinator to fold into the catalogue.
+[ENF.write-gate-1]
+statement = "Deleting a resource, by instance, queryset or base manager, checks write on every resource whose backed edges the removed row changes."
+[ENF.write-gate-2]
+statement = "A reverse foreign key add(bulk=True) checks write on the moved row as well as on the declaring resources."
+[ENF.write-gate-3]
+statement = "A reverse foreign key add(bulk=True) decides for the actor pinned on the manager's instance, not the ambient actor."
+[ENF.write-gate-4]
+statement = "The actor pinned on a reverse foreign key manager's instance outranks an ambient sudo() block."
+[ENF.write-gate-5]
+statement = "A cascade checks the backed edges of the rows it removes under the actor of the delete that started it."
+[ENF.write-gate-6]
+statement = "A collector SET_NULL checks write on the declaring resources under the actor of the delete that started it."
+[ENF.write-gate-7]
+statement = "A watched DB_SET_NULL is gated as a SET_NULL: the dependant rows are checked before the parent row is deleted."
+[ENF.write-gate-8]
+statement = "A resource type with permissions but no write permission refuses writes that change its backed edges: MissingActorError without an actor, PermissionDenied naming the missing permission with one."
+[ENF.write-gate-9]
+statement = "Instance create, save, get_or_create and delete on an automatically created through model check write on the owner and the declaring resources."
+[ENF.write-gate-10]
+statement = "A queryset update of a watched column is decided on the value the database computes for each row, whatever the Case; the same write is admitted once that value is writable."
+[ENF.write-gate-11]
+statement = "A through-model update is decided on the endpoint the database computes for each row."
+[ENF.write-gate-12]
+statement = "Literal SQL inside a When condition is refused in writes to a model with gated fields, by update() and save()."
+[ENF.write-gate-13]
+statement = "Literal SQL behind an annotation or alias that an update assigns from is refused in writes to a model with gated fields."
+[ENF.write-gate-14]
+statement = "A related-manager write from a multi-table child checks write on the parent row that owns the through table."
+[ENF.write-gate-15]
+statement = "bulk_create, update and delete through an automatically created through model's base manager check the owner and the declaring resources."
+[ENF.write-gate-16]
+statement = "A base-manager update of a watched scalar column checks write on the affected resources."
+[ENF.write-gate-17]
+statement = "Deleting a third-party row checks write on the resources whose watched column the database sets NULL."
+[ENF.write-gate-18]
+statement = "Deleting a third-party row is refused while DB_CASCADE would remove resource rows past the gates; sudo() deletes."
+[ENF.write-gate-19]
+statement = "Deleting a row is refused while DB_SET_DEFAULT would change a watched column of a dependant row."
+[ENF.write-gate-20]
+statement = "A multi-table child's write of a watched parent column, by base-manager update or instance save, checks write on the declaring resources."
