@@ -135,8 +135,8 @@ def delete_relationships(filter_: RelationshipFilter) -> Zookie:
 def delete_relationship(tuple_: RelationshipTuple) -> Zookie:
     """Atomically delete exactly one relationship tuple shape.
 
-    Unlike ``delete_relationships(RelationshipFilter(...))``, empty optional
-    subject relations and caveat names are exact values here, not wildcards.
+    The optional subject relation is exact, including empty. Caveat metadata
+    does not participate in identity and is ignored.
 
     No direct SpiceDB equivalent: SpiceDB expresses the same intent through
     ``WriteRelationships`` with an ``OPERATION_DELETE`` update. See
@@ -157,7 +157,6 @@ def delete_relationship(tuple_: RelationshipTuple) -> Zookie:
             subject_type=tuple_.subject.subject_type,
             subject_id=tuple_.subject.subject_id,
             optional_subject_relation=tuple_.subject.optional_relation,
-            caveat_name=tuple_.caveat_name,
         )
     )
     zookie = backend().delete_relationship(tuple_)
@@ -169,7 +168,7 @@ def delete_relationship(tuple_: RelationshipTuple) -> Zookie:
             PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
             actor=actor,
             origin=actor,
-            target_repr=_format_target(tuple_),
+            target_repr=str(_row),
             defer_to_commit=True,
         )
     return zookie
@@ -207,3 +206,29 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
             if row is not None:
                 resolved[ref] = row
     return resolved
+
+
+def _delete_audited(
+    rows: QuerySet[Any], *, actor: SubjectRef | None = None
+) -> tuple[int, dict[str, int]]:
+    """Delete captured identities and their audit rows in the same transaction."""
+    from django.db import transaction
+
+    from .actors import current_actor
+    from .audit import emit
+    from .models import PermissionAuditEvent
+
+    with transaction.atomic(using=rows.db):
+        captured = list(rows.select_for_update())
+        result = rows.filter(pk__in=[row.pk for row in captured]).delete()
+        actor = actor if actor is not None else current_actor()
+        for row in captured:
+            emit(
+                PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
+                actor=actor,
+                origin=current_actor(),
+                target_repr=str(row),
+                defer_to_commit=False,
+                using=rows.db,
+            )
+        return result

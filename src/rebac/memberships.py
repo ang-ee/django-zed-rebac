@@ -72,7 +72,7 @@ def revoke(
     container: Any,
     caveat_name: str = "",
 ) -> int:
-    """Revoke exactly one direct membership tuple, including its caveat name."""
+    """Revoke one direct membership identity, regardless of its caveat metadata."""
     from .models import active_relationship_model
     from .relationships import delete_relationship
 

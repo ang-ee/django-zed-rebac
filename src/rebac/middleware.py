@@ -42,6 +42,9 @@ class ActorMiddleware:
     bypass, and (opt-in) rehydrates / persists a Zookie via header or
     session transport.
 
+    DRF authenticates inside its view, after this middleware. Use
+    ``RebacViewMixin`` so DRF decisions and saves run under that identity.
+
     Add to MIDDLEWARE *after* the middleware named by
     ``REBAC_AUTHENTICATION_MIDDLEWARE``.
 

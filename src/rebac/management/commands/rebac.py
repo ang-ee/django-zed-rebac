@@ -713,7 +713,7 @@ class Command(BaseCommand):
 
             # One owner: the policy lock is held and the composed policy is
             # validated once, when every package's rows are written.
-            with schema_index_write(alias):
+            with schema_index_write(alias, audit_target="rebac sync"):
                 self._apply_schema_sources(
                     sources,
                     check_only=False,
@@ -846,10 +846,12 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS("OK — no drift."))
             return
 
-        # Publish even an unchanged sync inside the schema-write transaction.
+        # Row owners publish actual changes. Publish an initially empty policy
+        # once, without creating a new revision for an unchanged sync.
         from ...backends import reset_backend
 
-        SchemaGeneration.objects.advance(using=using)
+        if SchemaGeneration.objects.revision(using) is None:
+            SchemaGeneration.objects.advance(using=using)
         reset_backend()
         self.stdout.write(self.style.SUCCESS("Sync complete."))
 
@@ -1296,8 +1298,10 @@ class Command(BaseCommand):
         """
         queries = cls._stale_relationship_queries(external_ids, using=using)
         counts: dict[str, int] = {}
+        from ...relationships import _delete_audited
+
         for fragment, query in queries.items():
-            deleted, _ = query.delete()
+            deleted, _ = _delete_audited(query)
             counts[fragment] = deleted
         retired_types = sorted(
             external_id.partition(":")[2]

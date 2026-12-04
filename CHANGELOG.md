@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Corrected contract: DRF decisions and serializer saves use the identity DRF authenticated, including Token and Basic authentication. Add `RebacViewMixin` before the DRF view base alongside `RebacPermission` and `RebacFilterBackend`; missing view scope now fails closed.
+- Corrected contract: MCP uses the authenticated ambient transport actor. The default resolver ignores client metadata. Deployers using verified server-stamped metadata must explicitly configure `rebac.mcp.metadata_actor_resolver`.
+- Relationship TOUCH and delete use identity without caveats; duplicate batch identities and non-canonical model resource IDs are refused. Migrate to collapse existing duplicates, retaining the highest write witness.
+- Audit events preserve decided and ambient actors, and cover override updates, identity cleanup, policy writes and sync retirement. Added `omitted_fields()` for serializers.
+
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 

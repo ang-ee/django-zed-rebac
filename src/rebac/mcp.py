@@ -10,26 +10,11 @@ remains the MCP server / transport layer's responsibility (CLAUDE.md
 § "Not an authentication system"). The decorator only *resolves* an actor that
 some upstream boundary already established, then authorises it.
 
-Actor resolution order (first hit wins):
-
-1. The per-call MCP request context: the configurable resolver named by
-   ``REBAC_MCP_ACTOR_RESOLVER`` (default :func:`default_actor_resolver`, which
-   reads ``ctx.request_context.meta["actor_subject"]`` as a canonical
-   :class:`~rebac.SubjectRef` string such as ``auth/user:42`` or
-   ``agents/grant:v2_<digest>#valid``).
-2. The ambient :func:`rebac.current_actor` — a transport middleware may have
-   populated it at the request boundary.
-
-The per-call ctx actor is the explicit identity the transport established for
-*this* request, so it outranks the ambient ContextVar — matching the project
-rule that explicit local scope beats ambient context (CLAUDE.md § 5) and
-avoiding privilege confusion from a leaked ambient actor.
-
-No actor resolved → fail closed (:class:`rebac.errors.NoActorDenied`, a
-:class:`rebac.PermissionDenied` that is also a :class:`rebac.NoActorError`). An explicit
-but invalid ``actor_subject`` also denies instead of inheriting an ambient actor.
-The default metadata field must be written by trusted authentication code; a
-client-provided ``_meta.actor_subject`` is not proof of identity.
+Actor resolution
+----------------
+The authenticated ambient transport actor takes precedence. The default resolver
+declines; metadata identity is an explicit opt-in for server-stamped metadata.
+No resolved actor fails closed with NoActorDenied.
 
 SDK neutrality
 --------------
@@ -107,13 +92,15 @@ def _context_meta(ctx: Any) -> dict[str, Any]:
 
 
 def default_actor_resolver(ctx: Any) -> SubjectRef | None:
-    """Resolve the actor from ``ctx.request_context.meta["actor_subject"]``.
+    """Decline client metadata; the authenticated transport supplies the actor."""
+    return None
 
-    ``actor_subject`` is a canonical :class:`~rebac.SubjectRef` string —
-    ``auth/user:42``, ``agents/grant:v2_<digest>#valid``, ``auth/apikey:k_1``.
-    Returns ``None`` when no such key is present *or* when the value is not a
-    parseable ref, so the decorator falls through to its fail-closed deny — a
-    missing or malformed actor is a clean deny, never a 500.
+
+def metadata_actor_resolver(ctx: Any) -> SubjectRef | None:
+    """Read server-authenticated ``meta["actor_subject"]`` (explicit opt-in).
+
+    Deployers must overwrite client metadata with a verified identity first.
+    Missing or malformed values decline; ambient transport identity always wins.
     """
     raw = _context_meta(ctx).get("actor_subject")
     if not raw or not isinstance(raw, str):
@@ -142,21 +129,11 @@ def get_mcp_actor_resolver() -> Callable[[Any], SubjectRef | None]:
 
 
 def _resolve_actor(ctx: Any) -> SubjectRef | None:
-    """Per-call ctx actor first, then ambient :func:`current_actor`. ``None`` = deny.
-
-    The ctx-supplied actor is the explicit per-request identity, so it outranks
-    the ambient ContextVar (CLAUDE.md § 5). Ambient is only the fallback when the
-    transport did not stamp an actor on this call's context.
-    """
-    if ctx is not None:
-        actor = get_mcp_actor_resolver()(ctx)
-        if actor is not None:
-            return actor
-        if "actor_subject" in _context_meta(ctx):
-            # Explicit identity that failed resolution must not silently pick
-            # up a more privileged actor from the surrounding transport.
-            return None
-    return current_actor()
+    """Authenticated transport first, then the explicitly configured resolver."""
+    actor = current_actor()
+    if actor is not None:
+        return actor
+    return get_mcp_actor_resolver()(ctx) if ctx is not None else None
 
 
 def _find_context(bound: inspect.BoundArguments) -> Any:
@@ -304,7 +281,7 @@ def _authorize(
     if actor is None:
         raise NoActorDenied(
             f"{func.__name__}: no actor resolved for MCP tool call "
-            f"(set request meta 'actor_subject' or populate current_actor())."
+            f"(authenticate the transport or configure a trusted actor resolver)."
         )
 
     target: ObjectRef | str
@@ -480,5 +457,6 @@ def rebac_mcp_tool(
 __all__ = [
     "default_actor_resolver",
     "get_mcp_actor_resolver",
+    "metadata_actor_resolver",
     "rebac_mcp_tool",
 ]

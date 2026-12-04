@@ -85,3 +85,12 @@ remain ordinary failing tests; there are no expected-failure or skip markers.
 removed. Collection requires every test to name an existing catalogue ID; it
 does not yet require a test for every catalogue entry. The existing lookup IDs
 replace the provisional SEM-3 contract and include wildcard class semantics.
+
+The `test_security_*` families specify DRF authentication and candidate creates,
+MCP transport identity and metadata opt-in, relationship identity and TOUCH/delete
+against SpiceDB, canonical model IDs, audit actors and mutation entry points,
+and omitted-field inspection. Their generated worlds commit before observations.
+The migration case seeds duplicate identities through the documented low-level
+managers at the old migration state, upgrades through Django's command, and checks
+both physical relationship tables and the collapse log. Corrected expectations
+reuse catalogue IDs; their statement changes are listed in the L2 pass report.

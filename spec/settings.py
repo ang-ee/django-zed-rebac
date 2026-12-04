@@ -46,6 +46,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "rest_framework.authtoken",
     "rebac",
     "spec.app.apps.SpecConfig",
 ]

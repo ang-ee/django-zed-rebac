@@ -10,12 +10,17 @@ fail-fast behaviour.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from typing import Any, cast
 
+from django.core.exceptions import ImproperlyConfigured
 from rest_framework.filters import BaseFilterBackend
 from rest_framework.permissions import BasePermission
+from rest_framework.request import Request
 
-from .actors import current_actor, enforcing, to_subject_ref
+from .actors import _current_actor, _sudo_state, enforcing, is_sudo, sudo, to_subject_ref
 from .backends import backend
 from .errors import NoActorResolvedError
 from .resources import _resource_registry, model_resource_type, to_object_ref
@@ -39,6 +44,45 @@ _DEFAULT_ACTION_MAP = {
 }
 
 
+class _ViewScope(ExitStack):
+    request: Any = None
+
+
+_view_scope: ContextVar[_ViewScope | None] = ContextVar("rebac_drf_view", default=None)
+
+
+@contextmanager
+def _view_actor_scope() -> Iterator[None]:
+    """Own every actor/sudo change made during one DRF callback."""
+    actor_token = _current_actor.set(None)
+    sudo_token = _sudo_state.set(None)
+    try:
+        with _ViewScope() as stack:
+            token = _view_scope.set(stack)
+            try:
+                yield
+            finally:
+                _view_scope.reset(token)
+    finally:
+        _sudo_state.reset(sudo_token)
+        _current_actor.reset(actor_token)
+
+
+class RebacViewMixin:
+    """Scope DRF authentication, permissions, view execution and serializer saves.
+
+    Put this before APIView or a viewset base in the inheritance list.
+    """
+
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        with _view_actor_scope():
+            return cast(Any, super()).dispatch(request, *args, **kwargs)
+
+    def perform_authentication(self, request: Any) -> None:
+        cast(Any, super()).perform_authentication(request)
+        _subject_from_request(request)
+
+
 class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-party base
     """Routes per-action permission through `backend().has_access`.
 
@@ -58,19 +102,19 @@ class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-pa
     # pyright infers BasePermission's `return True` body as `Literal[True]`;
     # widening to `bool` is the correct override, not an incompatibility.
     def has_permission(self, request: Any, view: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        subject = _subject_from_request(request)
         if not enforcing():
             return True
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
             return False
 
-        subject = _subject_from_request(request)
         if subject is None:
             return False
 
         # Read admission is separate from row authorization: empty lists are
         # valid, and DRF checks concrete detail objects after queryset scoping.
-        if rebac_action == "read":
+        if rebac_action in {"read", "create"}:
             return True
 
         model_cls = getattr(getattr(view, "queryset", None), "model", None)
@@ -86,13 +130,13 @@ class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-pa
         )
 
     def has_object_permission(self, request: Any, view: Any, obj: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        subject = _subject_from_request(request)
         if not enforcing():
             return True
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
             return False
 
-        subject = _subject_from_request(request)
         if subject is None:
             return False
 
@@ -120,15 +164,27 @@ class RebacFilterBackend(BaseFilterBackend):  # type: ignore[misc]  # untyped th
         subject = _subject_from_request(request)
         if subject is None:
             return queryset.none()
+        if _view_scope.get() is not None and is_sudo():
+            return queryset.sudo(reason="superuser-bypass")
         return queryset.with_actor(subject)
 
 
 def _subject_from_request(request: Any) -> SubjectRef | None:
-    subject = current_actor()
-    if subject is not None:
-        return subject
     user = getattr(request, "user", None)
     try:
-        return to_subject_ref(user) if user is not None else None
+        subject = to_subject_ref(user) if user is not None else None
     except NoActorResolvedError:
-        return None
+        subject = None
+    scope = _view_scope.get()
+    if isinstance(request, Request) and scope is None and enforcing():
+        raise ImproperlyConfigured("DRF REBAC requires RebacViewMixin to scope the view.")
+    if scope is not None and scope.request is not request:
+        # No ambient session identity or sudo can survive DRF authentication.
+        _current_actor.set(subject)
+        _sudo_state.set(None)
+        scope.request = request
+        from .middleware import ActorMiddleware
+
+        if ActorMiddleware(lambda r: None)._should_sudo(request, subject):
+            scope.enter_context(sudo(reason="superuser-bypass"))
+    return subject

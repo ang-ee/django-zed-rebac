@@ -45,7 +45,7 @@ def _stored_policy_errors(using: str) -> list[str] | None:
 
 
 @contextmanager
-def schema_index_write(using: str) -> Iterator[None]:
+def schema_index_write(using: str, *, audit_target: str = "policy") -> Iterator[None]:
     """One transaction that owns policy writes on ``using``.
 
     Policy writers serialize on the generation row.  When the outermost owner
@@ -76,6 +76,24 @@ def schema_index_write(using: str) -> Iterator[None]:
                 LocalBackend()._load_schema_from_db(using)
             elif errors:
                 raise SchemaError("; ".join(errors))
+
+        after = SchemaGeneration.objects.revision(using)
+        if after != before:
+            from ..actors import current_actor
+            from ..audit import emit
+            from .audit import PermissionAuditEvent
+
+            actor = current_actor()
+            emit(
+                PermissionAuditEvent.KIND_SCHEMA_SYNC,
+                actor=actor,
+                origin=actor,
+                target_repr=audit_target,
+                before={"revision": before},
+                after={"revision": after},
+                defer_to_commit=False,
+                using=using,
+            )
 
 
 @contextmanager
@@ -110,6 +128,19 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
             # Policy metadata is schema-sized. Pin PKs before UPDATE changes
             # the caller's predicate (e.g. renaming a definition).
             pks = tuple(self.order_by().values_list("pk", flat=True))
+            from .overrides import SchemaOverride
+
+            previous = (
+                {
+                    row.pk: row._audit_payload()
+                    for row in cast(
+                        "Iterable[SchemaOverride]",
+                        self.model._base_manager.using(self.db).filter(pk__in=pks),
+                    )
+                }
+                if issubclass(self.model, SchemaOverride)
+                else {}
+            )
             count = super().update(**kwargs)
             if count:
                 from .overrides import SchemaOverride
@@ -122,6 +153,11 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                     from ..backends import reset_backend
 
                     reset_backend()
+                    for row in cast(
+                        "Iterable[SchemaOverride]",
+                        self.model._base_manager.using(self.db).filter(pk__in=pks),
+                    ):
+                        row._audit_change(updated=True, before=previous[row.pk], using=self.db)
                 SchemaGeneration.objects.advance(using=self.db)
             return count
 
@@ -171,11 +207,15 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                     "expression",
                     "reason",
                     "target_pk",
+                    "target_ct_id",
+                    "created_by_id",
+                    "expires_at",
                     "target_ct__app_label",
                     "target_ct__model",
                 ):
                     target = f"{values['kind']}:{values.pop('target_ct__app_label')}.{values.pop('target_ct__model')}/{values['target_pk']}"
                     row = SchemaOverride(**values)
+                    row._state.db = self.db
                     row._audit_target = target
                     audit_rows.append(row)
             result = super().delete()
@@ -206,14 +246,27 @@ class SchemaRow(models.Model):
     ) -> None:
         alias = using or router.db_for_write(type(self), instance=self)
         with schema_index_write(alias):
+            from .overrides import SchemaOverride
+
+            previous = None
+            if isinstance(self, SchemaOverride) and self.pk is not None:
+                stored = type(self).objects.using(alias).filter(pk=self.pk).first()
+                if stored is not None:
+                    previous = stored._audit_payload()
             adding = self._state.adding
             super().save_base(raw, force_insert, force_update, alias, update_fields)
             if not raw:
-                from .overrides import SchemaOverride
-
                 if isinstance(self, SchemaOverride):
-                    _validate_override_rows(alias, [self])
-                self._write_effects(created=adding)
+                    stored = type(self).objects.using(alias).get(pk=self.pk)
+                    _validate_override_rows(alias, [stored])
+                    stored._audit_change(
+                        created=previous is None,
+                        updated=previous is not None,
+                        before=previous,
+                        using=alias,
+                    )
+                else:
+                    self._write_effects(created=adding)
             SchemaGeneration.objects.advance(using=alias)
 
     def delete(

@@ -964,8 +964,13 @@ class LocalBackend:
         max_xid = 0
         with transaction.atomic(using=using):
             schema = self._write_schema(using)
+            identities = set()
             for tup in rows:
                 self._validate_relationship_tuple(tup, schema=schema)
+                identity = (tup.resource, tup.relation, tup.subject)
+                if identity in identities:
+                    raise ValueError(f"Duplicate relationship identity in batch: {identity}")
+                identities.add(identity)
             ids: dict[tuple[str, str], int] = {}
             if RelationshipModel is RelationshipRegistry:
                 ids = RebacResource.upsert_refs_bulk(
@@ -987,7 +992,6 @@ class LocalBackend:
                         "relation": tup.relation,
                         "subject_fk_id": ids[(tup.subject.subject_type, tup.subject.subject_id)],
                         "optional_subject_relation": tup.subject.optional_relation,
-                        "caveat_name": tup.caveat_name,
                     }
                 else:
                     key = {
@@ -997,10 +1001,10 @@ class LocalBackend:
                         "subject_type": tup.subject.subject_type,
                         "subject_id": tup.subject.subject_id,
                         "optional_subject_relation": tup.subject.optional_relation,
-                        "caveat_name": tup.caveat_name,
                     }
-                existing = manager.filter(**key).first()
+                existing = manager.select_for_update().filter(**key).first()
                 row = existing if existing is not None else RelationshipModel(**key)
+                row.caveat_name = tup.caveat_name
                 row.caveat_context = tup.caveat_context or None
                 row.expires_at = tup.expires_at
                 row.written_at_xid = xid
@@ -1011,7 +1015,7 @@ class LocalBackend:
                     using=using,
                     force_insert=existing is None,
                     update_fields=(
-                        ["caveat_context", "expires_at", "written_at_xid"]
+                        ["caveat_name", "caveat_context", "expires_at", "written_at_xid"]
                         if existing is not None
                         else None
                     ),
@@ -1047,13 +1051,8 @@ class LocalBackend:
 
     @_schema_operation
     def delete_relationship(self, tuple_: RelationshipTuple) -> Zookie:
-        # Local-only convenience verb: exact-match delete for one tuple shape
-        # (treats empty optional_subject_relation / caveat_name as exact
-        # values, where ``delete_relationships`` treats them as wildcards).
-        # Has no direct SpiceDB equivalent; SpiceDB expresses the same intent
-        # via ``WriteRelationships`` with ``OPERATION_DELETE``. Planned to
-        # lower through that path in 0.4 once the ABC takes operation-shaped
-        # updates — see ARCHITECTURE.md.
+        # Exact identity delete, equivalent to SpiceDB OPERATION_DELETE.
+        # Caveat metadata does not participate in identity.
         from django.db import router, transaction
 
         from ..models import active_relationship_model
@@ -1076,7 +1075,6 @@ class LocalBackend:
                 subject_type=tuple_.subject.subject_type,
                 subject_id=tuple_.subject.subject_id,
                 optional_subject_relation=tuple_.subject.optional_relation,
-                caveat_name=tuple_.caveat_name,
             ).delete()
         mark_relationships_changed()
         return self._zookie()
@@ -1101,11 +1099,18 @@ class LocalBackend:
         from django.utils import timezone
 
         from ..clock import time_max, time_min
+        from ..codec import identity_codec
+        from ..resources import model_for_resource_type
 
         if not tup.resource.resource_id:
             raise ValueError("Resource IDs cannot be empty.")
         if tup.resource.resource_id == "*":
             raise ValueError("'*' is reserved for wildcard subjects, not resource IDs.")
+        resource_model = model_for_resource_type(tup.resource.resource_type)
+        if resource_model is not None and not identity_codec(resource_model).is_canonical(
+            tup.resource.resource_id
+        ):
+            raise ValueError(f"Non-canonical resource ID: {tup.resource.resource_id!r}")
         if not tup.subject.subject_id:
             # A wildcard subject is ``*``; an empty id names no subject.
             raise ValueError("Subject IDs cannot be empty.")

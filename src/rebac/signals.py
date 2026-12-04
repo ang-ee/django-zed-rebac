@@ -387,7 +387,9 @@ def _stored(model: type[Model], using: str) -> models.QuerySet[Any]:
     return rows
 
 
-def cleanup_identities(identities: Iterable[ObjectRef], *, using: str) -> None:
+def cleanup_identities(
+    identities: Iterable[ObjectRef], *, using: str, actor: SubjectRef | None = None
+) -> None:
     """Remove the tuples that name deleted objects, at either end."""
     from django.db import transaction
 
@@ -398,22 +400,23 @@ def cleanup_identities(identities: Iterable[ObjectRef], *, using: str) -> None:
         RelationshipRegistryQuerySet,
         _identity_query,
     )
+    from .relationships import _delete_audited
 
     identities = sorted(set(identities), key=str)
     if not identities or not router.allow_migrate_model(using, active_relationship_model()):
         return
     with transaction.atomic(using=using):
         for batch in batched(identities, 200, strict=False):
+            rows = cast(
+                RelationshipQuerySet | RelationshipRegistryQuerySet,
+                active_relationship_model().objects.using(using),
+            ).referencing(batch)
+            _delete_audited(rows, actor=actor)
             if app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry":
                 # A registry resource row is the identity; its tuples cascade.
                 RebacResource.objects.using(using).filter(
                     _identity_query(batch, include_subjects=False)
                 ).delete()
-            else:
-                cast(
-                    RelationshipQuerySet | RelationshipRegistryQuerySet,
-                    active_relationship_model().objects.using(using),
-                ).referencing(batch).delete()
         mark_relationships_changed()
 
 

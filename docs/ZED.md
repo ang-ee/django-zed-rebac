@@ -1131,7 +1131,8 @@ This makes REBAC available for any resource boundary your project has, not just 
 
 ### Multi-tenant scoping (soft tenants)
 
-For projects where one Django DB serves multiple tenants, set `REBAC_TYPE_PREFIX` per request:
+Set `REBAC_TYPE_PREFIX` once in process configuration; one process uses one prefix.
+For multiple tenants within a process, model the tenant and its membership relations:
 
 ```python
 REBAC_TYPE_PREFIX = "tenant_acme/"
