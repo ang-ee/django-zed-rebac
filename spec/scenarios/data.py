@@ -24,7 +24,7 @@ class Fact:
     relation: str
     subject: Subject
     caveat: str = ""
-    context: tuple[tuple[str, bool], ...] = ()
+    context: tuple[tuple[str, object], ...] = ()
     expires_at: datetime | None = None
 
     def wire(self) -> str:
@@ -85,6 +85,13 @@ class Probe:
 
 
 @dataclass(frozen=True)
+class Caveat:
+    name: str
+    parameters: tuple[tuple[str, str], ...]
+    expression: str
+
+
+@dataclass(frozen=True)
 class Scenario:
     definitions: tuple[Definition, ...]
     rows: tuple[Row, ...]
@@ -94,6 +101,8 @@ class Scenario:
     actors: tuple[Subject, ...]
     probes: tuple[Probe, ...] = ()
     schema_text: str = ""  # Literal schemas for explicit adversarial examples.
+    caveats: tuple[Caveat, ...] = ()
+    expiration: bool = False
 
     @property
     def zed(self) -> str:
@@ -105,6 +114,11 @@ class Scenario:
             "// @rebac_package_version: 1.0.0",
             "// @rebac_schema_revision: 1",
         ]
+        if self.expiration:
+            lines.insert(0, "use expiration")
+        for caveat in sorted(self.caveats, key=lambda c: c.name):
+            parameters = ", ".join(f"{name} {type_}" for name, type_ in caveat.parameters)
+            lines.append(f"caveat {caveat.name}({parameters}) {{ {caveat.expression} }}")
         for definition in sorted(self.definitions, key=lambda d: d.name):
             lines.append(f"definition {definition.name} {{")
             for relation in sorted(definition.relations, key=lambda r: r.name):
@@ -161,17 +175,25 @@ class Scenario:
     @property
     def projected_facts(self) -> tuple[Fact, ...]:
         """Project only our own row values and declarations, never library metadata."""
-        definitions = {definition.name: definition for definition in self.definitions}
+        rows = {(row.type, row.id): row for row in self.rows}
         projected = []
-        for row in self.rows:
-            for relation in definitions[row.type].relations:
-                target = relation.constant or (
-                    getattr(row, relation.field) if relation.field else None
-                )
-                if target is not None:
-                    projected.append(
-                        Fact(row.type, row.id, relation.name, Subject(relation.subjects[0], target))
+        for definition in self.definitions:
+            for id_ in self.ids(definition.name):
+                row = rows.get((definition.name, id_))
+                for relation in definition.relations:
+                    target = relation.constant or (
+                        getattr(row, relation.field) if relation.field and row else None
                     )
+                    if target is not None:
+                        type_, _, suffix = relation.subjects[0].partition("#")
+                        projected.append(
+                            Fact(
+                                definition.name,
+                                id_,
+                                relation.name,
+                                Subject(type_.partition(":")[0], target, suffix),
+                            )
+                        )
         return tuple(sorted(projected))
 
     def describe(self) -> str:
