@@ -313,15 +313,15 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
     # wherever it compiles; one that pins nothing, by the context it compiles in.
     _rebac_embedded = False
 
-    def _decided_elsewhere(self, *, database: bool = True) -> bool:
+    def _decided_elsewhere(self, *, using: str) -> bool:
         """Whether this embedded scope was decided for another decision than the one the
         statement compiling it makes now. Raises ``MissingActorError`` where that statement
         has no actor and no bypass in force, for a queryset that pins neither, in strict
         mode.
 
-        ``database=False`` leaves the database out, and the router unasked: the field
-        check before a statement compiles asks only whether to wait for the compile,
-        which asks the router once for each embedded queryset.
+        An unqualified nested queryset runs on its statement's connection. Its
+        router's default is only provisional while the expression is built.
+        An explicitly named database remains part of the queryset's decision.
         """
         if not self._rebac_embedded:
             return False
@@ -335,7 +335,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         held = cast(_Decision | None, getattr(self, "_rebac_scope_for", None))
         if held is None or (held.actor, held.bypass) != (actor, bypass):
             return True
-        if database and held.using != queryset.db:
+        if held.using != (state.get("_db") or using):
             return True
         # The same decision, a bypass, and not the same one: the bypass of the block it
         # was resolved in, captured there, with no block in force where it compiles (in
@@ -351,11 +351,13 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         )
 
     def as_sql(self, compiler: Any, connection: Any) -> Any:
-        if self._decided_elsewhere():
+        if self._decided_elsewhere(using=connection.alias):
             # Resolved again into the statement being compiled, as Django resolves
             # a condition again when it compiles (``Lookup.process_lhs``): decided
             # here, checked for that decision, then compiled.
-            again = self.resolve_expression(compiler.query, allow_joins=True, reuse=None)
+            again = self.resolve_expression(
+                compiler.query, allow_joins=True, reuse=None, _rebac_using=connection.alias
+            )
             return again._decided_sql(compiler, connection)
         return self._decided_sql(compiler, connection)
 
@@ -393,6 +395,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
 
     @schema_operation
     def resolve_expression(self, *args: Any, **kwargs: Any) -> Self:
+        using = kwargs.pop("_rebac_using", None)
         # Any enclosing plain root owns execution isolation, even when no
         # bypass needs auditing. Rebase only this instance, preserving clones.
         ctes.rebase_query(args[0] if args else kwargs.get("query"), _BypassAuditQuery)
@@ -418,7 +421,10 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         # Building an expression runs no query, so it writes no audit row
         # (annotations are built at import time, during app initialisation).
         with ctes.isolated():
-            clone = cast(Self, queryset._apply_scope_in_place(audit=False))
+            clone = cast(
+                Self,
+                queryset._apply_scope_in_place(audit=False, using=state.get("_db") or using),
+            )
         decision = cast(_Decision, cast(Any, clone)._rebac_scope_for)
         actor, bypass = decision.actor, decision.bypass
         if bypass:
@@ -1161,7 +1167,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         if bypass or actor is None or field not in gated_read_fields(self.model):
             return models.ExpressionWrapper(models.F(field), output_field=output_field)
         readers = (
-            type(self)(model=self.model, using=self.db)
+            type(self)(model=self.model, using=cast(Any, self)._db)
             .with_actor(actor)
             .with_action(f"read__{field}")
             .scoped_for_aggregate()
@@ -1353,6 +1359,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         audit: bool = True,
         decision: tuple[SubjectRef | None, bool] | None = None,
         executing: bool = False,
+        using: str | None = None,
     ) -> Query:
         """Decide the scope of this evaluation and return the query that carries it.
 
@@ -1389,7 +1396,10 @@ class RebacQuerySet(models.QuerySet[_M]):
             # Before the router is asked: a router that pins reads to the primary after
             # a write sees the bypass audit row first.
             self._audit_bypass_once()
-        using = self.db
+        # A nested query has no connection at resolution time. When its statement
+        # compiles, rebuild the entire decision on that connection: witnesses,
+        # caveat verdicts, profiles and fences must move together with the scope.
+        using = using or self.db
         decided = _Decision(actor, bypass, using)
         query = self.query
         if getattr(query, "_rebac_scope_for", None) == decided:
@@ -1703,7 +1713,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         for nested in _nested_queries(self.query if query is None else query):
             # One decided for another decision than the statement makes is checked
             # where the statement compiles, once decided again there.
-            if not (isinstance(nested, _RebacQuery) and nested._decided_elsewhere(database=False)):
+            if not (isinstance(nested, _RebacQuery) and nested._decided_elsewhere(using=alias)):
                 _check_subquery(nested, alias)
         if actor is None or sudo:
             return

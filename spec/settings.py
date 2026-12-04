@@ -39,6 +39,7 @@ SPEC_MECHANISMS = choice(
 SPEC_SCOPE = choice("REBAC_SPEC_SCOPE", "none", ("none", "request"))
 SPEC_PROFILE = choice("REBAC_SPEC_PROFILE", "dev", ("dev", "pr", "nightly"))
 SPEC_BINDING = choice("REBAC_TEST_POSTGRES_BINDING", "client", ("client", "server"))
+SPEC_SECOND_DATABASE = choice("REBAC_SPEC_SECOND_DATABASE", "none", ("none", "same", "other"))
 SPEC_SPICEDB_ENDPOINT = os.environ.get("REBAC_TEST_SPICEDB_ENDPOINT", "127.0.0.1:50051")
 
 SECRET_KEY = "spec-only-not-a-deployment"
@@ -53,9 +54,14 @@ INSTALLED_APPS = [
     "spec.app.apps.SpecConfig",
 ]
 AUTHENTICATION_BACKENDS = ["rebac.backends.RebacBackend"]
+DATABASE_ROUTERS = ["spec.databases.ScenarioRouter"]
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 
 database_url = os.environ.get("REBAC_TEST_POSTGRES_URL")
+SPEC_VENDOR = choice(
+    "REBAC_SPEC_VENDOR", "postgresql" if database_url else "sqlite", ("sqlite", "postgresql")
+)
+postgres_database = None
 if database_url:
     parsed_url = urlsplit(database_url)
     if parsed_url.scheme not in {"postgres", "postgresql"}:
@@ -68,7 +74,7 @@ if database_url:
     options["options"] = f"{options.get('options', '')} -c jit=off".strip()
     if SPEC_BINDING == "server":
         options.update(server_side_binding=True, prepare_threshold=0)
-    DATABASES["default"] = {
+    postgres_database = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": unquote(parsed_url.path.lstrip("/")),
         "USER": unquote(parsed_url.username or ""),
@@ -80,11 +86,33 @@ if database_url:
         "TEST": {"NAME": f"test_rebac_spec_{unquote(parsed_url.path.lstrip('/'))}"},
     }
 
-# A run-level alias of the same database for routing-contract probes. No second database.
-DATABASES["identity"] = deepcopy(DATABASES["default"])
-DATABASES["identity"]["TEST"] = {"MIRROR": "default"}
+if SPEC_VENDOR == "postgresql":
+    if postgres_database is None:
+        raise ValueError("PostgreSQL requires REBAC_TEST_POSTGRES_URL")
+    DATABASES["default"] = deepcopy(postgres_database)
 
-SPEC_VENDOR = "postgresql" if database_url else "sqlite"
+if SPEC_SECOND_DATABASE != "none":
+    second_vendor = (
+        SPEC_VENDOR
+        if SPEC_SECOND_DATABASE == "same"
+        else "sqlite"
+        if SPEC_VENDOR == "postgresql"
+        else "postgresql"
+    )
+    if second_vendor == "sqlite":
+        DATABASES["second"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+    else:
+        if postgres_database is None:
+            raise ValueError("A PostgreSQL second database requires REBAC_TEST_POSTGRES_URL")
+        DATABASES["second"] = deepcopy(postgres_database)
+        second_name = os.environ.get(
+            "REBAC_SPEC_SECOND_POSTGRES_NAME", f"{postgres_database['NAME']}_two"
+        )
+        if second_name == postgres_database["NAME"]:
+            raise ValueError("The second database must have a different name")
+        DATABASES["second"]["NAME"] = second_name
+        DATABASES["second"]["TEST"] = {"NAME": f"test_rebac_spec_{second_name}"}
+
 REBAC_LOCAL_BACKEND_STORAGE = SPEC_LAYOUT
 REBAC_STRICT_MODE = True
 REBAC_ENABLED = True
@@ -100,5 +128,5 @@ if SPEC_MECHANISMS != "default":
 SPEC_DIMENSIONS = (
     f"vendor={SPEC_VENDOR}, binding={SPEC_BINDING if database_url else 'n/a'}, "
     f"layout={SPEC_LAYOUT}, mechanisms={SPEC_MECHANISMS}, scope={SPEC_SCOPE}, "
-    f"profile={SPEC_PROFILE}"
+    f"profile={SPEC_PROFILE}, second={SPEC_SECOND_DATABASE}"
 )

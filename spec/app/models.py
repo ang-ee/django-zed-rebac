@@ -13,6 +13,7 @@ class Folder(RebacMixin, models.Model):
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
+    label = models.CharField(max_length=32, default="")
 
     class Meta:
         rebac_resource_type = "spec/doc"

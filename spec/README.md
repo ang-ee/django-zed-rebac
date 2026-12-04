@@ -12,6 +12,9 @@ implied by that world's rows. Built-ins use the explicit translation below.
 | `REBAC_TEST_SPICEDB_ENDPOINT` | `127.0.0.1:50051` | Running serve-testing endpoint |
 | `REBAC_TEST_POSTGRES_URL` | unset (SQLite) | PostgreSQL URL |
 | `REBAC_TEST_POSTGRES_BINDING` | `client` | `client`, `server` (prepare threshold 0) |
+| `REBAC_SPEC_VENDOR` | inferred from the PostgreSQL URL | `sqlite`, `postgresql`; select SQLite with a URL to put PostgreSQL second |
+| `REBAC_SPEC_SECOND_DATABASE` | `none` | `none`, `same`, `other` |
+| `REBAC_SPEC_SECOND_POSTGRES_NAME` | first PostgreSQL database name + `_two` | Separate PostgreSQL database name |
 | `REBAC_SPEC_LAYOUT` | `denormalized` | `denormalized`, `registry` |
 | `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, one switch name below |
 | `REBAC_SPEC_SCOPE` | `none` | `none`, `request` |
@@ -53,7 +56,8 @@ intersection, grant-removing exclusion, tuple/field arrows, nested subject sets,
 wildcards and permission references, plus generated nested expression trees.
 All generated edges are acyclic. The graph's back-edge policy has a central
 recursion switch for future bounded-recursion work; it is zero in every grammar.
-No generated world has caveats, expiration or constants.
+This semantic grammar has no caveats, expiration or constants; the separate
+B2b surface worlds below generate caveats too.
 
 SpiceDB checks the actual witness verdicts before a construct is labelled live.
 `hypothesis.event` records liveness and `target` steers expression size and live
@@ -146,10 +150,48 @@ still holds during collapse and that the public log retains full removed rows.
 Sync publication is observed through the documented `SchemaGeneration.revision`
 model field; unchanged publication emits no policy-change audit row.
 
-The run-level `identity` database alias mirrors the selected database without
-creating another database. The routed canonical-ID probe uses it to distinguish
-an owner's integer range from the default connection's range; ordinary cases use
-only `default`. This is an alias-routing check, not a second-vendor matrix.
+The second-database dimension creates a real `second` alias, never a mirror.
+`same` uses two databases of the selected vendor; `other` uses PostgreSQL and
+SQLite together. PostgreSQL names here are `rebac_test_sec` and
+`rebac_test_sec_two` (pytest adds its isolated test prefix and worker suffix).
+For SQLite first and PostgreSQL second, set `REBAC_SPEC_VENDOR=sqlite` as well
+as the PostgreSQL URL. Without a URL that configuration is an error.
+`none` creates only `default` and deselects the explicitly marked
+`second_database` probes; the run header records this dimension. The canonical-ID
+probes use the real second store. Single-store schema checks explicitly name
+`default`; the command startup/repair probe requests every configured database.
+
+B2b's `test_read_surfaces.py` observes each generated caveated world through
+point and evaluator checks, Boolean checks, ordered bulk checks, `held` and
+`held_many`, resource and subject lookup, model-level checks, querysets, loaded
+instances, field visibility in all four modes, `readable`, lazy permission
+projections and `SubjectIdentity`, and virtual candidate checks. `check_many`
+has no documented public entry point: its consumer surface is
+`check_bulk_permissions`, compared with SpiceDB's bulk RPC. No private import
+is used to invent another observation. The candidate's uncaveated overlay is
+also persisted in the same world; arrows still encounter existing caveats.
+Each world runs on the second alias too when configured, with an ungranted
+default store as a control. Tuple-only identities belong to lookup but not to
+the model-row queryset. Conditional grants are omitted by enumeration;
+querysets and field materialization carry no request caveat context. A separate
+depth case observes the documented raised-check/omitted-read distinction.
+
+`test_databases.py` uses stores with different constant witnesses, direct
+grants and caveat verdicts. One unqualified nested queryset is reused across
+both connections in `In`, `Exists`, `Subquery`, raw Django `Query` and copied
+queryset positions, including field gates. Explicit queryset reads, post-fetch
+checks, backend routing and write/candidate/cleanup routing are observed too.
+The test router moves the whole authorization store together, respecting E015.
+
+`test_read_consistency.py` observes the same surfaces before and after library
+revokes, grants and caveat TOUCH writes, with the same writes sent to SpiceDB.
+Within a scope, read sets may narrow after a library write but may not widen;
+point decisions and the next scope must agree exactly. OD-2 permits cached
+out-of-band answers only until explicit invalidation or the end of one request
+or subscription emission. Historical Django models simulate migration-style
+writes without runtime hooks or raw SQL; both grants and revokes must be seen
+at those boundaries. No-scope runs must see them immediately. The observed
+before/during/required-after answers are printed as `spec.od2` diagnostics.
 
 
 L2.2 replaces automatic DRF wrapping with middleware and permission-hook identity.
