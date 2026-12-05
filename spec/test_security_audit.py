@@ -65,7 +65,7 @@ def actors(row):
 def test_decided_actor_and_ambient_origin(id_, relation):
     decided = SubjectRef.of("spec/person", str(id_), relation)
     origin = SubjectRef.of("spec/person", "origin")
-    with security_world(ZED):
+    with security_world(ZED), override_settings(REBAC_AUDIT_BYPASSES=True):
         with system_context(reason="security fixture"):
             Doc.objects.create(pk=1)
         with actor_context(origin), observation_scope():

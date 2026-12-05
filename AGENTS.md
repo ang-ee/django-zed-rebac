@@ -139,8 +139,8 @@ it, and a new surface is tested against the `ENF.disabled-*` contracts in
 
 - `REBAC_STRICT_MODE = True` is the production default.
 - Bypass requires explicit `.sudo(reason="...")` or `with sudo(reason="..."):`.
-  Every public bypass writes one structured audit event when it takes effect:
-  block context at entry; queryset at the first evaluation/update/delete of
+  With `REBAC_AUDIT_BYPASSES = True` (default `False`), every public bypass
+  writes one structured audit event when it takes effect: block context at entry; queryset at the first evaluation/update/delete of
   any queryset derived from the `sudo()`/`system_context()` call, once per
   actor and evaluator scope (a row in a rolled-back transaction does not
   count); instance at first check/save/delete. Outside an evaluator scope a
@@ -158,7 +158,7 @@ it, and a new surface is tested against the `ENF.disabled-*` contracts in
   subject, so QuerySet `accessible()` scoping also lifts —
   matching the contrib.auth contract that admin sees every row. The
   middleware path routes through the public `sudo()`, so each elevated
-  request emits a `KIND_SUDO_BYPASS` audit row and obeys
+  request emits a `KIND_SUDO_BYPASS` audit row when bypass auditing is on and obeys
   `REBAC_ALLOW_SUDO` (when sudo is globally disabled, the bypass is
   suppressed — fail-closed). Tenants that don't want either short-circuit
   set `REBAC_SUPERUSER_BYPASS = False`. **Don't** add a third superuser
@@ -216,8 +216,8 @@ because `env` propagates through every traversal. We don't:
   pinned actor) — it does NOT inherit the sudo flag.
 - An ambient `with sudo(reason="..."):` block covers related rows when no
   actor is pinned. Outside that block, the inner queryset must call
-  `.sudo(reason="...")` for its own bypass. The audit log records each
-  bypass independently. Guarded `rebac_select_related()` reads with no actor
+  `.sudo(reason="...")` for its own bypass. With bypass auditing on, the audit
+  log records each bypass independently. Guarded `rebac_select_related()` reads with no actor
   and no sudo fail closed even when `REBAC_STRICT_MODE = False`; ordinary
   related-manager reads retain the non-strict unscoped fallback.
 - **Don't** add a "sudo flag propagates through `from_db`" shortcut.

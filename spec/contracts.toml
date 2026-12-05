@@ -2103,7 +2103,7 @@ dimensions = ["vendor", "binding", "layout", "database"]
 priority = "P1"
 
 [ENF.check-save-no-audit]
-statement = "check_save writes no audit row for a denial; the instance's own bypass is taken and audited before the rehearsal."
+statement = "check_save writes no audit row for a denial; the instance's own bypass is taken before the rehearsal, and audited only with REBAC_AUDIT_BYPASSES=True."
 source = "docs/ARCHITECTURE.md § CRUD enforcement matrix (check_save row)"
 surfaces = ["instance_check", "audit_rows"]
 oracle = "documented"
@@ -2817,7 +2817,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [ENF.validate-instance-bypass]
-statement = "An instance sudo, or a queryset's unscoped insertion authority, makes every row visible during validation and shares the bypass's audit entry and reason with the save."
+statement = "An instance sudo, or a queryset's unscoped insertion authority, makes every row visible during validation and shares the bypass's reason with the save and, with REBAC_AUDIT_BYPASSES=True, its audit entry."
 source = "docs/ARCHITECTURE.md § Django model validation and stored identity references"
 surfaces = ["instance_check", "audit_rows"]
 oracle = "documented"
@@ -3632,8 +3632,32 @@ notes = "LIMIT: a stated non-guarantee; a test would only pin the absence of a l
 # AUDIT -- PermissionAuditEvent rows
 # =====================================================================================
 
+[AUDIT.bypass-setting]
+statement = "REBAC_AUDIT_BYPASSES is a bool, default False. Off suppresses every library-generated sudo.bypass row without changing bypass authority, required reasons, REBAC_ALLOW_SUDO or other audit kinds. True retains the existing bypass audit behavior; existing rows are untouched. The setting is read when a row would be emitted, through the settings proxy; an off use does not mark an entry audited."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings"]
+oracle = "documented"
+dimensions = ["vendor"]
+priority = "P1"
+
+[AUDIT.bypass-setting-type]
+statement = "A malformed REBAC_AUDIT_BYPASSES value reports rebac.E028 and reads as True, following the closed reading for audit settings."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "system_check"]
+oracle = "documented"
+dimensions = ["vendor"]
+priority = "P1"
+
+[AUDIT.bypass-no-statements]
+statement = "With REBAC_AUDIT_BYPASSES=False a bypass adds no audit statement: an empty block runs no statement and a bypassing queryset runs only its application statement."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "queryset"]
+oracle = "documented"
+dimensions = ["vendor"]
+priority = "P1"
+
 [AUDIT.block-bypass]
-statement = "Each entry of a block-scoped sudo() or system_context() writes one `sudo.bypass` row with the reason and the current actor."
+statement = "With REBAC_AUDIT_BYPASSES=True, each entry of a block-scoped sudo() or system_context() writes one `sudo.bypass` row with the reason and the current actor."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3641,7 +3665,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.queryset-bypass-entry]
-statement = "All querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
+statement = "With REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3649,7 +3673,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.class-level-queryset]
-statement = "A class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
+statement = "With REBAC_AUDIT_BYPASSES=True, a class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3657,7 +3681,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [AUDIT.rollback-rewrites]
-statement = "A bypass row written in a transaction that rolls back (a savepoint included) does not count: the next use writes it again."
+statement = "With REBAC_AUDIT_BYPASSES=True, a bypass row written in a transaction that rolls back (a savepoint included) does not count: the next use writes it again."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3665,7 +3689,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.embedded-bypass]
-statement = "When a bypass queryset is embedded in a statement, each execution writes one row per distinct (entry, reason) it renders: a count followed by a list read writes two."
+statement = "With REBAC_AUDIT_BYPASSES=True, when a bypass queryset is embedded in a statement, each execution writes one row per distinct (entry, reason) it renders: a count followed by a list read writes two."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3673,7 +3697,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.nested-entries]
-statement = "Nested bypass entries write separate rows even when their reasons match."
+statement = "With REBAC_AUDIT_BYPASSES=True, nested bypass entries write separate rows even when their reasons match."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3689,7 +3713,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.unowned-query-at-render]
-statement = "A bypass embedded in a statement of a Query class REBAC does not own (an InsertQuery value, a collector fast delete, a plain root resolving the subquery only at compile) is audited when it renders."
+statement = "With REBAC_AUDIT_BYPASSES=True, a bypass embedded in a statement of a Query class REBAC does not own (an InsertQuery value, a collector fast delete, a plain root resolving the subquery only at compile) is audited when it renders."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3697,7 +3721,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [AUDIT.scoped-in-block]
-statement = "A scoped() queryset made inside a sudo() block keeps the block's bypass after it closes and is audited as its own entry when it takes effect outside the block."
+statement = "With REBAC_AUDIT_BYPASSES=True, a scoped() queryset made inside a sudo() block keeps the block's bypass after it closes and is audited as its own entry when it takes effect outside the block."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3705,7 +3729,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.instance-bypass]
-statement = "An instance sudo()'s validation, checks, saves and deletes share one row per actor and evaluator scope; a rollback (validation failure, IntegrityError) makes the next use write again; calling sudo() again starts a new entry; with_actor() and unsudo() end it."
+statement = "With REBAC_AUDIT_BYPASSES=True, an instance sudo()'s validation, checks, saves and deletes share one row per actor and evaluator scope; a rollback (validation failure, IntegrityError) makes the next use write again; calling sudo() again starts a new entry; with_actor() and unsudo() end it."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3713,7 +3737,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.raw-sudo]
-statement = "Explicit queryset sudo on raw() writes one bypass row; an ambient block writes its row at entry."
+statement = "With REBAC_AUDIT_BYPASSES=True, explicit queryset sudo on raw() writes one bypass row; an ambient block writes its row at entry."
 source = "docs/ARCHITECTURE.md § CRUD enforcement matrix"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3721,7 +3745,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.superuser-request]
-statement = "Each request elevated for an active superuser (ENF.superuser-middleware-sudo) writes one `sudo.bypass` row; a DRF view with an unrelated session superuser, a resolver that returns another subject, and REBAC_ALLOW_SUDO=False elevate nothing and write none."
+statement = "With REBAC_AUDIT_BYPASSES=True, each request elevated for an active superuser (ENF.superuser-middleware-sudo) writes one `sudo.bypass` row; a DRF view with an unrelated session superuser, a resolver that returns another subject, and REBAC_ALLOW_SUDO=False elevate nothing and write none."
 source = "docs/ARCHITECTURE.md § Unenforced deployments (Superuser bypass)"
 surfaces = ["audit_rows", "middleware"]
 oracle = "documented"

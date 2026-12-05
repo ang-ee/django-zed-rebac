@@ -53,6 +53,7 @@ def ordinary_callback(shape):
     "shape", ["variadic", "partial", "bound", "partial-bound", "callable", "closure", "wrapped"]
 )
 @pytest.mark.parametrize("superuser", [False, True])
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_ordinary_django_callbacks_keep_session_identity(shape, superuser):
     with security_world(ZED), routed(ordinary_callback(shape)):
         user, _, _ = identities()
@@ -90,6 +91,7 @@ def test_ordinary_django_callbacks_keep_session_identity(shape, superuser):
     ],
     ids=["index", "app-index", "change-list", "change", "add", "history"],
 )
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_stock_admin_views_keep_superuser_identity(route):
     site = AdminSite(name="spec_admin")
     site.register(Doc)
