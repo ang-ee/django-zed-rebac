@@ -1,11 +1,13 @@
-"""Production-shaped intersections: a scope agrees with point checks and is fixed by the policy."""
+"""Support retained solely for the PostgreSQL/MySQL vendor contracts."""
 
 from contextlib import contextmanager
 
-import pytest
-from django.db import connection, models
+from django.contrib.contenttypes.models import ContentType
+from django.db import models
+from django.db.migrations.executor import MigrationExecutor
 from django.test import override_settings
 from django.test.utils import isolate_apps
+from django.utils import timezone
 
 from rebac import (
     PermissionDepthExceeded,
@@ -18,10 +20,90 @@ from rebac import (
 )
 from rebac.backends import reset_backend
 from rebac.conf import app_settings
+from rebac.models import (
+    SchemaCaveat,
+    SchemaDefinition,
+    SchemaOverride,
+    SchemaPermission,
+    SchemaRelation,
+)
+from rebac.models.generation import SchemaGeneration
 from rebac.schema import parse_zed
-from tests.backend_setup import STORAGE_TIERS, install_schema
+from rebac.testing import install_schema
 
-pytestmark = pytest.mark.django_db(transaction=True)
+
+def policy_row(kind, using="default"):
+    definition = SchemaDefinition.objects.using(using).create(resource_type="test/object")
+    if kind == "definition":
+        return SchemaDefinition(resource_type="test/extra"), {"resource_type": "test/renamed"}
+    if kind == "relation":
+        return SchemaRelation(definition=definition, name="extra"), {"name": "renamed"}
+    if kind == "permission":
+        return SchemaPermission(definition=definition, name="extra", expression="nil"), {
+            "expression": "authenticated"
+        }
+    if kind == "caveat":
+        return SchemaCaveat(name="extra", expression="true"), {"expression": "false"}
+    ct = ContentType.objects.db_manager(using).get_for_model(SchemaDefinition)
+    return SchemaOverride(
+        kind="disable",
+        target_ct=ct,
+        target_pk=definition.pk,
+        reason="owner test",
+        created_at=timezone.now(),
+    ), {"reason": "updated"}
+
+
+def installed_database_objects(db):
+    """Upgrade assertion only: production has no database-object probes."""
+    with db.cursor() as cursor:
+        if db.vendor == "sqlite":
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'rebac_%'"
+            )
+        elif db.vendor == "postgresql":
+            cursor.execute(
+                "SELECT tgname FROM pg_trigger WHERE tgname LIKE 'rebac_%' "
+                "UNION ALL SELECT proname FROM pg_proc WHERE proname='rebac_schema_changed'"
+            )
+        else:
+            cursor.execute(
+                "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+                "WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME LIKE 'rebac_%' "
+                "UNION ALL SELECT ROUTINE_NAME FROM information_schema.ROUTINES "
+                "WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_NAME='rebac_schema_changed'"
+            )
+        return {row[0] for row in cursor.fetchall()}
+
+
+def upgrade_schema_owners(db):
+    """Exercise actual 0.21.0 -> 0.22.0 migration states on each vendor."""
+    previous = [("rebac", "0005_schema_generation")]
+    current = MigrationExecutor(db).loader.graph.leaf_nodes("rebac")
+    # Start below 0005, since reversing removal deliberately never reinstalls.
+    MigrationExecutor(db).migrate([("rebac", "0004_field_backing_path")])
+    try:
+        executor = MigrationExecutor(db)
+        executor.migrate(previous)
+        from tests.fixtures.legacy_schema_triggers import install
+
+        historical = executor.loader.project_state(previous).apps
+        with db.schema_editor() as editor:
+            install(historical, editor)
+        assert len(installed_database_objects(db)) == (16 if db.vendor == "postgresql" else 15)
+        revision = (
+            historical.get_model("rebac", "SchemaGeneration")
+            .objects.using(db.alias)
+            .get(pk=1)
+            .revision
+        )
+        MigrationExecutor(db).migrate(current)
+        assert installed_database_objects(db) == set()
+        assert SchemaGeneration.objects.using(db.alias).get(pk=1).revision == revision
+        SchemaDefinition.objects.using(db.alias).create(resource_type="upgrade/object")
+        assert SchemaGeneration.objects.using(db.alias).get(pk=1).revision != revision
+    finally:
+        MigrationExecutor(db).migrate(current)
 
 
 @contextmanager
@@ -131,7 +213,7 @@ def binding_graph(db, monkeypatch, storage):
                 editor.create_model(cls)
         reset_backend()
         active = backend()
-        install_schema(active, parse_zed(schema))
+        install_schema(parse_zed(schema), backend=active)
         # The write gates must resolve the watched columns to these isolated classes.
         watched = rebac.watch.gate_policy(db.alias, active).watched
         assert watched[binding._meta.label_lower].model is binding
@@ -146,7 +228,8 @@ def binding_graph(db, monkeypatch, storage):
 
 def exercise_binding_scope(db, monkeypatch, storage):
     with binding_graph(db, monkeypatch, storage) as (active, types, binding):
-        actors = [SubjectRef.of("auth/user", name) for name in ("both", "left", "right", "neither")]
+        # The four Django user identities are canonical integer IDs.
+        actors = [SubjectRef.of("auth/user", str(number)) for number in range(1, 5)]
         actions = ("left", "right", "read", "exclude", "shared")
 
         def create(name, **fields):
@@ -234,9 +317,9 @@ def exercise_binding_scope(db, monkeypatch, storage):
         assert undecided == {
             "left": {(name, row) for name in everyone for row in (0, 1)},
             "right": set(),
-            "read": {("both", 0), ("right", 0)},
-            "exclude": {("left", 0), ("neither", 0)} | {(name, 1) for name in everyone},
-            "shared": {("both", 0), ("right", 0)},
+            "read": {("1", 0), ("3", 0)},
+            "exclude": {("2", 0), ("4", 0)} | {(name, 1) for name in everyone},
+            "shared": {("1", 0), ("3", 0)},
         }
         # A compound statement holds its operands side by side: an intersection
         # or an exclusion of recursive unions does not multiply them.
@@ -250,28 +333,3 @@ def exercise_binding_scope(db, monkeypatch, storage):
             length, parameters = sizes[action]
             assert length <= sum(sizes[part][0] for part in parts)
             assert parameters <= sum(sizes[part][1] for part in parts)
-
-
-# Intrinsically slow: an eight-model production-shaped graph checked row by row.
-@pytest.mark.slow
-@pytest.mark.parametrize("storage", ["denormalized", "registry"])
-def test_recursive_intersection_is_additive(monkeypatch, storage):
-    exercise_binding_scope(connection, monkeypatch, storage)
-
-
-@pytest.mark.parametrize("storage", STORAGE_TIERS)
-@pytest.mark.parametrize("deep", [3, pytest.param(12, marks=pytest.mark.slow)])
-def test_scope_sql_is_independent_of_recursive_depth(monkeypatch, storage, deep):
-    with binding_graph(connection, monkeypatch, storage) as (_active, types, binding):
-        actor = SubjectRef.of("auth/user", "both")
-        shapes = []
-        parent = None
-        for depth in (1, deep):
-            with sudo(reason="scope depth fixture"):
-                for _ in range(depth):
-                    parent = types["scope/page"].objects.create(parent=parent)
-            qs = binding.objects.with_actor(actor).scoped()
-            sql, params = qs.query.sql_with_params()
-            shapes.append((sql, len(params)))
-            assert qs.count() == 0
-        assert shapes[0] == shapes[1]

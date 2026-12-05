@@ -1,5 +1,7 @@
 """Independent pytest root, profiles, public contracts and external oracle."""
 
+import hashlib
+import json
 import sqlite3
 import tomllib
 from pathlib import Path
@@ -17,9 +19,31 @@ from spec.surfaces.spicedb import SPICEDB_IMAGE
 SPEC_ROOT = Path(__file__).resolve().parent
 # The suite's only per-test timeout definition, scaled with the generation budget.
 PROFILES = {"dev": (8, 900), "pr": (64, 1800), "nightly": (512, 14400)}
+CATALOGUE = pytest.StashKey[dict[str, str]]()
+NAMED = pytest.StashKey[set[str]]()
+DURATIONS = pytest.StashKey[dict[str, float]]()
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--spec-durations-output",
+        help="Write measured per-test seconds separately from the immutable split input",
+    )
 
 
 def pytest_configure(config):
+    with (SPEC_ROOT / "contracts.toml").open("rb") as stream:
+        catalogue = tomllib.load(stream)
+    config.stash[CATALOGUE] = {
+        f"{family}.{name}": entry["priority"]
+        for family, entries in catalogue.items()
+        for name, entry in entries.items()
+    }
+    config.stash[NAMED] = set()
+    config.stash[DURATIONS] = {}
+    # xdist's controller receives every phase report; workers never write timings.
+    if not hasattr(config, "workerinput"):
+        config.pluginmanager.register(DurationRecorder(config), "spec-durations")
     database = DirectoryBasedExampleDatabase(SPEC_ROOT / ".hypothesis" / "examples")
     common = {
         "deadline": None,
@@ -57,13 +81,12 @@ def pytest_report_header(config):
 @pytest.hookimpl(wrapper=True)
 def pytest_collection_modifyitems(config, items):
     """Validate before -k/--lf deselection, so failed-only reruns still work."""
-    with (SPEC_ROOT / "contracts.toml").open("rb") as stream:
-        catalogue = tomllib.load(stream)
-    contracts = {f"{family}.{name}" for family, entries in catalogue.items() for name in entries}
+    contracts = config.stash[CATALOGUE]
     errors = []
     for item in items:
         item.add_marker(pytest.mark.timeout(PROFILES[settings.SPEC_PROFILE][1]))
         ids = {id_ for marker in item.iter_markers("contract") for id_ in marker.args}
+        config.stash[NAMED].update(ids)
         if not ids:
             errors.append(f"{item.nodeid}: missing @pytest.mark.contract")
         for id_ in ids:
@@ -78,13 +101,75 @@ def pytest_collection_modifyitems(config, items):
     return (yield)
 
 
+def pytest_sessionfinish(session):
+    config = session.config
+    if hasattr(config, "workeroutput"):
+        config.workeroutput["spec_contracts"] = sorted(config.stash[NAMED])
+    elif path := config.getoption("spec_durations_output"):
+        Path(path).write_text(
+            json.dumps(config.stash[DURATIONS], sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+        )
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    # Crashed workers have not sent workeroutput; keep their original failure.
+    if error is None:
+        node.config.stash[NAMED].update(node.workeroutput.get("spec_contracts", ()))
+
+
+class DurationRecorder:
+    def __init__(self, config):
+        self.config = config
+
+    def pytest_runtest_logreport(self, report):
+        durations = self.config.stash[DURATIONS]
+        durations[report.nodeid] = durations.get(report.nodeid, 0) + report.duration
+        if report.failed:
+            # Keep the counterexample even if another worker later hits the
+            # outer CI wall-time limit before pytest's terminal summary.
+            reporter = self.config.pluginmanager.get_plugin("terminalreporter")
+            reporter.section(f"Failure: {report.nodeid}")
+            reporter.write_line(report.longreprtext)
+
+
 def pytest_terminal_summary(terminalreporter):
     """xdist transports public pytest report properties from each worker."""
+    config = terminalreporter.config
+    catalogue, named = config.stash[CATALOGUE], config.stash[NAMED]
+    terminalreporter.section("Contract catalogue (informational for 0.42.0)")
+    terminalreporter.write_line(
+        "Named by collected tests before selection/sharding; not a pass count."
+    )
+    for priority in ("P1", "P2", "P3"):
+        entries = {id_ for id_, value in catalogue.items() if value == priority}
+        terminalreporter.write_line(f"{priority}: {len(entries & named)}/{len(entries)} named")
+    missing = sorted(
+        id_ for id_, priority in catalogue.items() if priority == "P1" and id_ not in named
+    )
+    terminalreporter.write_line(f"P1 without a collected test ({len(missing)}):")
+    for id_ in missing:
+        terminalreporter.write_line(f"  {id_}")
     for outcome in ("passed", "failed"):
         for report in terminalreporter.stats.get(outcome, ()):
             for name, value in report.user_properties:
                 if name.startswith("spec."):
                     terminalreporter.write_line(f"{report.nodeid} {name}: {value}")
+
+
+@pytest.fixture(scope="session")
+def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
+    """Keep local matrix shards isolated even after a timed-out predecessor.
+
+    pytest-django has already applied its worker suffix. Only test database
+    names change; the two configured authorization stores remain distinct.
+    """
+    if group := pytestconfig.getoption("group"):
+        configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
+        for database in settings.DATABASES.values():
+            if database["ENGINE"] == "django.db.backends.postgresql":
+                name = database["TEST"]["NAME"]
+                database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
 
 
 @pytest.fixture(scope="session")

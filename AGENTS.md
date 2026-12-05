@@ -388,25 +388,31 @@ package, not here"**.
 
 ### Fix-loop test discipline
 
-Long agent sessions burn most of their time re-running whole test modules.
-In a fix loop:
+The public specification in `spec/` is the correctness gate. Read
+`spec/README.md` and `docs/ARCHITECTURE.md § Testing` before changing its setup.
 
-- run only the tests you touched or that just failed, by node id or via
-  `make test-fast` (`-n auto --dist worksteal --lf --ff -x`);
-- never run a whole module that takes over 30 s inside the loop; the
-  reference sweep module (`tests/test_reference_model.py`) is reached by node
-  id only;
-- when the loop is green, run tier 1 once (`make check`), and tier 2
-  (`make test-pg`; `make pg-up` prints the `REBAC_TEST_POSTGRES_URL` for a
-  disposable local PostgreSQL, `make pg-down` removes it) only if the change
-  touches SQL generation, transactions, locking or migrations;
-- never run tier 3 (`make test-release`: slow, full PostgreSQL suite,
-  reference sweep, vendor contracts, random order) as part of a change. It
-  runs nightly in `.github/workflows/release.yml`, and locally before a
-  release when the user asks for it. See `docs/ARCHITECTURE.md § Test tiers`;
-- a new test over 2 s is marked `slow`, with a small representative case left
-  unmarked. The default per-test timeout is 10 s; to run a `slow` test by node
-  id, pass `-m slow --timeout=300`.
+- Start the pinned oracle with `make spicedb-up`, or export the existing
+  `REBAC_TEST_SPICEDB_ENDPOINT`. An unavailable oracle fails, never skips.
+- Implement once, then verify once. In a fix loop rerun only touched or failed
+  node IDs (`make spec ARGS='spec/test_file.py::test_name'`) or use
+  `make test-fast` (`--lf --ff -x`). Do not rerun a whole expensive module.
+- Use the `dev` Hypothesis profile, and `SPEC_WORKERS=1..4` (default 3).
+  Generation budgets/timeouts live only in `spec/conftest.py`: dev 8/900s,
+  pr 64/1800s, nightly 512/14400s. There is no slow-test exclusion from the gate.
+- When the loop is green, run `make check` once (quality plus the full SQLite
+  dev specification). Also run `make test-pg` if SQL generation, transactions,
+  locking or migrations changed; it runs the full specification on PostgreSQL.
+  `make pg-up` prints the URL; `make pg-down` removes that disposable server.
+- Reproduce a CI shard with `make spec-ci SPEC_CONFIG=postgres-server
+  SPEC_SHARD=1 SPEC_PROFILE=pr`. Keep the committed durations file fixed across
+  all shards; record fresh timings with `--spec-durations-output=PATH`.
+- Do not run `make test-release` in a change loop. It is the nightly profile
+  matrix plus the retained scale, benchmark, vendor and typing checks; run it
+  locally only when asked. Scale runs alone (`make test-pg-scale`). State when
+  this nightly verification was not run.
+- Every specification test names existing catalogue IDs. Missing/unknown IDs
+  fail collection; missing P1 coverage is informational for 0.42.0. A semantic
+  mismatch remains a failing test, never an expected failure or a weaker oracle.
 
 ### Tooling
 
@@ -632,22 +638,20 @@ When implementing or modifying the plugin:
    emitter is two PRs.
 3. **Update specs first if the change is structural.** A new public API
    needs a spec entry before code lands.
-4. **Run the verification chain** before reporting complete. It is tier 1,
-   plus tier 2 when the change can behave differently on PostgreSQL; see
+4. **Run the verification chain** before reporting complete; see
    `docs/ARCHITECTURE.md § Test tiers`:
-   - `make check` — ruff lint and format, `mypy --strict`, pyright, and the
-     fast SQLite suite in parallel. Under a minute.
-   - `make test-pg` (`REBAC_TEST_POSTGRES_URL` required) — only for changes to
-     SQL generation, transactions, locking or migrations.
-   - `python manage.py rebac sync --check` (in the integration test
-     project) when the schema or sync command changed.
+   - `make check` — Ruff, formatting, strict mypy, Pyright and manager typing,
+     then the full public specification on SQLite with the dev profile.
+   - `make test-pg` (`REBAC_TEST_POSTGRES_URL` required) — the full dev
+     specification when SQL generation, transactions, locking or migrations change.
+   - `python manage.py rebac sync --check` (in the integration project) when
+     the schema or sync command changes.
 
-   Tier 3 is **not** part of this chain: the reference sweep
-   (`make test-reference`), the full PostgreSQL suite,
-   `make test-schema-vendors` and, once it lands, `pytest -m spicedb`
-   run nightly and before a release (`make test-release`), with the scale
-   matrix (`make test-pg-scale`) alone. Say in the report
-   that tier 3 was not run; don't run it to be safe.
+   Both suite commands require the pinned SpiceDB endpoint. The PR's `tier 1`
+   check aggregates quality and all four sharded pr-profile configurations.
+   The nightly (`make test-release`) is not part of an ordinary change's local
+   chain, but publishing requires its latest run on the tagged commit to pass.
+   Say when the nightly matrix was not run; do not run it merely to be safe.
 5. **Determinism test on every emitter touch.** See
    [§ Don't ship a non-deterministic build](#dont-ship-a-non-deterministic-build).
 6. **No backwards-compat shims during 0.x.** Lockstep breaking changes are

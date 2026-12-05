@@ -4933,225 +4933,168 @@ These four are highest-impact. The full Odoo 19 research note (with file/line ci
 
 ## Testing
 
-Three layers of tests define the project target:
+The executable specification in `spec/` is the library's correctness gate.
+It observes only documented public APIs. Its generator writes Zed and facts
+without importing library parsers, renderers or evaluators; the same world goes
+to `LocalBackend` and a pinned SpiceDB. Field and constant backings are projected
+from the generated rows into oracle tuples. Django integration contracts are
+asserted through their documented consumer surfaces. The retired walker,
+compiler-unit and in-process reference suites are not correctness oracles.
 
-1. **Unit tests** (`pytest`): pure-Python, no database. Schema parsing, expression compilation, codename mapping, build determinism.
-2. **Integration tests** (`pytest-django`, `@pytest.mark.django_db`): SQLite and PostgreSQL. `RebacMixin` end-to-end, manager scoping, compiled-permission semantics, write gates, signal handlers.
-3. **SpiceDB conformance tests** (`-m spicedb`, planned): generated schemas and data evaluated by a real SpiceDB and by `LocalBackend`, answers compared. See [SpiceDB conformance suite](#spicedb-conformance-suite-planned). They do not need `SpiceDBBackend`. They drive SpiceDB directly and become the cross-backend contract tests once that backend lands.
+Every test names existing IDs from `spec/contracts.toml` with
+`@pytest.mark.contract(...)`. Missing or unknown IDs fail collection, including
+before shard, `-k` and failed-only selection. At the end, the controller reports
+how many entries of each priority are named by collected tests and lists unnamed
+P1 entries. This is coverage of named contracts, not a count of passing tests;
+a partial module selection reports its own collection. **For 0.42.0, missing P1
+coverage reports but does not fail.** The remaining coverage follows in 0.42.x;
+existing test failures always fail. See [proposal 0029](proposals/0029-specification-suite.md),
+which supersedes proposal 0010.
 
-The supported matrix is declared once, in `pyproject.toml` (`requires-python`,
-the Django pin) and `.github/workflows/ci.yml`; at the time of writing that is
-Python 3.14 × Django 6.1, with SQLite and PostgreSQL 16 for the `local`
-backend.
+The supported runtime remains Python 3.14 × Django 6.1 (`pyproject.toml`).
+`spec/settings.py` reads dimensions once per process:
 
-On PostgreSQL the library's statements are valid under both of Django's
-parameter bindings: the default, where psycopg interpolates parameters into the
-statement, and server-side binding (`OPTIONS = {"server_side_binding": True}`),
-where PostgreSQL must type every parameter from its context, with statements
-prepared at any `prepare_threshold`. The suite runs under the default and under
-server-side binding with every statement prepared (`"prepare_threshold": 0`):
-`REBAC_TEST_POSTGRES_BINDING=server` selects the second for `make test-pg` and
-`make test-postgres`. What that second run tests is that every statement is
-valid and returns the same rows and decisions. Plans are tested under the
-default binding only: `make test-pg-scale` runs under it whatever the variable
-says, because its frozen plan fingerprints are that binding's plans (a
-parameter bound on the server shows its type in a plan's filter, `'1'::smallint`
-for `1`). PostgreSQL may also move a statement psycopg has prepared to a generic
-plan after its fifth execution (`plan_cache_mode = auto`); no test covers the
-plans of prepared statements. The `schema_vendors` contracts keep each driver's
-default binding. One limit is Django's own. Its PostgreSQL schema
-editor sends some schema changes as one statement of two commands: adding a
-foreign-key column to an existing table, dropping a foreign key, filling a
-default when a column becomes `NOT NULL`. PostgreSQL refuses to prepare a
-statement of two commands, and at threshold 0 psycopg prepares every statement
-on its first execution, so a migration that makes such a change fails. At a
-threshold of 1 or more psycopg prepares a statement only from its second
-execution, and never one that returned two results, so schema statements run
-unprepared and migrations succeed. The suite, at threshold 0, runs those
-statements unprepared (`tests/conftest.py`).
+| Dimension | Values |
+|---|---|
+| Vendor | SQLite, PostgreSQL 16 |
+| PostgreSQL binding | client; server with `prepare_threshold=0` |
+| Relationship layout | denormalized, registry |
+| Read mechanisms | library defaults; all on; all off; each of the seven switches alone |
+| Evaluator scope | none, request |
+| Second database | none, same vendor, other vendor |
 
-Test databases and temporary files must be worker-local, and fixtures
-must restore process-local state between tests, so any test can run on any
-worker in any order. Random ordering is opt-in with
-`-p randomly --randomly-seed=137` (`make test-random`).
+Tests parametrize a dimension only when it is the subject of that test.
+Each worker and matrix shard owns its test databases, including local runs
+against one shared PostgreSQL server. Scenarios commit before observation and flush
+afterwards; every oracle example and shrink has an isolated bearer token.
+PostgreSQL JIT is disabled in the specification connection options. Real
+server-side binding tests parameter inference; no test-side SQL pattern scanner
+stands in for that run. The scale suite measures client-binding plans only.
 
-### The policy benchmark
+Hypothesis profiles and their per-test timeouts have one definition in
+`spec/conftest.py`: `dev` uses 8 examples / 900 seconds, `pr` 64 / 1,800 seconds,
+and `nightly` 512 / 14,400 seconds. PR generation is derandomized; dev and nightly
+retain examples under `spec/.hypothesis`. Generation, targeting and shrinking
+remain enabled. Pytest order is randomized with a printed seed (`SPEC_SEED`,
+137 locally and the workflow run ID in CI); it does not reseed each test.
+An unavailable oracle is an error, never a skipped pass.
 
-Outside the tiers. `tests/bench` runs a project's real policy over generated data of any size, with none of the
-project's code or data ([tests/bench/README.md](../tests/bench/README.md)):
+### The policy benchmark and retained checks
 
-- `rebac.skeleton.export(directory)`, run inside a project with its policy published, writes `policy.zed` and
-  `skeleton.json`: for every model the policy touches, its table and key, its relations to the other such models
-  and the columns a backing's filters read. No row is read.
-- `tests.benchapp` rebuilds one stand-in model per entry; `tests.bench.data` generates rows and relationship
-  rows in SQL, with a fixed cast of users; a policy's `profile.py` holds the reads an application makes.
-- `python -m tests.bench.run build|read|census` under `DJANGO_SETTINGS_MODULE=tests.settings_bench`.
-  `make bench-smoke` builds the tiny size in SQLite and fails if a mechanism changes what a read returns.
+Only checks without a replacement remain under `tests/`:
 
-The export checked in under `tests/bench/policies/` is a composed application of 147 definitions over 142
-models; its origin is recorded in its `skeleton.json`. Nothing in the benchmark is collected by pytest or run in
-CI.
+- `test_scope_plans.py`, `test_scope_scale_limits.py`, `scope_scale_limits.py`
+  and the frozen limitation manifest retain cost and plan measurements.
+- `bench/`, `benchapp/`, `benchmark_scope.py` and `settings_bench.py` retain
+  exported policies and generated data. `make bench-smoke` checks the tiny
+  policy against each mechanism, and `make bench-scope` measures the small
+  scope benchmark. [The benchmark guide](../tests/bench/README.md) describes
+  larger `build`, `read` and `census` runs.
+- `test_schema_generation_vendors.py` keeps PostgreSQL 16 / MySQL 8.4 schema,
+  upgrade and identity contracts; `schema_vendor_support.py` contains only
+  their extracted helpers. Historical trigger fixtures are upgrade data only.
+- `typing/` and `test_manager_typing.py` keep positive and negative typing
+  contracts. Strict mypy and Pyright continue to use `tests/typing/`.
+
+Their settings, test app, migrations and isolation fixtures remain because
+these checks need them. There is no dependency from `spec/` on this old project.
+The old behavioural suite, reference sweep and walker oracle are deleted.
+These retained checks run nightly; typing also runs in quality. Scale runs
+alone, without other workers competing for its planning and memory budgets.
 
 ### Test tiers
 
-Every test belongs to exactly one of three tiers. The tiers differ in when
-they run, not in how much they are trusted: a tier 3 failure is a release
-blocker like any other.
-
-| Tier | Runs | Contents | Budget |
-|---|---|---|---|
-| **1. Fast** — `make check` | Every change, every push and pull request. The only gate for merging and for publishing a tag. | Ruff lint and format, strict mypy, Pyright, then the SQLite suite without `slow`, in parallel with work stealing, stopping at the first failure. | 1 minute on a developer machine, 5 minutes in CI. |
-| **2. PostgreSQL delta** — `make test-pg` | Every push and pull request, as a job beside tier 1, once per parameter binding. Locally when a change touches SQL generation, transactions, locking or migrations. | Only the tests marked `postgresql` or `pg_delta`, on PostgreSQL 16, with the default binding and with server-side binding and prepared statements. | 3 minutes. |
-| **3. Release** — `make test-release` | Nightly on `main` and on demand before a release. Never inside a fix loop. | `slow` on SQLite; the whole suite including `slow` on PostgreSQL, under each binding in CI; the full `reference_exhaustive` sweep; the `schema_vendors` PostgreSQL/MySQL contracts; a randomized parallel run with seed 137; the `scale` matrix on PostgreSQL, alone (`make test-pg-scale`); the SpiceDB conformance suite once it lands. | No measured budget at the moment; independent parallel jobs in CI, where the sweep is the longest. |
-
-Rules that keep the tiers honest:
-
-- **Tier 1 has a per-test budget.** A test that takes more than 2 seconds on
-  a developer machine is marked `slow`. A 10-second per-test timeout in tier
-  1 turns a test that outgrew the budget into a failure, not a slower loop.
-  The targets that select `slow`, `reference_exhaustive` or
-  `schema_vendors` raise the timeout to 300 seconds.
-- **A `slow` matrix leaves a representative behind.** When a parametrized
-  test is heavy because of depth, corpus size or the number of combinations,
-  one small parameter set stays in tier 1 and the full matrix is `slow`. Moving
-  a test to `slow` never reduces its universe or weakens its assertions.
-- **`postgresql` means "requires PostgreSQL"; `pg_delta` means "runs
-  everywhere, and PostgreSQL may disagree".** `pg_delta` holds tests that
-  branch on the vendor, at least one test for each area that emits SQL
-  (recursive scopes, compiled reads, write gates, schema write owners,
-  migrations), and every test that has ever failed on PostgreSQL while passing
-  on SQLite, under either binding. A PostgreSQL-only failure found in tier 3
-  adds that test to `pg_delta` in the same change that fixes it.
-- **Tier 1 checks one shape of untypable parameter; tier 2 is the general
-  guard.** SQLite types no parameter, and tier 2 runs only the marked tests,
-  so `tests/conftest.py` reads each statement every test sends, on any
-  vendor, and fails the test during which one tests a parameter for NULL: the
-  parameter, alone or in parentheses, then comments, then `IS [NOT] NULL`,
-  `ISNULL`, `NOTNULL` or `IS [NOT] DISTINCT FROM NULL`, in any case.
-  psycopg's server-side binding sends a string or `None` untyped, and nothing
-  there gives PostgreSQL a type. The shape is refused whatever value the test
-  binds, an int included, because the same statement is bound to a string for
-  another identity type. Every other untypable shape (a unary operator on a
-  parameter, a parameter of a function that takes any type) is left to the
-  tier 2 run under server-side binding (`tests/test_untyped_parameter_check.py`
-  lists both).
-- **A vendor-specific test skips, it does not return.** A test that cannot run
-  on the current vendor calls `pytest.skip`; an early `return` reports a pass
-  for something that did not run.
-- **Parallel scheduling is by test, not by file** (`--dist worksteal`). No
-  test may rely on sharing a worker with its module.
-- **The scale suite runs alone.** `make test-pg-scale` (marker `scale`) holds
-  row-equality, plan-shape and planning-memory checks on tables of hundreds of
-  thousands of rows. It runs alone, never beside parallel workers, because they
-  distort such budgets; the whole-suite selection excludes it.
-- **Publishing does not wait for tier 3.** A tag publishes once tier 1 is
-  green on it. Tier 3 is consulted before tagging; its nightly result on
-  `main` is the release evidence.
-
-Default `pytest` deselects `slow`, `reference_exhaustive` and
-`schema_vendors`. `make test` runs the tier 1 selection serially, for
-debugging only.
-
-Tiers 1 and 2 are parallel jobs of `.github/workflows/ci.yml`, on
-every push to `main`, every version tag and every pull request:
-`tier 1` runs `make check` and `postgres-delta` runs `make test-pg`
-against a PostgreSQL 16 service container, twice: with the default binding
-and with `REBAC_TEST_POSTGRES_BINDING=server`, reported as the checks
-`postgres-delta (client binding)` and `postgres-delta (server binding)`. These
-run on CPython 3.14.9, whose SQLite is 3.53; a further job, `tier 1, SQLite
-3.54`, runs `make check` on CPython 3.14.10, whose SQLite counts the copies of
-a CTE (see [Known limits](#known-limits)). Publish to PyPI reads the result of
-the `tier 1` job of the CI run of the pull request merged as the tagged commit,
-not of the whole run, so a tag publishes on tier 1 alone. CI runs once per
-change, in its pull request; pushes to `main` and tags run none. Tier 3 is
-`.github/workflows/release.yml`, nightly on `main` and on
-demand, with one job per part, the whole PostgreSQL suite once per binding;
-the reference sweep is split across six jobs by
-expression shape. `make test-release` runs the same parts locally in sequence,
-continues past a failing part and reports each one. `make pg-up` starts a
-disposable PostgreSQL 16 container for tier 2 and the PostgreSQL parts of tier
-3 and prints the `REBAC_TEST_POSTGRES_URL` to export; `make pg-down` removes
-it. The commands are listed in
-[CONTRIBUTING.md § Commands](../CONTRIBUTING.md#commands).
-
-### Reference and semantics suites
-
-The coverage matrix is the completion criterion; merely having a generator
-does not cover it.
-
-The full reference sweep uses `reference_exhaustive`, and its schedulable
-cases also carry `reference_shard`. `make test-reference` overrides the
-marker filter and runs every reference shard, distributed by test rather
-than by file. `make test-postgres` runs the whole suite, `slow` included, on
-PostgreSQL. `make test-schema-vendors` opts into disposable PostgreSQL/MySQL
-contracts; MySQL 8.4 is covered only there. All of these are tier 3, and
-`make test-pg-scale` runs the `scale` matrix alone. Drivers, environment and release gates are in
-[CONTRIBUTING.md](../CONTRIBUTING.md).
-
-| Suite | Modules | Required cases and assertions |
+| Gate | Command / profile | Contents and budget |
 |---|---|---|
-| Pure reference gate | `tests/test_reference_model.py`, over `tests/reference_model.py` | The opt-in `reference_exhaustive` sweep exhausts every expression through four leaves over two relations, an arrow, builtins and a constant; up to three users, two nested groups including a wildcard member, two resources, three instants, and no/partial/full caveat context. Expression cases use 32 shards per shape/universe/instant/context; direct-tuple powersets use 16. The default gate retains all named counterexamples, all one/two-leaf expressions and deterministic samples of larger trees. The reference computes each actor's set membership directly; it uses no compiler code, no ORM and no walker. |
-| Differential semantics | `tests/test_compile_semantics.py`, `tests/test_read_contract.py`, with `tests/reference_harness.py` and `tests/reference_oracle.py` | Compare the compiled reads with the source facts, the frozen walker and the pure reference. Recursive schemas within and past `REBAC_DEPTH_LIMIT`, and data cycles; nested and wildcard groups; intersection and subtraction; constants with concrete bans; field paths (multi-hop, reverse, M2M, MTI, filtered), dynamic and fixed attributes; expiring tuples, override deadlines and recaveats; caveats in every operator position with all three check states; missing sets equal the reference's canonical residual set and are a subset of the walker's; subject-set actors, anonymous and empty ids; both relationship storage modes. |
-| Compiler | `tests/test_compile_*.py` | The dependency graph and what it refuses (`rebac.E016`); tuple-only objects under grants and exclusions; bounds under caveats and depth on both sides of `-` and `&`; a point check past the bound raises; a scope built before a policy change closes after it; a kept statement sees a caveat instance written after it was compiled; `caveat_key` on every tuple write path and in migration `0008`. |
-| Enumeration and embedding | `tests/test_read_contract.py` | Scope rows equal definite per-row results; `Subquery`, `Exists`, `__in`, `Prefetch`, field gates and bulk guards remain scoped. `lookup_subjects` agrees with the reference. Public context arguments, model-level and model-less reads keep their meaning. |
-| Write effects | `tests/test_write_effects.py`, `tests/test_write_propagation*.py` | After every owner and signal path the next read reports the written state: mixin and plain re-parenting, subtree deletion, watched-field update, `bulk_update` in many batches, M2M add/remove/clear/set, collector SET_NULL/CASCADE, override create/delete/deadline, schema updates, tuple write owners. Writes outside the owners are read as stored, with no command run. A rolled-back write leaves reads as they were. Writes before the first sync, and while the library's tables are not migrated, proceed, and reads stay closed. |
-| Watch map and identities | `tests/test_watch.py`, `tests/test_codec.py`, `tests/test_codec_cache.py` | The watched columns of every backing kind, resolved from metadata without reading rows; canonical identity conversion for integer, text and UUID fields, with an invalid wire id matching nothing; the cached conversion guard equal to the uncached one. |
-| Policy checks | `tests/test_policy_checks.py` | System checks for settings, schemas and models, and what the library refuses as a policy. |
-| Transactions and concurrency | `tests/test_write_effects.py`, `tests/test_compile_read.py` | Deterministic PostgreSQL tests: concurrent revoke and link insertion, concurrent tuple writes. Outer and savepoint rollback. A policy revision that changes while a lazy scope is compiled cannot replace the policy the scope was built for. |
-| Structural | `tests/test_scope_depth.py` and others | The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data. Fresh SQLite/PostgreSQL migrations install no REBAC trigger or function, and end with no table that holds a row per application row. No library raw SQL, triggers or database functions exist outside migration `0005`'s legacy uninstall routine; the two documented exceptions embed SQL that Django compiled. |
-| Vendors | `schema_vendors` | SQLite and PostgreSQL CI; an opt-in MySQL 8.4 suite must pass before release, including the schema write owners, the upgrade path, identity codec bounds for unsigned integers and the additive scope graph (arrows, subject sets, unions, exclusions and closures) on both vendors. |
-| Security pins | `tests/test_security_*.py` | The gates' rules, unchanged. The cases `tests/test_security_proposal_0011.py` and `tests/test_security_proposal_0013.py` pin as expected failures are met by the library and asserted by `spec/test_write_gates.py`. |
+| Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
+| Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
+| Pull request | `make spec-ci`, `pr`, plus `make quality` | Four configurations below, four pytest-split shards each, three workers per shard. Test commands have an 11-minute budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
+| Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
-Data cycles that exceed the frozen walker's dispatch limit use the pure
-reference's finite-path least fixpoint; ordinary acyclic cases must agree with
-the walker.
+Pull-request configurations, also reused by the nightly:
 
-Statement counts and compile time per scope, and statement size as a function
-of `REBAC_DEPTH_LIMIT`, are results to collect, not assumed bounds.
+| Configuration | Layout | Mechanisms | Scope | Second database |
+|---|---|---|---|---|
+| Python 3.14.9 SQLite | denormalized | default | request | same |
+| PostgreSQL 16, server binding | denormalized | on | request | other (SQLite) |
+| PostgreSQL 16, client binding | registry | default | none | same (PostgreSQL) |
+| Python 3.14.10 SQLite 3.54 | denormalized | default | request | same; semantic modules only |
 
-### SpiceDB conformance suite (planned)
+The SQLite 3.54 semantic modules are explicitly listed in
+`.github/workflows/run-spec.py`: `test_semantics.py`, `test_semantics_fixes.py`,
+`test_semantics_review.py`, `test_builtins.py`, `test_divergences.py`,
+`test_liveness.py`, `test_language_liveness.py`, `test_read_surfaces.py`,
+`test_preflight_semantics.py`, `test_partial_caveat_macros.py`,
+`test_partial_caveat_surfaces.py`, `test_caveat_short_circuit.py`,
+`test_caveat_values.py`, `test_residual_budget.py`, `test_schema_refusals.py`
+and `test_schema_review.py`. The full configurations run every family.
+The runner refuses a mismatched SQLite version.
 
-The differential oracle compares the compiled reads with the library's own
-frozen walker and reference model, so it proves that they agree with the
-library's reading of the semantics, not that this reading is SpiceDB's.
-Invariant 1 makes SpiceDB the contract, so the next step tests against
-SpiceDB itself. **Planned; not part of the current build.**
+The matrix runner is shared by CI and local release verification. For example,
+`make spec-ci SPEC_CONFIG=postgres-server SPEC_SHARD=2 SPEC_PROFILE=pr`
+reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
+`.github/workflows/spec-durations.json`; it partitions by node ID independently
+of random ordering. The weights are seeded by the complete SQLite/dev run; they balance work, not
+absolute PR-runtime estimates. The committed input must stay unchanged for a whole matrix.
+Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
+and prints each shard's actual wall time and seed in the job summary. Refresh
+split weights deliberately between runs, never while shards are running.
+Pre-cutover measurements put full `pr` runs at 7–17 minutes on three local
+workers. The cutover verification measured `make check` at 175.10 seconds,
+including quality and all 320 specification tests. All four SQLite 3.54
+semantic shards passed locally, taking 60.77–258.87 seconds each. Several other PR shards reached
+the 660-second command budget with properties still unfinished. The local
+PostgreSQL server was 18.6, not CI's pinned 16. **The 12-minute passing budget
+is not yet qualified**: the limit fails an over-budget shard, it does not make
+that shard pass. The coordinator must check actual GitHub timings on the PR;
+use the recorded per-test measurements when revising the partition between runs.
 
-- **Server.** A pinned `authzed/spicedb:<exact tag>` image started with
-  `serve-testing`, an in-memory server where each distinct bearer token gets an
-  isolated datastore. Each test uses a fresh token, so tests never share state
-  and the suite parallelises under xdist. The dispatch depth limit is started
-  above the deepest generated chain. The tag is pinned in one place, read by
-  both the fixture and CI.
-- **Dev.** `pytest -m spicedb`. A session fixture starts the container through
-  Docker with a Docker-assigned port, or uses `REBAC_TEST_SPICEDB_ENDPOINT` when
-  set. Selecting the marker without Docker or an endpoint is an error, not a
-  skip. The default `pytest` run deselects the marker. The `authzed` client
-  joins the `dev` extra when the conformance suite is implemented.
-- **CI.** A job starts the pinned image in a step (`docker run … serve-testing`;
-  GitHub service containers cannot pass that command), exports
-  `REBAC_TEST_SPICEDB_ENDPOINT`, and runs `-m spicedb` in parallel. The job gates
-  merges like the SQLite suite does.
-- **Translation.** The `spec/` generator owns its Zed text and facts; the oracle
-  uses no library parser, renderer, or evaluator. Field and constant backings
-  are projected from the scenario's own rows. `authenticated` becomes a
-  synthetic wildcard relation over each declared non-anonymous type, with one
-  tuple per resource. `anonymous` becomes a relation to one concrete singleton;
-  its oracle id maps back to the canonical anonymous id `*` in observations.
-  This translation covers plain actors and the canonical anonymous actor.
-  Qualified actors are excluded from built-in translation cases because a
-  plain SpiceDB wildcard admits them in Check but not in Lookups; noncanonical
-  anonymous ids are excluded too. Ordinary subject-set scenarios still compare both systems directly.
-  Future expiration cases must use instants well in the past or future so
-  both systems observe the same liveness.
-- **Compared.** Every call uses full consistency.
-  - `CheckPermission`: permissionship, and `missing_required_context` for
-    conditional results, with no, partial and full caveat context.
-  - `LookupResources` and `LookupSubjects`: the definite results against
-    `accessible()` and `lookup_subjects()`. Conditional results must be absent
-    on our side, per the unconditional-enumeration contract.
-  - Shapes: recursion, nesting, `&`, `-`, wildcards, caveats and expiration,
-    at depths within both the server's limit and `REBAC_DEPTH_LIMIT`.
+`.github/workflows/ci.yml` runs on pull requests and manual dispatch. Its
+`tier 1` aggregate runs even after a dependency fails or is skipped, and requires
+quality and every configuration/shard to succeed. Branch protection retains
+its current check name. `.github/workflows/release.yml` runs nightly on the
+default branch and on dispatch. A failure opens or updates one "Nightly failure"
+issue with the run and failing jobs; a successful run closes it. Nightly example
+databases are cached and failure artifacts include shrunk counterexamples.
+
+Publishing, including a manual publish, requires both the merged PR's successful
+`tier 1` aggregate and the latest scheduled or dispatched Release run on the
+exact tagged commit to have completed successfully. An older successful nightly
+cannot hide a newer failed or pending run. Dispatch Release on that commit if
+there is no nightly for it yet; a tag alone cannot bypass the gate.
+
+For local work, `make spec ARGS='path/to/test.py::test_name'` or
+`make test-fast` (`--lf --ff -x`) is the fix loop, with at most four workers.
+Run `make check` once after it is green, plus `make test-pg` when SQL,
+transactions, locking or migrations changed. Run the nightly matrix only on
+request. `make pg-up` prints a PostgreSQL URL; `make pg-down` removes that
+container. `make spicedb-up` starts the pinned `serve-testing` image and prints
+`export REBAC_TEST_SPICEDB_ENDPOINT=127.0.0.1:50051`. Local release runs need both
+servers, vendor drivers/Docker, and an installed Python 3.14.10 for SQLite 3.54
+(or `SPEC_SQLITE354_PYTHON`). They never install dependencies automatically.
+
+<a id="spicedb-conformance-suite-planned"></a>
+
+### SpiceDB conformance suite
+
+SpiceDB v1.57.1 is pinned by digest in `spec/surfaces/spicedb.py`; the fixture,
+`make spicedb-up` and CI read that same value. Every PR quality/suite job starts
+it with `serve-testing` in a step (service containers cannot pass the command)
+and exports the endpoint. The fixture only connects; it never replaces an
+unavailable server with a library oracle.
+
+The generator and oracle import no library code. Ordinary scenarios supply
+identical schemas and facts to each engine. Built-ins use a test-owned
+translation: `authenticated` becomes a wildcard relation for every declared
+non-anonymous type; `anonymous` becomes one concrete singleton whose oracle ID
+maps back to `*`. That translation covers plain actors and the canonical
+anonymous actor; qualified actors have their own direct comparison family.
+Every oracle read requests full consistency. Checks compare all three states
+and missing context; resource and subject lookups compare definite results.
+Caveats, expiration, arrows, wildcard constraints, recursion and residual bounds
+have explicit families. Tests also compare public read surfaces against each
+other. A mismatch shrinks to a counterexample and remains a failure.
+
 - **Deliberate divergences** are listed here and nowhere else, and each has a
   test pinning our side:
   - the depth bound: a recursive permission other than stored subject-set
@@ -5200,16 +5143,13 @@ SpiceDB itself. **Planned; not part of the current build.**
     definition, relation or caveat in the same transaction as the schema
     write, where SpiceDB's `WriteSchema` refuses the write while such
     relationships exist (pinned by
-    `tests/test_sync_command.py::test_prune_stale_retires_owned_policy_and_tuples_without_overwriting_live_edits`).
+    `spec/test_divergences.py::test_d6_prune_stale`).
 
   Any other difference is a `LocalBackend` bug.
-- **After it lands.** The in-process oracle stops copying the walker. It
-  shrinks to a small reference model written from this specification, covering
-  only the deliberate divergences and fast property tests for the SQLite suite.
 
-The package ships `py.typed` (PEP 561). `make check` runs the same formatting,
-lint, type-checking, and runtime checks locally. Integration tests exercise
-schema sync drift checks and deterministic builds against the test project.
+The package ships `py.typed` (PEP 561). Schema sync and determinism promises
+are catalogue contracts observed through the public API; naming a contract does
+not establish that every scenario has been covered.
 
 ---
 

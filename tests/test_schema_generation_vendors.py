@@ -25,6 +25,17 @@ def _run(args, **kwargs):
     return subprocess.run(args, text=True, capture_output=True, timeout=120, **kwargs)
 
 
+class VendorRouter:
+    def __init__(self, alias):
+        self.alias = alias
+
+    def db_for_read(self, model, **hints):
+        return self.alias
+
+    def db_for_write(self, model, **hints):
+        return self.alias
+
+
 @pytest.fixture(params=["postgresql", "mysql"])
 def vendor_database(request):
     vendor = request.param
@@ -114,6 +125,8 @@ def vendor_connection(vendor_database, django_db_blocker):
 @pytest.mark.django_db(transaction=True)
 def test_vendor_django_schema_owners_and_upgrade(vendor_connection, settings, storage):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    # Schema owners and their transactional audit rows use the same store.
+    settings.DATABASE_ROUTERS = [VendorRouter(vendor_connection.alias)]
     exercise_vendor_owners(vendor_connection)
 
 
@@ -124,16 +137,9 @@ def test_vendor_additive_scope(vendor_connection, monkeypatch, storage):
     from django.core.management import call_command
     from django.test import override_settings
 
-    from .test_scope_additive import exercise_binding_scope
+    from .schema_vendor_support import exercise_binding_scope
 
     db = vendor_connection
-
-    class Router:
-        def db_for_read(self, model, **hints):
-            return db.alias
-
-        def db_for_write(self, model, **hints):
-            return db.alias
 
     call_command("migrate", database=db.alias, verbosity=0)
     with db.cursor() as cursor:
@@ -142,7 +148,7 @@ def test_vendor_additive_scope(vendor_connection, monkeypatch, storage):
         else:
             cursor.execute("SET jit = off")
             cursor.execute("SET statement_timeout = '5s'")
-    with override_settings(DATABASE_ROUTERS=[Router()]):
+    with override_settings(DATABASE_ROUTERS=[VendorRouter(db.alias)]):
         exercise_binding_scope(db, monkeypatch, storage)
 
 
@@ -154,7 +160,7 @@ def exercise_vendor_owners(db):
     from rebac import LocalBackend
     from rebac.models.generation import SchemaGeneration
 
-    from .test_schema_write_owners import (
+    from .schema_vendor_support import (
         installed_database_objects,
         policy_row,
         upgrade_schema_owners,
