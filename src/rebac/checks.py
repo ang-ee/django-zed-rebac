@@ -1149,7 +1149,7 @@ def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.C
     """Transactional audits must follow their router on the owner's connection."""
     from django.db import router
 
-    from .audit import _audit_enabled
+    from .audit import audit_enabled
     from .models import (
         PermissionAuditEvent,
         SchemaDefinition,
@@ -1157,7 +1157,7 @@ def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.C
         active_relationship_model,
     )
 
-    if not _audit_enabled():
+    if not audit_enabled():
         return []
     alias = router.db_for_write(PermissionAuditEvent)
     owners = (active_relationship_model(), SchemaDefinition, SchemaOverride)
@@ -1182,13 +1182,13 @@ def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.C
 @_register(ids=("rebac.W019",))
 def check_audit_switches(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     """Name each opt-in switch suppressed by the master audit switch."""
-    from .audit import _audit_enabled
+    from .audit import audit_enabled
 
-    if _audit_enabled():
+    if audit_enabled():
         return []
     return [
         checks.Warning(
-            f"{name}=True has no effect while REBAC_AUDIT_ENABLED=False.",
+            f"{name} is read as True but has no effect while REBAC_AUDIT_ENABLED=False.",
             hint="Enable REBAC_AUDIT_ENABLED to record these rows, or turn this switch off.",
             obj=name,
             id="rebac.W019",

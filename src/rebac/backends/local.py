@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1042,8 +1042,13 @@ class LocalBackend:
         mark_relationships_changed()
         return Zookie(self.kind, str(max(max_xid, self._last_xid)))
 
-    @_schema_operation
     def delete_relationships(self, filter_: RelationshipFilter) -> Zookie:
+        return self._delete_relationships(filter_, lambda rows: rows.delete())
+
+    @_schema_operation
+    def _delete_relationships(
+        self, filter_: RelationshipFilter, delete: Callable[[models.QuerySet[Any]], Any]
+    ) -> Zookie:
         from django.db import router, transaction
 
         from ..models import active_relationship_model
@@ -1058,12 +1063,17 @@ class LocalBackend:
             if backed is not None:
                 resource_type, relation = backed
                 raise self._backed_write_error(resource_type, relation, schema=schema)
-            RelationshipModel.objects.using(using).filter(**filter_.lookups()).delete()
+            delete(RelationshipModel.objects.using(using).filter(**filter_.lookups()))
         mark_relationships_changed()
         return self._zookie()
 
-    @_schema_operation
     def delete_relationship(self, tuple_: RelationshipTuple) -> Zookie:
+        return self._delete_relationship(tuple_, lambda rows: rows.delete())
+
+    @_schema_operation
+    def _delete_relationship(
+        self, tuple_: RelationshipTuple, delete: Callable[[models.QuerySet[Any]], Any]
+    ) -> Zookie:
         # Exact identity delete, equivalent to SpiceDB OPERATION_DELETE.
         # Caveat metadata does not participate in identity.
         from django.db import router, transaction
@@ -1081,14 +1091,16 @@ class LocalBackend:
                     raise self._backed_write_error(
                         tuple_.resource.resource_type, relation, schema=schema
                     )
-            RelationshipModel.objects.using(using).filter(
-                resource_type=tuple_.resource.resource_type,
-                resource_id=tuple_.resource.resource_id,
-                relation=tuple_.relation,
-                subject_type=tuple_.subject.subject_type,
-                subject_id=tuple_.subject.subject_id,
-                optional_subject_relation=tuple_.subject.optional_relation,
-            ).delete()
+            delete(
+                RelationshipModel.objects.using(using).filter(
+                    resource_type=tuple_.resource.resource_type,
+                    resource_id=tuple_.resource.resource_id,
+                    relation=tuple_.relation,
+                    subject_type=tuple_.subject.subject_type,
+                    subject_id=tuple_.subject.subject_id,
+                    optional_subject_relation=tuple_.subject.optional_relation,
+                )
+            )
         mark_relationships_changed()
         return self._zookie()
 

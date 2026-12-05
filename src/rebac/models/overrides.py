@@ -14,6 +14,7 @@ from .schema_write import SchemaRow
 
 class SchemaOverride(SchemaRow):
     _audit_target: str | None = None
+    _audit_decision: bool | None = None
 
     if TYPE_CHECKING:
         target_ct_id: int
@@ -82,14 +83,15 @@ class SchemaOverride(SchemaRow):
         updated: bool = False,
         before: dict[str, Any] | None = None,
         using: str | None = None,
+        auditing: bool | None = None,
     ) -> None:
         from ..actors import current_actor
-        from ..audit import _audit_enabled, emit
+        from ..audit import audit_enabled, emit
         from ..backends import reset_backend
         from .audit import PermissionAuditEvent
 
         reset_backend()
-        if not _audit_enabled():
+        if not audit_enabled(auditing):
             return
         payload = self._audit_payload()
         actor = current_actor()
@@ -107,12 +109,15 @@ class SchemaOverride(SchemaRow):
             reason=self.reason or "",
             defer_to_commit=False,
             using=using or self._state.db,
+            _auditing=True,
         )
 
-    def _write_effects(self, *, created: bool = False, deleted: bool = False) -> None:
+    def _write_effects(
+        self, *, created: bool = False, deleted: bool = False, auditing: bool
+    ) -> None:
         from ..backends import reset_backend
 
         if created or deleted:
-            self._audit_change(created=created)
+            self._audit_change(created=created, auditing=auditing)
         else:
             reset_backend()

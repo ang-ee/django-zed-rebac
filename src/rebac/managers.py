@@ -141,10 +141,10 @@ class _BypassEntry:
         connection: a rollback, of a savepoint too, removes the hook with the
         row, so the next use writes it again.
         """
-        from .audit import _audit_enabled
+        from .audit import audit_enabled
         from .models import PermissionAuditEvent
 
-        if not _audit_enabled():
+        if not audit_enabled():
             return
 
         actor = actor if actor is not None else _current_actor()
@@ -170,7 +170,7 @@ class _BypassEntry:
                 return
         from .audit import emit_bypass
 
-        if not emit_bypass(reason, actor=actor):
+        if not emit_bypass(reason, actor=actor, auditing=True):
             # An audit-disabled use owns no row and must not suppress a later
             # opted-in use of the same queryset or instance entry.
             return

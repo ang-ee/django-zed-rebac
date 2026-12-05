@@ -1179,13 +1179,19 @@ class PermissionAuditEvent(models.Model):
 `emit_audit_event` and `aemit_audit_event`. It overrides both
 `REBAC_AUDIT_BYPASSES` and `REBAC_AUDIT_DENIALS`; `rebac.W019` names each
 enabled specific switch that has no effect while the master is off.
-No audit statement or audit-only metadata capture runs while disabled. Cleanup
-deletes directly; TOUCH retains its exact matching and ordered relationship
-locks but captures no audit before/after payload. Permission decisions, write
+No audit statement or audit-only metadata capture runs while disabled. Cleanup,
+prune and relationship deletes still lock rows in binary identity order, project
+only their primary keys, and delete those captured keys in bounded batches. TOUCH
+retains its exact matching and ordered relationship locks but captures no audit
+before/after payload. Permission decisions, write
 gates, save signals, policy validation and publication are unchanged. Existing
 rows are untouched, and audit routing check `rebac.E030` does not apply while off.
-The switch is read through the settings proxy whenever a row would be emitted,
-including when a deferred emission reaches commit; disabling it before commit
+Each operation reads the switch once through the settings proxy before preparing
+its audit data, and carries that decision through emission. Stored policy writes
+share the outermost write owner's decision, including a `schema_changes()` block.
+Changing the setting during a save therefore cannot turn an update into an audit
+create or leave a partial audit. The next operation reads the current value.
+A deferred emission makes a fresh decision at commit; disabling it before commit
 suppresses a queued row. An emission made while off is not queued for later.
 The audit guarantees below apply with this master switch enabled.
 
@@ -1326,7 +1332,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`<namespace>/role:<name>`) that every role definition is expected to admit as a member; `rebac.W004` names a role definition that does not. The setting grants nothing: its members hold what the policy's relations and the role's membership rows give them. Opt-in; the engine assumes no consumer namespace. |
 | `REBAC_RESOURCE_ID_ATTR` | `"pk"` | `str` | Attribute read as a resource's identity when a model sets no `Meta.rebac_id_attr`; consumers with public ids (sqid, slug) flip it globally. |
 | `REBAC_USER_ID_ATTR` | `"pk"` | `str` | The same for the actor side of `to_subject_ref()` on `User` / `Group` instances; `Meta.rebac_id_attr` still wins. |
-| `REBAC_AUDIT_ENABLED` | `True` | `bool` | Master switch for every audit row, including explicit public emissions. False skips audit-only capture and writes, overrides both specific switches, and suppresses `rebac.E030`; contradictory specific switches report `rebac.W019`. Read at emission, including deferred commit. Malformed values read as True and report `rebac.E028`. Existing rows and permission enforcement are unchanged. |
+| `REBAC_AUDIT_ENABLED` | `True` | `bool` | Master switch for every audit row, including explicit public emissions. False skips audit-only capture and writes, overrides both specific switches, and suppresses `rebac.E030`; contradictory specific switches report `rebac.W019`. Read once per owning operation and again for a deferred commit callback. Malformed values read as True and report `rebac.E028`. Existing rows and permission enforcement are unchanged. |
 | `REBAC_AUDIT_BYPASSES` | `False` | `bool` | Opt in to library-generated `sudo.bypass` rows at every bypass entry point. Read when a row would be emitted; off adds no audit statement and changes no bypass authority, reason requirement or other audit kind. Existing rows are untouched. A malformed value reads as `True` and reports `rebac.E028`, like other audit settings. |
 | `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
@@ -1475,7 +1481,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
 | `rebac.W018` | Warning | An identified DRF URL lacks identity on an admitted permission branch. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. Dynamically hidden targets cannot be reported. |
-| `rebac.W019` | Warning | Names each enabled `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch that has no effect because `REBAC_AUDIT_ENABLED = False`. |
+| `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.

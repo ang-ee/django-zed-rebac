@@ -1,5 +1,6 @@
 """The master switch removes audit work without changing the operation."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -503,3 +504,89 @@ def test_audit_only_captures_and_statements_are_removed(operation, record_proper
         costs["False"]["materialized_relationships"] < costs["True"]["materialized_relationships"]
     )
     record_property(f"spec.audit_{operation}", costs)
+
+
+@pytest.mark.contract("AUDIT.master-runtime", "AUDIT.override-rows", "AUDIT.policy-write-row")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_override_save_keeps_one_audit_decision(enabled):
+    try:
+        permission = stored_policy()
+        row = SchemaOverride.objects.create(
+            kind="tighten",
+            target_ct=ContentType.objects.get_for_model(SchemaPermission),
+            target_pk=permission.pk,
+            expression="owner",
+            reason="before",
+        )
+        PermissionAuditEvent.objects.all().delete()
+        with override_settings(REBAC_AUDIT_ENABLED=enabled), ExitStack() as changes:
+
+            def flip(sender, **kwargs):
+                changes.enter_context(override_settings(REBAC_AUDIT_ENABLED=not enabled))
+
+            post_save.connect(flip, sender=SchemaOverride)
+            try:
+                with CaptureQueriesContext(connection) as captured:
+                    row.reason = "after"
+                    row.save()
+            finally:
+                post_save.disconnect(flip, sender=SchemaOverride)
+            assert_audit(enabled, captured, ["override.update", "schema.sync"])
+            if enabled:
+                event = PermissionAuditEvent.objects.get(kind="override.update")
+                assert event.before["reason"] == "before"
+                assert event.after["reason"] == "after"
+            PermissionAuditEvent.objects.all().delete()
+            with CaptureQueriesContext(connection) as captured:
+                row.reason = "next write"
+                row.save()
+            assert_audit(not enabled, captured, ["override.update", "schema.sync"])
+            if not enabled:
+                event = PermissionAuditEvent.objects.get(kind="override.update")
+                assert event.before["reason"] == "after"
+                assert event.after["reason"] == "next write"
+    finally:
+        reset_backend()
+
+
+@pytest.mark.contract("AUDIT.master-runtime", "AUDIT.tier3-mutation")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_touch_keeps_one_audit_decision(enabled):
+    with security_world(EXPIRING_ZED):
+        backend().write_relationships([TUPLE])
+        model = active_relationship_model()
+        changed = replace(TUPLE, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
+        with override_settings(REBAC_AUDIT_ENABLED=enabled), ExitStack() as changes:
+
+            def flip(sender, **kwargs):
+                changes.enter_context(override_settings(REBAC_AUDIT_ENABLED=not enabled))
+
+            post_save.connect(flip, sender=model)
+            try:
+                with CaptureQueriesContext(connection) as captured:
+                    write_relationships([changed])
+            finally:
+                post_save.disconnect(flip, sender=model)
+            assert_audit(enabled, captured, ["rel.grant"])
+            if enabled:
+                event = PermissionAuditEvent.objects.get()
+                assert event.before["expires_at"] is None
+                assert event.after["expires_at"] == changed.expires_at.isoformat()
+            assert model.objects.get().expires_at == changed.expires_at
+            PermissionAuditEvent.objects.all().delete()
+            with CaptureQueriesContext(connection) as captured:
+                write_relationships([TUPLE])
+            assert_audit(not enabled, captured, ["rel.grant"])
+            assert model.objects.get().expires_at is None
+
+
+@pytest.mark.contract("SCHEMA.W019", "SCHEMA.E028")
+@pytest.mark.parametrize("name", ["REBAC_AUDIT_BYPASSES", "REBAC_AUDIT_DENIALS"])
+@pytest.mark.parametrize("value", ["False", 0, None])
+def test_malformed_specific_switch_warning_describes_effective_value(name, value):
+    with override_settings(REBAC_AUDIT_ENABLED=False, **{name: value}):
+        issues = run_checks(tags=["rebac"], databases=["default"])
+    assert any(issue.id == "rebac.E028" and name in issue.msg for issue in issues)
+    warning = next(issue for issue in issues if issue.id == "rebac.W019" and issue.obj == name)
+    assert f"{name} is read as True" in warning.msg
+    assert "has no effect" in warning.msg

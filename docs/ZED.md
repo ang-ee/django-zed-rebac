@@ -1088,8 +1088,9 @@ emitted; existing rows and other audit kinds are unchanged.
 explicit `emit_audit_event` / `aemit_audit_event` calls. It overrides both bypass
 and denial audit switches; `rebac.W019` reports an enabled specific switch that
 has no effect. No audit statement or audit-only cleanup/TOUCH capture runs.
-Permission decisions, write gates and existing rows are unchanged. It is read at
-emission, including a deferred callback at commit; the default is `True`.
+Permission decisions, write gates, ordered relationship locks and existing rows
+are unchanged. Each operation carries one audit decision from preparation through
+emission; a deferred callback checks again at commit. The default is `True`.
 
 ### Celery tasks acting on behalf of users
 

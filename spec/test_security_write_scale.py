@@ -9,8 +9,17 @@ from django.apps import apps
 from django.core.management import call_command
 from django.db import connection, connections
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
-from rebac import ObjectRef, RelationshipTuple, SubjectRef, system_context, write_relationships
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    SubjectRef,
+    backend,
+    delete_relationships,
+    system_context,
+    write_relationships,
+)
 from rebac.backends import reset_backend
 from rebac.models import (
     PermissionAuditEvent,
@@ -18,6 +27,7 @@ from rebac.models import (
     RelationshipRegistry,
     active_relationship_model,
 )
+from rebac.types import RelationshipFilter
 from spec.app.models import Doc
 from spec.security import security_world
 
@@ -66,11 +76,13 @@ def populate():
     return doc
 
 
-def assert_retired():
+def assert_retired(audit_enabled, captured):
     assert not active_relationship_model().objects.exists()
     events = PermissionAuditEvent.objects.filter(kind="rel.revoke")
-    assert events.count() == COUNT
-    assert events.values("target_repr").distinct().count() == COUNT
+    assert events.count() == (COUNT if audit_enabled else 0)
+    assert events.values("target_repr").distinct().count() == (COUNT if audit_enabled else 0)
+    if not audit_enabled:
+        assert not any(PermissionAuditEvent._meta.db_table in q["sql"] for q in captured)
     assert not events.exclude(
         before={"caveat_name": "", "caveat_context": None, "expires_at": None}
     ).exists()
@@ -84,21 +96,28 @@ def assert_retired():
     "WRITE.cleanup-transactional",
     "AUDIT.tier3-mutation",
     "WRITE.audited-delete-chunks",
+    "AUDIT.master-switch",
 )
-def test_seventy_thousand_relationships_object_delete():
-    with security_world(ZED):
+@pytest.mark.parametrize("audit_enabled", [False, True])
+def test_seventy_thousand_relationships_object_delete(audit_enabled):
+    with security_world(ZED), override_settings(REBAC_AUDIT_ENABLED=audit_enabled):
         doc = populate()
-        with system_context(reason="large cleanup"):
+        with system_context(reason="large cleanup"), CaptureQueriesContext(connection) as captured:
             doc.delete()
-        assert_retired()
+        assert_retired(audit_enabled, captured)
 
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
 @pytest.mark.contract(
-    "SCHEMA.prune-stale", "AUDIT.sync-row", "AUDIT.tier3-mutation", "WRITE.audited-delete-chunks"
+    "SCHEMA.prune-stale",
+    "AUDIT.sync-row",
+    "AUDIT.tier3-mutation",
+    "WRITE.audited-delete-chunks",
+    "AUDIT.master-switch",
 )
-def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
+@pytest.mark.parametrize("audit_enabled", [False, True])
+def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch, audit_enabled):
     source = tmp_path / "permissions.zed"
     source.write_text(ZED)
     monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
@@ -106,8 +125,12 @@ def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
         call_command("rebac", "sync", stdout=StringIO())
         populate()
         source.write_text("definition spec/person {}\ndefinition spec/doc {}\n")
-        call_command("rebac", "sync", "--prune-stale", "--yes", stdout=StringIO())
-        assert_retired()
+        with (
+            override_settings(REBAC_AUDIT_ENABLED=audit_enabled),
+            CaptureQueriesContext(connection) as captured,
+        ):
+            call_command("rebac", "sync", "--prune-stale", "--yes", stdout=StringIO())
+        assert_retired(audit_enabled, captured)
     finally:
         reset_backend()
         # Match security_world: transaction-test teardown preserves sequences,
@@ -265,3 +288,98 @@ def test_overlapping_touch_batches_use_binary_collation(pair, record_property, a
         assert events.count() == (798 if audit_enabled else 0)
         assert events.filter(before__isnull=False).count() == (400 if audit_enabled else 0)
         assert events.values("target_repr").distinct().count() == (398 if audit_enabled else 0)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.slow
+@pytest.mark.contract(
+    "WRITE.touch-lock-order", "WRITE.audited-delete-chunks", "AUDIT.master-switch"
+)
+@pytest.mark.parametrize("audit_enabled", [False, True])
+@pytest.mark.parametrize("operation", ["cleanup", "filter-delete"])
+def test_delete_racing_touch_keeps_identity_lock_order(operation, audit_enabled, record_property):
+    # The identity in TOUCH's second lock batch is first in physical insertion
+    # order. A bare DELETE can lock it before waiting on TOUCH's first batch.
+    subjects = ["p100", *(f"p{i:03d}" for i in range(100))]
+    tuples = [
+        RelationshipTuple(
+            ObjectRef("spec/doc", "1"), "viewer", SubjectRef.of("spec/person", subject)
+        )
+        for subject in subjects
+    ]
+    with security_world(ZED), override_settings(REBAC_AUDIT_ENABLED=audit_enabled):
+        with system_context(reason="delete race fixture"):
+            Doc.objects.create(pk=1)
+        for tuple_ in tuples:
+            backend().write_relationships([tuple_])
+        model = active_relationship_model()
+        table = model._meta.db_table
+        first_locked = Event()
+        delete_started = Event()
+        delete_finished = Event()
+
+        def touch():
+            db = connections["default"]
+
+            def pause(execute, sql, params, many, context):
+                result = execute(sql, params, many, context)
+                if "FOR UPDATE" in sql and table in sql and not first_locked.is_set():
+                    first_locked.set()
+                    assert delete_started.wait(timeout=10)
+                    # Let DELETE acquire its preceding locks. A correctly
+                    # ordered delete waits on the first identity instead.
+                    delete_finished.wait(timeout=1)
+                return result
+
+            try:
+                with db.execute_wrapper(pause):
+                    write_relationships(tuples)
+            finally:
+                db.close()
+
+        def remove():
+            db = connections["default"]
+            if db.vendor == "postgresql":
+                # A heap scan is a valid DELETE plan. Select it for this
+                # connection so the race doesn't depend on table statistics
+                # accidentally choosing an index with a compatible order.
+                options = dict(db.settings_dict["OPTIONS"])
+                options["options"] = (
+                    options.get("options", "") + " -c enable_indexscan=off -c enable_bitmapscan=off"
+                )
+                db.settings_dict = {**db.settings_dict, "OPTIONS": options}
+
+            def rendezvous(execute, sql, params, many, context):
+                if table in sql and ("FOR UPDATE" in sql or sql.startswith("DELETE")):
+                    delete_started.set()
+                return execute(sql, params, many, context)
+
+            try:
+                if db.features.has_select_for_update:
+                    assert first_locked.wait(timeout=10)
+                with system_context(reason="delete race"), db.execute_wrapper(rendezvous):
+                    if operation == "cleanup":
+                        Doc._base_manager.get(pk=1).delete()
+                    else:
+                        delete_relationships(
+                            RelationshipFilter(resource_type="spec/doc", resource_id="1")
+                        )
+            finally:
+                delete_finished.set()
+                db.close()
+
+        if connection.features.has_select_for_update:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(touch), pool.submit(remove)]
+                for job in jobs:
+                    job.result(timeout=30)
+            record_property("spec.delete_touch_overlap", "concurrent row locks")
+        else:
+            write_relationships(tuples)
+            remove()
+            record_property("spec.delete_touch_overlap", "serialized: backend has no row locks")
+        assert model.objects.count() == 0
+        assert Doc._base_manager.filter(pk=1).exists() == (operation == "filter-delete")
+        events = PermissionAuditEvent.objects
+        assert events.filter(kind="rel.grant").count() == (101 if audit_enabled else 0)
+        assert events.filter(kind="rel.revoke").count() == (101 if audit_enabled else 0)

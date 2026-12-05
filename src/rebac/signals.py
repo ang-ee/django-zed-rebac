@@ -752,21 +752,22 @@ def _rebac_schema_cascade_revision(
     from .models.schema_write import SchemaQuerySet, SchemaRow, schema_index_write
 
     if not isinstance(origin, (SchemaRow, SchemaQuerySet)):
-        with schema_index_write(using):
+        with schema_index_write(using, auditing=instance._audit_decision) as auditing:
             SchemaGeneration.objects.advance(using=using)
-            instance._audit_change(created=False)
+            instance._audit_change(created=False, auditing=auditing)
 
 
 @receiver(pre_delete, sender="rebac.SchemaOverride")
 def _rebac_schema_cascade_begin(
     sender: type[Model], *, instance: Any, using: str, origin: Any = None, **_: Any
 ) -> None:
-    from .audit import _audit_enabled
-    from .models.schema_write import SchemaQuerySet, SchemaRow
+    from .models.schema_write import SchemaQuerySet, SchemaRow, schema_audit_decision
 
-    if _audit_enabled() and not isinstance(origin, (SchemaRow, SchemaQuerySet)):
-        # The target content type is gone after the delete; name it now.
-        instance._audit_target = instance._audit_target_repr()
+    if not isinstance(origin, (SchemaRow, SchemaQuerySet)):
+        instance._audit_decision = schema_audit_decision(using)
+        if instance._audit_decision:
+            # The target content type is gone after the delete; name it now.
+            instance._audit_target = instance._audit_target_repr()
 
 
 def _tracked_pre_save(
