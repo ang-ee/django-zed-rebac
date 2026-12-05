@@ -16,7 +16,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
-from django.db.models import Q
+from django.db.models import Q, Value
 from django.utils import timezone
 
 from rebac.actors import anonymous_actor, is_anonymous_actor
@@ -51,6 +51,8 @@ from rebac.schema.walker import (
 )
 from rebac.types import ObjectRef, SubjectRef, WildcardSubject
 
+from .conditions import possible_row
+from .predicate import Compiler
 from .program import CompileProgram, Key
 
 
@@ -181,7 +183,9 @@ class _Evaluator:
         # The caller's program of this schema, when it keeps one: building it walks the
         # whole schema.
         self.program = program if program is not None else CompileProgram.build(schema)
-        self.rows_cache: dict[tuple[ObjectRef, str, bool], tuple[_Edge, ...]] = {}
+        self.rows_cache: dict[tuple[ObjectRef, str, bool, str, bool], tuple[_Edge, ...]] = {}
+        self.candidates: dict[bool, Compiler] = {}
+        self.loaded_components: set[tuple[frozenset[Key], bool]] = set()
         self.conditions: dict[str, int] = {}
         self.exact: dict[tuple[ObjectRef, str, bool], int] = {}
 
@@ -216,6 +220,94 @@ class _Evaluator:
         self.conditions[edge.caveat_key] = value
         return value
 
+    def _candidate_compiler(self, constraint: bool) -> Compiler:
+        if constraint not in self.candidates:
+            self.candidates[constraint] = Compiler(
+                self.schema,
+                self.actor,
+                self.using,
+                program=self.program,
+                tagged=self.program.tagged,
+                now=Value(self.now),
+                constraint=constraint,
+            )
+        return self.candidates[constraint]
+
+    def _stored_edge(self, relation: Relation, row: Mapping[str, Any]) -> _Edge | None:
+        if row["expires_at"] is not None and row["expires_at"] <= self.now:
+            return None
+        source = _Edge(
+            SubjectRef.of(row["subject_type"], row["subject_id"], row["subject_relation"]),
+            row["caveat_name"],
+            row["caveat_context"],
+            row["caveat_key"],
+        )
+        candidate_row = SimpleNamespace(
+            subject_type=source.subject.subject_type,
+            subject_id=source.subject.subject_id,
+            optional_subject_relation=source.subject.optional_relation,
+            expires_at=row["expires_at"],
+            caveat_name=source.caveat_name,
+        )
+        return source if relationship_row_allowed_by_relation(relation, candidate_row) else None
+
+    @staticmethod
+    def _ordered_rows(rows: list[_Edge]) -> tuple[_Edge, ...]:
+        return tuple(
+            sorted(
+                rows,
+                key=lambda edge: (str(edge.subject), edge.caveat_name, str(edge.caveat_context)),
+            )
+        )
+
+    def _component_rows(self, component: frozenset[Key], constraint: bool) -> None:
+        """Read possible edges once, without repeating the recursive SQL closure."""
+        if (component, constraint) in self.loaded_components:
+            return
+        compiler = self._candidate_compiler(constraint)
+        declarations: dict[Key, Relation] = {}
+        selected = Q(pk__in=[])
+        for type_, name in sorted(component):
+            definition = self.schema.get_definition(type_)
+            assert definition is not None
+            relation = find_relation(definition, name)
+            assert relation is not None
+            declarations[type_, name] = relation
+            selected |= Q(resource_type=type_, relation=name) & possible_row(
+                compiler, relation, constraint=constraint
+            )
+        rows = compiler.statement(
+            cast(Any, active_relationship_model().objects.using(self.using))
+            .wire_projection()
+            .filter(selected)
+            .values(
+                "resource_type",
+                "resource_id",
+                "relation",
+                "subject_type",
+                "subject_id",
+                "subject_relation",
+                "caveat_name",
+                "caveat_context",
+                "caveat_key",
+                "expires_at",
+            )
+        )
+        grouped: dict[tuple[ObjectRef, str, bool, str, bool], list[_Edge]] = {}
+        for row in rows.iterator(chunk_size=1000):
+            declaration = declarations[row["resource_type"], row["relation"]]
+            if (source := self._stored_edge(declaration, row)) is not None:
+                cache_key = (
+                    ObjectRef(row["resource_type"], row["resource_id"]),
+                    row["relation"],
+                    True,
+                    "",
+                    constraint,
+                )
+                grouped.setdefault(cache_key, []).append(source)
+        self.rows_cache.update({key: self._ordered_rows(value) for key, value in grouped.items()})
+        self.loaded_components.add((component, constraint))
+
     def _rows(
         self,
         resource: ObjectRef,
@@ -223,12 +315,18 @@ class _Evaluator:
         definition: Definition,
         *,
         membership: bool = False,
+        target: str = "",
+        constraint: bool = False,
     ) -> tuple[_Edge, ...]:
-        # Arrows and enumeration need every target; membership needs only
-        # direct actor/wildcard rows and sets that may contain the actor.
-        cache_key = resource, relation.name, membership
+        # Membership and arrows need only targets that may contain the actor;
+        # enumeration retains all rows in its own cache.
+        cache_key = resource, relation.name, membership, target, constraint
         if cache_key in self.rows_cache:
             return self.rows_cache[cache_key]
+        dispatch = resource.resource_type, relation.name
+        if membership and dispatch in self.program.stored_sets:
+            self._component_rows(self.program.components[dispatch], constraint)
+            return self.rows_cache.get(cache_key, ())
         result: list[_Edge] = []
         backing = relation.backing
         if isinstance(backing, FieldBinding):
@@ -285,48 +383,25 @@ class _Evaluator:
                 .for_resource(resource.resource_type, resource.resource_id)
                 .filter(relation=relation.name)
                 .wire_projection()
-            )
-            if membership:
-                rows = rows.filter(
-                    ~Q(subject_relation="")
-                    | Q(
-                        subject_type=self.actor.subject_type,
-                        subject_id__in=[self.actor.subject_id, "*"],
-                    )
+                .values(
+                    "subject_type",
+                    "subject_id",
+                    "subject_relation",
+                    "caveat_name",
+                    "caveat_context",
+                    "caveat_key",
+                    "expires_at",
                 )
-            rows = rows.values(
-                "subject_type",
-                "subject_id",
-                "subject_relation",
-                "caveat_name",
-                "caveat_context",
-                "caveat_key",
-                "expires_at",
             )
+            if membership or target:
+                compiler = self._candidate_compiler(constraint)
+                rows = compiler.statement(
+                    rows.filter(possible_row(compiler, relation, target, constraint=constraint))
+                )
             for row in rows.iterator(chunk_size=1000):
-                if row["expires_at"] is not None and row["expires_at"] <= self.now:
-                    continue
-                source = _Edge(
-                    SubjectRef.of(row["subject_type"], row["subject_id"], row["subject_relation"]),
-                    row["caveat_name"],
-                    row["caveat_context"],
-                    row["caveat_key"],
-                )
-                candidate_row = SimpleNamespace(
-                    subject_type=source.subject.subject_type,
-                    subject_id=source.subject.subject_id,
-                    optional_subject_relation=source.subject.optional_relation,
-                    expires_at=row["expires_at"],
-                    caveat_name=source.caveat_name,
-                )
-                if relationship_row_allowed_by_relation(relation, candidate_row):
+                if (source := self._stored_edge(relation, row)) is not None:
                     result.append(source)
-        value = tuple(
-            sorted(
-                result,
-                key=lambda edge: (str(edge.subject), edge.caveat_name, str(edge.caveat_context)),
-            )
-        )
+        value = self._ordered_rows(result)
         self.rows_cache[cache_key] = value
         return value
 
@@ -370,7 +445,9 @@ class _Evaluator:
         if relation is None:
             return 0
         result = 0
-        for row in self._rows(resource, relation, definition, membership=True):
+        for row in self._rows(
+            resource, relation, definition, membership=True, constraint=constraint
+        ):
             direct = not row.subject.optional_relation and row.subject == self.actor
             wildcard = (
                 (constraint or not self.actor.optional_relation)
@@ -385,10 +462,10 @@ class _Evaluator:
                 if row.subject.optional_relation
                 else 0
             )
-            arm = self.diagram.apply(
-                "and", self._condition(row), 1 if direct or wildcard else member
-            )
-            result = self.diagram.apply("or", result, arm)
+            member = 1 if direct or wildcard else member
+            if member:
+                arm = self.diagram.apply("and", self._condition(row), member)
+                result = self.diagram.apply("or", result, arm)
         return result
 
     def _component(
@@ -407,7 +484,7 @@ class _Evaluator:
         pending = [root]
         values: dict[tuple[ObjectRef, str, bool], int] = {}
         parents: dict[
-            tuple[ObjectRef, str, bool], list[tuple[tuple[ObjectRef, str, bool], int]]
+            tuple[ObjectRef, str, bool], list[tuple[tuple[ObjectRef, str, bool], _Edge]]
         ] = {}
         while pending:
             key = pending.pop()
@@ -422,15 +499,18 @@ class _Evaluator:
             relation = find_relation(definition, relation_name)
             assert relation is not None
             value = int(self.actor == SubjectRef(obj, relation_name))
-            for row in self._rows(obj, relation, definition, membership=True):
-                condition = self._condition(row)
-                if not condition:
-                    continue
+            for row in self._rows(
+                obj, relation, definition, membership=True, constraint=constraint
+            ):
+                # Reserve the traversal's variable order without allocating a
+                # diagram node. A dead child never materializes its condition.
+                if row.caveat_name:
+                    self.variables.setdefault(f"caveat:{row.caveat_key}", len(self.variables))
                 subject = row.subject
                 target = subject.subject_type, subject.optional_relation
                 if subject.optional_relation and target in component:
                     child = subject.object, subject.optional_relation, constraint
-                    parents.setdefault(child, []).append((key, condition))
+                    parents.setdefault(child, []).append((key, row))
                     pending.append(child)
                     continue
                 member = (
@@ -445,18 +525,21 @@ class _Evaluator:
                         )
                     )
                 )
-                value = self.diagram.apply(
-                    "or", value, self.diagram.apply("and", condition, member)
-                )
+                if member:
+                    value = self.diagram.apply(
+                        "or", value, self.diagram.apply("and", self._condition(row), member)
+                    )
             values[key] = value
         changed = deque(key for key, value in values.items() if value)
         queued = set(changed)
         while changed:
             child = changed.popleft()
             queued.remove(child)
-            for parent, condition in parents.get(child, ()):
+            for parent, row in parents.get(child, ()):
                 value = self.diagram.apply(
-                    "or", values[parent], self.diagram.apply("and", condition, values[child])
+                    "or",
+                    values[parent],
+                    self.diagram.apply("and", self._condition(row), values[child]),
                 )
                 if value != values[parent]:
                     values[parent] = value
@@ -488,10 +571,13 @@ class _Evaluator:
             if relation is None:
                 return 0
             result = 0
-            for row in self._rows(resource, relation, definition):
+            for row in self._rows(
+                resource, relation, definition, target=expr.target, constraint=constraint
+            ):
                 target = self.node(row.subject.object, expr.target, seen, visits, constraint)
-                arm = self.diagram.apply("and", self._condition(row), target)
-                result = self.diagram.apply("or", result, arm)
+                if target:
+                    arm = self.diagram.apply("and", self._condition(row), target)
+                    result = self.diagram.apply("or", result, arm)
             return result
         if isinstance(expr, PermBinOp):
             left = self.expression(expr.left, definition, resource, seen, visits, constraint)

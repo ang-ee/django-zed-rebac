@@ -13,7 +13,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-from django.db.models import Q
+from django.db.models import F, Q, Value
+from django.db.models.functions import Concat, StrIndex
+from django.db.models.lookups import GreaterThan
 
 from rebac.compile import formulas as conditions
 from rebac.models import active_relationship_model
@@ -26,8 +28,99 @@ from rebac.schema.ast import (
     Schema,
     is_builtin_reference,
 )
+from rebac.types import SubjectRef
+
+from .predicate import At, Bound, Compiler
+from .program import CompileProgram
 
 type Key = tuple[str, str]
+
+
+def possible_row(
+    compiler: Compiler, relation: Relation, target: str = "", *, constraint: bool = False
+) -> Q:
+    """Rows whose target may contain the actor, with every caveat undecided.
+
+    ``target`` names an arrow's destination. Otherwise the row is a membership
+    edge. This is an upper bound only: it can discard a row, never grant one.
+    """
+    possible = Q(pk__in=[])
+    for allowed in relation.allowed_subjects:
+        shape = Q(subject_type=allowed.type, subject_relation=allowed.relation)
+        destination = target or allowed.relation
+        if destination:
+            possible |= shape & compiler.holds(
+                (allowed.type, destination),
+                At(allowed.type, F("subject_id"), None, False),
+                Bound.UPPER,
+            )
+        elif allowed.type == compiler.actor.subject_type:
+            ids = [compiler.actor.subject_id] if not compiler.actor.optional_relation else []
+            # Preparation uses constraint mode to cover exclusions too. The
+            # final compiled predicate still applies the exact wildcard rule.
+            if not compiler.actor.optional_relation or constraint:
+                ids.append("*")
+            possible |= shape & Q(subject_id__in=ids)
+    return possible
+
+
+def _relation_uses(schema: Schema, root: Key) -> dict[Key, set[str]]:
+    """Membership and arrow destinations that consume each tuple relation."""
+    uses: dict[Key, set[str]] = {}
+    visited: set[Key] = set()
+
+    def expression(type_: str, expr: PermExpr) -> None:
+        if isinstance(expr, PermRef):
+            node((type_, expr.name))
+        elif isinstance(expr, PermBinOp):
+            expression(type_, expr.left)
+            expression(type_, expr.right)
+        elif isinstance(expr, PermArrow):
+            definition = schema.get_definition(type_)
+            if definition is None:
+                return
+            relation = next((r for r in definition.relations if r.name == expr.via), None)
+            if relation is not None:
+                uses.setdefault((type_, expr.via), set()).add(expr.target)
+                for allowed in relation.allowed_subjects:
+                    node((allowed.type, expr.target))
+
+    def node(key: Key) -> None:
+        if key in visited:
+            return
+        visited.add(key)
+        definition = schema.get_definition(key[0])
+        if definition is None:
+            return
+        permission = schema.get_permission(*key)
+        if permission is not None:
+            expression(key[0], permission.expression)
+            return
+        relation = next((r for r in definition.relations if r.name == key[1]), None)
+        if relation is not None:
+            uses.setdefault(key, set()).add("")
+            for allowed in relation.allowed_subjects:
+                if allowed.relation:
+                    node((allowed.type, allowed.relation))
+
+    node(root)
+    return uses
+
+
+def _keys_q(field: str, keys: frozenset[str]) -> Q:
+    """Keep the number of SQL parameters bounded even for large decided sets."""
+    if len(keys) <= 128:
+        return Q(**{f"{field}__in": tuple(sorted(keys))})
+    # Delimit both sides so an absent key, a prefix or the empty key cannot
+    # match. These are opaque write-owned hex digests, not SQL fragments.
+    return Q(
+        GreaterThan(
+            StrIndex(
+                Value("," + ",".join(sorted(keys)) + ","), Concat(Value(","), F(field), Value(","))
+            ),
+            Value(0),
+        )
+    )
 
 
 def reachable_relations(schema: Schema, key: Key) -> frozenset[Key]:
@@ -115,6 +208,8 @@ class CaveatVerdicts:
         context: Mapping[str, Any] | None,
         using: str,
         caveated: frozenset[Key] | None = None,
+        actor: SubjectRef | None = None,
+        program: CompileProgram | None = None,
     ) -> CaveatVerdicts:
         """Decide the caveat instances ``key`` reaches.
 
@@ -126,18 +221,42 @@ class CaveatVerdicts:
         if not caveated:
             return cls(frozenset(), frozenset(), {})
 
+        compiler = (
+            Compiler(
+                schema,
+                actor,
+                using,
+                program=program,
+                constraint=True,
+                tagged=program.tagged if program is not None else None,
+            )
+            if actor is not None
+            else None
+        )
+        uses = _relation_uses(schema, key) if compiler is not None else {}
         selected = Q(pk__in=[])
         for type_, relation in sorted(caveated):
-            selected |= Q(resource_type=type_, relation=relation)
+            rows_for_relation = Q(resource_type=type_, relation=relation)
+            if compiler is not None:
+                definition = schema.get_definition(type_)
+                assert definition is not None
+                declaration = next(r for r in definition.relations if r.name == relation)
+                possible = Q(pk__in=[])
+                for target in sorted(uses.get((type_, relation), ())):
+                    possible |= possible_row(compiler, declaration, target, constraint=True)
+                rows_for_relation &= possible
+            selected |= rows_for_relation
         rows = (
             cast(Any, active_relationship_model().objects.using(using))
+            .wire_projection()
             .filter(selected)
             .exclude(caveat_name="")
-            .wire_projection()
             .order_by()
             .values_list("caveat_name", "caveat_context", "caveat_key")
             .distinct()
         )
+        if compiler is not None:
+            rows = compiler.statement(rows)
         seen: set[str] = set()
         true_keys: set[str] = set()
         false_keys: set[str] = set()
@@ -175,7 +294,7 @@ class CaveatVerdicts:
             unconditional = Q(**{name: ""})
             if not self.true_keys:
                 return unconditional
-            return unconditional | Q(**{f"{digest}__in": tuple(sorted(self.true_keys))})
+            return unconditional | _keys_q(digest, self.true_keys)
         if not self.false_keys:
             return Q()
-        return ~Q(**{f"{digest}__in": tuple(sorted(self.false_keys))})
+        return ~_keys_q(digest, self.false_keys)

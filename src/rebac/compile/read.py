@@ -447,7 +447,13 @@ class _Operation:
             if caveated is None:
                 caveated = self.policy.caveated[key] = caveated_relations(self.policy.schema, key)
             found = self._verdicts[key] = CaveatVerdicts.prepare(
-                self.policy.schema, key, context=self.context, using=self.using, caveated=caveated
+                self.policy.schema,
+                key,
+                context=self.context,
+                using=self.using,
+                caveated=caveated,
+                actor=self.actor if self.actor.subject_id else None,
+                program=self.policy.program,
             )
         return found
 
@@ -1589,7 +1595,6 @@ def _check_chunk(
 ) -> list[CheckResult]:
     """The point checks of up to ``_BULK`` items, by three statements at most."""
     operations: dict[tuple[SubjectRef, Hashable], _Operation] = {}
-    prepared: dict[tuple[Key, Hashable], CaveatVerdicts] = {}
     asked: list[tuple[_Operation, Key, str]] = []
     for item in items:
         context = _ctx_key(dict(item.context)) if item.context else ()
@@ -1599,12 +1604,6 @@ def _check_chunk(
             if context is not None:
                 operations[item.subject, context] = operation
         key = item.resource.resource_type, item.action
-        if context is not None and key not in operation._verdicts:
-            # Verdicts depend on the permission and the context, not on the actor.
-            if (key, context) in prepared:
-                operation.adopt(key, prepared[key, context])
-            else:
-                prepared[key, context] = operation.verdicts(key)
         asked.append((operation, key, item.resource.resource_id))
     # The row types every bound of the chunk compiles with: one read per
     # resource type and set of columns.

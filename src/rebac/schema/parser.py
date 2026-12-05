@@ -564,11 +564,22 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     """Find free CEL identifiers in cel-python's syntax tree."""
     from typing import Any
 
-    from ..caveats import _load_celpy
+    from ..caveats import _environment
     from ..errors import CaveatUnsupportedError
 
+    # CEL language definition: KEYWORD and RESERVED are not identifiers,
+    # even when cel-python's activation happens to accept their spelling.
+    reserved = set(
+        "true false null in as break const continue else for function if import "
+        "let loop package namespace return var void while".split()
+    )
+    if forbidden := declared & reserved:
+        return [
+            f"caveat {caveat_name}: parameter {name!r} is a CEL reserved word"
+            for name in sorted(forbidden)
+        ]
     try:
-        environment = _load_celpy().Environment()
+        environment = _environment()
         tree = environment.compile(expression)
     except CaveatUnsupportedError as exc:
         return [f"caveat {caveat_name}: {exc}"]

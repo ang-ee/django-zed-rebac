@@ -98,6 +98,12 @@ rows: update or delete those rows through the ORM first, or delete under
 - The caveats extra requires `cel-python>=0.4,<0.6` for its evaluator and activation
   internals. Unbindable parameter names such as `google` are refused at schema load.
 
+- The caveats extra now requires `cel-python>=0.5,<0.6`: 0.4 can grant when a
+  macro operand errors; the upper bound protects the evaluator internals we use.
+  Rename CEL reserved-word parameters before upgrading. Typed JSON inputs are
+  checked recursively; bytes require base64 and timestamps require RFC 3339.
+  Numeric range and sub-microsecond precision refusals are documented divergences.
+
 ### Corrected contract
 
 - A write never widens what anyone can do (invariant 5d, proposal 0011). A
@@ -152,6 +158,12 @@ rows: update or delete those rows through the ORM first, or delete under
   locks in relationship identity order.
 - Registered `@rebac_subject` Django models supply identity mappings for canonical subject validation, reverse subject lookup and permission read compilation.
 - Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`. Added `omitted_fields()` for serializers.
+
+- `any` inputs become CEL values, fixing false allows from map presence checks.
+  CEL environment creation preserves the application's recursion limit.
+- Irrelevant caveated subject sets and arrow targets are filtered together before
+  residual reduction. Caveat preparation is scoped to actor-relevant rows; large
+  decided key sets no longer overflow SQL parameter limits.
 
 ## [0.41.4] — 2026-12-03
 

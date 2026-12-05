@@ -771,9 +771,15 @@ denies, and `a || b` with `a=true` allows. Conditional answers name only
 inputs still needed by the remaining expression.
 
 Missing parameters remain unknown even when named `type`, `string`, `int` or
-another CEL built-in. Unbindable package-prefix names such as `google` are
-refused when loading the schema. Map and list context is converted recursively
+another CEL built-in. CEL reserved words (`true`, `in`, `for`, etc.) and
+unbindable package-prefix names such as `google` are refused when loading the
+schema. `any`, map and list context is converted recursively
 to CEL values: `!has(attrs.blocked)` with `attrs={"blocked": true}` denies.
+Collection element types are checked recursively; strings and booleans require
+their JSON types. Numeric parameters accept numbers and decimal strings, with
+no fractional part for integers. Bytes are base64 strings, timestamps are
+RFC 3339 strings, and durations use units from `h` to `ns` (`"1h30m"`).
+Invalid supplied types raise even when a Boolean branch would discard the value.
 Full and partial contexts share branch evaluation, so a decided Boolean branch
 can discard a macro error in the other branch.
 
@@ -785,8 +791,8 @@ budget. Independent caveats in data others write on the path can trigger it.
 Supplying deciding context can avoid that residual. Enumeration continues to
 return only definite grants; DRF object permission checks deny (HTTP 403 for
 authenticated callers), while an object excluded by queryset scoping is 404.
-For the known-error-beside-unknown CEL difference from SpiceDB,
-see [the residual budget](./ARCHITECTURE.md#compiled-permissions--the-localbackend-read-path).
+For numeric and time precision limits and the known-error-beside-unknown CEL
+difference from SpiceDB, see [the deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite-planned).
 
 **`LocalBackend` caveat support.** Backed by [`cel-python`](https://pypi.org/project/cel-python/). Most CEL types work out of the box (`int`, `string`, `bool`, `list`, `map`, `timestamp`, `duration`). The `ipaddress` type is **not** in `cel-python`'s built-ins — `LocalBackend` raises `CaveatUnsupportedError`. Rewrite the caveat to take strings and do CIDR matching server-side, or move to the future `SpiceDBBackend` once it lands.
 Schema checks parse CEL with cel-python and validate only free identifiers

@@ -5,6 +5,8 @@ from time import monotonic
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory, force_authenticate
 from rest_framework.views import APIView
@@ -197,6 +199,93 @@ def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_pr
         elapsed = monotonic() - started
         record_property("spec.volume_check_seconds", round(elapsed, 3))
         assert elapsed < 5, elapsed
+
+
+@pytest.mark.parametrize("kind", ["sets", "arrows"])
+@pytest.mark.parametrize("count", [128, pytest.param(30_000, marks=pytest.mark.slow)])
+def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property, kind, count):
+    owner = "spec/group:root#member" if kind == "sets" else "spec/doc:1#grp"
+    qualifier = "#member" if kind == "sets" else ""
+    facts = [
+        edge(f"{owner}@spec/group:g{index}{qualifier}", caveat="flag", context=(("n", index),))
+        for index in range(count)
+    ]
+    # Some targets have members, but they contain another actor. The remaining
+    # targets are empty. Neither kind can contribute to this actor's residual.
+    facts.extend(edge(f"spec/group:g{index}#member@auth/user:2") for index in range(0, count, 1000))
+    facts.extend(
+        [
+            edge("spec/doc:1#reader@spec/group:root#member"),
+            edge("spec/doc:1#reader@auth/user:1", caveat="flag", context=(("n", -1),)),
+        ]
+    )
+    scenario = world(
+        """
+        caveat flag(on bool, n int) { on && n >= -1 }
+        definition auth/user {}
+        definition spec/group {
+            relation member: auth/user | spec/group#member with flag
+        }
+        definition spec/doc {
+            relation reader: spec/group#member | auth/user with flag
+            relation grp: spec/group with flag
+            permission read = (reader + grp->member)
+        }
+        """,
+        facts,
+        [Row("spec/doc", "1")],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    actor = subject("auth/user:1")
+    start = monotonic()
+    expected = oracle.decision(actor, "read", "spec/doc", "1")
+    record_property("spec.irrelevant_oracle_seconds", round(monotonic() - start, 3))
+    assert expected == ("CONDITIONAL_PERMISSION", ("on",))
+    with materialize(scenario), library.observation_scope():
+        start = monotonic()
+        with CaptureQueriesContext(connection) as queries:
+            assert library.decision(actor, "read", "spec/doc", "1") == expected
+            answer = backend().check_bulk_permissions(
+                [CheckItem(SubjectRef.of("auth/user", "1"), "read", ObjectRef("spec/doc", "1"))]
+            )[0]
+            assert (answer.result.value, answer.conditional_on) == expected
+        elapsed = monotonic() - start
+        record_property("spec.irrelevant_seconds", round(elapsed, 3))
+        record_property("spec.irrelevant_statements", len(queries))
+        assert len(queries) <= 24, len(queries)
+        assert elapsed < 5, elapsed
+
+
+@pytest.mark.slow
+def test_many_decided_caveat_instances_fit_one_check(oracle_channel, record_property):
+    # Every instance is relevant to this actor somewhere. A SQL placeholder per
+    # decided key overflows SQLite even when the point question names one row.
+    scenario = world(
+        """
+        caveat flag(on bool, n int) { on && n >= 0 }
+        definition auth/user {}
+        definition spec/item {
+            relation reader: auth/user with flag
+            permission read = reader
+        }
+        """,
+        [
+            edge(f"spec/item:{index}#reader@auth/user:1", caveat="flag", context=(("n", index),))
+            for index in range(33_000)
+        ],
+    )
+    actor = subject("auth/user:1")
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        started = monotonic()
+        for on in (True, False):
+            context = {"on": on}
+            assert library.decision(actor, "read", "spec/item", "0", context) == (
+                oracle.decision(actor, "read", "spec/item", "0", context)
+            )
+        record_property("spec.many_instances_seconds", round(monotonic() - started, 3))
 
 
 def test_membership_cache_does_not_filter_arrow_or_enumeration(oracle_channel):

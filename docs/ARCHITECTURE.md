@@ -1630,9 +1630,16 @@ on a cyclic row receives the diagnostic denial instead of a depth error.
 For caveats, a declared parameter with a `None` value is missing even when
 its key exists. Missing parameters are explicitly bound as unknown, even when
 their names also denote CEL types or functions (`type`, `int`, `size`, etc.).
-Parameters that cel-python cannot bind, such as the package prefix `google`,
-are refused at schema load with an error naming the parameter. Map and list
-parameters, including nested values, are converted from JSON to CEL values.
+CEL reserved words and parameters that cel-python cannot bind, such as the
+package prefix `google`, are refused at schema load with an error naming the
+parameter. `any`, map and list parameters, including nested values, are
+converted from JSON to CEL values. Declared collection element types are
+checked recursively. Booleans and strings require their JSON types; numbers
+accept numeric values and decimal strings, with integral values required for
+`int` and `uint`. Bytes require base64 strings, timestamps require RFC 3339
+strings, and durations require Go duration strings (hours through nanoseconds).
+Invalid values raise `CaveatUnsupportedError`, even in an unused branch.
+Creating a CEL environment preserves the application's recursion limit.
 With all inputs supplied, a CEL lookup or function failure raises
 `CaveatUnsupportedError` unless a decided Boolean branch discards it; it is not
 a missing parameter. Full and partial
@@ -3038,9 +3045,13 @@ A backed relation carries no caveat, so conditions exist only on tuples. A
 statement cannot evaluate CEL. When a caveated relation is in reach of the
 permission being evaluated, through references, arrows and subject sets, the
 operation reads the distinct caveat instances of those relations in one
-query: name, pinned context and `caveat_key`. It decides each instance in
+query: name, pinned context and `caveat_key`. For a fixed actor, a compiled
+upper bound first excludes direct rows for other actors and subject-set or
+arrow targets that cannot contain that actor. A correlated actor column needs
+all candidate instances. It decides each remaining instance in
 Python against the pinned and the supplied context, and binds the decided
-keys into the statement:
+keys into the statement. Large key sets use one delimited text value and
+Django's string-position expression, avoiding a SQL parameter per key:
 
 - a tuple is in a **lower** bound when it has no caveat or its key was
   decided true;
@@ -3092,9 +3103,14 @@ cannot become an allow.
 Each residual has a hard budget of 100,000 nonterminal Boolean diagram nodes
 and 200,000 distinct uncached Boolean reductions. Only new nodes and new
 reductions consume these limits; row reads, graph visits, terminal operations
-and cached reductions do not. Ordinary data volume cannot exhaust this budget.
-Stored membership walks read only the actor, its wildcard and subject sets; arrows
-and subject enumeration read all their source rows in a separate cache.
+and cached reductions do not. Rows for other actors and unreachable subject-set
+or arrow targets consume no diagram nodes. Compiled upper bounds remove those
+targets together, without a statement per target. Each exact stored membership
+component reads its actor-relevant edges in one compiled query and reuses those
+rows throughout the residual, rather than rebuilding the closure at each group.
+Conditions are reduced only
+after their target contributes a nonzero residual. Membership, arrow targets
+and subject enumeration have distinct row caches; enumeration remains unfiltered.
 Exhaustion raises
 `PermissionDepthExceeded`, in point checks, bulk checks and preflight hops
 alike; it never becomes an allow or a guessed denial. This bound also applies
@@ -3114,7 +3130,8 @@ without `b`. Missing names come only from the remaining undecided expression:
 `(a && b) || c` with `a=false` needs `c`, not `b`. Pinned context still wins,
 and a pinned or supplied `None` still means missing.
 The evaluator uses cel-python's `Evaluator`, activation and macro internals;
-the caveats extra requires `cel-python>=0.4,<0.6`. The upper bound excludes
+the caveats extra requires `cel-python>=0.5,<0.6`. Version 0.4 can incorrectly
+grant when a macro operand errors. The upper bound excludes
 the next unverified minor release after 0.5.
 
 A type whose model is unmanaged has no table the library reads without being
@@ -3125,7 +3142,7 @@ model still reads it.
 ##### Bulk checks
 
 `check_bulk_permissions()` shares one policy and the caveat verdicts
-of items with the same permission and context. Up to 50 lower-bound checks
+of items with the same actor, permission and context. Up to 50 lower-bound checks
 are columns of one SQL statement over the generation row. The items that
 remain undecided receive upper-bound and depth probes. A batch is split
 when its SQL text exceeds about 64 KB; each predicate retains its actor
@@ -5163,6 +5180,14 @@ SpiceDB itself. **Planned; not part of the current build.**
     diagrams in caveated stored subject-set components;
   - CEL package-prefix parameter names that cel-python cannot bind (currently
     `google`) are refused at schema load, although SpiceDB accepts them;
+  - caveat conversion refuses integers outside the signed 64-bit range (also
+    the upper limit for `uint` context), fractional numeric strings that
+    SpiceDB rounds to integers (`"1.000000000000000000001"`), and numeric strings
+    yielding non-finite doubles. SpiceDB saturates out-of-range integers and
+    accepts infinity; local checks raise `CaveatUnsupportedError` instead;
+  - timestamps and durations with nonzero sub-microsecond precision, and
+    timestamps outside Python's datetime range (year zero or an offset of
+    24 hours), raise `CaveatUnsupportedError`. SpiceDB accepts these inputs;
   - a known CEL operand that errors beside an unknown operand can remain
     `CONDITIONAL_PERMISSION` locally where SpiceDB reports an evaluation error.
     For example, `(1 / n) > m` with only `n=0` needs `m` locally. This
