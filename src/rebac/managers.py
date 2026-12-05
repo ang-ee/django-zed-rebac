@@ -2850,28 +2850,35 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         update_fields: Collection[str] | None = None,
         unique_fields: Collection[str] | None = None,
     ) -> list[T]:
+        """Django's, gating the backed edges of the rows it inserts.
+
+        Every row is gated as an insert of its watched columns, under the
+        ambient actor (a ``RebacMixin`` row's own pin). An upsert whose
+        ``update_fields`` name a watched column is refused unless bypassed:
+        the inserted row cannot name the stored edge it would replace. A
+        ``RebacMixin`` model's base manager checks no ``create``, as Django's
+        infrastructure writes.
+        """
         from .actors import bypassing
         from .audit import audit_denials
-        from .mixins import RebacMixin
         from .signals import _gate_backed_rows
         from .watch import gate_policy, lineage_watch, model_write
 
         self._for_write = True
         candidates = list(objs)
         with audit_denials(), model_write(model=self.model, using=self.db) as watched:
-            if not issubclass(self.model, RebacMixin):
-                policy = gate_policy(self.db) if watched else None
-                if update_conflicts and update_fields and not bypassing() and policy is not None:
-                    watch = lineage_watch(policy.watched, self.model)
-                    if watch is not None and any(
-                        {field.name, field.attname} & set(update_fields) & watch.fields
-                        for field in self.model._meta.concrete_fields
-                    ):
-                        raise PermissionDenied(
-                            "Conflicting bulk create cannot check both sides of a backed edge; "
-                            "use checked saves or sudo."
-                        )
-                _gate_backed_rows(candidates, using=self.db, bypass=bypassing())
+            policy = gate_policy(self.db) if watched else None
+            if update_conflicts and update_fields and not bypassing() and policy is not None:
+                watch = lineage_watch(policy.watched, self.model)
+                if watch is not None and any(
+                    {field.name, field.attname} & set(update_fields) & watch.fields
+                    for field in self.model._meta.concrete_fields
+                ):
+                    raise PermissionDenied(
+                        "Conflicting bulk create cannot check both sides of a backed edge; "
+                        "use checked saves or sudo."
+                    )
+            _gate_backed_rows(candidates, using=self.db, bypass=bypassing())
             return super().bulk_create(
                 candidates,
                 batch_size,

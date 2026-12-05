@@ -508,19 +508,18 @@ def delete_collected(
     owner's actor, before any row is removed; the root rows its owner already
     checked are covered. ``pre_delete`` skips the rows covered here. The
     backed-edge gate decides on the whole collection first, under the same
-    actor (``signals._gate_collection``). The collection is forced, so that
+    actor (``signals._gate_collection``). Collection is forced for the rows a
+    gate or the identity cleanup reads (``signals._GateCollector``): their
     ``DB_CASCADE`` dependants are collected rather than removed by the
-    database past the gates, and no row is fast-deleted unseen.
+    database past the gates, and none of them is fast-deleted unseen. Rows no
+    gate reads keep Django's fast delete and ``DB_CASCADE``.
     """
-    from django.db.models.deletion import Collector
-
-    from .backends import backend
-    from .errors import MissingActorError, PermissionDenied
-    from .signals import _gate_collection
+    from .signals import _gate_collection, _GateCollector
+    from .watch import gate_policy
 
     scope = delete_scope(origin, using)
     assert scope is not None
-    collector = Collector(using=using, origin=origin, force_collection=True)
+    collector = _GateCollector(using, origin, gate_policy(using))
     if isinstance(rows, models.QuerySet):
         cast(Any, rows)._not_support_combined_queries("delete")
         if rows.query.is_sliced:
@@ -544,49 +543,20 @@ def delete_collected(
             )
         collector.collect(cast(Any, [rows]), keep_parents=keep_parents)
     _gate_collection(collector, actor=scope.actor, bypass=scope.unscoped)
-    for model, instances in sorted(
-        collector.data.items(), key=lambda item: item[0]._meta.label_lower
-    ):
-        if not issubclass(model, RebacMixin):
-            continue
-        resource_type = model_resource_type(model)
-        if resource_type is None:
-            continue
-        covered = scope.covered_pks.setdefault(model, set())
-        if isinstance(origin, models.QuerySet):
-            if model is origin.model:
-                covered.update(scope.root_pks)
-        elif model is type(origin):
-            covered.add(origin.pk)
-        candidates = [instance for instance in instances if instance.pk not in covered]
-        if not candidates:
-            continue
-        if scope.unscoped or not scope.checks_delete:
-            covered.update(instance.pk for instance in candidates)
-            continue
-        if scope.actor is None:
-            raise MissingActorError("Cascaded delete has no actor.")
-        identity = resource_id_attr(model)
-        identities = {str(getattr(instance, identity)): instance.pk for instance in candidates}
-        granted = backend().held_many(
-            subject=scope.actor,
-            actions=("delete",),
-            resource_type=resource_type,
-            ids=identities,
-            using=using,
-        )["delete"]
-        denied = sorted(set(identities) - granted)
-        if denied:
-            resource = ObjectRef(resource_type, denied[0])
-            raise PermissionDenied(
-                f"Denied: {scope.actor} cannot delete {resource}",
-                actor=scope.actor,
-                action="delete",
-                resource=resource,
-            )
-        covered.update(identities.values())
+    if isinstance(origin, models.QuerySet):
+        scope.covered_pks.setdefault(origin.model, set()).update(scope.root_pks)
+    else:
+        scope.covered_pks.setdefault(type(origin), set()).add(origin.pk)
+    authorize_deletes(
+        collector.data,
+        actor=scope.actor,
+        unscoped=scope.unscoped or not scope.checks_delete,
+        using=using,
+        covered=scope.covered_pks,
+    )
     # The writes Django makes for the collection (an unwatched SET_NULL, a
-    # consumer's pre_delete receiver) run under the actor that started it.
+    # consumer's pre_delete or post_delete receiver) run under the actor that
+    # started it, with no ambient sudo() in effect.
     with (
         _as_actor_only(scope.actor)
         if scope.actor is not None and not scope.unscoped
@@ -596,6 +566,57 @@ def delete_collected(
     if isinstance(rows, models.QuerySet):
         rows._result_cache = None
     return result
+
+
+def authorize_deletes(
+    data: Mapping[type[models.Model], Iterable[models.Model]],
+    *,
+    actor: SubjectRef | None,
+    unscoped: bool,
+    using: str,
+    covered: dict[type[models.Model], set[Any]],
+) -> None:
+    """``delete`` on every collected resource row ``covered`` lacks, one check per model.
+
+    The rows are added to ``covered`` once checked, or unchecked when
+    ``unscoped``. Without an actor, a row to check raises
+    ``MissingActorError``.
+    """
+    from .backends import backend
+    from .errors import MissingActorError
+
+    for model, instances in sorted(data.items(), key=lambda item: item[0]._meta.label_lower):
+        resource_type = model_resource_type(model)
+        if not issubclass(model, RebacMixin) or resource_type is None:
+            continue
+        done = covered.setdefault(model, set())
+        candidates = [instance for instance in instances if instance.pk not in done]
+        if not candidates:
+            continue
+        if unscoped:
+            done.update(instance.pk for instance in candidates)
+            continue
+        if actor is None:
+            raise MissingActorError("Cascaded delete has no actor.")
+        identity = resource_id_attr(model)
+        identities = {str(getattr(instance, identity)): instance.pk for instance in candidates}
+        granted = backend().held_many(
+            subject=actor,
+            actions=("delete",),
+            resource_type=resource_type,
+            ids=identities,
+            using=using,
+        )["delete"]
+        denied = sorted(set(identities) - granted)
+        if denied:
+            resource = ObjectRef(resource_type, denied[0])
+            raise PermissionDenied(
+                f"Denied: {actor} cannot delete {resource}",
+                actor=actor,
+                action="delete",
+                resource=resource,
+            )
+        done.update(identities.values())
 
 
 def _next_delete_is_model(instance: models.Model, owner: type[models.Model]) -> bool:

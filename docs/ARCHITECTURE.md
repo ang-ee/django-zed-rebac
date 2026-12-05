@@ -3182,13 +3182,16 @@ related-manager wrappers and the explicit-sender receivers.
   either end, so a reused identity does not inherit a grant.
 - **Third-party models** listed in `REBAC_TRACKED_MODELS`, and the configured
   User and Group models, are gated on instance saves by an explicit-sender
-  `pre_save` receiver, and on deletes by an explicit-sender `pre_delete`
-  receiver (below). A delete is also checked for what it reaches: each
-  resource row the collector deletes with it is checked for `delete`, under
-  the ambient actor. Their queryset `update()`, `bulk_create()` and
-  `bulk_update()` are not gated: Django's own querysets write them. The
-  library opens no transaction around their saves; the gate locks the row
-  only when the caller is in one.
+  `pre_save` receiver, and on instance and queryset deletes by an
+  explicit-sender `pre_delete` receiver (below). No owner collects such a
+  delete, so the receiver gates it at the first row Django signals, inside
+  Django's delete transaction and before any write: it collects the delete
+  again from its origin and gates that collection as one batch, under the
+  ambient actor, for what it changes and reaches. Each resource row the
+  collector deletes with it is checked for `delete`, one check per model.
+  Their queryset `update()`, `bulk_create()` and `bulk_update()` are not
+  gated: Django's own querysets write them. The library opens no transaction
+  around their saves; the gate locks the row only when the caller is in one.
 
 **Backed-edge gates.** Every path below applies invariant 5d before the write,
 under the actor named, and refuses the whole statement when one affected row
@@ -3197,15 +3200,16 @@ the changed column or through row, for the old and the new edge.
 
 | Write | Owner | Actor | Checked before the write |
 |---|---|---|---|
-| `delete()` of a `RebacMixin` or `RebacTrackedMixin` instance or queryset, and a tracked base manager's `delete()` | `mixins.delete_collected`: Django's collector with forced collection, then `signals._gate_collection`, before `pre_delete` | the delete's: the instance's or queryset's pin, else ambient | declaring rows of every collected row (root, CASCADE and `DB_CASCADE` rows, MTI parents, through rows), except resources the same delete removes; `delete` on collected resource rows as before, which a `RebacMixin` model's base manager skips |
-| `SET_NULL`, `SET_DEFAULT` and `SET(...)` of a watched column | `_gate_collection`: the rows the update selects are read now and the update is frozen to them, so Django writes exactly those rows by key | the delete's | declaring rows; an expression value is refused |
+| `delete()` of a `RebacMixin` or `RebacTrackedMixin` instance or queryset, and a tracked base manager's `delete()` | `mixins.delete_collected`: Django's collector, collection forced for the rows a gate reads (`signals._GateCollector`, below), then `signals._gate_collection`, before `pre_delete` | the delete's: the instance's or queryset's pin, else ambient | declaring rows of every collected row (root, CASCADE rows, `DB_CASCADE` rows a gate reads, MTI parents, through rows), each for the columns of its own table, except resources the same delete removes; `delete` on collected resource rows as before, which a `RebacMixin` model's base manager skips |
+| `SET_NULL`, `SET_DEFAULT` and `SET(...)` of a watched column, in a delete an owner collects | `_gate_collection`: the rows the update selects are read now and the update is frozen to them, so Django writes exactly those rows by key | the delete's | declaring rows, for the value the collector computed; an expression value is refused |
 | `DB_SET_NULL` of a watched column | `_gate_collection` makes it a collector `SET_NULL`, written by the ORM before the parent row goes | the delete's | as `SET_NULL` |
 | `DB_SET_DEFAULT` of a watched column | `_gate_collection` | — | refused while dependant rows exist: the database computes the value |
-| `delete()` of a third-party row (User, Group, `REBAC_TRACKED_MODELS`), and rows a collection no owner started reaches | explicit-sender `pre_delete` | ambient | declaring rows of the removed row; `DB_SET_NULL` dependants as `SET_NULL`; refused while `DB_SET_DEFAULT` would change a watched column or `DB_CASCADE` would remove a resource row, a watched row, or a row with such dependants |
-| reverse FK `add()`, `remove()`, `set()`, `clear()`, both `bulk` modes | the related manager, run with its instance's pin as the ambient actor and no ambient `sudo()`; the base manager's `update()` | the instance's pin, else ambient; never an instance's `sudo()` | the moved rows' own `write` and the declaring rows |
+| `delete()` of a third-party row (User, Group, `REBAC_TRACKED_MODELS`), and rows a collection no owner started reaches | explicit-sender `pre_delete`: at the first row Django signals, the delete is collected again from its origin and gated as one batch (`signals._gate_unowned_row`); a row the batch does not hold is gated on its own | ambient | declaring rows of every collected row, except resources the same delete removes; `delete` on collected resource rows, one check per model; `SET_NULL`, `SET(value)`, `SET_DEFAULT` (the field's default) and `DB_SET_NULL` of a watched column as that update; refused while `SET()` of a callable, another handler or `DB_SET_DEFAULT` would change a watched column, or `DB_CASCADE` would remove a resource row, a watched row, or a row with such dependants |
+| reverse FK and GenericRelation `add()`, `remove()`, `set()`, `clear()`, both `bulk` modes | the related manager, run with its instance's pin as the ambient actor and no ambient `sudo()`; the base manager's `update()` | the instance's pin, else ambient; never an instance's `sudo()` | the moved rows' own `write` and the declaring rows; a GenericForeignKey edge is not moved under an actor |
 | base-manager `update()` of a watched column, foreign key or scalar | `TrackedQuerySet.update` | ambient | the rows' own `write` (resource models) and the declaring rows |
+| base-manager `bulk_create()`, a `RebacMixin` model's included | `TrackedQuerySet.bulk_create` | ambient (a `RebacMixin` row's own pin) | declaring rows of each inserted row; an upsert whose `update_fields` name a watched column is refused unless bypassed; no `create` check |
 | queryset `update()` assigning an expression to a watched column (a `Case`, `F()`, an annotation, a subquery) | `signals._gate_backed_update` | the statement's | the value the database computes for each row, read in a `SELECT` of the statement after its rows are locked; the `UPDATE` writes exactly those values (below) |
-| M2M related manager `add()`, `remove()`, `set()`, `clear()`, from either side, a multi-table child or a symmetrical self-M2M (both mirror rows) | the related-manager wrapper, and `m2m_changed` for rows a consumer handler writes | the instance's pin, else ambient | `write` on the owner row and the declaring rows, by through pair |
+| M2M related manager `add()`, `remove()`, `set()`, `clear()`, from either side, a multi-table child or a symmetrical self-M2M (both mirror rows) | the related-manager wrapper, and `m2m_changed` for rows a consumer handler writes; the call runs with the instance's pin as the ambient actor and no ambient `sudo()` | the instance's pin, else ambient | `write` on the owner row and the declaring rows, by through pair |
 | `bulk_create()`, `update()`, `delete()` through an auto-created through model's `objects` or `_base_manager` | `TrackedQuerySet` | ambient | as the related manager |
 | `create()`, `save()`, `get_or_create()` and instance `delete()` of an auto-created through model | `save_base` and `delete` installed on the through model, which Django sends no signals for | ambient | as the related manager |
 | tracked source instance `save()`, `bulk_create()`, `bulk_update()` | `RebacTrackedMixin.save_base`, `TrackedQuerySet` | ambient (a `RebacMixin` instance's own pin) | declaring rows |
@@ -3226,12 +3230,28 @@ The gates add statements to a write, and only to a write that changes what a
 backing reads: the selection of the statement's keys, the stored values read
 under a lock, one `SELECT` per 5,000 rows for an expression assigned to a
 watched column, the declaring rows found by backing path, and one compiled
-permission check per declaring type. A delete collects every row Django could
-otherwise fast-delete or leave to a `DB_CASCADE`.
+permission check per declaring type. A delete gates its collection as one
+batch, whatever the number of rows. It collects the rows Django could
+otherwise fast-delete or leave to a `DB_CASCADE` only where a gate or the
+removal of a deleted subject's tuples reads them (`signals._GateCollector`):
+rows of resource, subject and watched models, the through rows of an M2M
+whose owner type has permissions when they are reached from the other side
+(the owner row stays), and rows whose dependants' database `on_delete` a
+gate reads. Django loads those rows and deletes them by key, 100 to a
+statement. Any other row keeps Django's fast delete or `DB_CASCADE`. A delete
+no owner collects is collected a second time, once, at its first row.
+
+The collector's own writes and the consumer's `pre_delete` and
+`post_delete` receivers of a delete an owner collects run as the delete's
+actor, with no ambient `sudo()` in effect: a write such a receiver makes is
+gated as that actor's.
 
 A write to a proxy or a multi-table child is gated for the watched columns of
 every table its rows span: a child that changes a column of its parent's
-table changes the parent's edges.
+table changes the parent's edges. A delete removes the columns of each
+collected row's own table: a child's `delete(keep_parents=True)` is gated for
+the child's table, and a parent row a delete removes is collected and gated
+as a row of its own.
 
 **Policy writes.** The five policy models (definitions, relations,
 permissions, caveats and overrides), `rebac sync` and
@@ -3259,7 +3279,12 @@ transaction as well. A full `save()` writes the policy's columns back and so
 passes the locking gate. No gate locks the tuples or the other rows its
 decision reads, and writers of different rows share no lock. A grant revoked
 concurrently is not serialized with a write that was authorized before the
-revocation committed.
+revocation committed. A delete no owner collects is gated on the rows it
+collects again inside Django's delete transaction; Django collects an
+instance delete before it opens that transaction, and writes the dependants
+of a `SET_DEFAULT`, a `SET()` of a callable or another handler by the keys it
+collected then, so a dependant that stopped referring to the deleted row in
+between is written without a gate.
 
 A rule that must hold against concurrent writers, such as "a published row
 never changes", is the model's to enforce: lock the row before the check
@@ -3443,11 +3468,16 @@ a stronger order uses a stronger transaction protocol of its own.
   verified. A trial at that scale is in progress, and this document makes no
   claim about its result.
 - Third-party tracked models are gated on instance saves and deletes; their
-  queryset `update()`, `bulk_create()` and `bulk_update()` are not.
-- A delete that no owner collects and that starts at a model with no write
-  owner (no mixin, not tracked) is not seen at all: rows a `DB_CASCADE`,
-  `DB_SET_NULL` or `DB_SET_DEFAULT` changes from there pass no gate. Rows its
-  Python-level `on_delete` reaches are gated by their own receivers.
+  queryset `update()`, `bulk_create()` and `bulk_update()` are not. A
+  third-party multi-table child's `delete(keep_parents=True)` is gated as a
+  delete that removes its parent rows too: the receiver that gates it does
+  not see `keep_parents`.
+- A delete that no owner collects, that starts at a model with no write
+  owner (no mixin, not tracked) and whose collection holds no owned or
+  tracked row, is not seen at all: rows a `DB_CASCADE`, `DB_SET_NULL` or
+  `DB_SET_DEFAULT` changes from there pass no gate. When its Python-level
+  `on_delete` reaches an owned or tracked row, that row's receiver gates the
+  whole collection as a third-party delete is gated.
 - A type that names its write permission anything but `write` refuses its
   backed-edge writes; there is no directive to name it.
 
@@ -3836,8 +3866,11 @@ through model's `_base_manager`, and related-manager calls from multi-table
 children apply the same gate. Auto-created through models skip Django signals,
 so the installed `save_base`/`delete` owners run before SQL. Through gates use the changed FK pairs and
 their source rows rather than the whole through table.
-The carrying actor wins over ambient context; instance sudo does not propagate
-to the related manager. Related-manager querysets read through the source
+The carrying actor wins over ambient context, an ambient `sudo()` included:
+the call runs as that actor with no ambient bypass in effect, so a write a
+consumer `m2m_changed` handler makes during it is gated as the carrying
+actor's. Instance sudo does not propagate to the related manager.
+Related-manager querysets read through the source
 instance's actor pin, including the current-member read in M2M
 `set(clear=False)`. The related manager transfers that pin only while building
 its own fresh queryset; Django's shared database-router `instance` hint never
@@ -3867,17 +3900,22 @@ Without an actor, strict mode raises `MissingActorError` for a write that an
 affected type with permissions gates; an unwatched through table without a
 REBAC owner needs no gate. The backed-edge gate of every other write path,
 and the actor each one decides for, is listed under [Writes](#writes).
-Tracked-model `bulk_create(update_conflicts=True)` refuses updates to watched
-backing columns, because the insert candidate cannot identify the old edge of
-a conflicting row; checked saves or explicit sudo are required.
+Tracked-model and base-manager `bulk_create(update_conflicts=True)` refuses
+updates to watched backing columns, because the insert candidate cannot
+identify the old edge of a conflicting row; checked saves or explicit sudo are
+required.
 
 `RebacMixin._base_manager` reads every row, unscoped. Its writes to a watched
 column, foreign key or scalar, check the rows' own `write` and the declaring
 rows under the ambient actor; its `delete()` skips the `delete` check, as
-Django's infrastructure does, and keeps the backed-edge gate. A reverse FK
-`add(bulk=True)` writes through it under the related manager's pin, which
-outranks an ambient `sudo()`; the ambient state is restored when the call
-returns or raises.
+Django's infrastructure does, and keeps the backed-edge gate. Its
+`bulk_create()` checks no `create` and gates the watched columns of each row
+it inserts, under the ambient actor (a row's own pin); an upsert
+(`update_conflicts=True`) whose `update_fields` name a watched column is
+refused unless bypassed, as a tracked model's is. A reverse FK or
+GenericRelation `add(bulk=True)` writes through it under the related
+manager's pin, which outranks an ambient `sudo()`; the ambient state is
+restored when the call returns or raises.
 
 A `bulk_update()` of a watched column, and an `update()` assigning any
 expression to one, are decided on the values the database computes for each

@@ -15,6 +15,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connection, models, transaction
 from django.db.models import Case, Exists, F, Func, Q, Subquery, Value, When
 from django.db.models.expressions import RawSQL
+from django.db.models.signals import m2m_changed
 from django.test.utils import CaptureQueriesContext
 
 from rebac import (
@@ -30,6 +31,7 @@ from rebac import (
 )
 from rebac.testing import install_schema
 from spec.app.models import (
+    WriteAttachment,
     WriteChild,
     WriteDBFolder,
     WriteDBNote,
@@ -39,7 +41,10 @@ from spec.app.models import (
     WritePost,
     WriteProject,
     WriteRound,
+    WriteShelf,
     WriteTask,
+    WriteTicket,
+    sentinel_user,
 )
 from spec.security import security_world
 from spec.surfaces.library import observation_scope
@@ -148,6 +153,8 @@ def grant(row, relation, subject=A):
         WriteDBFolder: "writes/dbfolder",
         WriteDBPost: "writes/dbpost",
         WriteDBNote: "writes/dbnote",
+        WriteTicket: "writes/ticket",
+        WriteShelf: "writes/shelf",
     }
     backend().write_relationships(
         [RelationshipTuple(ObjectRef(types[type(row)], str(row.pk)), relation, subject)]
@@ -778,3 +785,290 @@ def test_mti_child_write_of_parent_column_checks_declaring_resource(record_prope
         with actor_context(A):
             allow(record_property, write)
         assert WritePost._base_manager.get(pk=child.pk).folder_id == victim.pk
+
+
+TICKETS = """
+definition auth/user {}
+definition writes/ticket {
+ relation owner: auth/user
+ relation handler: auth/user // rebac:field=handler
+ relation reporter: auth/user // rebac:field=reporter
+ permission read = owner + handler + reporter
+ permission write = owner
+}
+"""
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
+def test_third_party_set_default_checks_backing_owner(record_property):
+    with world(TICKETS):
+        with sudo(reason="write fixture"):
+            sentinel = to_subject_ref(sentinel_user())
+            user = get_user_model().objects.create_user(username="handler")
+            ticket = WriteTicket.objects.create(handler=user, reporter=None)
+        grant(ticket, "owner", B)
+        assert not readable("writes/ticket", ticket, sentinel)
+        # Django writes the field's default, the sentinel, over the deleted user.
+        with actor_context(A):
+            deny(record_property, user.delete)
+        assert WriteTicket._base_manager.get(pk=ticket.pk).handler_id == user.pk
+        assert not readable("writes/ticket", ticket, sentinel)
+        with actor_context(B):
+            allow(record_property, user.delete)
+        assert readable("writes/ticket", ticket, sentinel)
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
+def test_third_party_set_callable_is_refused(record_property):
+    with world(TICKETS):
+        with sudo(reason="write fixture"):
+            sentinel = to_subject_ref(sentinel_user())
+            user = get_user_model().objects.create_user(username="reporter")
+            ticket = WriteTicket.objects.create(handler=None, reporter=user)
+        grant(ticket, "owner", B)
+        # Even an actor that may write the ticket: no owner collected the delete,
+        # and the value SET() writes is the callable's to compute.
+        with actor_context(B):
+            refused = deny(record_property, user.delete)
+        assert "reporter" in str(refused)
+        assert WriteTicket._base_manager.get(pk=ticket.pk).reporter_id == user.pk
+        assert not readable("writes/ticket", ticket, sentinel)
+        with sudo(reason="administrative delete"):
+            allow(record_property, user.delete)
+        assert readable("writes/ticket", ticket, sentinel)
+
+
+@pytest.mark.contract("ENF.m2m-owner-write", "ENF.tracked-model-delete-reach")
+def test_third_party_delete_removing_m2m_rows_checks_their_owner(record_property):
+    with world(TICKETS):
+        with sudo(reason="write fixture"):
+            user = get_user_model().objects.create_user(username="watcher")
+            ticket = WriteTicket.objects.create(handler=None)
+            ticket.watchers.add(user)
+        grant(ticket, "owner", B)
+        watching = WriteTicket.watchers.through.objects.filter(writeticket_id=ticket.pk)
+        # The ticket stays and loses an M2M row, which Django removes with a fast delete.
+        with actor_context(A):
+            deny(record_property, user.delete)
+        assert watching.exists()
+        with actor_context(B):
+            allow(record_property, user.delete)
+        assert not watching.exists()
+
+
+@pytest.mark.contract("ENF.base-manager-fk-edge-gated", "ENF.backed-edge-gate")
+def test_base_manager_bulk_create_checks_backing_owner(record_property):
+    with world(REVERSE):
+        with sudo(reason="write fixture"):
+            folder = WriteFolder.objects.create()
+        grant(folder, "owner", B)
+
+        def create():
+            WritePost._base_manager.bulk_create([WritePost(folder=folder)])
+
+        with actor_context(A):
+            deny(record_property, create)
+        assert not WritePost._base_manager.exists()
+        grant(folder, "owner")
+        with actor_context(A):
+            allow(record_property, create)
+        assert WritePost._base_manager.filter(folder=folder).count() == 1
+
+
+@pytest.mark.contract("ENF.tracked-bulk-conflicts-watched", "ENF.base-manager-fk-edge-gated")
+def test_base_manager_upsert_of_watched_column_is_refused(record_property):
+    with world(REVERSE):
+        mine, post = reverse_world()
+        with sudo(reason="write fixture"):
+            theirs = WriteFolder.objects.create()
+            WritePost._base_manager.filter(pk=post.pk).update(folder=mine)
+        grant(theirs, "owner")
+
+        def move():
+            WritePost._base_manager.bulk_create(
+                [WritePost(pk=post.pk, folder=theirs)],
+                update_conflicts=True,
+                update_fields=["folder"],
+                unique_fields=["id"],
+            )
+
+        # The actor may write both folders: an upsert cannot check the row it updates.
+        with actor_context(A):
+            deny(record_property, move)
+        assert WritePost._base_manager.get(pk=post.pk).folder_id == mine.pk
+        with sudo(reason="administrative import"):
+            allow(record_property, move)
+        assert WritePost._base_manager.get(pk=post.pk).folder_id == theirs.pk
+
+
+ROUNDS = EDIT_ONLY.replace("permission edit = owner", "permission write = owner")
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach")
+def test_third_party_delete_gates_its_collection_once(record_property):
+    """The statements the gate adds to a third-party delete do not grow with its dependants."""
+    with world(ROUNDS):
+        with sudo(reason="write fixture"):
+            round_ = WriteRound.objects.create()
+        grant(round_, "owner")
+        added = {}
+        for size in (2, 60):
+            issued = []
+            for gated in (True, False):
+                with sudo(reason="write fixture"):
+                    user = get_user_model().objects.create_user(username=f"u{size}{gated}")
+                    WriteEntry.objects.bulk_create(
+                        [WriteEntry(round=round_, responder=user) for _ in range(size)]
+                    )
+                scope = actor_context(A) if gated else sudo(reason="ungated baseline")
+                with scope, CaptureQueriesContext(connection) as queries:
+                    user.delete()
+                issued.append(len(queries))
+            added[size] = issued[0] - issued[1]
+        record_property("spec.gate_statements", added)
+        assert added[60] == added[2]
+
+
+@pytest.mark.contract("ENF.delete-backed-edge", "ENF.m2m-owner-write")
+def test_delete_leaves_unread_rows_to_a_fast_delete(record_property):
+    """Through rows of a deleted owner that no backing reads are not loaded one by one."""
+    with world(REVERSE):
+        issued = {}
+        for size in (2, 250):
+            with sudo(reason="write fixture"):
+                post = WritePost.objects.create()
+                folders = WriteFolder.objects.bulk_create([WriteFolder() for _ in range(size)])
+                post.collections.add(*folders)
+            grant(post, "owner")
+            loaded = WritePost.objects.with_actor(A).get(pk=post.pk)
+            with actor_context(A), CaptureQueriesContext(connection) as queries:
+                loaded.delete()
+            issued[size] = counted(queries)
+            assert not WritePost.collections.through.objects.filter(writepost_id=post.pk).exists()
+        record_property("spec.allowed_statements", issued)
+        assert issued[250] == issued[2]
+
+
+@pytest.mark.contract("ENF.m2m-owner-write", "ENF.delete-backed-edge")
+def test_delete_reaching_through_rows_from_their_target_checks_the_owner(record_property):
+    with world(REVERSE):
+        with sudo(reason="write fixture"):
+            folder = WriteFolder.objects.create()
+            post = WritePost.objects.create()
+            post.collections.add(folder)
+        grant(folder, "owner")
+        grant(post, "owner", B)
+        folder = WriteFolder.objects.with_actor(A).get(pk=folder.pk)
+        # The post stays and loses an M2M row: its owner's write is asked.
+        with actor_context(A):
+            deny(record_property, folder.delete)
+        assert WritePost.collections.through.objects.filter(writepost_id=post.pk).exists()
+        grant(post, "owner")
+        with actor_context(A):
+            allow(record_property, folder.delete)
+        assert not WritePost.collections.through.objects.exists()
+
+
+SHELVES = """
+definition auth/user {}
+definition writes/shelf {
+ relation owner: auth/user
+ permission read = owner
+ permission write = owner
+}
+definition writes/attachment {
+ relation shelf: writes/shelf // rebac:field=target
+ permission read = shelf->read
+ permission write = shelf->write
+ permission create = shelf->write
+ permission delete = shelf->write
+}
+"""
+
+
+@pytest.mark.contract("ENF.gfk-no-move", "ENF.reverse-add-pin")
+def test_generic_relation_add_uses_pin_over_sudo(record_property):
+    with world(SHELVES):
+        with sudo(reason="write fixture"):
+            mine = WriteShelf.objects.create()
+            other = WriteShelf.objects.create()
+            attachment = WriteAttachment.objects.create(target=mine)
+        grant(mine, "owner")
+        loaded = WriteAttachment._base_manager.get(pk=attachment.pk)
+        pinned = WriteShelf._base_manager.get(pk=other.pk).with_actor(B)
+        with sudo(reason="unrelated ambient bypass"):
+            deny(record_property, lambda: pinned.attachments.add(loaded, bulk=True))
+        assert WriteAttachment._base_manager.get(pk=attachment.pk).object_id == mine.pk
+        unpinned = WriteShelf._base_manager.get(pk=other.pk)
+        with sudo(reason="administrative move"):
+            allow(record_property, lambda: unpinned.attachments.add(loaded, bulk=True))
+        assert WriteAttachment._base_manager.get(pk=attachment.pk).object_id == other.pk
+
+
+CHILD_DELETE = (
+    REVERSE
+    + """
+definition writes/child {
+ relation owner: auth/user
+ permission read = owner
+ permission write = owner
+ permission delete = owner
+}
+"""
+)
+
+
+@pytest.mark.contract("ENF.mti-child-parent-edge", "ENF.delete-backed-edge")
+def test_mti_child_delete_keeping_parents_checks_its_own_table(record_property):
+    with world(CHILD_DELETE):
+        with sudo(reason="write fixture"):
+            folder = WriteFolder.objects.create()
+            child = WriteChild.objects.create(folder=folder)
+        backend().write_relationships(
+            [
+                RelationshipTuple(ObjectRef("writes/post", str(child.pk)), "owner", A),
+                RelationshipTuple(ObjectRef("writes/child", str(child.pk)), "owner", A),
+                RelationshipTuple(ObjectRef("writes/folder", str(folder.pk)), "owner", B),
+            ]
+        )
+        assert readable("writes/folder", folder)
+        loaded = WriteChild.objects.with_actor(A).get(pk=child.pk)
+        # A full delete removes the parent row and its folder edge.
+        with actor_context(A):
+            deny(record_property, loaded.delete)
+        # Keeping the parent keeps the edge: only the child's own row goes.
+        with actor_context(A):
+            allow(record_property, lambda: loaded.delete(keep_parents=True))
+        assert not WriteChild._base_manager.filter(pk=child.pk).exists()
+        assert WritePost._base_manager.get(pk=child.pk).folder_id == folder.pk
+        assert readable("writes/folder", folder)
+
+
+@pytest.mark.contract("ENF.m2m-watched-edge")
+def test_pinned_m2m_call_runs_without_ambient_sudo(record_property):
+    with world(THROUGH):
+        mine, post = reverse_world()
+        with sudo(reason="write fixture"):
+            victim = WriteFolder.objects.create()
+        grant(victim, "owner", B)
+        through = WritePost.collections.through
+        pinned = WriteFolder.objects.with_actor(A).get(pk=mine.pk)
+
+        def file_twice(sender, instance, action, **kwargs):
+            # A consumer handler that files the post in a second folder too.
+            if action == "post_add" and instance.pk == mine.pk:
+                through._base_manager.bulk_create(
+                    [through(writepost_id=post.pk, writefolder_id=victim.pk)]
+                )
+
+        m2m_changed.connect(file_twice, sender=through, dispatch_uid="spec.file_twice")
+        try:
+            with sudo(reason="unrelated ambient bypass"):
+                deny(record_property, lambda: pinned.collected_posts.add(post))
+            assert not through.objects.exists()
+            grant(victim, "owner")
+            with sudo(reason="unrelated ambient bypass"):
+                allow(record_property, lambda: pinned.collected_posts.add(post))
+            assert through.objects.filter(writepost_id=post.pk).count() == 2
+        finally:
+            m2m_changed.disconnect(sender=through, dispatch_uid="spec.file_twice")

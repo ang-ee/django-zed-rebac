@@ -87,6 +87,24 @@ rows: update or delete those rows through the ORM first, or delete under
 `sudo()`. A `RebacMixin` model's base-manager `delete()` needs an actor or
 `sudo()` when it changes a backed edge.
 
+- **Deletes from third-party rows:** a delete started at User, Group or a
+  `REBAC_TRACKED_MODELS` row is refused, unless under `sudo()`, while a
+  dependant's watched foreign key has `on_delete=SET(callable)` (Django's
+  sentinel-user pattern) or a custom handler; `SET_DEFAULT` there needs
+  `write` as an update to the field's default. Such a delete also needs
+  `write` on each remaining resource whose M2M rows it removes, as an owned
+  delete does.
+- **Base-manager `bulk_create()`** of a `RebacMixin` model checks the backed
+  edges of the rows it inserts, under the ambient actor, and refuses an upsert
+  whose `update_fields` name a watched column unless under `sudo()`.
+- **Pins over an ambient `sudo()`:** GenericRelation `add()`, `remove()`,
+  `clear()` and `set()` run as the instance's pinned actor, as reverse FK
+  managers do, and a pinned M2M related-manager call runs without the ambient
+  `sudo()`: writes a consumer's `m2m_changed` receiver makes during it are
+  checked as the pinned actor's. Consumer `pre_delete` and `post_delete`
+  receivers of an owned delete run as the delete's actor, without an ambient
+  `sudo()`.
+
 - Partial CEL contexts short-circuit decided branches and report only remaining
   missing inputs: former CONDITIONAL answers may become HAS or NO. Pinned context
   keeps precedence. Full contexts use the same evaluator, including macro errors.
@@ -101,12 +119,30 @@ rows: update or delete those rows through the ORM first, or delete under
 ### Corrected contract
 
 - A write never widens what anyone can do (invariant 5d, proposal 0011). A
-  delete checks `write` on the declaring rows of every edge its collection
-  changes, under the delete's own actor, for CASCADE, SET_NULL and the
-  database-level options too; a reverse FK `add(bulk=True)` checks the moved
-  row and uses the manager's pin over an ambient `sudo()`; through-model
-  instances, both through managers and base-manager updates of watched
-  columns are gated; a multi-table child's writes are gated on its parent.
+  delete an owner collects (a `RebacMixin` or `RebacTrackedMixin` instance,
+  queryset or base manager) checks `write` on the declaring rows of every edge
+  its collection changes, under the delete's own actor, for every Django and
+  database-level `on_delete`; a delete started at a third-party tracked row
+  is checked once for its whole collection, under the ambient actor. A
+  reverse FK `add(bulk=True)` checks the moved row; reverse FK and
+  GenericRelation managers use their instance's pin over an ambient `sudo()`;
+  through-model instances, both through managers, and base-manager updates
+  and `bulk_create()` of watched columns are gated; a multi-table child's
+  writes are gated on its parent. Not gated, as documented: types with no
+  permissions, third-party models' queryset `update()`, `bulk_create()` and
+  `bulk_update()`, raw SQL, and a delete that starts at a model with no write
+  owner and collects no owned or tracked row.
+- A third-party delete is gated once per collection, not once per dependant:
+  deleting a user with 500 tracked dependants takes 47 statements instead of
+  3,035.
+- A delete collects in Python only the rows a gate or the removal of a deleted
+  subject's tuples reads, and leaves any other row to Django's fast delete or
+  `DB_CASCADE`: deleting a post with 20,000 unread M2M rows takes 17
+  statements instead of 218. The remaining cost: rows a gate reads (resource,
+  subject and watched rows, M2M rows whose owner stays, `DB_CASCADE` rows into
+  those) are loaded and deleted by key, 100 to a statement.
+- A multi-table child's `delete(keep_parents=True)` is checked for the columns
+  of its own table only.
 - An expression assigned to a watched column is decided on the value the
   database computes for each row, and that value is written (proposal 0013):
   any `Case` is accepted and decided on its result. Write-expression guards

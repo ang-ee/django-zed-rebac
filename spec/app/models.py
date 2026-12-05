@@ -1,3 +1,6 @@
+from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
+from django.contrib.contenttypes.models import ContentType
 from django.db import models
 
 from rebac import RebacMixin, RebacTrackedMixin, rebac_subject
@@ -100,3 +103,45 @@ class WriteDBNote(RebacMixin, models.Model):
 
     class Meta:
         rebac_resource_type = "writes/dbnote"
+
+
+def sentinel_user():
+    """The user a deleted user's rows pass to: Django's documented ``SET()`` pattern."""
+    return get_user_model().objects.get_or_create(username="sentinel")[0]
+
+
+def sentinel_user_pk():
+    return sentinel_user().pk
+
+
+class WriteTicket(RebacMixin, models.Model):
+    handler = models.ForeignKey(
+        "auth.User",
+        null=True,
+        default=sentinel_user_pk,
+        on_delete=models.SET_DEFAULT,
+        related_name="+",
+    )
+    reporter = models.ForeignKey(
+        "auth.User", null=True, on_delete=models.SET(sentinel_user), related_name="+"
+    )
+    watchers = models.ManyToManyField("auth.User", related_name="+")
+
+    class Meta:
+        rebac_resource_type = "writes/ticket"
+
+
+class WriteAttachment(RebacMixin, models.Model):
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, related_name="+")
+    object_id = models.PositiveBigIntegerField()
+    target = GenericForeignKey("content_type", "object_id")
+
+    class Meta:
+        rebac_resource_type = "writes/attachment"
+
+
+class WriteShelf(RebacMixin, models.Model):
+    attachments = GenericRelation(WriteAttachment)
+
+    class Meta:
+        rebac_resource_type = "writes/shelf"
