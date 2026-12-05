@@ -14,9 +14,9 @@ from pathlib import Path
 SUITE = Path(os.environ.get("SPEC_ROOT", "spec/"))
 DURATIONS = Path(__file__).with_name("spec-durations.json")
 # Shards per configuration, from GitHub PR timings: the registry layout with client
-# binding runs two to three times longer than the others, so it gets twice the shards.
+# binding runs two to three times longer than the others, so it gets three times the shards.
 # Nightly keeps its full example/volume counts and six-hour shard ceiling.
-SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 8, "sqlite-3-54": 4}
+SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 12, "sqlite-3-54": 4}
 # Explicit semantic selection for the second SQLite interpreter. Security/adapter
 # families run in each full configuration, not in the SQLite 3.54 job.
 SEMANTIC_MODULES = (

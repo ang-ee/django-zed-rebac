@@ -120,7 +120,14 @@ def assert_world(scenario, channel, *, subject_sets=False):
 @pytest.mark.parametrize("shape", SHAPES)
 def test_plain_actors(shape, oracle_channel):
     @pr_budget(
-        {"algebra": 171, "tuple_arrows": 153, "field_arrows": 198, "mixed": 293}.get(shape, 0)
+        {
+            "algebra": 171,
+            "tuple_arrows": 153,
+            "field_arrows": 198,
+            "mixed": 293,
+            "subject_sets": 115,
+            "wildcards": 89,
+        }.get(shape, 0)
     )
     @given(data=st.data())
     def sample(data):
@@ -132,7 +139,16 @@ def test_plain_actors(shape, oracle_channel):
 @pytest.mark.contract("SEM.subject-set-actor-self", "SEM.wildcard-not-subject-set-actor")
 @pytest.mark.parametrize("shape", SHAPES)
 def test_subject_set_actors(shape, oracle_channel):
-    @pr_budget(151 if shape == "mixed" else 0)
+    @pr_budget(
+        {
+            "mixed": 151,
+            "algebra": 106,
+            "wildcards": 104,
+            "subject_sets": 90,
+            "field_arrows": 89,
+            "tuple_arrows": 73,
+        }.get(shape, 0)
+    )
     @given(data=st.data())
     def sample(data):
         assert_world(

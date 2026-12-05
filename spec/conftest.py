@@ -24,6 +24,9 @@ NAMED = pytest.StashKey[set[str]]()
 DURATIONS = pytest.StashKey[dict[str, float]]()
 
 
+REGISTRY_SLOWDOWN = 2.5
+
+
 def pr_budget(measured_seconds=0):
     """Scale a heavy property's 64-example CI timing to 90s, only in PRs.
 
@@ -33,6 +36,10 @@ def pr_budget(measured_seconds=0):
     """
     examples = PROFILES[settings.SPEC_PROFILE][0]
     if settings.SPEC_PROFILE == "pr" and measured_seconds:
+        # GitHub runs of the registry layout (client binding) took up to about twice
+        # the measured time; budget for 2.5x there.
+        if settings.SPEC_LAYOUT == "registry":
+            measured_seconds *= REGISTRY_SLOWDOWN
         examples = min(examples, max(1, int(examples * 90 / measured_seconds)))
     return hypothesis_settings(max_examples=examples)
 
