@@ -75,13 +75,21 @@ def _snapshots(
     """Bound OR expressions and parameters; capture each batch in one statement."""
     stored = {}
     ordered = sorted(tuples, key=_identity_order)
+    fields = tuple(field for field in _IDENTITY_FIELDS if field != "subject_id")
     for batch in batched(ordered, 100, strict=False):
-        identities = [_identity(tup) for tup in batch]
+        # A grant to many subjects repeats the resource and subject shape.
+        # Factor only identical other fields: independent IN lists for both
+        # ends would also capture relationships the caller did not name.
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for tup in batch:
+            identity = _identity(tup)
+            group = tuple(identity[field] for field in fields)
+            groups.setdefault(group, []).append(identity["subject_id"])
         match = Q()
-        for identity in identities:
-            match |= Q(**identity)
+        for group, subjects in sorted(groups.items()):
+            match |= Q(**dict(zip(fields, group, strict=True)), subject_id__in=subjects)
         for row in _capture(manager.filter(match)):
-            stored[tuple(getattr(row, field) for field in identities[0])] = row
+            stored[tuple(getattr(row, field) for field in _IDENTITY_FIELDS)] = row
     return stored
 
 

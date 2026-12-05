@@ -116,6 +116,11 @@ views remain anonymous until it runs. The database migrations require maintenanc
    Transactional mutations and their audit events commit together.
    `PermissionAuditEvent` and each transactional owner must route to the same
    database; prepare router configuration for the new `rebac.E030` check.
+   Object cleanup now captures removed tuple metadata and writes one audit row
+   per tuple in that transaction. Deleting an object named by 10,000 registry
+   tuples measured about 0.5 seconds / 50 statements on PostgreSQL 16, versus
+   0.005 seconds / 7 statements on 0.41.4, which did not audit cleanup.
+   This additional work is required by the transactional audit correction.
 8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
    collapses duplicate identities, retaining the highest write witness (highest
    primary key on ties), then replaces the unique constraints. This can narrow
@@ -134,6 +139,25 @@ views remain anonymous until it runs. The database migrations require maintenanc
 
 ### Corrected contract
 
+- Restored the compact closure for a recursive stored component containing one
+  relation. Its type and relation are fixed by the schema, so carrying and
+  filtering those columns again only lowered PostgreSQL's row estimate and
+  caused repeated CTE scans in registry child scopes. Components spanning
+  several relations keep their full typed identity and exact membership.
+- PostgreSQL upper-bound stored closures read their candidate edges once in
+  a materialized CTE. The recursive step no longer repeats registry identity
+  joins before checking an empty work table, avoiding millions of index probes
+  while rejecting irrelevant caveated subject-set targets.
+- Factored repeated identity fields in relationship audit snapshots. A batch
+  granting one resource to many subjects uses a bounded subject-id set for
+  each otherwise identical identity, retaining exact tuple matches, binary
+  lock order, stored TOUCH metadata, model save signals and transactional audits.
+  Registry identity resolution similarly groups requested ids by type, avoiding
+  a large disjunction without admitting unrequested type/id pairs.
+- The four single-scope SQL fingerprints match their original values again.
+  Refreshed only the four PostgreSQL 16 registry timeout plan fingerprints:
+  migration 0011's corrected unique index moves relation predicates into index
+  conditions; the timeout plan nodes and every other structural field are unchanged.
 - View detection ignores unreadable closure cells and inspects only wrapper
   metadata and direct references, so an ordinary view's helpers cannot make it
   DRF. Checks and requests share a cache per callback, avoiding repeated

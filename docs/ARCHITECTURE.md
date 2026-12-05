@@ -1178,6 +1178,9 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
+Within each snapshot batch, subjects sharing every other identity field use one
+membership predicate. The two ends are never matched as independent sets, and
+the rows are still locked in binary identity order.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,
@@ -2084,6 +2087,16 @@ point. Residual caveat provenance uses an iterative worklist over reached
 predecessors. Chain length does not grow the Python stack. A profile prunes a
 component only if it has no key for it and all external seeds are decidable
 from stored membership.
+
+When a stored component contains one relation, its seeds and recursive edges
+fix the type and relation. Its closure carries only object ids and has no
+redundant type/relation filter, which would make PostgreSQL underestimate its
+size and repeatedly scan it. Components spanning several relations retain the
+full type/id/relation key and select the requested type and relation afterwards.
+On PostgreSQL, an upper-bound stored closure materializes its candidate edges
+once before recursion. This keeps the registry identity joins out of the
+recursive step: even an empty work table must not trigger a product of the
+resource and subject identities while testing irrelevant caveated targets.
 
 The compiler reads model rows through `_base_manager` and applies no
 application filter, so soft-deleted rows are read like any other.

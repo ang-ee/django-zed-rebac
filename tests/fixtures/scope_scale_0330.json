@@ -43,8 +43,8 @@
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "e239f4db79e6017fd309897ae7a0ae22ead22165e657eb13f4d2818afc84dac0",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
+      "plan_sha256": "136fef3d52fdf64b9f0ad72a5b6cd1c04c6ffac7a0ff38c281533d8b5eb4275e",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged",
       "sql_sha256": "f02680ec92083415f0987f647bb45f847c62edb08108c814961c2edf09822d57"
     },
     "16/registry-single-inside/on-member-broad-listing": {
@@ -52,8 +52,8 @@
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "e239f4db79e6017fd309897ae7a0ae22ead22165e657eb13f4d2818afc84dac0",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
+      "plan_sha256": "136fef3d52fdf64b9f0ad72a5b6cd1c04c6ffac7a0ff38c281533d8b5eb4275e",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged",
       "sql_sha256": "f02680ec92083415f0987f647bb45f847c62edb08108c814961c2edf09822d57"
     },
     "16/registry-single-outside/off-member-broad-listing": {
@@ -61,8 +61,8 @@
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "bf0bb8ec4c2f3a18daece6c5e35b4caad4baf6385f3b29192d4ad3615d20d785",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
+      "plan_sha256": "00b025312aa9325c278dccea5d64a6e5f7b1a3810dc64ec4341845d5e7e57f5c",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged",
       "sql_sha256": "98f219188f5390283d41da6945853f4fb6c13888d5441a9bfab4d762987a76b3"
     },
     "16/registry-single-outside/on-member-broad-listing": {
@@ -70,8 +70,8 @@
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "bf0bb8ec4c2f3a18daece6c5e35b4caad4baf6385f3b29192d4ad3615d20d785",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
+      "plan_sha256": "00b025312aa9325c278dccea5d64a6e5f7b1a3810dc64ec4341845d5e7e57f5c",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged",
       "sql_sha256": "98f219188f5390283d41da6945853f4fb6c13888d5441a9bfab4d762987a76b3"
     },
     "17/denormalized-shared-inside/off-large-narrow-count": {
