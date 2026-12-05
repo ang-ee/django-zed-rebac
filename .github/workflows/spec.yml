@@ -25,7 +25,12 @@ jobs:
       - id: matrix
         env:
           PROFILE: ${{ inputs.profile }}
-        run: echo "configurations=$(python .github/workflows/run-spec.py matrix --profile "$PROFILE")" >> "$GITHUB_OUTPUT"
+        # A generator error or an empty matrix must fail here, never yield a run with no shards.
+        run: |
+          set -euo pipefail
+          configurations="$(python .github/workflows/run-spec.py matrix --profile "$PROFILE")"
+          python -c 'import json, sys; assert json.loads(sys.argv[1])["include"], "empty matrix"' "$configurations"
+          echo "configurations=$configurations" >> "$GITHUB_OUTPUT"
 
   specification:
     name: ${{ matrix.configuration }} / shard ${{ matrix.shard }}
