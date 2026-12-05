@@ -4558,15 +4558,25 @@ aliases of the same callback produce only one warning.
 Ordinary Django views, including stock admin pages, bound methods, partials,
 callable objects and functions declaring `*args`/`**kwargs`, retain the configured
 resolver's identity and own-subject superuser bypass at `process_view`. A
-callable's signature alone does not identify it as DRF. The check follows
-callable closures and direct global references, including callbacks named on an
-imported module, without executing the view.
+callable's signature alone does not identify it as DRF. Classification follows
+wrapper metadata and the view's own direct closure/global references, including
+callbacks named directly on an imported module. It does not inspect the bodies
+of referenced helpers: a helper merely naming an `APIView` class does not turn
+an ordinary view into DRF. Unreadable closure cells, builtins and C functions
+are ignored; classification never executes the view or consumer-defined metadata
+descriptors. Native Python slots can carry wrapper metadata.
+Checks and middleware share a cache keyed by callback identity, weakly held
+where possible (callbacks that cannot be weakly referenced are held for the
+process lifetime).
+Repeated requests do not traverse the callback again. Treat callback metadata
+as fixed once inspected; replace the callback when changing its boundary.
 
 Preserve callback metadata with `functools.wraps`, or expose the DRF target's
 `cls` or `view_class`. Static detection cannot see every forwarding pattern:
 a view calling a DRF callback through an arbitrary object's attribute or a dict,
-or selecting its target dynamically, may appear to be ordinary Django. In that
-case its pre-permission work runs with the resolved Django identity, including
+through a helper's body, or selecting its target dynamically may appear to be
+ordinary Django. In that case its pre-permission work runs with the resolved
+Django identity, including
 an applicable session superuser bypass, and W018 cannot warn about the hidden
 target. Such applications must expose their DRF target's metadata and install
 an identity permission; the middleware cannot infer future control flow.

@@ -208,15 +208,11 @@ class ActorMiddleware:
     def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
         if not enforcing():
             return
-        from importlib.util import find_spec
-
         from ._view_boundary import view_boundary
 
-        if find_spec("rest_framework") is None:
-            _install_actor(request, _resolve_actor(request))
-            return
         # Never resolve the Django session user for a DRF callback. This hook
-        # precedes even custom dispatch/authentication and runs once per request.
+        # precedes even custom dispatch/authentication. Classification is shared
+        # with the URL check and cached by callback identity.
         if view_boundary(view_func) is not None:
             _current_actor.set(anonymous_actor())
             _sudo_state.set(None)

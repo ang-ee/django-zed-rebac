@@ -131,6 +131,11 @@ Upgrade in this order. The policy preparation can be done without an outage on
 
 ### Corrected contract
 
+- View detection ignores unreadable closure cells and inspects only wrapper
+  metadata and direct references, so an ordinary view's helpers cannot make it
+  DRF. Checks and requests share a cache per callback, avoiding repeated
+  introspection. Hidden targets behind object attributes, dicts or helper bodies
+  still need explicit wrapper metadata.
 - Ordinary Django views, including admin, bound methods, partials and variadic
   callbacks, retain their configured identity at `process_view`. Identified DRF
   wrappers stay anonymous until their identity permission runs; W018 reports
