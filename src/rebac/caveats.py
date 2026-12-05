@@ -29,9 +29,15 @@ That keeps installations without caveat usage zero-cost.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
+import math
+import re
+import sys
 from collections.abc import Mapping
+from datetime import datetime, timedelta
+from decimal import Decimal
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -61,6 +67,7 @@ def instance_key(name: str, context: Mapping[str, Any] | None) -> str:
 # use.
 _compile_cache: dict[tuple[str, str], Any] = {}
 _compile_lock = Lock()
+_environment_lock = Lock()
 
 
 # Lazy module handle for celpy. None = not yet attempted; the
@@ -97,6 +104,16 @@ def _expression_hash(expression: str) -> str:
     return hashlib.sha256(expression.encode("utf-8")).hexdigest()
 
 
+def _environment() -> Any:
+    """cel-python's constructor must not set process-wide application policy."""
+    with _environment_lock:
+        recursion_limit = sys.getrecursionlimit()
+        try:
+            return _load_celpy().Environment()
+        finally:
+            sys.setrecursionlimit(recursion_limit)
+
+
 def compile_caveat(caveat: Caveat) -> Any:
     """Compile a CEL expression once; cached at module level.
 
@@ -113,8 +130,7 @@ def compile_caveat(caveat: Caveat) -> Any:
         cached = _compile_cache.get(key)
         if cached is not None:
             return cached
-        cel = _load_celpy()
-        env = cel.Environment()
+        env = _environment()
         try:
             ast = env.compile(caveat.expression)
         except Exception as exc:
@@ -128,48 +144,123 @@ def compile_caveat(caveat: Caveat) -> Any:
         return program
 
 
-def _coerce_param(value: Any, type_name: str, cel: Any) -> Any:
-    """Map a Python / JSON value to the appropriate CEL type.
-
-    `caveat_context` round-trips through JSON (it lives in a `JSONField`), so
-    timestamps land as ISO 8601 strings. We rebuild the proper CEL types so
-    `<` / `>` semantics work as users expect.
-    """
+def _json_value(value: Any, cel: Any) -> Any:
+    """CEL's dynamic values have the protobuf Struct / JSON numeric type."""
+    ct = cel.celtypes
     if value is None:
         return None
-    ct = cel.celtypes
-    # Strip generic suffix: `list<string>` -> `list`. We only do best-effort
-    # type coercion; CEL itself enforces the operators.
-    base = type_name.split("<", 1)[0].strip()
-    if base == "timestamp":
-        if isinstance(value, ct.TimestampType):
-            return value
-        return ct.TimestampType(value)
-    if base == "duration":
-        if isinstance(value, ct.DurationType):
-            return value
-        return ct.DurationType(value)
-    if base == "int":
-        return ct.IntType(value)
-    if base == "uint":
-        return ct.UintType(value)
-    if base in ("double", "float"):
-        return ct.DoubleType(value)
-    if base == "bool":
-        if not isinstance(value, (bool, ct.BoolType)):
-            raise CaveatUnsupportedError("A bool caveat parameter requires a boolean value")
+    if isinstance(value, bool):
         return ct.BoolType(value)
-    if base == "string":
+    if isinstance(value, (int, float)):
+        return ct.DoubleType(value)
+    if isinstance(value, str):
         return ct.StringType(value)
-    if base == "bytes":
-        return ct.BytesType(value)
-    if base in {"map", "list"}:
-        from celpy.adapter import json_to_cel
+    if isinstance(value, list):
+        return ct.ListType([_json_value(item, cel) for item in value])
+    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        return ct.MapType(
+            {ct.StringType(key): _json_value(item, cel) for key, item in value.items()}
+        )
+    raise ValueError("Expected a JSON value")
 
-        return json_to_cel(value)
-    # Unknown / unsupported (e.g. ipaddress) — let CEL surface its own error
-    # if used. Returning the raw value is the safest fallback.
-    return value
+
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:[.,]([0-9]+))?(?:Z|[+-][0-9]{2}:(?P<zone_minute>[0-9]{2}))\Z"
+)
+_DURATION_PART = r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)"
+_DURATION = re.compile(rf"[+-]?(?:{_DURATION_PART})+\Z")
+_NANOSECONDS = {
+    "ns": 1,
+    "us": 1000,
+    "µs": 1000,
+    "μs": 1000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60_000_000_000,
+    "h": 3_600_000_000_000,
+}
+
+
+def _coerce_param(value: Any, type_name: str, cel: Any) -> Any:
+    """SpiceDB's typed JSON inputs, including recursive generic conversion.
+
+    Constructors implement CEL casts, which are wider than caveat parameter
+    conversion (for example, string(1) is legal but a string parameter cannot
+    receive 1). Validate the JSON shape before calling those constructors.
+    """
+    ct = cel.celtypes
+    base, _, generic = type_name.strip().partition("<")
+    base = base.strip()
+    if base == "any":
+        return _json_value(value, cel)
+    if base in {"list", "map"}:
+        if not generic.endswith(">"):
+            raise ValueError("A collection needs an element type")
+        element = generic[:-1].strip()
+        if base == "list" and isinstance(value, list):
+            return ct.ListType([_coerce_param(item, element, cel) for item in value])
+        if base == "map" and isinstance(value, dict) and all(isinstance(k, str) for k in value):
+            return ct.MapType(
+                {ct.StringType(k): _coerce_param(v, element, cel) for k, v in value.items()}
+            )
+        raise ValueError("Incorrect collection type")
+    if base == "bool" and isinstance(value, bool):
+        return ct.BoolType(value)
+    if base == "string" and isinstance(value, str):
+        return ct.StringType(value)
+    if base in {"int", "uint", "double"}:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError("Expected a number or numeric string")
+        if isinstance(value, str):
+            if not _NUMBER.fullmatch(value):
+                raise ValueError("Expected a decimal numeric string")
+            number = Decimal(value)
+        else:
+            # Numeric JSON arrives at SpiceDB through protobuf Struct as float64.
+            number = Decimal.from_float(float(value))
+        if not number.is_finite():
+            raise ValueError("Expected a finite number")
+        if base == "double":
+            converted = float(number)
+            if not math.isfinite(converted):
+                raise ValueError("Expected a finite double")
+            return ct.DoubleType(converted)
+        if number != number.to_integral_value() or not (
+            (0 if base == "uint" else -(2**63)) <= number <= 2**63 - 1
+        ):
+            raise ValueError("Expected an integer within the supported range")
+        return (ct.IntType if base == "int" else ct.UintType)(int(number))
+    if base == "bytes" and isinstance(value, str):
+        # Go's StdEncoding accepts CR/LF, but not arbitrary whitespace or
+        # unpadded input. validate=True rejects Python's otherwise ignored junk.
+        return ct.BytesType(
+            base64.b64decode(value.replace("\r", "").replace("\n", ""), validate=True)
+        )
+    if base == "timestamp":
+        # Go accepts a zone minute of 60, but not Python's larger normalized values.
+        match = _TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+        if (
+            match is None
+            or any(c != "0" for c in (match[1] or "")[6:])
+            or int(match["zone_minute"] or "0") > 60
+        ):
+            raise ValueError("Expected an RFC 3339 timestamp at microsecond precision")
+        return ct.TimestampType(datetime.fromisoformat(value.replace(",", ".")))
+    if base == "duration":
+        if not isinstance(value, str) or (
+            value not in {"0", "+0", "-0"} and not _DURATION.fullmatch(value)
+        ):
+            raise ValueError("Expected a duration string")
+        nanos = sum(
+            (int(Decimal(n) * _NANOSECONDS[unit]) for n, unit in re.findall(_DURATION_PART, value)),
+            0,
+        ) * (-1 if value.startswith("-") else 1)
+        if not -(2**63) <= nanos < 2**63 or nanos % 1000:
+            raise ValueError("Expected a duration in range at microsecond precision")
+        return ct.DurationType(timedelta(microseconds=nanos // 1000))
+    raise ValueError("Unsupported parameter type or incorrect JSON type")
 
 
 def evaluate(

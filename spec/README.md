@@ -228,6 +228,16 @@ retirement, checking one complete revoke audit per identity. Overlapping
 lock batch on PostgreSQL, in either layout; SQLite records serial execution.
 Request-entry probes cover strict/non-strict mode under WSGI and ASGI, inner
 middleware and unresolved 404/500 handlers, with inherited actor and sudo scopes.
-Opaque wrappers, class metadata, unwrapped chains, composed identity permissions,
+Identified DRF wrappers, class metadata, unwrapped chains, composed identity permissions,
 API roots and suffix aliases exercise middleware and W018 together. Migration
 probes require sensitive duplicate context only in explicitly enabled DEBUG logs.
+
+F1 exercises stock Django admin URLs (index, app index, change list, change,
+add and history), ordinary variadic functions, bound methods, callable objects
+and partials as normal and superuser session identities. They produce no W018;
+identified DRF targets remain anonymous until their identity permission runs.
+Two further concurrent TOUCH probes use different overlapping 200-tuple batches
+whose shared identities (`B`/`a` and `user_2`/`user-1`) cross batch boundaries and
+sort differently under locale and binary collation. They record the database's
+natural order and check committed audits; both physical layouts run the same
+probe. SQLite records serial execution because it has no row locks.

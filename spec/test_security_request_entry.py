@@ -1,4 +1,4 @@
-"""The unresolved request has anonymous authority, including opaque callbacks."""
+"""The unresolved request and identifiable DRF callbacks have anonymous authority."""
 
 from functools import partial, wraps
 from types import ModuleType
@@ -196,12 +196,7 @@ def test_wrapped_drf_view_never_uses_session_authority(shape, integrated):
         )
         assert PermissionAuditEvent.objects.filter(kind="sudo.bypass").count() == before
         warnings = [issue for issue in run_checks(tags=["urls"]) if issue.id == "rebac.W018"]
-        assert len(warnings) == (
-            0
-            if integrated
-            and shape in {"wrapped-chain", "view-class", "null-cls", "conflicting-cls"}
-            else 1
-        )
+        assert len(warnings) == (0 if integrated else 1)
 
 
 @pytest.mark.contract("INT.drf-no-actor", "SCHEMA.checks-silenced", "SCHEMA.W018")

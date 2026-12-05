@@ -1,8 +1,8 @@
 # Proposal 0010: a tiered test suite, with the security and coverage gaps closed
 
-**Status:** shipped in 0.24.0 (2026-10-01): `make check`, `make test-pg` and
-`make test-release`, the nightly Release workflow, and the pinned expected
-failures for proposals 0011 to 0013 (`docs/ARCHITECTURE.md § Test tiers`).
+**Status:** superseded by [0029 — specification suite](0029-specification-suite.md)
+for the 0.42.0 cutover (2026-12-04). Originally shipped in 0.24.0. The old tier
+selections, reference oracle and expected-failure policy below are historical.
 
 ## Problem
 

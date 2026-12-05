@@ -1,130 +1,101 @@
-.PHONY: install-dev lint format-check typecheck check ci \
-	test test-fast test-pg \
-	test-slow test-postgres test-reference \
-	test-schema-vendors test-random test-release \
-	pg-up pg-down require-postgres require-docker require-vendor-drivers spec
+.PHONY: install-dev lint format-check typecheck quality check ci spec spec-ci \
+	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope \
+	test-schema-vendors test-typing spicedb-up pg-up pg-down \
+	require-postgres require-docker require-vendor-drivers
 
-# Test tiers: docs/ARCHITECTURE.md § Test tiers. Commands: CONTRIBUTING.md § Commands.
-
-PYTEST := uv run --no-sync pytest -q
-PG := --ds=tests.settings_postgres
-# One PostgreSQL server serves every worker's test database; beyond a few
-# workers it is the bottleneck. (The reads that once ran for the better part
-# of an hour under more workers were autovacuum recording a test's tables as
-# empty; tests/conftest.py now keeps it away from them.)
-PG_WORKERS ?= 4
-# Extra pytest arguments for any test target: make test-pg ARGS=tests/test_read_contract.py
+# The specification root is kept here for the coordinator's later rename.
+SPEC_ROOT ?= spec/
+export SPEC_ROOT
+SPEC_WORKERS ?= 3
+export SPEC_WORKERS
+SPEC_CONFIG ?= sqlite
+SPEC_SHARD ?= 1
+SPEC_PROFILE ?= pr
+SPEC_SEED ?= 137
+export SPEC_SEED
 ARGS ?=
-
-# Greenfield public-contract suite: independent root, four workers maximum.
-SPEC_WORKERS ?= 4
-
-# An explicit -m replaces the addopts expression in pyproject.toml, so each
-# expression below is written in full. Targets without -m use the addopts one:
-# not reference_exhaustive, slow or schema_vendors.
-PG_DELTA_MARKS := (postgresql or pg_delta) and not slow and not reference_exhaustive and not schema_vendors
-SLOW_MARKS := slow and not reference_exhaustive and not schema_vendors
-FULL_MARKS := not reference_exhaustive and not schema_vendors and not scale
-REFERENCE_MARKS := reference_exhaustive or not reference_exhaustive
-
-# The default per-test timeout is 10 s (pyproject.toml). Targets that select
-# slow, reference_exhaustive or schema_vendors tests raise it.
-LONG := --timeout=300
-
-# Tier 3, in the order test-release runs it.
-RELEASE_PARTS := test-slow test-postgres test-pg-scale test-reference test-schema-vendors test-random
-
-# A disposable PostgreSQL 16 with the credentials CI uses.
+PYTEST := uv run --no-sync pytest
+# A node ID in ARGS replaces the implicit whole-suite selection.
+SPEC_PATH_ARGS = $(filter $(SPEC_ROOT)%,$(subst ',,$(subst ",,$(ARGS))))
+SPEC_PYTEST = $(PYTEST) -c $(SPEC_ROOT)pytest.ini $(if $(SPEC_PATH_ARGS),,$(SPEC_ROOT))
 PG_CONTAINER := rebac-test-pg
 PG_IMAGE := postgres:16
+SPICEDB_CONTAINER := rebac-test-spicedb
 
 install-dev:
-	uv sync --extra caveats --extra drf --extra strawberry
+	uv sync --extra caveats --extra drf --extra strawberry --group postgres
 
 lint:
-	uv run --no-sync ruff check src/ tests/
+	uv run --no-sync ruff check src/ tests/ $(SPEC_ROOT) .github/workflows/run-spec.py
 
 format-check:
-	uv run --no-sync ruff format --check src/ tests/
+	uv run --no-sync ruff format --check src/ tests/ $(SPEC_ROOT) .github/workflows/run-spec.py
 
 typecheck:
 	uv run --no-sync mypy --strict src/ tests/typing/
 	uv run --no-sync pyright src/ tests/typing/
 
-# Fix loop: re-run last failures first, stop at the first failure, balance work
-# across workers by test.
-test-fast:
-	$(PYTEST) -n auto --dist worksteal --lf --ff -x --durations=10 $(ARGS)
+test-typing:
+	$(PYTEST) -c pyproject.toml tests/test_manager_typing.py
 
-# Tier 1: the gate for merging and publishing.
-check: lint format-check typecheck
-	$(PYTEST) -n auto --dist worksteal -x --durations=10 $(ARGS)
+quality: lint format-check typecheck test-typing
 
-# The tier 1 selection, serial, for debugging.
-test:
-	$(PYTEST) $(ARGS)
-
+# All specification tests, including SpiceDB, under the run's dimensions.
 spec:
 	@case "$(SPEC_WORKERS)" in 1|2|3|4) ;; *) echo "SPEC_WORKERS must be 1..4" >&2; exit 1;; esac
-	uv run --no-sync pytest -c spec/pytest.ini spec/ -n $(SPEC_WORKERS) --dist worksteal $(ARGS)
+	$(SPEC_PYTEST) -n $(SPEC_WORKERS) --dist worksteal --randomly-seed=$(SPEC_SEED) $(ARGS)
 
-# Tier 2: the PostgreSQL delta. Tests that are also slow run in test-postgres.
-# The timeout counts each worker's test-database creation, several seconds on
-# a freshly started PostgreSQL, so it is wider than tier 1's.
-# REBAC_TEST_POSTGRES_BINDING=server runs test-pg and test-postgres with
-# parameters bound on the server and every statement prepared
-# (tests/settings_postgres.py); CI runs both under both bindings.
+# Reproduce one CI shard. Split input stays fixed across all shards.
+spec-ci:
+	uv run --no-sync python .github/workflows/run-spec.py run --config $(SPEC_CONFIG) --shard $(SPEC_SHARD) --profile $(SPEC_PROFILE) $(ARGS)
+
+# Fix loops select node ids via ARGS or only the last failures.
+test-fast:
+	$(MAKE) spec ARGS="--lf --ff -x $(ARGS)"
+
+test:
+	$(SPEC_PYTEST) --randomly-seed=$(SPEC_SEED) $(ARGS)
+
+# Local tier 1: quality and the complete SQLite dev profile, with two stores.
+check: quality
+	REBAC_SPEC_VENDOR=sqlite REBAC_SPEC_PROFILE=dev REBAC_SPEC_SCOPE=request REBAC_SPEC_SECOND_DATABASE=same $(MAKE) spec ARGS="$(ARGS)"
+
+# Local tier 2: the whole suite, not a hand-picked PostgreSQL delta.
 test-pg: require-postgres
-	$(PYTEST) $(PG) -n $(PG_WORKERS) --dist worksteal -m '$(PG_DELTA_MARKS)' --timeout=60 --durations=10 $(ARGS)
+	REBAC_SPEC_VENDOR=postgresql REBAC_SPEC_PROFILE=dev REBAC_SPEC_SECOND_DATABASE=same $(MAKE) spec ARGS="$(ARGS)"
 
-# Timing and planner measurements run alone, without worker contention, and
-# always under the default binding, whatever REBAC_TEST_POSTGRES_BINDING says:
-# the frozen plan fingerprints are its plans (a parameter bound on the server
-# shows its type in a plan's filter, '1'::smallint for 1).
-.PHONY: test-pg-scale
+# Exactly the nightly configurations and retained suites, sequentially.
+# Requires an installed Python 3.14.10 (or SPEC_SQLITE354_PYTHON) for SQLite 3.54.
+test-release: require-postgres
+	uv run --no-sync python .github/workflows/run-spec.py release $(ARGS)
+
+# Scale includes the small plan cases and the limitation-manifest checks too.
 test-pg-scale: require-postgres
-	REBAC_TEST_POSTGRES_BINDING=client $(PYTEST) $(PG) -m scale --timeout=900 -s tests/test_scope_plans.py $(ARGS)
+	REBAC_TEST_POSTGRES_BINDING=client $(PYTEST) -c pyproject.toml --ds=tests.settings_postgres -m 'not schema_vendors' --timeout=900 -s tests/test_scope_plans.py tests/test_scope_scale_limits.py $(ARGS)
 
-# The policy benchmark (tests/bench/README.md): a real policy over generated rows. This target
-# builds the tiny size in SQLite and fails if a mechanism changes what a read returns.
-.PHONY: bench-smoke
 bench-smoke:
 	DJANGO_SETTINGS_MODULE=tests.settings_bench REBAC_TEST_POSTGRES_URL= uv run --no-sync python -m tests.bench.run smoke
 
-# Tier 3 parts.
-test-slow:
-	$(PYTEST) -n auto --dist worksteal -m '$(SLOW_MARKS)' $(LONG) --durations=25 $(ARGS)
+bench-scope:
+	$(PYTEST) -c pyproject.toml -s tests/benchmark_scope.py $(ARGS)
 
-# The whole suite on PostgreSQL: the default selection plus slow.
-test-postgres: require-postgres
-	$(PYTEST) $(PG) -n $(PG_WORKERS) --dist worksteal -m '$(FULL_MARKS)' $(LONG) --durations=25 $(ARGS)
-
-# Every test in the reference module, including the exhaustive shards. loadfile
-# would put the entire sweep on one worker; load distributes shards.
-test-reference:
-	$(PYTEST) tests/test_reference_model.py -m '$(REFERENCE_MARKS)' -n auto --dist load $(LONG) --durations=25 $(ARGS)
-
-# Docker PostgreSQL 16 / MySQL 8.4 contracts. Container start-up counts toward
-# each test's timeout.
 test-schema-vendors: require-docker require-vendor-drivers
-	REBAC_TEST_SCHEMA_VENDORS=1 $(PYTEST) -m schema_vendors $(LONG) $(ARGS)
+	REBAC_TEST_SCHEMA_VENDORS=1 $(PYTEST) -c pyproject.toml tests/test_schema_generation_vendors.py -m schema_vendors --timeout=300 $(ARGS)
 
-# The tier 1 selection in a reproducible random order.
-test-random:
-	$(PYTEST) -n auto --dist worksteal -p randomly --randomly-seed=137 --durations=10 $(ARGS)
-
-# Every tier 3 part in sequence. A failing part does not stop the rest; the
-# summary lists each part and the target fails if any part failed.
-test-release:
-	@status=0; summary=""; \
-	for part in $(RELEASE_PARTS); do \
-		echo "==> make $$part"; \
-		start=$$(date +%s); \
-		if $(MAKE) --no-print-directory $$part; then result=pass; else result=FAIL; status=1; fi; \
-		summary="$$summary  $$result  $$part ($$(( $$(date +%s) - start )) s)\n"; \
-	done; \
-	printf '\ntest-release:\n%b' "$$summary"; \
-	exit $$status
+# The fixture and provisioning read the same digest from the oracle module.
+# Only the export line goes to stdout, for eval "$$(make -s spicedb-up)".
+spicedb-up: require-docker
+	@image=$$(uv run --no-sync python -c 'import runpy; print(runpy.run_path("$(SPEC_ROOT)surfaces/spicedb.py")["SPICEDB_IMAGE"])'); \
+	running=$$(docker container inspect -f '{{.State.Running}}' $(SPICEDB_CONTAINER) 2>/dev/null); \
+	if [ -z "$$running" ]; then \
+		docker run -d --name $(SPICEDB_CONTAINER) -p 127.0.0.1:50051:50051 "$$image" serve-testing >/dev/null || exit 1; \
+	else \
+		actual=$$(docker container inspect -f '{{.Config.Image}}' $(SPICEDB_CONTAINER)); \
+		[ "$$actual" = "$$image" ] || { echo "$(SPICEDB_CONTAINER) has a different image: $$actual" >&2; exit 1; }; \
+		[ "$$running" = true ] || docker start $(SPICEDB_CONTAINER) >/dev/null || exit 1; \
+	fi
+	@uv run --no-sync python -c 'import grpc; channel=grpc.insecure_channel("127.0.0.1:50051"); grpc.channel_ready_future(channel).result(timeout=30); channel.close()'
+	@echo "export REBAC_TEST_SPICEDB_ENDPOINT=127.0.0.1:50051"
 
 # Data lives in memory (tmpfs) and is gone once the container stops. Status goes
 # to stderr and only the export line to stdout, so `eval "$(make -s pg-up)"`
@@ -186,4 +157,5 @@ require-vendor-drivers:
 		exit 1; \
 	}
 
-ci: install-dev check
+
+ci: check

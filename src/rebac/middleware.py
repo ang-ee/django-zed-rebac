@@ -98,8 +98,8 @@ class ActorMiddleware:
     bypass, and (opt-in) rehydrates / persists a Zookie via header or
     session transport.
 
-    Resolution starts in process_view for ordinary Django views. DRF and
-    opaque wrappers remain anonymous; a DRF permission hook installs the
+    Resolution starts in process_view for ordinary Django views. Identified
+    DRF views and their wrappers remain anonymous; a DRF permission hook installs the
     configured resolver's identity after authentication.
 
     Add to MIDDLEWARE *after* the middleware named by
@@ -210,15 +210,14 @@ class ActorMiddleware:
             return
         from importlib.util import find_spec
 
-        from ._view_boundary import drf_view_class, view_boundary
+        from ._view_boundary import view_boundary
 
         if find_spec("rest_framework") is None:
             _install_actor(request, _resolve_actor(request))
             return
         # Never resolve the Django session user for a DRF callback. This hook
         # precedes even custom dispatch/authentication and runs once per request.
-        callback, opaque = view_boundary(view_func)
-        if opaque or drf_view_class(callback) is not None:
+        if view_boundary(view_func) is not None:
             _current_actor.set(anonymous_actor())
             _sudo_state.set(None)
             return
