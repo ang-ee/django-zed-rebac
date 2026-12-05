@@ -2088,15 +2088,25 @@ predecessors. Chain length does not grow the Python stack. A profile prunes a
 component only if it has no key for it and all external seeds are decidable
 from stored membership.
 
-When a stored component contains one relation, its seeds and recursive edges
-fix the type and relation. Its closure carries only object ids and has no
-redundant type/relation filter, which would make PostgreSQL underestimate its
-size and repeatedly scan it. Components spanning several relations retain the
-full type/id/relation key and select the requested type and relation afterwards.
-On PostgreSQL, an upper-bound stored closure materializes its candidate edges
-once before recursion. This keeps the registry identity joins out of the
-recursive step: even an empty work table must not trigger a product of the
-resource and subject identities while testing irrelevant caveated targets.
+Stored closures carry the full type/id/relation key. Lower bounds and
+denormalized upper bounds join all three columns, letting a small work table
+drive SQLite's composite subject index. Registry upper bounds also carry the
+resource foreign key and join it to the next tuple's subject foreign key:
+this key already identifies the type and id. They join the relation too when
+the component contains several relations. A singleton's relation is fixed by
+its seeds and edges, so its registry upper-bound join omits that redundant
+term. The step matches stored identities without rejoining wire ids through
+both registry aliases, bounding repeated edge probes for irrelevant caveated
+targets even with small table estimates. Neither bound materializes the whole
+edge component for repeated scans at each step. The database still chooses the
+join order; an empty frontier does not promise zero work on candidate edges.
+When a component contains one relation, its seeds and edges already fix the
+type and relation, so the result normally omits that redundant filter. It would
+make PostgreSQL underestimate the closure and repeatedly scan it in child
+scopes. Upper bounds retain the filter: their smaller estimate
+keeps anti-membership on indexed banned-tuple probes instead of scanning all
+candidate bans for each caller. Components spanning several relations always
+select the requested type and relation from the typed result.
 
 The compiler reads model rows through `_base_manager` and applies no
 application filter, so soft-deleted rows are read like any other.
