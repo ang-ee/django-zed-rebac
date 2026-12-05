@@ -3,9 +3,7 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## Unreleased
-
-Planned release: **0.42.0**. The package version is unchanged until release.
+## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
 
