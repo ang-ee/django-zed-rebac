@@ -16,6 +16,7 @@ from django.db import connection, models, transaction
 from django.db.models import Case, Exists, F, Func, Q, Subquery, Value, When
 from django.db.models.expressions import RawSQL
 from django.db.models.signals import m2m_changed
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
 from rebac import (
@@ -31,19 +32,24 @@ from rebac import (
 )
 from rebac.testing import install_schema
 from spec.app.models import (
+    SENTINEL_KEY,
+    Key,
     WriteAttachment,
     WriteChild,
     WriteDBFolder,
+    WriteDBKeyed,
     WriteDBNote,
     WriteDBPost,
     WriteEntry,
     WriteFolder,
+    WriteKeyed,
     WritePost,
     WriteProject,
     WriteRound,
     WriteShelf,
     WriteTask,
     WriteTicket,
+    on_delete_calls,
     sentinel_user,
 )
 from spec.security import security_world
@@ -155,6 +161,8 @@ def grant(row, relation, subject=A):
         WriteDBNote: "writes/dbnote",
         WriteTicket: "writes/ticket",
         WriteShelf: "writes/shelf",
+        WriteKeyed: "writes/keyed",
+        WriteDBKeyed: "writes/dbkeyed",
     }
     backend().write_relationships(
         [RelationshipTuple(ObjectRef(types[type(row)], str(row.pk)), relation, subject)]
@@ -800,38 +808,25 @@ definition writes/ticket {
 
 
 @pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
-def test_third_party_set_default_checks_backing_owner(record_property):
+@pytest.mark.parametrize("column", ["handler", "reporter"])
+def test_third_party_delete_computing_a_watched_value_is_refused(record_property, column):
+    """``handler`` is ``SET_DEFAULT`` with a callable default, ``reporter`` ``SET()`` of a callable."""
     with world(TICKETS):
         with sudo(reason="write fixture"):
             sentinel = to_subject_ref(sentinel_user())
-            user = get_user_model().objects.create_user(username="handler")
-            ticket = WriteTicket.objects.create(handler=user, reporter=None)
+            user = get_user_model().objects.create_user(username=column)
+            ticket = WriteTicket.objects.create(**{"handler": None, "reporter": None, column: user})
         grant(ticket, "owner", B)
-        assert not readable("writes/ticket", ticket, sentinel)
-        # Django writes the field's default, the sentinel, over the deleted user.
-        with actor_context(A):
-            deny(record_property, user.delete)
-        assert WriteTicket._base_manager.get(pk=ticket.pk).handler_id == user.pk
-        assert not readable("writes/ticket", ticket, sentinel)
-        with actor_context(B):
-            allow(record_property, user.delete)
-        assert readable("writes/ticket", ticket, sentinel)
-
-
-@pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
-def test_third_party_set_callable_is_refused(record_property):
-    with world(TICKETS):
-        with sudo(reason="write fixture"):
-            sentinel = to_subject_ref(sentinel_user())
-            user = get_user_model().objects.create_user(username="reporter")
-            ticket = WriteTicket.objects.create(handler=None, reporter=user)
-        grant(ticket, "owner", B)
-        # Even an actor that may write the ticket: no owner collected the delete,
-        # and the value SET() writes is the callable's to compute.
-        with actor_context(B):
-            refused = deny(record_property, user.delete)
-        assert "reporter" in str(refused)
-        assert WriteTicket._base_manager.get(pk=ticket.pk).reporter_id == user.pk
+        # Even an actor that may write the ticket: no owner collected the delete, and
+        # the value written is the callable's to compute. Django's collection runs the
+        # callable once; the gate does not run it again.
+        for actor in (A, B):
+            on_delete_calls.clear()
+            with actor_context(actor):
+                refused = deny(record_property, user.delete)
+            assert column in str(refused)
+            assert on_delete_calls["sentinel_user"] == 1
+        assert getattr(WriteTicket._base_manager.get(pk=ticket.pk), f"{column}_id") == user.pk
         assert not readable("writes/ticket", ticket, sentinel)
         with sudo(reason="administrative delete"):
             allow(record_property, user.delete)
@@ -927,6 +922,135 @@ def test_third_party_delete_gates_its_collection_once(record_property):
             added[size] = issued[0] - issued[1]
         record_property("spec.gate_statements", added)
         assert added[60] == added[2]
+
+
+KEYED = """
+definition auth/user {}
+definition spec/key {}
+definition writes/keyed {
+ relation owner: auth/user
+ relation set_null: spec/key // rebac:field=set_null
+ relation set_default: spec/key // rebac:field=set_default
+ relation set_callable: spec/key // rebac:field=set_callable
+ relation set_default_callable: spec/key // rebac:field=set_default_callable
+ permission read = owner + set_null + set_default + set_callable + set_default_callable
+ permission write = owner
+}
+definition writes/dbkeyed {
+ relation owner: auth/user
+ relation db_set_null: spec/key // rebac:field=db_set_null
+ permission read = owner + db_set_null
+ permission write = owner
+}
+"""
+SENTINEL = SubjectRef.of("spec/key", str(SENTINEL_KEY))
+
+
+def keyed(column, key):
+    """A resource row whose foreign key ``column`` names ``key``; its other keys name none."""
+    if column == "db_set_null":
+        return WriteDBKeyed.objects.create(db_set_null=key)
+    columns = ("set_null", "set_default", "set_callable", "set_default_callable")
+    return WriteKeyed.objects.create(**{name: key if name == column else None for name in columns})
+
+
+def stored_key(row, column):
+    return getattr(type(row)._base_manager.get(pk=row.pk), f"{column}_id")
+
+
+def keyed_world(column):
+    with sudo(reason="write fixture"):
+        Key.objects.create(pk=SENTINEL_KEY)
+        key = Key.objects.create()
+        row = keyed(column, key)
+    grant(row, "owner", B)
+    return key, row
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
+@pytest.mark.parametrize("column", ["set_null", "set_default", "db_set_null"])
+def test_untracked_subject_delete_checks_backing_owner(record_property, column):
+    """``Key`` is a registered subject that no setting tracks; its delete is gated as a user's."""
+    with world(KEYED):
+        key, row = keyed_world(column)
+        type_ = "writes/dbkeyed" if column == "db_set_null" else "writes/keyed"
+        assert not readable(type_, row, SENTINEL)
+        # Django or the database writes null, or the constant default, over the key.
+        with actor_context(A):
+            deny(record_property, key.delete)
+        assert stored_key(row, column) == key.pk
+        with actor_context(B):
+            allow(record_property, key.delete)
+        assert stored_key(row, column) == (SENTINEL_KEY if column == "set_default" else None)
+        assert readable(type_, row, SENTINEL) is (column == "set_default")
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach", "ENF.backed-edge-gate")
+@pytest.mark.parametrize("column", ["set_callable", "set_default_callable"])
+def test_untracked_subject_delete_computing_a_watched_value_is_refused(record_property, column):
+    with world(KEYED):
+        key, row = keyed_world(column)
+        # A holds nothing on the row and B may write it: either way the value written is
+        # the callable's to compute. It runs once, in Django's collection.
+        for actor in (A, B):
+            on_delete_calls.clear()
+            with actor_context(actor):
+                refused = deny(record_property, key.delete)
+            assert column in str(refused)
+            assert on_delete_calls["sentinel_key"] == 1
+        assert stored_key(row, column) == key.pk
+        assert not readable("writes/keyed", row, SENTINEL)
+        with sudo(reason="administrative delete"):
+            allow(record_property, key.delete)
+        assert stored_key(row, column) == SENTINEL_KEY
+        assert readable("writes/keyed", row, SENTINEL)
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach")
+def test_untracked_subject_delete_stays_gated_once_untracked_again(record_property):
+    """Listing ``Key`` in REBAC_TRACKED_MODELS and removing it again leaves its deletes gated."""
+    with override_settings(REBAC_TRACKED_MODELS=["spec_app.key"]):
+        pass
+    with world(KEYED):
+        key, row = keyed_world("set_default")
+        with actor_context(A):
+            deny(record_property, key.delete)
+        assert stored_key(row, "set_default") == key.pk
+
+
+@pytest.mark.contract("ENF.tracked-model-delete-reach")
+def test_untracked_subject_delete_gates_its_collection_once(record_property):
+    """The statements the gate adds to a delete of a key do not grow with its dependants."""
+    with world(KEYED):
+        issued, added = {}, {}
+        for size in (2, 500):
+            counts = []
+            for gated in (True, False):
+                with sudo(reason="write fixture"):
+                    key = Key.objects.create()
+                    rows = WriteKeyed.objects.bulk_create(
+                        [
+                            WriteKeyed(set_null=key, set_default=None, set_default_callable=None)
+                            for _ in range(size)
+                        ]
+                    )
+                backend().write_relationships(
+                    [
+                        RelationshipTuple(ObjectRef("writes/keyed", str(row.pk)), "owner", A)
+                        for row in rows
+                    ]
+                )
+                scope = actor_context(A) if gated else sudo(reason="ungated baseline")
+                pk = key.pk
+                with scope, CaptureQueriesContext(connection) as queries:
+                    key.delete()
+                counts.append(len(queries))
+                assert not WriteKeyed._base_manager.filter(set_null=pk).exists()
+            issued[size] = counts
+            added[size] = counts[0] - counts[1]
+        record_property("spec.delete_statements", issued)
+        record_property("spec.gate_statements", added)
+        assert added[500] == added[2]
 
 
 @pytest.mark.contract("ENF.delete-backed-edge", "ENF.m2m-owner-write")

@@ -5,16 +5,18 @@ stays (proposal 0015 § 13 is decided). These writes check `write` on every
 affected declaring row, under the actor the Rule names: deletes an owner
 collects (a `RebacMixin` or `RebacTrackedMixin` instance, queryset or base
 manager), with every collector and database `on_delete` update; deletes
-started at a third-party tracked row (User, Group, `REBAC_TRACKED_MODELS`),
-once per collection under the ambient actor, refused while `SET()` of a
-callable, a custom handler or `DB_SET_DEFAULT` would change a watched column
-or `DB_CASCADE` would remove rows a gate reads; reverse FK, GenericRelation
-and M2M related managers; through-model instances and both through managers;
-base-manager `update()` and `bulk_create()`. A moved resource row checks its
-own `write`. Not gated, as documented: types with no permissions, the
-queryset `update()`, `bulk_create()` and `bulk_update()` of third-party
-models, raw SQL, and a delete that starts at a model with no write owner and
-collects no owned or tracked row. The current contract is ARCHITECTURE.md
+started at a third-party tracked row (User, Group, `REBAC_TRACKED_MODELS`) or
+at any model a foreign key with a value-writing `on_delete` points at, once
+per collection under the ambient actor, refused while `SET()` of a callable,
+`SET_DEFAULT` of a callable default, a custom handler or `DB_SET_DEFAULT`
+would change a watched column or `DB_CASCADE` would remove rows a gate reads;
+reverse FK, GenericRelation and M2M related managers; through-model instances
+and both through managers; base-manager `update()` and `bulk_create()`. A
+moved resource row checks its own `write`. Not gated, as documented: types
+with no permissions, the queryset `update()`, `bulk_create()` and
+`bulk_update()` of third-party models, raw SQL, and the `DB_CASCADE` and M2M
+rows of a delete that starts at a model with no delete receiver and collects
+no row with one. The current contract is ARCHITECTURE.md
 § Writes (backed-edge gates); `spec/test_write_gates.py` asserts each case
 `tests/test_security_proposal_0011.py` pins. Not implemented: the
 `// rebac:write_permission` directive and `rebac.E020` (Rule, Design 4). A

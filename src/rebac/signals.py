@@ -41,6 +41,15 @@ _subjects: WeakSet[type[Model]] = WeakSet()
 _tracked: WeakSet[type[Model]] = WeakSet()
 _throughs: WeakSet[type[Model]] = WeakSet()
 _through_candidates: WeakSet[type[Model]] = WeakSet()
+# Models a foreign key with a value-writing ``on_delete`` points at (``_connect_value_targets``).
+_value_targets: WeakSet[type[Model]] = WeakSet()
+
+# The ``on_delete`` handlers that remove the dependant rows or leave or refuse
+# them. Any other one, ``SET_NULL``, ``SET_DEFAULT``, ``SET()``, a custom
+# handler, ``DB_SET_NULL`` or ``DB_SET_DEFAULT``, writes a value into them.
+_REMOVING_OR_KEEPING = frozenset(
+    {models.CASCADE, models.DB_CASCADE, models.PROTECT, models.RESTRICT, models.DO_NOTHING}
+)
 
 
 class _PreGatedThroughWrite:
@@ -233,11 +242,9 @@ def connect_tracked_signals() -> None:
     # Setting overrides may remove tracked classes; update only changed senders.
     for model in tuple(_tracked):
         if not tracked_model(model):
-            for signal, handler in (
-                (pre_save, _tracked_pre_save),
-                (pre_delete, _rebac_pre_delete),
-            ):
-                signal.disconnect(sender=model, dispatch_uid=handler.__name__)
+            pre_save.disconnect(sender=model, dispatch_uid=_tracked_pre_save.__name__)
+            if model not in _value_targets:
+                pre_delete.disconnect(sender=model, dispatch_uid=_rebac_pre_delete.__name__)
             _tracked.discard(model)
             if not model_can_resolve_subject(model):
                 post_delete.disconnect(sender=model, dispatch_uid="_rebac_cascade_resource")
@@ -248,9 +255,35 @@ def connect_tracked_signals() -> None:
             _throughs.discard(model)
     for model in apps.get_models(include_auto_created=True):
         _register_model(model)
+    _connect_value_targets()
     _own_through_managers()
     _wrap_related_m2m_writes()
     _wrap_related_fk_writes()
+
+
+def _connect_value_targets() -> None:
+    """Gate the deletes of every model a foreign key with a value-writing ``on_delete`` points at.
+
+    Django applies such an ``on_delete`` to the dependants as an update, or
+    the database does, with no signal for the dependant rows: only a receiver
+    of the deleted model sees the delete. Each such model, its proxies
+    included, gets the receiver a tracked third-party model has, whatever its
+    tracking; an owned or tracked model already has it. The set is read from
+    the registry's foreign keys, not from a policy: whether a column is
+    watched is decided by the policy in force when the delete runs.
+    """
+    targets = {
+        field.related_model._meta.concrete_model
+        for model in apps.get_models()
+        for field in model._meta.local_fields
+        if isinstance(field, models.ForeignKey)
+        and field.remote_field.on_delete not in _REMOVING_OR_KEEPING
+    }
+    for model in apps.get_models():
+        if model._meta.concrete_model in targets and model not in _value_targets:
+            _value_targets.add(model)
+            if model not in _owned and model not in _tracked:
+                _connect(pre_delete, _rebac_pre_delete, model)
 
 
 def _own_through_managers() -> None:
@@ -558,8 +591,9 @@ def _rebac_pre_delete(
 
     scope = delete_scope(origin, using)
     if scope is None:
-        # A collection no owner started (a third-party root's delete): gated
-        # here, before the collector writes (``_gate_unowned_row``).
+        # A collection no owner started (the delete of a tracked third-party
+        # row, or of a model a value-writing on_delete points at): gated here,
+        # before the collector writes (``_gate_unowned_row``).
         covered = not bypassing() and _gate_unowned_row(sender, instance, using, origin)
         if isinstance(instance, RebacMixin) and not covered:
             _gate_delete(sender, instance, scope=None, using=using)
@@ -634,7 +668,7 @@ def _gate_unowned_row(sender: type[Model], instance: Model, using: str, origin: 
 
         policy = collection.policy if collection is not None else gate_policy(using)
         if policy is not None:
-            _gate_unowned_dependants(Collector(using=using), sender, [instance], policy)
+            _gate_unowned_dependants(using, sender, [instance], policy)
             _gate_backed_rows([instance], using=using, deleting=True)
     return False
 
@@ -646,7 +680,10 @@ def _gate_unowned_collection(origin: Any, using: str) -> _UnownedDelete:
     on the delete's alias), collected as an owned delete is
     (``_GateCollector``), so that it also holds the rows a gate reads that
     Django removes without ``pre_delete``, such as the through rows of a fast
-    delete. The dependants of every collected model are gated first
+    delete. It applies only ``CASCADE`` and ``DB_CASCADE`` (``updates=False``):
+    Django's own collection ran every other handler once, and
+    ``_gate_unowned_dependants`` gates what they write. The dependants of
+    every collected model are gated first
     (``_gate_unowned_dependants``, which refuses a ``DB_CASCADE`` into rows a
     gate reads); then every collected row is gated as a removal, except the
     edges of resources the same delete removes; then ``delete`` is checked on
@@ -662,7 +699,7 @@ def _gate_unowned_collection(origin: Any, using: str) -> _UnownedDelete:
         policy = gate_policy(using)
         if policy is None:
             return _UnownedDelete(origin, None, frozenset(), frozenset())
-        collector = _GateCollector(using, origin, policy)
+        collector = _GateCollector(using, origin, policy, updates=False)
         collector.collect(cast(Any, [origin] if single else origin.using(using)))
         data = {model: list(cast(Iterable[Model], rows)) for model, rows in collector.data.items()}
         removed = _removed_resources(data)
@@ -674,7 +711,7 @@ def _gate_unowned_collection(origin: Any, using: str) -> _UnownedDelete:
         )
         # A refusal of what Django or the database does to dependants comes first.
         for model, rows in ordered:
-            _gate_unowned_dependants(collector, model, rows, policy)
+            _gate_unowned_dependants(using, model, rows, policy)
         for _model, rows in ordered:
             _gate_backed_rows(rows, using=using, deleting=True, exempt=removed)
         actor, unscoped = resolve(mode="ambient", strict=False, subject_label="Cascaded delete")
@@ -1272,11 +1309,21 @@ class _GateCollector(Collector):
     fast-deleted, and a ``DB_CASCADE`` into it is collected as a ``CASCADE``,
     as Django's forced collection does. Any other model keeps Django's fast
     delete, and a ``DB_CASCADE`` into it is left to the database.
+
+    With ``updates=False`` it collects only the rows the delete removes, for
+    a gate to read: every ``on_delete`` other than ``CASCADE`` and
+    ``DB_CASCADE`` is given no dependant, so Django calls no ``SET()`` of a
+    callable, ``SET_DEFAULT`` or other handler (one marked
+    ``lazy_sub_objs``, such as ``SET_NULL``, is called with no rows). Such a
+    collector is never used to delete.
     """
 
-    def __init__(self, using: str, origin: Any, policy: GatePolicy | None) -> None:
+    def __init__(
+        self, using: str, origin: Any, policy: GatePolicy | None, *, updates: bool = True
+    ) -> None:
         super().__init__(using, origin=origin, force_collection=True)
         self.policy = policy
+        self.updates = updates
         self._collects: dict[tuple[type[Model], Any], bool] = {}
 
     def collects(self, model: type[Model], from_field: Any = None) -> bool:
@@ -1310,6 +1357,13 @@ class _GateCollector(Collector):
 
     def related_objects(self, related_model: Any, related_fields: Any, objs: Any) -> Any:
         rows = super().related_objects(related_model, related_fields, objs)
+        if not self.updates and any(
+            field.remote_field.on_delete not in (models.CASCADE, models.DB_CASCADE)
+            for field in related_fields
+        ):
+            # Django calls a handler not marked ``lazy_sub_objs`` only when
+            # dependants exist; SET_NULL and SET(value) record no row.
+            return rows.none()
         if all(
             field.remote_field.on_delete is models.DB_CASCADE
             and not self.collects(related_model, field)
@@ -1360,23 +1414,23 @@ def _removed_resources(data: Mapping[type[Model], Iterable[Model]]) -> dict[str,
 
 
 def _gate_unowned_dependants(
-    collector: Collector, model: type[Model], rows: list[Model], policy: GatePolicy
+    using: str, model: type[Model], rows: list[Model], policy: GatePolicy
 ) -> None:
     """Gate what a delete no owner collected does to the dependants of ``rows``.
 
     Django writes these past every owner. A watched column that ``SET_NULL``,
-    ``SET_DEFAULT``, ``SET()`` of a value or ``DB_SET_NULL`` changes is gated
-    as the update to the value written (the field's default for
-    ``SET_DEFAULT``), under the ambient actor. A watched column that
-    ``DB_SET_DEFAULT``, ``SET()`` of a callable or another handler changes,
-    and a ``DB_CASCADE`` into rows a gate decides on, are refused while such
-    dependants exist: the database, or the handler's own call while Django
-    collected, computes what is written or removed, and no gate sees it.
-    ``CASCADE`` rows are collected, and gated as removals.
+    ``SET_DEFAULT`` of a constant default, ``SET()`` of a value or
+    ``DB_SET_NULL`` changes is gated as the update to the value written,
+    under the ambient actor. A watched column that ``DB_SET_DEFAULT``,
+    ``SET_DEFAULT`` of a callable default, ``SET()`` of a callable or another
+    handler changes, and a ``DB_CASCADE`` into rows a gate decides on, are
+    refused while such dependants exist: the database, or code Django ran
+    while it collected, computes what is written or removed, and no gate sees
+    it. ``CASCADE`` rows are collected, and gated as removals.
     """
     from .watch import model_is_watched
 
-    native: Any = collector
+    native: Any = Collector(using=using)
     for field in _referencing_keys(model):
         operation = field.remote_field.on_delete
         dependant = field.model
@@ -1384,7 +1438,7 @@ def _gate_unowned_dependants(
             if not _database_cascade_gated(dependant, policy.watched):
                 continue
             value: Any = _COMPUTED
-        elif operation in (models.CASCADE, models.PROTECT, models.RESTRICT, models.DO_NOTHING):
+        elif operation in _REMOVING_OR_KEEPING:
             continue
         elif not model_is_watched(policy.watched, dependant, (field.name,)):
             continue
@@ -1395,7 +1449,7 @@ def _gate_unowned_dependants(
             if value is not _COMPUTED:
                 _gate_backed_rows(
                     dependants,
-                    using=collector.using,
+                    using=using,
                     names=(field.name,),
                     proposed={field.name: value},
                 )
@@ -1410,14 +1464,15 @@ def _on_delete_value(field: models.ForeignKey[Any, Any]) -> Any:
     """The value the ``on_delete`` of ``field`` writes, or ``_COMPUTED``.
 
     ``SET_NULL`` and ``DB_SET_NULL`` write ``None``, ``SET_DEFAULT`` the
-    field's default and ``SET()`` its value. ``SET()`` of a callable, any
-    other handler and ``DB_SET_DEFAULT`` compute the value they write.
+    field's constant default and ``SET()`` its value. ``SET_DEFAULT`` of a
+    callable default, ``SET()`` of a callable, any other handler and
+    ``DB_SET_DEFAULT`` compute the value they write; no callable is run here.
     """
     operation = field.remote_field.on_delete
     if operation in (models.SET_NULL, models.DB_SET_NULL):
         return None
     if operation is models.SET_DEFAULT:
-        return field.get_default()
+        return _COMPUTED if field.has_default() and callable(field.default) else field.get_default()
     deconstruct: Any = getattr(operation, "deconstruct", None)
     if deconstruct is not None:
         path, args, _ = deconstruct()

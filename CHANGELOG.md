@@ -28,13 +28,15 @@ Upgrade in this order. The policy preparation can be done without an outage on
    `DB_SET_DEFAULT`, or a third-party delete whose `DB_CASCADE` would remove
    resource or watched rows, is refused while dependants exist: change those rows
    through the ORM first, or use an explicit administrative sudo scope.
-   - **Deletes from third-party rows:** a delete started at User, Group or a
-     `REBAC_TRACKED_MODELS` row is refused, unless under `sudo()`, while a
-     dependant's watched foreign key has `on_delete=SET(callable)` (Django's
-     sentinel-user pattern) or a custom handler; `SET_DEFAULT` there needs
-     `write` as an update to the field's default. Such a delete also needs
-     `write` on each remaining resource whose M2M rows it removes, as an owned
-     delete does.
+   - **Deletes from third-party rows:** a delete started at User, Group, a
+     `REBAC_TRACKED_MODELS` row or any model a foreign key with a value-writing
+     `on_delete` points at (a `@rebac_subject` model included) is refused,
+     unless under `sudo()`, while a dependant's watched foreign key has
+     `on_delete=SET(callable)` (Django's sentinel-user pattern), `SET_DEFAULT`
+     with a callable default, or a custom handler; `SET_DEFAULT` with a
+     constant default there needs `write` as an update to that default. Such a
+     delete also needs `write` on each remaining resource whose M2M rows it
+     removes, as an owned delete does.
    - **Base-manager `bulk_create()`** of a `RebacMixin` model checks the backed
      edges of the rows it inserts, under the ambient actor, and refuses an upsert
      whose `update_fields` name a watched column unless under `sudo()`.
@@ -147,7 +149,8 @@ Upgrade in this order. The policy preparation can be done without an outage on
   delete an owner collects (a `RebacMixin` or `RebacTrackedMixin` instance,
   queryset or base manager) checks `write` on the declaring rows of every edge
   its collection changes, under the delete's own actor, for every Django and
-  database-level `on_delete`; a delete started at a third-party tracked row
+  database-level `on_delete`; a delete started at a third-party tracked row,
+  or at any model a foreign key with a value-writing `on_delete` points at,
   is checked once for its whole collection, under the ambient actor. A
   reverse FK `add(bulk=True)` checks the moved row; reverse FK and
   GenericRelation managers use their instance's pin over an ambient `sudo()`;
@@ -155,8 +158,10 @@ Upgrade in this order. The policy preparation can be done without an outage on
   and `bulk_create()` of watched columns are gated; a multi-table child's
   writes are gated on its parent. Not gated, as documented: types with no
   permissions, third-party models' queryset `update()`, `bulk_create()` and
-  `bulk_update()`, raw SQL, and a delete that starts at a model with no write
-  owner and collects no owned or tracked row.
+  `bulk_update()`, raw SQL, and the `DB_CASCADE` and M2M rows of a delete
+  that starts at a model with no delete receiver and collects no row with one.
+- A delete no owner collects runs each `SET()` callable and callable default
+  once: the gate's second collection applies only `CASCADE` and `DB_CASCADE`.
 - A third-party delete is gated once per collection, not once per dependant:
   deleting a user with 500 tracked dependants takes 47 statements instead of
   3,035.

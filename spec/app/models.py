@@ -1,3 +1,5 @@
+from collections import Counter
+
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.contenttypes.models import ContentType
@@ -105,8 +107,13 @@ class WriteDBNote(RebacMixin, models.Model):
         rebac_resource_type = "writes/dbnote"
 
 
+# How often each sentinel callable below ran, so that a test can count the runs of a delete.
+on_delete_calls: Counter[str] = Counter()
+
+
 def sentinel_user():
     """The user a deleted user's rows pass to: Django's documented ``SET()`` pattern."""
+    on_delete_calls["sentinel_user"] += 1
     return get_user_model().objects.get_or_create(username="sentinel")[0]
 
 
@@ -145,3 +152,43 @@ class WriteShelf(RebacMixin, models.Model):
 
     class Meta:
         rebac_resource_type = "writes/shelf"
+
+
+SENTINEL_KEY = 999
+
+
+def sentinel_key():
+    """The key a deleted key's rows pass to, as ``sentinel_user`` is for a user."""
+    on_delete_calls["sentinel_key"] += 1
+    return Key.objects.get_or_create(pk=SENTINEL_KEY)[0]
+
+
+def sentinel_key_pk():
+    return sentinel_key().pk
+
+
+class WriteKeyed(RebacMixin, models.Model):
+    """Foreign keys to ``Key``, a subject model no setting tracks, one for each ``on_delete``."""
+
+    set_null = models.ForeignKey(Key, null=True, on_delete=models.SET_NULL, related_name="+")
+    set_default = models.ForeignKey(
+        Key, null=True, default=SENTINEL_KEY, on_delete=models.SET_DEFAULT, related_name="+"
+    )
+    set_callable = models.ForeignKey(
+        Key, null=True, on_delete=models.SET(sentinel_key), related_name="+"
+    )
+    set_default_callable = models.ForeignKey(
+        Key, null=True, default=sentinel_key_pk, on_delete=models.SET_DEFAULT, related_name="+"
+    )
+
+    class Meta:
+        rebac_resource_type = "writes/keyed"
+
+
+class WriteDBKeyed(RebacMixin, models.Model):
+    """``WriteKeyed``'s database-level ``on_delete``, which Django keeps on a model of its own."""
+
+    db_set_null = models.ForeignKey(Key, null=True, on_delete=models.DB_SET_NULL, related_name="+")
+
+    class Meta:
+        rebac_resource_type = "writes/dbkeyed"

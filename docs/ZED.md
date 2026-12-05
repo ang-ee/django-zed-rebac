@@ -192,9 +192,13 @@ Third-party models must be listed in
 automatically tracked. Unowned/untracked paths fail the `rebac.E018` check. A
 tracked third-party model is gated on instance saves by a `pre_save` receiver,
 and on deletes by a `pre_delete` receiver that gates the whole collection
-once; a delete is refused, unless under `sudo()`, while it would apply
-`on_delete=SET()` of a callable, or a custom handler, to a watched column of a
-dependant (ARCHITECTURE.md § Writes).
+once. The same delete receiver is connected, with no setting, to every model
+that a foreign key with `SET_NULL`, `SET_DEFAULT`, `SET()`, a custom handler,
+`DB_SET_NULL` or `DB_SET_DEFAULT` points at, such as a `@rebac_subject` model
+no setting tracks. Such a delete is refused, unless under `sudo()`, while it
+would apply `on_delete=SET()` of a callable, `SET_DEFAULT` with a callable
+default, or a custom handler, to a watched column of a dependant
+(ARCHITECTURE.md § Writes).
 The library opens no transaction for it; wrap the save in
 `transaction.atomic(using=...)` or enable `ATOMIC_REQUESTS` for the write alias
 so that the gate reads the stored row under a lock:

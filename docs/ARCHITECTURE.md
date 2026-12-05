@@ -3206,9 +3206,22 @@ related-manager wrappers and the explicit-sender receivers.
   again from its origin and gates that collection as one batch, under the
   ambient actor, for what it changes and reaches. Each resource row the
   collector deletes with it is checked for `delete`, one check per model.
+  The second collection applies only `CASCADE` and `DB_CASCADE`: a `SET()`
+  callable or a callable default runs once, in Django's own collection.
   Their queryset `update()`, `bulk_create()` and `bulk_update()` are not
   gated: Django's own querysets write them. The library opens no transaction
   around their saves; the gate locks the row only when the caller is in one.
+- **Models a value-writing `on_delete` points at.** Django applies
+  `SET_NULL`, `SET_DEFAULT`, `SET()` and a custom handler to the dependants
+  as an update, and the database applies `DB_SET_NULL` and `DB_SET_DEFAULT`,
+  with no signal for the dependant rows. When the app registry is ready, the
+  `pre_delete` receiver above is connected to every model that a foreign key
+  with one of these `on_delete` points at, and to its proxies, whether or not
+  the model is User, Group or in `REBAC_TRACKED_MODELS`: a `@rebac_subject`
+  model no setting tracks included. No setting is needed. The models are read
+  from the registry's foreign keys; the policy in force when the delete runs
+  decides which columns are watched. Their deletes are gated as a
+  third-party row's; their saves are not, unless the model is tracked.
 
 **Backed-edge gates.** Every path below applies invariant 5d before the write,
 under the actor named, and refuses the whole statement when one affected row
@@ -3221,7 +3234,7 @@ the changed column or through row, for the old and the new edge.
 | `SET_NULL`, `SET_DEFAULT` and `SET(...)` of a watched column, in a delete an owner collects | `_gate_collection`: the rows the update selects are read now and the update is frozen to them, so Django writes exactly those rows by key | the delete's | declaring rows, for the value the collector computed; an expression value is refused |
 | `DB_SET_NULL` of a watched column | `_gate_collection` makes it a collector `SET_NULL`, written by the ORM before the parent row goes | the delete's | as `SET_NULL` |
 | `DB_SET_DEFAULT` of a watched column | `_gate_collection` | — | refused while dependant rows exist: the database computes the value |
-| `delete()` of a third-party row (User, Group, `REBAC_TRACKED_MODELS`), and rows a collection no owner started reaches | explicit-sender `pre_delete`: at the first row Django signals, the delete is collected again from its origin and gated as one batch (`signals._gate_unowned_row`); a row the batch does not hold is gated on its own | ambient | declaring rows of every collected row, except resources the same delete removes; `delete` on collected resource rows, one check per model; `SET_NULL`, `SET(value)`, `SET_DEFAULT` (the field's default) and `DB_SET_NULL` of a watched column as that update; refused while `SET()` of a callable, another handler or `DB_SET_DEFAULT` would change a watched column, or `DB_CASCADE` would remove a resource row, a watched row, or a row with such dependants |
+| `delete()` of a third-party row (User, Group, `REBAC_TRACKED_MODELS`) or of a model a value-writing `on_delete` points at (`signals._connect_value_targets`), and rows a collection no owner started reaches | explicit-sender `pre_delete`: at the first row Django signals, the delete is collected again from its origin, applying only `CASCADE` and `DB_CASCADE`, and gated as one batch (`signals._gate_unowned_row`); a row the batch does not hold is gated on its own | ambient | declaring rows of every collected row, except resources the same delete removes; `delete` on collected resource rows, one check per model; `SET_NULL`, `SET(value)`, `SET_DEFAULT` of a constant default and `DB_SET_NULL` of a watched column as that update; refused while `SET()` of a callable, `SET_DEFAULT` of a callable default, another handler or `DB_SET_DEFAULT` would change a watched column, or `DB_CASCADE` would remove a resource row, a watched row, or a row with such dependants |
 | reverse FK and GenericRelation `add()`, `remove()`, `set()`, `clear()`, both `bulk` modes | the related manager, run with its instance's pin as the ambient actor and no ambient `sudo()`; the base manager's `update()` | the instance's pin, else ambient; never an instance's `sudo()` | the moved rows' own `write` and the declaring rows; a GenericForeignKey edge is not moved under an actor |
 | base-manager `update()` of a watched column, foreign key or scalar | `TrackedQuerySet.update` | ambient | the rows' own `write` (resource models) and the declaring rows |
 | base-manager `bulk_create()`, a `RebacMixin` model's included | `TrackedQuerySet.bulk_create` | ambient (a `RebacMixin` row's own pin) | declaring rows of each inserted row; an upsert whose `update_fields` name a watched column is refused unless bypassed; no `create` check |
@@ -3485,16 +3498,19 @@ a stronger order uses a stronger transaction protocol of its own.
   verified. A trial at that scale is in progress, and this document makes no
   claim about its result.
 - Third-party tracked models are gated on instance saves and deletes; their
-  queryset `update()`, `bulk_create()` and `bulk_update()` are not. A
-  third-party multi-table child's `delete(keep_parents=True)` is gated as a
-  delete that removes its parent rows too: the receiver that gates it does
-  not see `keep_parents`.
-- A delete that no owner collects, that starts at a model with no write
-  owner (no mixin, not tracked) and whose collection holds no owned or
-  tracked row, is not seen at all: rows a `DB_CASCADE`, `DB_SET_NULL` or
-  `DB_SET_DEFAULT` changes from there pass no gate. When its Python-level
-  `on_delete` reaches an owned or tracked row, that row's receiver gates the
-  whole collection as a third-party delete is gated.
+  queryset `update()`, `bulk_create()` and `bulk_update()` are not. An
+  untracked model that a value-writing `on_delete` points at is gated on
+  deletes only. A multi-table child's `delete(keep_parents=True)` that no
+  owner collects is gated as a delete that removes its parent rows too: the
+  receiver that gates it does not see `keep_parents`.
+- A delete that no owner collects is not seen at all when it starts at a
+  model with no `pre_delete` receiver (no write owner, not tracked, and no
+  foreign key with a value-writing `on_delete` points at it) and its
+  collection holds no row that has one: the rows its `DB_CASCADE` removes,
+  and its M2M rows, pass no gate, and the rows `DB_CASCADE` removes get no
+  identity cleanup. When a `CASCADE` collects a row that has a receiver
+  (owned, tracked, or of such a model), that receiver gates the whole
+  collection as a third-party delete is gated.
 - A type that names its write permission anything but `write` refuses its
   backed-edge writes; there is no directive to name it.
 
