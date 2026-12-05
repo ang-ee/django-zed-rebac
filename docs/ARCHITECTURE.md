@@ -2095,11 +2095,21 @@ resource foreign key and join it to the next tuple's subject foreign key:
 this key already identifies the type and id. They join the relation too when
 the component contains several relations. A singleton's relation is fixed by
 its seeds and edges, so its registry upper-bound join omits that redundant
-term. The step matches stored identities without rejoining wire ids through
-both registry aliases, bounding repeated edge probes for irrelevant caveated
-targets even with small table estimates. Neither bound materializes the whole
-edge component for repeated scans at each step. The database still chooses the
-join order; an empty frontier does not promise zero work on candidate edges.
+term. The recursive step finds incoming tuples by subject foreign key and
+uses the frontier's type and id as their subject identity. It joins only the
+new resource identity. A Django `Case` expression keeps edge eligibility as
+one predicate involving the frontier, returning true exactly when the original
+edge predicate holds. This keeps small table estimates from splitting out
+base-table restrictions and moving broad edge/identity scans ahead of the
+frontier on every hop of a deep chain.
+Singleton steps reuse the frontier's type and explicitly constrain it to the
+component's type. This bounds the estimated recursive lookup cost, keeping
+enclosing caveat queries from scanning all registry identities instead of
+looking up the subjects of the caveated tuples.
+Neither bound materializes the whole edge component for repeated scans at each
+step. Retained PostgreSQL plan guards cover both cold and analyzed 3,000-group
+conditional chains and count the edge/identity rows visited per hop, as well as
+the empty-frontier case with irrelevant caveated targets.
 When a component contains one relation, its seeds and edges already fix the
 type and relation, so the result normally omits that redundant filter. It would
 make PostgreSQL underestimate the closure and repeatedly scan it in child

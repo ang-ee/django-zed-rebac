@@ -332,6 +332,126 @@ def test_empty_registry_closure_bounds_index_probes(settings, tmp_path):
     ], "recursive step repeats index probes for registry identity combinations"
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("analyzed", [False, True], ids=["cold", "analyzed"])
+def test_deep_registry_upper_bound_probes_frontier(analyzed, settings, tmp_path):
+    """A deep conditional chain must do bounded indexed work for each hop."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL registry deep-chain plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    local = install_schema("""
+        caveat flag(on bool) { on }
+        definition auth/user {}
+        definition cost/group {
+            relation member: auth/user with flag | cost/group#member
+        }
+    """)
+    _analyze()
+    count = 3_000
+    local.write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("cost/group", str(i)),
+                "member",
+                SubjectRef.of("cost/group", str(i + 1), "member"),
+            )
+            for i in range(count - 1)
+        ]
+        + [
+            RelationshipTuple(
+                ObjectRef("cost/group", str(count - 1)),
+                "member",
+                MEMBER,
+                caveat_name="flag",
+            )
+        ]
+    )
+    if analyzed:
+        _analyze()
+    statements = []
+    plans = []
+    output = tmp_path / "deep-registry-upper-plans.json"
+
+    def inputs(node):
+        # Inspect the recursive join's driving inputs, excluding any auxiliary
+        # subplans a future implementation may use to validate reached edges.
+        children = [
+            child
+            for child in node.get("Plans", ())
+            if child.get("Parent Relationship") not in {"SubPlan", "InitPlan"}
+        ]
+        if children:
+            for child in children:
+                yield from inputs(child)
+        else:
+            yield node
+
+    def upper_steps(plan):
+        # A decision can embed lower and upper closures in the same statement.
+        # Only the registry upper bound carries the native resource key.
+        return [
+            node["Plans"][1]
+            for node in _nodes(plan["Plan"])
+            if node.get("Node Type") == "Recursive Union"
+            and any(
+                work.get("Node Type") == "WorkTable Scan"
+                and any("resource_fk_id" in column for column in work.get("Output", ()))
+                for work in _nodes(node["Plans"][1])
+            )
+        ]
+
+    def capture(execute, sql, params, many, context):
+        if sql.startswith("WITH RECURSIVE") and 'AS "resource_fk_id"' in sql:
+            # Inspect before executing: a bad join order on this fixture can
+            # otherwise keep the statement running for more than ten minutes.
+            with connection.cursor() as cursor:
+                cursor.execute("EXPLAIN (VERBOSE, FORMAT JSON) " + sql, params)
+                plan = cursor.fetchone()[0][0]
+            plans.append(plan)
+            output.write_text(json.dumps(plans, indent=2) + "\n")
+            steps = upper_steps(plan)
+            assert steps
+            for step in steps:
+                first = next(inputs(step))
+                assert first["Node Type"] == "WorkTable Scan", (
+                    "recursive step scans edges before the frontier",
+                    step,
+                )
+                alias = first["Alias"]
+                assert any(
+                    f'"{alias}".' in node.get("Index Cond", "")
+                    or f"{alias}." in node.get("Index Cond", "")
+                    for node in _nodes(step)
+                ), "recursive frontier must drive an index lookup"
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = local.check_access(
+            subject=MEMBER, action="member", resource=ObjectRef("cost/group", "0")
+        )
+    assert answer == CheckResult.conditional(["on"])
+    assert statements
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + sql, params)
+            plans.append(cursor.fetchone()[0][0])
+    output.write_text(json.dumps(plans, indent=2) + "\n")
+    steps = [step for plan in plans for step in upper_steps(plan) if "Actual Loops" in step]
+    assert any(
+        node.get("Node Type") == "WorkTable Scan" and node["Actual Loops"] >= count
+        for step in steps
+        for node in _nodes(step)
+    ), "the guard must traverse the entire deep upper-bound chain"
+    for step in steps:
+        visits = sum(
+            (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+            for node in _nodes(step)
+            if node.get("Relation Name")
+        )
+        assert visits <= count * 10, "recursive edge/identity work grows faster than the chain"
+
+
 def _analyze():
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:

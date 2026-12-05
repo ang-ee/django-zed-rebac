@@ -142,18 +142,25 @@ views remain anonymous until it runs. The database migrations require maintenanc
 - Stored closures use type/id/relation joins for lower bounds and denormalized
   upper bounds, preserving SQLite's composite subject-index lookup. Registry
   upper bounds join the stored resource and subject foreign keys, plus the
-  relation for components spanning several relations. This avoids the repeated
-  edge probes from wire-identity joins for irrelevant caveated subject sets.
-  Both bounds retain indexed traversal of nested groups instead of materializing
-  the whole edge component and rescanning it at every step.
+  relation for components spanning several relations. Each incoming registry
+  edge reuses the frontier's subject identity and joins only its new resource.
+  A Django `Case` keeps edge eligibility as one frontier-dependent predicate.
+  This prevents small table estimates from putting broad scans
+  ahead of every recursion hop in deep conditional chains, while keeping
+  irrelevant caveated subject sets cheap. Singleton upper-bound steps keep the
+  frontier's fixed type explicit so enclosing caveat queries retain indexed
+  subject lookups. Both bounds retain indexed traversal
+  of nested groups instead of materializing the whole edge component and
+  rescanning it at every step.
 - Singleton lower-bound closures omit the redundant type/relation filter on their
   result: their seeds and edges already fix both columns. This preserves
   PostgreSQL's row estimate and the single membership-CTE scan in selective
   child scopes. Upper bounds retain the filter to keep exclusion
   listings on indexed banned-tuple probes. Multi-relation components still
   select the requested type and relation. Retained plan guards cover recursive
-  edge rescans, empty registry closures with small table estimates, and
-  SQLite's work-table-driven composite index lookup.
+  edge rescans, empty registry closures with small table estimates, cold and
+  analyzed 3,000-group conditional chains, and SQLite's work-table-driven
+  composite index lookup.
 - Factored repeated identity fields in relationship audit snapshots. A batch
   granting one resource to many subjects uses a bounded subject-id set for
   each otherwise identical identity, retaining exact tuple matches, binary
