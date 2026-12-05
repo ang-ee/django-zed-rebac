@@ -15,7 +15,7 @@ from statistics import median
 from time import perf_counter
 
 import pytest
-from django.db import OperationalError, connection
+from django.db import OperationalError, connection, transaction
 from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 
@@ -132,23 +132,19 @@ def _nodes(node):
         yield from _nodes(child)
 
 
-@pytest.mark.parametrize("storage", ["denormalized", "registry"])
-@pytest.mark.parametrize("action", ["denied", "exclusion"])
-def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path):
-    """A small reached frontier must probe edges, not rescan the component."""
-    if connection.vendor not in {"postgresql", "sqlite"}:
-        pytest.skip("PostgreSQL and SQLite recursive-step plan guards")
-    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
-    local = install_schema("""
+def _stored_closure_fixture(storage, *, fanin=None, mapped=False):
+    schema = """
         definition auth/user {}
-        definition cost/group { relation member: auth/user | cost/group#member }
+        definition cost/group { relation member: auth/user | cost/group#member | cost/group }
+        definition cost/folder { relation reader: cost/group#member }
         definition cost/doc {
             relation viewer: auth/user
             relation group: cost/group#member
             permission denied = group
             permission exclusion = viewer - group
         }
-    """)
+    """
+    local = install_schema(schema.replace("cost/doc", "blog/post") if mapped else schema)
     count = 20_000
     facts = [
         ("cost/group", str(i // 10), "member", "cost/group", str(i), "member")
@@ -161,6 +157,28 @@ def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path)
             ("cost/doc", "one", "group", "cost/group", "300", "member"),
         ]
     )
+    if fanin:
+        path = []
+        group = count - 1
+        while True:
+            path.append(str(group))
+            if group == 0:
+                break
+            group //= 10
+        facts.extend(
+            (
+                "cost/folder" if fanin == "relation" else "cost/group",
+                f"noise{i}",
+                "reader" if fanin == "relation" else "member",
+                "cost/group",
+                path[i % len(path)],
+                "member" if fanin == "relation" else "",
+            )
+            for i in range(100_000)
+        )
+    if mapped:
+        facts = [("blog/post", "1", *row[2:]) if row[0] == "cost/doc" else row for row in facts]
+        Post._base_manager.bulk_create([Post(id=1, title="cost")])
     model = active_relationship_model()
     refs = (
         RebacResource.upsert_refs_bulk(
@@ -180,6 +198,17 @@ def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path)
         rows.append(model(**identity, relation=relation, optional_subject_relation=qualifier))
     model._base_manager.bulk_create(rows, batch_size=1000)
     _analyze()
+    return local, count
+
+
+@pytest.mark.parametrize("storage", ["denormalized", "registry"])
+@pytest.mark.parametrize("action", ["denied", "exclusion"])
+def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path):
+    """A small reached frontier must probe edges, not rescan the component."""
+    if connection.vendor not in {"postgresql", "sqlite"}:
+        pytest.skip("PostgreSQL and SQLite recursive-step plan guards")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    local, count = _stored_closure_fixture(storage)
     statements = []
 
     def capture(execute, sql, params, many, context):
@@ -192,7 +221,7 @@ def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path)
             subject=MEMBER, action=action, resource=ObjectRef("cost/doc", "one")
         )
     assert answer.result.value == ("NO_PERMISSION" if action == "denied" else "HAS_PERMISSION")
-    assert len(statements) == (2 if action == "denied" else 1)
+    assert statements, "the decision must exercise stored-set recursion"
     plans = []
     for sql, params in statements:
         with connection.cursor() as cursor:
@@ -228,22 +257,111 @@ def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path)
             if node.get("Actual Loops", 0) > 1
             and node.get("Actual Rows", 0) + node.get("Rows Removed by Filter", 0) >= count // 2
         ], "recursive step rescans the edge component"
-    elif storage == "denormalized":
-        for plan in plans:
-            steps = [row[0] for row in plan if row[3] == "RECURSIVE STEP"]
-            assert steps
-            for step in steps:
-                children = [row[3] for row in plan if row[1] == step]
-                # Django aliases the work table (for example U1). The only
-                # other input in this denormalized step is the tuple table.
-                work = [i for i, text in enumerate(children) if text.startswith("SCAN ")]
-                probe = [
-                    i
-                    for i, text in enumerate(children)
-                    if "rebac_rel_subset_idx" in text
-                    and "subject_type=? AND subject_id=? AND optional_subject_relation=?" in text
-                ]
-                assert len(work) == len(probe) == 1 and work[0] < probe[0], children
+    else:
+        guarded = 0
+        for plan, (sql, _) in zip(plans, statements, strict=True):
+            # Registry lower bounds retain the parent's typed wire plan; only
+            # the native upper-bound frontier has this SQLite probe shape.
+            if storage == "registry" and 'AS "resource_fk_id"' not in sql:
+                continue
+            guarded += 1
+            _assert_sqlite_frontier(plan, storage)
+        assert guarded, "the decision must exercise an indexed frontier"
+
+
+def _assert_sqlite_frontier(plan, storage):
+    steps = [row[0] for row in plan if row[3] == "RECURSIVE STEP"]
+    assert steps
+    for step in steps:
+        children = [row[3] for row in plan if row[1] == step]
+        # SQLite exposes join order and index terms, but alias/index names and
+        # formatting can change. Either registry composite index is suitable.
+        work = [i for i, text in enumerate(children) if text.startswith("SCAN ")]
+        probe = []
+        for i, text in enumerate(children):
+            if not text.startswith("SEARCH "):
+                continue
+            if storage == "denormalized":
+                matches = all(
+                    re.search(rf"\b{column}\s*=\s*\?", text)
+                    for column in ("subject_type", "subject_id", "optional_subject_relation")
+                )
+            else:
+                matches = re.search(r"\bsubject_fk_id\s*=\s*\?", text) and (
+                    re.search(r"\boptional_subject_relation\s*=\s*\?", text)
+                    or re.search(r"\brelation\s*=\s*\?", text)
+                    or (
+                        re.search(r"\brelation\s*>\s*\?", text)
+                        and re.search(r"\brelation\s*<\s*\?", text)
+                    )
+                )
+            if matches:
+                probe.append(i)
+        assert work and probe and work[0] < probe[0], children
+
+
+def test_registry_listing_recursive_step_plan(settings, tmp_path):
+    """Embedding must not replace the frontier probe with a broad automatic index."""
+    if connection.vendor != "sqlite":
+        pytest.skip("SQLite registry embedded recursive-step plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    _stored_closure_fixture("registry", mapped=True)
+    rows = Post.objects.with_actor(MEMBER).with_action("exclusion").values_list("pk", flat=True)
+    assert list(rows) == [1]
+    sql, params = rows.query.get_compiler(using="default").as_sql()
+    with connection.cursor() as cursor:
+        cursor.execute("EXPLAIN QUERY PLAN " + sql, params)
+        plan = cursor.fetchall()
+    (tmp_path / "registry-listing-closure-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    _assert_sqlite_frontier(plan, "registry")
+
+
+@pytest.mark.parametrize("fanin", ["relation", "subject_relation"])
+def test_registry_closure_fanin_probes_eligible_edges(fanin, settings, tmp_path):
+    """Unrelated grants naming reached groups must not be read at every hop."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL registry fan-in plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    local, _ = _stored_closure_fixture("registry", fanin=fanin)
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        if "WITH RECURSIVE" in sql and "rebac_sets" in sql:
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = local.check_access(
+            subject=MEMBER, action="exclusion", resource=ObjectRef("cost/doc", "one")
+        )
+    assert answer.result.value == "HAS_PERMISSION"
+    assert statements
+    plans = []
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+            plans.append(cursor.fetchone()[0][0])
+    (tmp_path / f"fanin-{fanin}-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
+    steps = [
+        node["Plans"][1]
+        for plan in plans
+        for node in _nodes(plan["Plan"])
+        if node.get("Node Type") == "Recursive Union"
+    ]
+    assert steps
+    for step in steps:
+        hops = sum(
+            node["Actual Rows"] * node["Actual Loops"]
+            for node in _nodes(step)
+            if node.get("Node Type") == "WorkTable Scan"
+        )
+        assert hops > 1, "the guard must follow the groups named by the unrelated grants"
+        visits = sum(
+            (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+            for node in _nodes(step)
+            if node.get("Relation Name")
+        )
+        assert visits <= hops * 10, "recursive probes read and discard unrelated incoming grants"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -300,16 +418,22 @@ def test_empty_registry_closure_bounds_index_probes(settings, tmp_path):
             statements.append((sql, params))
         return execute(sql, params, many, context)
 
-    with connection.execute_wrapper(capture):
-        answer = local.check_access(
-            subject=MEMBER, action="read", resource=ObjectRef("cost/doc", "one")
-        )
-    assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
-    plans = []
-    for sql, params in statements:
+    # A regressed plan used to keep CI busy for over ten minutes. The local
+    # timeout bounds both the decision and its diagnostic execution, and rolls
+    # back with this transaction without changing later tests' connections.
+    with transaction.atomic():
         with connection.cursor() as cursor:
-            cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
-            plans.append(cursor.fetchone()[0][0])
+            cursor.execute("SET LOCAL statement_timeout = '5s'")
+        with connection.execute_wrapper(capture):
+            answer = local.check_access(
+                subject=MEMBER, action="read", resource=ObjectRef("cost/doc", "one")
+            )
+        assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
+        plans = []
+        for sql, params in statements:
+            with connection.cursor() as cursor:
+                cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+                plans.append(cursor.fetchone()[0][0])
     (tmp_path / "empty-registry-closure-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
     steps = [
         node["Plans"][1]

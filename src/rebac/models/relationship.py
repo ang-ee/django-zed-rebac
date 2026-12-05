@@ -20,8 +20,9 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any, Self, cast
 
-from django.db import models, router, transaction
+from django.db import connections, models, router, transaction
 from django.db.models import F, Q
+from django_cte import CTE
 
 from ..caveats import instance_key
 from ..conf import app_settings
@@ -147,6 +148,27 @@ class RelationshipQuerySet(_RelationshipReferencesQuerySet["Relationship"]):
             self.annotate(subject_relation=F("optional_subject_relation")).values(
                 *WIRE_PROJECTION_FIELDS
             ),
+        )
+
+    def wire_entering(
+        self,
+        frontier: CTE,
+        edges: Q,
+        *,
+        upper_bound: bool,
+        component: frozenset[tuple[str, str]],
+    ) -> models.QuerySet[Any]:
+        """Project stored sets entering a typed recursive frontier."""
+        return cast(
+            models.QuerySet[Any],
+            frontier.join(
+                self.wire_projection().filter(edges),
+                subject_type=frontier.col.resource_type,
+                subject_id=frontier.col.resource_id,
+                subject_relation=frontier.col.relation,
+            )
+            .order_by()
+            .values("resource_type", "resource_id", "relation"),
         )
 
     def for_resource(self, resource_type: str, resource_id: str) -> RelationshipQuerySet:
@@ -459,6 +481,27 @@ def _translate_ordering_fields(fields: tuple[Any, ...]) -> tuple[Any, ...]:
     return tuple(translated)
 
 
+def _sqlite_relation_ranges(condition: Q) -> Q:
+    """Keep fixed relations indexable without tempting a partial automatic index."""
+    result = condition.copy()
+    children: list[Any] = []
+    for child in condition.children:
+        if isinstance(child, Q):
+            children.append(_sqlite_relation_ranges(child))
+        elif (
+            isinstance(child, tuple)
+            and child[0] in {"relation", "relation__exact"}
+            and isinstance(child[1], str)
+        ):
+            # Equal endpoints select exactly the original string, using the
+            # same column collation and preserving SQL's NULL behavior.
+            children.append(Q(relation__gte=child[1], relation__lte=child[1]))
+        else:
+            children.append(child)
+    result.children = children
+    return result
+
+
 class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["RelationshipRegistry"]):
     """Translating QuerySet for :class:`RelationshipRegistry`.
 
@@ -492,12 +535,18 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         )
 
     def wire_projection(self) -> models.QuerySet[Any]:
-        # Every F expression uses a real FK path. The internal projection is a
-        # plain queryset: its wire aliases are now real annotations, and later
+        return self._wire_projection().values(*WIRE_PROJECTION_FIELDS)
+
+    def _wire_projection(self, **identities: models.Expression) -> models.QuerySet[Any]:
+        # Unspecified identities use the shared FK mapping. The internal
+        # projection is plain: its wire aliases are now real annotations, and later
         # derivation F()/OuterRef() expressions must not hit the public wire
         # translator's intentional rejection of wire-field expressions.
         projected = self.annotate(
-            **{name: F(path) for name, path in _REGISTRY_WIRE_FIELD_MAP.items()},
+            **{
+                name: identities.get(name, F(path))
+                for name, path in _REGISTRY_WIRE_FIELD_MAP.items()
+            },
             subject_relation=F("optional_subject_relation"),
         )
         return models.QuerySet(
@@ -505,7 +554,79 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             query=projected.query,
             using=self.db,
             hints=getattr(self, "_hints", None),
-        ).values(*WIRE_PROJECTION_FIELDS)
+        )
+
+    def wire_entering(
+        self,
+        frontier: CTE,
+        edges: Q,
+        *,
+        upper_bound: bool,
+        component: frozenset[tuple[str, str]],
+    ) -> models.QuerySet[Any]:
+        """Project entering sets using the registry's native identity for upper bounds."""
+        if not upper_bound:
+            return cast(
+                models.QuerySet[Any],
+                frontier.join(
+                    self.wire_projection().filter(edges),
+                    subject_type=frontier.col.resource_type,
+                    subject_id=frontier.col.resource_id,
+                    subject_relation=frontier.col.relation,
+                )
+                .order_by()
+                .values("resource_type", "resource_id", "relation"),
+            )
+        type_ = models.ExpressionWrapper(
+            frontier.col.resource_type, output_field=models.CharField()
+        )
+        id_ = models.ExpressionWrapper(frontier.col.resource_id, output_field=models.CharField())
+        # The joined foreign keys identify the same RebacResource row, so the
+        # subject's wire identity is already available from the frontier.
+        # Planner fence: keep the resource-type test dependent on the frontier.
+        # Without it, cold estimates can put a broad registry type scan inside
+        # each hop. The FK equality is already guaranteed by the entering join;
+        # relation and subject-relation predicates remain ordinary index terms.
+        resource_type = models.Case(
+            models.When(
+                subject_fk_id=frontier.col.resource_fk_id,
+                then=F(_REGISTRY_WIRE_FIELD_MAP["resource_type"]),
+            ),
+            output_field=models.CharField(),
+        )
+        incoming = self._wire_projection(
+            resource_type=resource_type, subject_type=type_, subject_id=id_
+        )
+        if connections[self.db].vendor == "sqlite":
+            # SQLite otherwise drives each hop from the expiry index's large
+            # NULL range. Fence that liveness check too, retaining the native
+            # subject/relation index conditions that bound incoming fan-in.
+            expiry = models.Case(
+                models.When(subject_fk_id=frontier.col.resource_fk_id, then=F("expires_at")),
+                output_field=models.DateTimeField(),
+            )
+            # Django replaces F expressions here; its stubs only admit tree nodes.
+            edges = cast(Any, edges).replace_expressions({F("expires_at"): expiry})
+            # In an embedded listing SQLite otherwise builds a partial index
+            # on relation/caveat/qualifier, omitting the frontier's subject key.
+            # Equal relation bounds keep the existing composite index usable.
+            edges = _sqlite_relation_ranges(edges)
+        step = frontier.join(
+            incoming,
+            subject_fk_id=frontier.col.resource_fk_id,
+            subject_relation=frontier.col.relation,
+        ).filter(edges)
+        if len(component) == 1:
+            step = step.annotate(resource_type=type_).filter(resource_type=min(component)[0])
+        else:
+            # The fence belongs to eligibility, not the returned identity. Keep
+            # the column's varchar length for PostgreSQL's recursive UNION;
+            # CASE drops that type modifier even though its values are exact.
+            step = step.annotate(resource_type=F(_REGISTRY_WIRE_FIELD_MAP["resource_type"]))
+        return cast(
+            models.QuerySet[Any],
+            step.order_by().values("resource_type", "resource_id", "relation", "resource_fk_id"),
+        )
 
     def filter(self, *args: Any, **kwargs: Any) -> RelationshipRegistryQuerySet:
         return super().filter(*_translate_read_args(args), **_translate_read_kwargs(kwargs))

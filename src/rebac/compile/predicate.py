@@ -957,68 +957,22 @@ class Compiler:
         new set appears.
         """
 
-        singleton = len(component) == 1
-        # Lower bounds and denormalized storage use typed wire joins. Registry
-        # upper bounds match the stored identity FK instead of joining wire
-        # identities through both registry aliases. The FK includes the type;
-        # a singleton's relation is already fixed by its seeds and edges.
-        columns: tuple[str, ...] = ("resource_type", "resource_id", "relation")
-        registry = bound is Bound.UPPER and app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry"
-        if registry:
-            columns += ("resource_fk_id",)
-        name = "rebac_sets" if singleton else f"rebac_sets_{len(self._set_components)}"
+        from ..models import active_relationship_model
+
+        name = "rebac_sets" if len(component) == 1 else f"rebac_sets_{len(self._set_components)}"
 
         def body(cte: CTE) -> QuerySet[Any]:
-            join = {
-                "subject_type": cte.col.resource_type,
-                "subject_id": cte.col.resource_id,
-                "subject_relation": cte.col.relation,
-            }
-            if registry:
-                join = {"subject_fk_id": cte.col.resource_fk_id}
-                if not singleton:
-                    join["subject_relation"] = cte.col.relation
-            if registry:
-                from ..models import RelationshipRegistry
-
-                # The subject FK is the frontier's resource FK, so its wire
-                # identity is already known. Only the new resource needs a join.
-                type_ = models.ExpressionWrapper(
-                    cte.col.resource_type, output_field=models.CharField()
-                )
-                id_ = models.ExpressionWrapper(cte.col.resource_id, output_field=models.CharField())
-                incoming = models.QuerySet(model=RelationshipRegistry, using=self.using).annotate(
-                    resource_type=F("resource_fk__resource_type"),
-                    resource_id=F("resource_fk__resource_id"),
-                    subject_type=type_,
-                    subject_id=id_,
-                    subject_relation=F("optional_subject_relation"),
-                )
-                # Keep eligibility as one join predicate involving the frontier.
-                # Splitting it into base-table restrictions makes small estimates
-                # put broad edge/identity scans ahead of every recursion hop.
-                step = cte.join(incoming, **join).filter(
-                    models.Case(
-                        models.When(edges, then=Value(True)),
-                        default=Value(False),
-                        output_field=models.BooleanField(),
-                    )
-                )
-                if singleton:
-                    # Keep the fixed frontier type visible in the cost estimate
-                    # too, so enclosing caveat queries retain indexed lookups.
-                    step = step.annotate(resource_type=type_).filter(
-                        resource_type=min(component)[0]
-                    )
-            else:
-                step = cte.join(self._tuples().filter(edges), **join)
-            return seed.values(*columns).union(step.order_by().values(*columns))
+            rows = cast(Any, active_relationship_model().objects.using(self.using))
+            step: QuerySet[Any] = rows.wire_entering(
+                cte, edges, upper_bound=bound is Bound.UPPER, component=component
+            )
+            # The layout owns the frontier's key, including any native identity
+            # it needs to carry alongside the wire type/id/relation.
+            assert step.query.selected is not None
+            return seed.values(*step.query.selected).union(step)
 
         cte = CTE.recursive(body, name=self._cte_name(name))
-        return cast(
-            QuerySet[Any],
-            with_cte(cte, select=self._cte_queryset(cte).values(*columns)),
-        )
+        return cast(QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte)))
 
     def _not_converged(self, edges: Any, closure: QuerySet[Any], known: Q) -> Q:
         """Whether one more hop reaches an object the closure does not hold.

@@ -2088,28 +2088,40 @@ predecessors. Chain length does not grow the Python stack. A profile prunes a
 component only if it has no key for it and all external seeds are decidable
 from stored membership.
 
-Stored closures carry the full type/id/relation key. Lower bounds and
-denormalized upper bounds join all three columns, letting a small work table
-drive SQLite's composite subject index. Registry upper bounds also carry the
-resource foreign key and join it to the next tuple's subject foreign key:
-this key already identifies the type and id. They join the relation too when
-the component contains several relations. A singleton's relation is fixed by
-its seeds and edges, so its registry upper-bound join omits that redundant
-term. The recursive step finds incoming tuples by subject foreign key and
-uses the frontier's type and id as their subject identity. It joins only the
-new resource identity. A Django `Case` expression keeps edge eligibility as
-one predicate involving the frontier, returning true exactly when the original
-edge predicate holds. This keeps small table estimates from splitting out
-base-table restrictions and moving broad edge/identity scans ahead of the
-frontier on every hop of a deep chain.
-Singleton steps reuse the frontier's type and explicitly constrain it to the
-component's type. This bounds the estimated recursive lookup cost, keeping
-enclosing caveat queries from scanning all registry identities instead of
-looking up the subjects of the caveated tuples.
+Stored closures carry the full type/id/relation key. The active relationship
+layout owns their entering step through its queryset's `wire_entering()` method;
+the compiler asks `active_relationship_model()` for that queryset. Lower bounds
+and denormalized upper bounds join all three wire columns, letting a small work
+table drive SQLite's composite subject index. Registry upper bounds also carry
+the resource foreign key and join it to the next tuple's subject foreign key,
+always joining the subject relation too. Equal foreign keys identify the same
+`RebacResource` row, so the layout's wire projection takes the incoming subject's
+type and id from the frontier and joins only the new resource identity.
+
+A planner fence covers the registry upper-bound resource-type expression:
+a Django `Case` returns that type when the already-joined foreign keys match.
+This preserves the type check while keeping cold estimates from putting a broad
+registry type scan inside every hop. The fence stays in eligibility; components
+spanning multiple relations project the original typed resource column, retaining
+PostgreSQL's recursive `UNION` column types. Relation and subject-relation predicates
+remain outside the fence, available to the indexes even when many unrelated
+grants name each reached group. Singleton steps reuse the frontier's type and
+explicitly constrain it to the component's type; the bounded recursive lookup
+estimate keeps enclosing caveat queries on indexed subject lookups.
 Neither bound materializes the whole edge component for repeated scans at each
-step. Retained PostgreSQL plan guards cover both cold and analyzed 3,000-group
-conditional chains and count the edge/identity rows visited per hop, as well as
-the empty-frontier case with irrelevant caveated targets.
+step. Retained PostgreSQL plan guards bound edge/identity visits for cold and
+analyzed 3,000-group conditional chains and for unrelated incoming grants with
+either a different relation or a different subject relation. The empty-frontier
+guard has a transaction-local statement timeout so a bad plan fails in seconds.
+On SQLite, the layout also fences the expiry check: otherwise SQLite can
+start every hop from the expiry index's broad NULL range. Native subject and
+relation index conditions stay exposed. Fixed relation names use equal lower
+and upper bounds on SQLite, with the same collation and NULL behavior as equality.
+This prevents an embedded listing from substituting an automatic index over
+relation/caveat/qualifier fields that omits the frontier's subject key. SQLite
+guards cover point checks and embedded listings and require a frontier-driven
+indexed lookup for denormalized closures and native registry upper bounds;
+registry lower bounds retain the parent's typed wire plan.
 When a component contains one relation, its seeds and edges already fix the
 type and relation, so the result normally omits that redundant filter. It would
 make PostgreSQL underestimate the closure and repeatedly scan it in child

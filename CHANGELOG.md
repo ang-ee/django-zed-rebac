@@ -139,19 +139,19 @@ views remain anonymous until it runs. The database migrations require maintenanc
 
 ### Corrected contract
 
-- Stored closures use type/id/relation joins for lower bounds and denormalized
-  upper bounds, preserving SQLite's composite subject-index lookup. Registry
-  upper bounds join the stored resource and subject foreign keys, plus the
-  relation for components spanning several relations. Each incoming registry
-  edge reuses the frontier's subject identity and joins only its new resource.
-  A Django `Case` keeps edge eligibility as one frontier-dependent predicate.
-  This prevents small table estimates from putting broad scans
-  ahead of every recursion hop in deep conditional chains, while keeping
-  irrelevant caveated subject sets cheap. Singleton upper-bound steps keep the
-  frontier's fixed type explicit so enclosing caveat queries retain indexed
-  subject lookups. Both bounds retain indexed traversal
-  of nested groups instead of materializing the whole edge component and
-  rescanning it at every step.
+- Relationship layout querysets own stored closures' entering step through
+  `wire_entering()`, selected by `active_relationship_model()`. Lower bounds
+  and denormalized upper bounds preserve SQLite's typed composite-index lookup.
+  Registry upper bounds join native identity keys and the subject relation,
+  reusing the frontier's subject identity through the layout's wire projection.
+  A resource-type planner fence prevents broad identity scans on cold deep
+  chains; SQLite also fences expiry to avoid starting each hop from the expiry
+  index's broad NULL range. Equal lower and upper relation bounds preserve
+  SQLite's composite frontier probe in embedded listings, avoiding automatic
+  indexes that omit the subject key. Relation and subject-relation predicates
+  remain indexable, avoiding per-hop scans of unrelated grants naming a group.
+  Singleton upper bounds keep the frontier's fixed type explicit for indexed
+  caveat-subject lookups. Neither bound materializes all edges for repeated scans.
 - Singleton lower-bound closures omit the redundant type/relation filter on their
   result: their seeds and edges already fix both columns. This preserves
   PostgreSQL's row estimate and the single membership-CTE scan in selective
@@ -159,8 +159,9 @@ views remain anonymous until it runs. The database migrations require maintenanc
   listings on indexed banned-tuple probes. Multi-relation components still
   select the requested type and relation. Retained plan guards cover recursive
   edge rescans, empty registry closures with small table estimates, cold and
-  analyzed 3,000-group conditional chains, and SQLite's work-table-driven
-  composite index lookup.
+  analyzed 3,000-group conditional chains, incoming grants with unrelated
+  relations or qualifiers, and SQLite's frontier-driven index lookup in both
+  layouts. The empty-registry guard fails within a local statement timeout.
 - Factored repeated identity fields in relationship audit snapshots. A batch
   granting one resource to many subjects uses a bounded subject-id set for
   each otherwise identical identity, retaining exact tuple matches, binary
