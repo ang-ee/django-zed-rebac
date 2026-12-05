@@ -113,6 +113,9 @@ _DEFAULTS: dict[str, Any] = {
     # attacker fuzzing IDs). Switch on for high-stakes deployments where
     # forensic trails of attempted writes outweigh the volume cost.
     "REBAC_AUDIT_DENIALS": False,
+    # Opt in to library-generated sudo.bypass rows. Authority and required
+    # reasons are independent of this switch; existing audit rows are untouched.
+    "REBAC_AUDIT_BYPASSES": False,
     # Structural lint that walks every RBAC-bound model and emits a
     # ``rebac.W003`` ``checks.Warning`` for every FK / O2O / M2M
     # whose target is also RBAC-bound. The check fires for the
@@ -277,6 +280,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_RESOURCE_ID_ATTR": _STR,
     "REBAC_USER_ID_ATTR": _STR,
     "REBAC_AUDIT_DENIALS": _bool(closed=True),
+    "REBAC_AUDIT_BYPASSES": _bool(closed=True),
     "REBAC_LINT_BARE_PREFETCH": _bool(closed=True),
     # Read per query: a value read as the other layout would read and write a stale table.
     "REBAC_LOCAL_BACKEND_STORAGE": _one_of("denormalized", "registry", report="rebac.E006"),

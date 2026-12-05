@@ -361,6 +361,7 @@ def test_exception_handler_and_middleware_keep_drf_actor(failure, asgi):
 @pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request")
 @pytest.mark.parametrize("route", ["token", "unintegrated", "plain", "function"])
 @pytest.mark.parametrize("authenticated", [False, True])
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_session_superuser_never_enters_drf_sudo(route, authenticated):
     with security_world(ZED), override_settings(**HTTP_SETTINGS):
         session, _, token = identities()
@@ -598,6 +599,7 @@ def test_disabled_drf_does_not_resolve_install_or_filter():
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("INT.drf-no-actor", "AUDIT.superuser-request")
 @pytest.mark.parametrize("asgi", [False, True])
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_ordinary_django_view_keeps_own_subject_superuser_behavior(asgi):
     from django.http import JsonResponse
 

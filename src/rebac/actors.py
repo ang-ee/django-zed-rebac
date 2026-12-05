@@ -505,7 +505,7 @@ def _install_sudo_state(
 def _sudo_state_context(
     *, reason: str | None = None, allow_when_disabled: bool = False
 ) -> Iterator[None]:
-    """Install the ambient bypass state and emit the mandatory audit row."""
+    """Install the ambient bypass state and emit an audit row when REBAC_AUDIT_BYPASSES is on."""
     token, state, bypass_actor = _install_sudo_state(
         reason, allow_when_disabled=allow_when_disabled
     )
@@ -539,7 +539,7 @@ async def _asudo_state_context(
 ) -> AsyncIterator[None]:
     """Async mirror of :func:`_sudo_state_context`.
 
-    Sets the same ContextVar slot and emits the same audit row, but
+    Sets the same ContextVar slot and, when opted in, emits the same audit row, but
     awaits :func:`rebac.audit.aemit` so the INSERT runs on the loop
     instead of through the sync ``Model.objects.create`` /
     worker-thread fallback in :func:`_sudo_state_context`.
@@ -561,7 +561,7 @@ async def asudo(*, reason: str | None = None) -> AsyncIterator[None]:
     """Async :func:`sudo`. Use in ``async def`` views / middleware / tasks.
 
     Same semantics as :func:`sudo` — installs the bypass state and
-    emits a ``KIND_SUDO_BYPASS`` audit row — but awaits the audit
+    emits a ``KIND_SUDO_BYPASS`` row when ``REBAC_AUDIT_BYPASSES`` is on — but awaits the audit
     write so it never crosses the sync/async boundary.
     """
     async with _asudo_state_context(reason=reason):
@@ -573,8 +573,8 @@ def system_context(*, reason: str | None = None) -> Iterator[None]:
     """Bypass REBAC checks for framework-owned jobs outside a request.
 
     System tasks such as migrations, asset loaders, and fixture seeders
-    still need a fully audited bypass even when deployments disable raw
-    request-path `sudo()`.
+    still need a bypass even when deployments disable raw
+    request-path `sudo()`. Audit rows follow `REBAC_AUDIT_BYPASSES`.
     """
     with _sudo_state_context(reason=reason, allow_when_disabled=True):
         yield

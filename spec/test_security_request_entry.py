@@ -63,6 +63,7 @@ class BeforeView(MiddlewareMixin):
 @pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("asgi", [False, True])
 @pytest.mark.parametrize(("route", "status"), [("early", 200), ("missing", 404), ("broken", 500)])
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_request_entry_and_unresolved_error_handlers_are_anonymous(strict, asgi, route, status):
     urls = ModuleType("anonymous_entry_urls")
     urls.urlpatterns = [path("unused/", PlainAPI.as_view())]
@@ -169,6 +170,7 @@ def wrap_callback(callback, shape):
     ],
 )
 @pytest.mark.parametrize("integrated", [False, True])
+@override_settings(REBAC_AUDIT_BYPASSES=True)
 def test_wrapped_drf_view_never_uses_session_authority(shape, integrated):
     callback = PlainAPI.as_view(permission_classes=[RebacIdentity] if integrated else [AllowAny])
     observations = []

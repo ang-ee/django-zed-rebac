@@ -166,7 +166,10 @@ class _BypassEntry:
                 return
         from .audit import emit_bypass
 
-        emit_bypass(reason, actor=actor)
+        if not emit_bypass(reason, actor=actor):
+            # An audit-disabled use owns no row and must not suppress a later
+            # opted-in use of the same queryset or instance entry.
+            return
         scope = weakref.ref(evaluator) if evaluator is not None else None
         if connection.in_atomic_block:
 
