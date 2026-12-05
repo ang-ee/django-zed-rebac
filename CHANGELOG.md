@@ -3,6 +3,38 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.1]
+
+### Added
+
+- `REBAC_AUDIT_ENABLED = True` is the master switch for the complete audit trail.
+  Setting it to `False` suppresses every event, including explicit public
+  emissions, bypasses and denials, and skips audit-only metadata capture.
+  Permissions, write gates, relationship lock order and save signals are unchanged.
+  Existing rows are untouched. The switch is read at emission, including deferred
+  commit callbacks. `rebac.E030` is inapplicable while off; `rebac.W019` names
+  enabled bypass/denial audit switches that therefore have no effect. Malformed
+  values read as `True` and report `rebac.E028`.
+
+Local measurements (median of three samples; PostgreSQL 16 registry/client and
+SQLite denormalized). Counts include transaction
+statements, with fixture setup and teardown excluded; timings are diagnostic.
+
+| Operation | 0.42.0 audit on | 0.42.1 audit on | 0.42.1 audit off |
+| --- | --- | --- | --- |
+| PostgreSQL: cleanup of 10,000 tuples | 52 statements / 0.365 s | 52 / 0.381 s | **12 / 0.014 s** |
+| PostgreSQL: TOUCH of 1,000 tuples | 2,035 statements / 0.755 s | 2,035 / 1.402 s | **2,024 / 0.635 s** |
+| SQLite: cleanup of 10,000 tuples | 50 statements / 0.242 s | 50 / 0.241 s | **10 / 0.023 s** |
+| SQLite: TOUCH of 1,000 tuples | 2,024 statements / 0.262 s | 2,024 / 0.279 s | **2,013 / 0.231 s** |
+
+With audit off, both operations issue **zero audit statements**. Cleanup skips
+all audit snapshots and batched audit/delete work. TOUCH keeps its ordered lock
+reads and per-row mutation/save signals, while dropping the after-snapshot reads
+and audit insert. Audit-on statement counts match 0.42.0; elapsed times varied,
+particularly for PostgreSQL TOUCH. The earlier 0.41.4 cleanup reference below
+was about 7 statements / 0.005 s. Audit-off cleanup removes the audit overhead;
+it does not undo the correctness and write-gate changes since 0.41.4.
+
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading

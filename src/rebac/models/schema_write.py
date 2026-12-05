@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from django.db import models, router
 from django.db.models.base import ModelBase
 
+from ..audit import _audit_enabled
 from ..errors import SchemaError
 from .generation import SchemaGeneration, schema_write_atomic
 
@@ -79,11 +80,11 @@ def schema_index_write(
             elif errors:
                 raise SchemaError("; ".join(errors))
 
-        changed = SchemaGeneration.objects.revision(using) != before
+        changed = _audit_enabled() and SchemaGeneration.objects.revision(using) != before
         if publish:
             SchemaGeneration.objects.advance(using=using)
-        after = SchemaGeneration.objects.revision(using)
-        if changed:
+        if changed and _audit_enabled():
+            after = SchemaGeneration.objects.revision(using)
             from ..actors import current_actor
             from ..audit import emit
             from .audit import PermissionAuditEvent
@@ -135,6 +136,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
             pks = tuple(self.order_by().values_list("pk", flat=True))
             from .overrides import SchemaOverride
 
+            auditing = _audit_enabled()
             previous = (
                 {
                     row.pk: row._audit_payload()
@@ -143,7 +145,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                         self.model._base_manager.using(self.db).filter(pk__in=pks),
                     )
                 }
-                if issubclass(self.model, SchemaOverride)
+                if auditing and issubclass(self.model, SchemaOverride)
                 else {}
             )
             count = super().update(**kwargs)
@@ -158,11 +160,12 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                     from ..backends import reset_backend
 
                     reset_backend()
-                    for row in cast(
-                        "Iterable[SchemaOverride]",
-                        self.model._base_manager.using(self.db).filter(pk__in=pks),
-                    ):
-                        row._audit_change(updated=True, before=previous[row.pk], using=self.db)
+                    if auditing and _audit_enabled():
+                        for row in cast(
+                            "Iterable[SchemaOverride]",
+                            self.model._base_manager.using(self.db).filter(pk__in=pks),
+                        ):
+                            row._audit_change(updated=True, before=previous[row.pk], using=self.db)
                 SchemaGeneration.objects.advance(using=self.db)
             return count
 
@@ -206,7 +209,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
             from .overrides import SchemaOverride
 
             audit_rows = []
-            if issubclass(self.model, SchemaOverride):
+            if _audit_enabled() and issubclass(self.model, SchemaOverride):
                 for values in self.values(
                     "kind",
                     "expression",
@@ -227,6 +230,10 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
             for row in audit_rows:
                 row._write_effects(deleted=True)
             if result[0]:
+                if not audit_rows and issubclass(self.model, SchemaOverride):
+                    from ..backends import reset_backend
+
+                    reset_backend()
                 SchemaGeneration.objects.advance(using=self.db)
             return result
 
@@ -254,7 +261,7 @@ class SchemaRow(models.Model):
             from .overrides import SchemaOverride
 
             previous = None
-            if isinstance(self, SchemaOverride) and self.pk is not None:
+            if _audit_enabled() and isinstance(self, SchemaOverride) and self.pk is not None:
                 stored = type(self).objects.using(alias).filter(pk=self.pk).first()
                 if stored is not None:
                     previous = stored._audit_payload()

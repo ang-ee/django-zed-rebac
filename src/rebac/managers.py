@@ -141,7 +141,11 @@ class _BypassEntry:
         connection: a rollback, of a savepoint too, removes the hook with the
         row, so the next use writes it again.
         """
+        from .audit import _audit_enabled
         from .models import PermissionAuditEvent
+
+        if not _audit_enabled():
+            return
 
         actor = actor if actor is not None else _current_actor()
         evaluator = current_evaluator()

@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W018` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W019` (with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -137,9 +137,13 @@ and nothing in a request can switch it. Every surface that decides must honour
 it, and a new surface is tested against the `ENF.disabled-*` contracts in
 `spec/contracts.toml`.
 
+- `REBAC_AUDIT_ENABLED = False` suppresses every library audit row, including
+  explicit public emissions, without changing permissions or required reasons.
+  Read the shared decision in `audit.py` before any audit-only work.
 - `REBAC_STRICT_MODE = True` is the production default.
 - Bypass requires explicit `.sudo(reason="...")` or `with sudo(reason="..."):`.
-  With `REBAC_AUDIT_BYPASSES = True` (default `False`), every public bypass
+  With `REBAC_AUDIT_ENABLED = True` (default) and
+  `REBAC_AUDIT_BYPASSES = True` (default `False`), every public bypass
   writes one structured audit event when it takes effect: block context at entry; queryset at the first evaluation/update/delete of
   any queryset derived from the `sudo()`/`system_context()` call, once per
   actor and evaluator scope (a row in a rolled-back transaction does not
@@ -158,7 +162,7 @@ it, and a new surface is tested against the `ENF.disabled-*` contracts in
   subject, so QuerySet `accessible()` scoping also lifts —
   matching the contrib.auth contract that admin sees every row. The
   middleware path routes through the public `sudo()`, so each elevated
-  request emits a `KIND_SUDO_BYPASS` audit row when bypass auditing is on and obeys
+  request emits a `KIND_SUDO_BYPASS` audit row when both audit switches are on and obeys
   `REBAC_ALLOW_SUDO` (when sudo is globally disabled, the bypass is
   suppressed — fail-closed). Tenants that don't want either short-circuit
   set `REBAC_SUPERUSER_BYPASS = False`. **Don't** add a third superuser
@@ -216,7 +220,7 @@ because `env` propagates through every traversal. We don't:
   pinned actor) — it does NOT inherit the sudo flag.
 - An ambient `with sudo(reason="..."):` block covers related rows when no
   actor is pinned. Outside that block, the inner queryset must call
-  `.sudo(reason="...")` for its own bypass. With bypass auditing on, the audit
+  `.sudo(reason="...")` for its own bypass. With master and bypass auditing on, the audit
   log records each bypass independently. Guarded `rebac_select_related()` reads with no actor
   and no sudo fail closed even when `REBAC_STRICT_MODE = False`; ordinary
   related-manager reads retain the non-strict unscoped fallback.
@@ -277,7 +281,8 @@ and gates the affected declaring rows. Assigned expressions are evaluated by
 the database from the statement's own query; the gate checks those computed
 values and writes exactly them to those keys. Do not emulate Django expression
 semantics in Python. Literal SQL in gated write expressions is refused. Deny
-before mutation and audit after the rejected owner's transaction unwinds.
+before mutation and, when both `REBAC_AUDIT_ENABLED` and
+`REBAC_AUDIT_DENIALS` are on, audit after the rejected owner's transaction unwinds.
 Nothing is maintained after a write: the columns change and the next read sees
 them. The gates do not serialize concurrent changes to every permission fact;
 applications needing that guarantee own the stronger transaction protocol.

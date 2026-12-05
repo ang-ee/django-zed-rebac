@@ -8,6 +8,7 @@ import pytest
 from django.apps import apps
 from django.core.management import call_command
 from django.db import connection, connections
+from django.test import override_settings
 
 from rebac import ObjectRef, RelationshipTuple, SubjectRef, system_context, write_relationships
 from rebac.backends import reset_backend
@@ -122,7 +123,8 @@ def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
     "AUDIT.tier3-mutation",
     "WRITE.touch-lock-order",
 )
-def test_overlapping_touch_batches_lock_in_identity_order(record_property):
+@pytest.mark.parametrize("audit_enabled", [False, True])
+def test_overlapping_touch_batches_lock_in_identity_order(record_property, audit_enabled):
     # The same 200 identities, reversed by the second writer. Insertion order
     # deliberately differs from lexical identity order too.
     batch = [
@@ -131,7 +133,7 @@ def test_overlapping_touch_batches_lock_in_identity_order(record_property):
         )
         for i in range(200)
     ]
-    with security_world(ZED):
+    with security_world(ZED), override_settings(REBAC_AUDIT_ENABLED=audit_enabled):
         write_relationships(batch)
         table = active_relationship_model()._meta.db_table
         if connection.features.has_select_for_update:
@@ -174,16 +176,17 @@ def test_overlapping_touch_batches_lock_in_identity_order(record_property):
             record_property("spec.writer_overlap", "serialized: backend has no row locks")
         assert active_relationship_model().objects.count() == 200
         events = PermissionAuditEvent.objects.filter(kind="rel.grant")
-        assert events.count() == 600
-        assert events.filter(before__isnull=False).count() == 400
-        assert events.values("target_repr").distinct().count() == 200
+        assert events.count() == (600 if audit_enabled else 0)
+        assert events.filter(before__isnull=False).count() == (400 if audit_enabled else 0)
+        assert events.values("target_repr").distinct().count() == (200 if audit_enabled else 0)
 
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
 @pytest.mark.contract("WRITE.write-atomic", "AUDIT.follows-transaction", "AUDIT.tier3-mutation")
 @pytest.mark.parametrize("pair", [("B", "a"), ("user_2", "user-1")], ids=["case", "punctuation"])
-def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
+@pytest.mark.parametrize("audit_enabled", [False, True])
+def test_overlapping_touch_batches_use_binary_collation(pair, record_property, audit_enabled):
     first, second = sorted(pair, key=lambda value: value.encode("utf-8"))
     # Writer 0 locks `first` in its first batch and `second` in its next.
     # Writer 1 has both in its first batch. A locale ORDER BY can lock
@@ -201,7 +204,7 @@ def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
             for id_ in ids
         ]
 
-    with security_world(ZED):
+    with security_world(ZED), override_settings(REBAC_AUDIT_ENABLED=audit_enabled):
         write_relationships(tuples(sorted(set(subjects[0] + subjects[1]))))
         model = active_relationship_model()
         natural = list(
@@ -259,6 +262,6 @@ def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
             record_property("spec.writer_overlap", "serialized: backend has no row locks")
         assert model.objects.count() == 398
         events = PermissionAuditEvent.objects.filter(kind="rel.grant")
-        assert events.count() == 798
-        assert events.filter(before__isnull=False).count() == 400
-        assert events.values("target_repr").distinct().count() == 398
+        assert events.count() == (798 if audit_enabled else 0)
+        assert events.filter(before__isnull=False).count() == (400 if audit_enabled else 0)
+        assert events.values("target_repr").distinct().count() == (398 if audit_enabled else 0)

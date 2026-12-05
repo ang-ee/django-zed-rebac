@@ -106,6 +106,8 @@ _DEFAULTS: dict[str, Any] = {
     # actor is a Django ``User`` / ``Group`` instance. Per-model
     # ``Meta.rebac_id_attr`` still wins when set.
     "REBAC_USER_ID_ATTR": "pk",
+    # Master switch for every audit row, including explicit public emissions.
+    "REBAC_AUDIT_ENABLED": True,
     # When True, the save/delete gates also write a
     # PermissionAuditEvent row before raising PermissionDenied. Defaults to
     # False because every denied write doubles as a failed-attempt log row,
@@ -279,6 +281,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_UNIVERSAL_ADMIN_ROLE": _OPTIONAL_STR,
     "REBAC_RESOURCE_ID_ATTR": _STR,
     "REBAC_USER_ID_ATTR": _STR,
+    "REBAC_AUDIT_ENABLED": _bool(closed=True),
     "REBAC_AUDIT_DENIALS": _bool(closed=True),
     "REBAC_AUDIT_BYPASSES": _bool(closed=True),
     "REBAC_LINT_BARE_PREFETCH": _bool(closed=True),

@@ -84,11 +84,13 @@ class SchemaOverride(SchemaRow):
         using: str | None = None,
     ) -> None:
         from ..actors import current_actor
-        from ..audit import emit
+        from ..audit import _audit_enabled, emit
         from ..backends import reset_backend
         from .audit import PermissionAuditEvent
 
         reset_backend()
+        if not _audit_enabled():
+            return
         payload = self._audit_payload()
         actor = current_actor()
         emit(

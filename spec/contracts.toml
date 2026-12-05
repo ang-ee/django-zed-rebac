@@ -2103,7 +2103,7 @@ dimensions = ["vendor", "binding", "layout", "database"]
 priority = "P1"
 
 [ENF.check-save-no-audit]
-statement = "check_save writes no audit row for a denial; the instance's own bypass is taken before the rehearsal, and audited only with REBAC_AUDIT_BYPASSES=True."
+statement = "check_save writes no audit row for a denial; the instance's own bypass is taken before the rehearsal, and audited only with REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True."
 source = "docs/ARCHITECTURE.md § CRUD enforcement matrix (check_save row)"
 surfaces = ["instance_check", "audit_rows"]
 oracle = "documented"
@@ -2817,7 +2817,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [ENF.validate-instance-bypass]
-statement = "An instance sudo, or a queryset's unscoped insertion authority, makes every row visible during validation and shares the bypass's reason with the save and, with REBAC_AUDIT_BYPASSES=True, its audit entry."
+statement = "An instance sudo, or a queryset's unscoped insertion authority, makes every row visible during validation and shares the bypass's reason with the save and, with REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, its audit entry."
 source = "docs/ARCHITECTURE.md § Django model validation and stored identity references"
 surfaces = ["instance_check", "audit_rows"]
 oracle = "documented"
@@ -3078,7 +3078,7 @@ dimensions = ["vendor", "layout", "database"]
 priority = "P1"
 
 [WRITE.audited-delete-chunks]
-statement = "Audited relationship deletes (identity cleanup after a model delete, and `sync --prune-stale` retirement) delete the captured relationship ids in bounded batches, so 70,000 tuples are removed, with their audit rows, on SQLite and PostgreSQL in both layouts, inside the owning transaction."
+statement = "With REBAC_AUDIT_ENABLED=True, Audited relationship deletes (identity cleanup after a model delete, and `sync --prune-stale` retirement) delete the captured relationship ids in bounded batches, so 70,000 tuples are removed, with their audit rows, on SQLite and PostgreSQL in both layouts, inside the owning transaction."
 source = "CHANGELOG.md Unreleased (Corrected contract); docs/ARCHITECTURE.md § PermissionAuditEvent"
 surfaces = ["relationship_api", "command", "audit_rows"]
 oracle = "documented"
@@ -3633,7 +3633,7 @@ notes = "LIMIT: a stated non-guarantee; a test would only pin the absence of a l
 # =====================================================================================
 
 [AUDIT.bypass-setting]
-statement = "REBAC_AUDIT_BYPASSES is a bool, default False. Off suppresses every library-generated sudo.bypass row without changing bypass authority, required reasons, REBAC_ALLOW_SUDO or other audit kinds. True retains the existing bypass audit behavior; existing rows are untouched. The setting is read when a row would be emitted, through the settings proxy; an off use does not mark an entry audited."
+statement = "REBAC_AUDIT_BYPASSES is a bool, default False. Off suppresses every library-generated sudo.bypass row without changing bypass authority, required reasons, REBAC_ALLOW_SUDO or other audit kinds. True retains the existing bypass audit behavior when REBAC_AUDIT_ENABLED=True; existing rows are untouched. The setting is read when a row would be emitted, through the settings proxy; an off use does not mark an entry audited."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
 surfaces = ["audit_rows", "settings"]
 oracle = "documented"
@@ -3657,7 +3657,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.block-bypass]
-statement = "With REBAC_AUDIT_BYPASSES=True, each entry of a block-scoped sudo() or system_context() writes one `sudo.bypass` row with the reason and the current actor."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, each entry of a block-scoped sudo() or system_context() writes one `sudo.bypass` row with the reason and the current actor."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3665,7 +3665,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.queryset-bypass-entry]
-statement = "With REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3673,7 +3673,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.class-level-queryset]
-statement = "With REBAC_AUDIT_BYPASSES=True, a class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3681,7 +3681,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [AUDIT.rollback-rewrites]
-statement = "With REBAC_AUDIT_BYPASSES=True, a bypass row written in a transaction that rolls back (a savepoint included) does not count: the next use writes it again."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a bypass row written in a transaction that rolls back (a savepoint included) does not count: the next use writes it again."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3689,7 +3689,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.embedded-bypass]
-statement = "With REBAC_AUDIT_BYPASSES=True, when a bypass queryset is embedded in a statement, each execution writes one row per distinct (entry, reason) it renders: a count followed by a list read writes two."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, when a bypass queryset is embedded in a statement, each execution writes one row per distinct (entry, reason) it renders: a count followed by a list read writes two."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3697,7 +3697,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.nested-entries]
-statement = "With REBAC_AUDIT_BYPASSES=True, nested bypass entries write separate rows even when their reasons match."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, nested bypass entries write separate rows even when their reasons match."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3713,7 +3713,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.unowned-query-at-render]
-statement = "With REBAC_AUDIT_BYPASSES=True, a bypass embedded in a statement of a Query class REBAC does not own (an InsertQuery value, a collector fast delete, a plain root resolving the subquery only at compile) is audited when it renders."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a bypass embedded in a statement of a Query class REBAC does not own (an InsertQuery value, a collector fast delete, a plain root resolving the subquery only at compile) is audited when it renders."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3721,7 +3721,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [AUDIT.scoped-in-block]
-statement = "With REBAC_AUDIT_BYPASSES=True, a scoped() queryset made inside a sudo() block keeps the block's bypass after it closes and is audited as its own entry when it takes effect outside the block."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a scoped() queryset made inside a sudo() block keeps the block's bypass after it closes and is audited as its own entry when it takes effect outside the block."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3729,7 +3729,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.instance-bypass]
-statement = "With REBAC_AUDIT_BYPASSES=True, an instance sudo()'s validation, checks, saves and deletes share one row per actor and evaluator scope; a rollback (validation failure, IntegrityError) makes the next use write again; calling sudo() again starts a new entry; with_actor() and unsudo() end it."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, an instance sudo()'s validation, checks, saves and deletes share one row per actor and evaluator scope; a rollback (validation failure, IntegrityError) makes the next use write again; calling sudo() again starts a new entry; with_actor() and unsudo() end it."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3737,7 +3737,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.raw-sudo]
-statement = "With REBAC_AUDIT_BYPASSES=True, explicit queryset sudo on raw() writes one bypass row; an ambient block writes its row at entry."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, explicit queryset sudo on raw() writes one bypass row; an ambient block writes its row at entry."
 source = "docs/ARCHITECTURE.md § CRUD enforcement matrix"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3745,7 +3745,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.superuser-request]
-statement = "With REBAC_AUDIT_BYPASSES=True, each request elevated for an active superuser (ENF.superuser-middleware-sudo) writes one `sudo.bypass` row; a DRF view with an unrelated session superuser, a resolver that returns another subject, and REBAC_ALLOW_SUDO=False elevate nothing and write none."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, each request elevated for an active superuser (ENF.superuser-middleware-sudo) writes one `sudo.bypass` row; a DRF view with an unrelated session superuser, a resolver that returns another subject, and REBAC_ALLOW_SUDO=False elevate nothing and write none."
 source = "docs/ARCHITECTURE.md § Unenforced deployments (Superuser bypass)"
 surfaces = ["audit_rows", "middleware"]
 oracle = "documented"
@@ -3770,7 +3770,7 @@ priority = "P1"
 notes = "Security-relevant: a with_actor(u2) denial under ambient u1 recorded only u2 before 0.42.0 (migration 0012)."
 
 [AUDIT.tier3-mutation]
-statement = "The top-level relationship helpers (rebac.write_relationships, delete_relationships, delete_relationship, the memberships and roles helpers, rebac grant and revoke), identity cleanup after a model deletion, and `sync --prune-stale` tuple retirement write one `rel.grant` row per written identity and one `rel.revoke` row per deleted one, target_repr the tuple's canonical string; a TOUCH records the stored before/after caveat name, context and expiration, a revoke the removed metadata. The rows are written inside the relationship transaction, so an audit failure rolls the mutation back. Backend relationship methods, Relationship manager writes and field-backed edges (application column writes) are unaudited."
+statement = "With REBAC_AUDIT_ENABLED=True, The top-level relationship helpers (rebac.write_relationships, delete_relationships, delete_relationship, the memberships and roles helpers, rebac grant and revoke), identity cleanup after a model deletion, and `sync --prune-stale` tuple retirement write one `rel.grant` row per written identity and one `rel.revoke` row per deleted one, target_repr the tuple's canonical string; a TOUCH records the stored before/after caveat name, context and expiration, a revoke the removed metadata. The rows are written inside the relationship transaction, so an audit failure rolls the mutation back. Backend relationship methods, Relationship manager writes and field-backed edges (application column writes) are unaudited."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent; CHANGELOG.md Unreleased (Breaking)"
 surfaces = ["audit_rows", "relationship_api"]
 oracle = "documented"
@@ -3779,7 +3779,7 @@ priority = "P1"
 notes = "Security-relevant: cleanup and prune deletions wrote no row before 0.42.0. Large audited deletes run in bounded batches since 0.42.0 (WRITE.audited-delete-chunks)."
 
 [AUDIT.override-rows]
-statement = "Creating, updating and deleting a SchemaOverride writes an `override.create`, `override.update` or `override.delete` row with the stored before/after values, through instance saves, queryset update() and bulk_update() alike."
+statement = "With REBAC_AUDIT_ENABLED=True, Creating, updating and deleting a SchemaOverride writes an `override.create`, `override.update` or `override.delete` row with the stored before/after values, through instance saves, queryset update() and bulk_update() alike."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent; CHANGELOG.md Unreleased"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3788,7 +3788,7 @@ priority = "P1"
 notes = "Security-relevant: an override update could widen policy unaudited before 0.42.0."
 
 [AUDIT.sync-row]
-statement = "An explicit `rebac sync` that changes policy rows writes one `schema.sync` row inside the policy transaction (rolled back with it); `sync --check` and an unchanged sync write none."
+statement = "With REBAC_AUDIT_ENABLED=True, An explicit `rebac sync` that changes policy rows writes one `schema.sync` row inside the policy transaction (rolled back with it); `sync --check` and an unchanged sync write none."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent; CHANGELOG.md Unreleased"
 surfaces = ["audit_rows", "command"]
 oracle = "documented"
@@ -3796,7 +3796,7 @@ dimensions = ["vendor"]
 priority = "P1"
 
 [AUDIT.policy-write-row]
-statement = "Policy-model writes through their managers write one `schema.sync` row per changed outermost write-owner transaction (a rebac.schema_changes() block counts once), inside the policy transaction and rolled back with it."
+statement = "With REBAC_AUDIT_ENABLED=True, Policy-model writes through their managers write one `schema.sync` row per changed outermost write-owner transaction (a rebac.schema_changes() block counts once), inside the policy transaction and rolled back with it."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent; CHANGELOG.md Unreleased"
 surfaces = ["audit_rows", "schema_api"]
 oracle = "documented"
@@ -3820,7 +3820,7 @@ dimensions = []
 priority = "P2"
 
 [AUDIT.denial-row]
-statement = "With REBAC_AUDIT_DENIALS=True a refused write leaves one row: kind `rel.revoke` for a refused delete and `rel.grant` otherwise, target_repr `<resource>#<action>`, reason `denied: <actor> cannot <action> <resource>`, built from PermissionDenied.actor/.action/.resource."
+statement = "With REBAC_AUDIT_ENABLED=True, With REBAC_AUDIT_DENIALS=True a refused write leaves one row: kind `rel.revoke` for a refused delete and `rel.grant` otherwise, target_repr `<resource>#<action>`, reason `denied: <actor> cannot <action> <resource>`, built from PermissionDenied.actor/.action/.resource."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3828,7 +3828,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [AUDIT.denial-coverage]
-statement = "Denial rows cover a save (including get_or_create/update_or_create), a delete, queryset update(), delete(), bulk_update(), bulk_create(), and M2M add(), remove(), clear(), set()."
+statement = "With REBAC_AUDIT_ENABLED=True, Denial rows cover a save (including get_or_create/update_or_create), a delete, queryset update(), delete(), bulk_update(), bulk_create(), and M2M add(), remove(), clear(), set()."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows", "write_gate"]
 oracle = "documented"
@@ -3844,7 +3844,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [AUDIT.denial-one-per-statement]
-statement = "A refused statement leaves one row however many rows it matched."
+statement = "With REBAC_AUDIT_ENABLED=True, A refused statement leaves one row however many rows it matched."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3852,7 +3852,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [AUDIT.denial-after-rollback]
-statement = "The denial row is written by the outermost write after its own transaction rolled back, so it survives that rollback; it follows any transaction the caller still holds, and a caller's transaction already marked for rollback receives none."
+statement = "With REBAC_AUDIT_ENABLED=True, The denial row is written by the outermost write after its own transaction rolled back, so it survives that rollback; it follows any transaction the caller still holds, and a caller's transaction already marked for rollback receives none."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3860,7 +3860,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [AUDIT.denial-nested]
-statement = "A write refused inside another write (a receiver's save, a bulk_update batch) is recorded once, against its own row; separate and concurrent writes each leave their row, even when one PermissionDenied instance is raised for all."
+statement = "With REBAC_AUDIT_ENABLED=True, A write refused inside another write (a receiver's save, a bulk_update batch) is recorded once, against its own row; separate and concurrent writes each leave their row, even when one PermissionDenied instance is raised for all."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3877,7 +3877,7 @@ priority = "P2"
 notes = "LIMIT for the context-less case."
 
 [AUDIT.denial-insert-failure]
-statement = "Inside a caller-held transaction the denial row is inserted under a savepoint: if the insert fails the transaction stays usable and the database error replaces the refusal; where no refusal is leaving, the failure is logged on `rebac.audit` and nothing is raised."
+statement = "With REBAC_AUDIT_ENABLED=True, Inside a caller-held transaction the denial row is inserted under a savepoint: if the insert fails the transaction stays usable and the database error replaces the refusal; where no refusal is leaving, the failure is logged on `rebac.audit` and nothing is raised."
 source = "docs/ARCHITECTURE.md § PermissionAuditEvent (Denied writes)"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3893,7 +3893,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [AUDIT.validation-rows]
-statement = "A ModelForm's is_valid() under an actor writes two validation audit rows (one per direct validate call)."
+statement = "With REBAC_AUDIT_ENABLED=True, A ModelForm's is_valid() under an actor writes two validation audit rows (one per direct validate call)."
 source = "docs/ARCHITECTURE.md § Django model validation and stored identity references"
 surfaces = ["audit_rows", "instance_check"]
 oracle = "documented"
@@ -4598,7 +4598,7 @@ dimensions = []
 priority = "P1"
 
 [SCHEMA.E030]
-statement = "rebac.E030 is reported, by ordinary check and runserver without database tags, when the transactional audit owners and PermissionAuditEvent have different write aliases or the audit model cannot migrate on the owner alias; audit emitters raise ImproperlyConfigured before writing when `using=` differs from the audit router alias."
+statement = "With REBAC_AUDIT_ENABLED=True, rebac.E030 is reported, by ordinary check and runserver without database tags, when the transactional audit owners and PermissionAuditEvent have different write aliases or the audit model cannot migrate on the owner alias; audit emitters raise ImproperlyConfigured before writing when `using=` differs from the audit router alias. With REBAC_AUDIT_ENABLED=False the check is suppressed and emitters perform no audit routing."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks, § PermissionAuditEvent; CHANGELOG.md Unreleased"
 surfaces = ["system_check", "audit_rows"]
 oracle = "documented"
@@ -5616,3 +5616,51 @@ oracle = "documented"
 dimensions = ["vendor"]
 priority = "P3"
 notes = "Met since 0.42.0 (ad88795): 30,000-row cases 0.04-0.36 s; 16- and 22-level diamonds refuse in 1.6-2.3 s at about 31 MB. v2's known defect (measured: 84 s at 64 caveated edges) is closed by the budget."
+
+[AUDIT.master-switch]
+statement = "REBAC_AUDIT_ENABLED is a bool, default True. False suppresses every library audit row, including explicit emit_audit_event/aemit_audit_event calls, relationship mutations, cleanup, prune-stale, overrides, schema.sync, bypasses and denials. It issues no audit statement; permission decisions, write gates, save signals, policy validation and publication, mutations and existing audit rows are unchanged."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[AUDIT.master-runtime]
+statement = "The master switch is read through the settings proxy when an audit row would be emitted, including a deferred callback at commit. An off emission queues nothing, and an unaudited bypass use consumes no audit entry; the next write observes the current setting."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[AUDIT.master-no-capture]
+statement = "With REBAC_AUDIT_ENABLED=False cleanup and prune delete directly, without capturing audit metadata or writing audit statements. TOUCH retains exact tuple matching and ordered relationship locks, but skips audit-only stored before/after capture and materialization. Statement counts drop; no fixed incidental total or timing is guaranteed."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[AUDIT.master-precedence]
+statement = "REBAC_AUDIT_ENABLED=False overrides REBAC_AUDIT_BYPASSES=True and REBAC_AUDIT_DENIALS=True, without changing bypass authority, required reasons or permission denials."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[AUDIT.master-type]
+statement = "Malformed REBAC_AUDIT_ENABLED values read as True and report rebac.E028, following the audit-settings rule."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.W019]
+statement = "rebac.W019 is a Warning for each specific audit switch that is True while REBAC_AUDIT_ENABLED=False; it names REBAC_AUDIT_BYPASSES or REBAC_AUDIT_DENIALS and explains that the switch has no effect. With master audit on there is no contradiction warning."
+source = "docs/ARCHITECTURE.md § PermissionAuditEvent; § Settings catalog"
+surfaces = ["audit_rows", "settings", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
