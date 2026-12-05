@@ -116,6 +116,11 @@ views remain anonymous until it runs. The database migrations require maintenanc
    Transactional mutations and their audit events commit together.
    `PermissionAuditEvent` and each transactional owner must route to the same
    database; prepare router configuration for the new `rebac.E030` check.
+   Object cleanup now captures removed tuple metadata and writes one audit row
+   per tuple in that transaction. Deleting an object named by 10,000 registry
+   tuples measured about 0.5 seconds / 50 statements on PostgreSQL 16, versus
+   0.005 seconds / 7 statements on 0.41.4, which did not audit cleanup.
+   This additional work is required by the transactional audit correction.
 8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
    collapses duplicate identities, retaining the highest write witness (highest
    primary key on ties), then replaces the unique constraints. This can narrow
@@ -134,6 +139,32 @@ views remain anonymous until it runs. The database migrations require maintenanc
 
 ### Corrected contract
 
+- Stored closures use type/id/relation joins for lower bounds and denormalized
+  upper bounds, preserving SQLite's composite subject-index lookup. Registry
+  upper bounds join the stored resource and subject foreign keys, plus the
+  relation for components spanning several relations. This avoids the repeated
+  edge probes from wire-identity joins for irrelevant caveated subject sets.
+  Both bounds retain indexed traversal of nested groups instead of materializing
+  the whole edge component and rescanning it at every step.
+- Singleton lower-bound closures omit the redundant type/relation filter on their
+  result: their seeds and edges already fix both columns. This preserves
+  PostgreSQL's row estimate and the single membership-CTE scan in selective
+  child scopes. Upper bounds retain the filter to keep exclusion
+  listings on indexed banned-tuple probes. Multi-relation components still
+  select the requested type and relation. Retained plan guards cover recursive
+  edge rescans, empty registry closures with small table estimates, and
+  SQLite's work-table-driven composite index lookup.
+- Factored repeated identity fields in relationship audit snapshots. A batch
+  granting one resource to many subjects uses a bounded subject-id set for
+  each otherwise identical identity, retaining exact tuple matches, binary
+  lock order, stored TOUCH metadata, model save signals and transactional audits.
+  Registry identity resolution similarly groups requested ids by type, avoiding
+  a large disjunction without admitting unrequested type/id pairs.
+- Refreshed the eight PostgreSQL 16 timeout SQL and plan fingerprints for typed
+  recursive joins. Parameters and indexes are unchanged. The registry recursive
+  step replaces a hash join with a work-table-first nested loop; the enclosing
+  timeout plans are unchanged apart from generated CTE names. Migration 0011's
+  corrected unique index remains in the registry plans.
 - View detection ignores unreadable closure cells and inspects only wrapper
   metadata and direct references, so an ordinary view's helpers cannot make it
   DRF. Checks and requests share a cache per callback, avoiding repeated

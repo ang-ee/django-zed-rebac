@@ -143,9 +143,12 @@ class RebacResource(models.Model):
                     ignore_conflicts=True,
                     batch_size=batch_size,
                 )
-                lookup = models.Q()
+                by_type: dict[str, list[str]] = {}
                 for type_, id_ in batch:
-                    lookup |= models.Q(resource_type=type_, resource_id=id_)
+                    by_type.setdefault(type_, []).append(id_)
+                lookup = models.Q()
+                for type_, resource_ids in sorted(by_type.items()):
+                    lookup |= models.Q(resource_type=type_, resource_id__in=resource_ids)
                 found = {
                     (type_, id_): pk
                     for type_, id_, pk in manager.filter(lookup).values_list(

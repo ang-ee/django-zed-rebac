@@ -7,72 +7,72 @@
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "c2c43a60d495439c3799ca5b7de73abfbea558344645b3fc2b39e7cb7499e58a",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
-      "sql_sha256": "37f436dd7595422f1aeb30b7b4dd9cf2f43cafa35f0ad626640cf1a44a14eae8"
+      "plan_sha256": "175452ec244004c85bb3fe14f3b52aabcae558719ccd46e69d94b142b7d90b91",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "5c9af1b598edd8b06b33de92987375e789241f4925ddb9d1a42988c2ab56d7f0"
     },
     "16/denormalized-single-inside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "c2c43a60d495439c3799ca5b7de73abfbea558344645b3fc2b39e7cb7499e58a",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
-      "sql_sha256": "37f436dd7595422f1aeb30b7b4dd9cf2f43cafa35f0ad626640cf1a44a14eae8"
+      "plan_sha256": "175452ec244004c85bb3fe14f3b52aabcae558719ccd46e69d94b142b7d90b91",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "5c9af1b598edd8b06b33de92987375e789241f4925ddb9d1a42988c2ab56d7f0"
     },
     "16/denormalized-single-outside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "9f53829d1e5cf363e92945db1bf821a639302e16ef4497a413133c61a51f896d",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
-      "sql_sha256": "7444dfb6eec6ec2885189ae543113daa273374ab2e1a476f9d5d3f9f98960dbc"
+      "plan_sha256": "6c3949c246ab8f4d6f0f548d30552a46cce26f9cb09a18d00002e1b670ead880",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "6e96e7fdee488712f5c966d7b4fc2cb19988ce634d255d1ee1dab6769bb7050f"
     },
     "16/denormalized-single-outside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "9f53829d1e5cf363e92945db1bf821a639302e16ef4497a413133c61a51f896d",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
-      "sql_sha256": "7444dfb6eec6ec2885189ae543113daa273374ab2e1a476f9d5d3f9f98960dbc"
+      "plan_sha256": "6c3949c246ab8f4d6f0f548d30552a46cce26f9cb09a18d00002e1b670ead880",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "6e96e7fdee488712f5c966d7b4fc2cb19988ce634d255d1ee1dab6769bb7050f"
     },
     "16/registry-single-inside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "e239f4db79e6017fd309897ae7a0ae22ead22165e657eb13f4d2818afc84dac0",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
-      "sql_sha256": "f02680ec92083415f0987f647bb45f847c62edb08108c814961c2edf09822d57"
+      "plan_sha256": "4f99805c963045fb4f7ad408c8697d7e8a1f23a56bc272d9f7fac967222ad2b9",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "758267c1562f7624eccaa2c9c0e64bb35323b43f3c540e4924cb15a3138d94b0"
     },
     "16/registry-single-inside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "e239f4db79e6017fd309897ae7a0ae22ead22165e657eb13f4d2818afc84dac0",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits",
-      "sql_sha256": "f02680ec92083415f0987f647bb45f847c62edb08108c814961c2edf09822d57"
+      "plan_sha256": "4f99805c963045fb4f7ad408c8697d7e8a1f23a56bc272d9f7fac967222ad2b9",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "758267c1562f7624eccaa2c9c0e64bb35323b43f3c540e4924cb15a3138d94b0"
     },
     "16/registry-single-outside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "bf0bb8ec4c2f3a18daece6c5e35b4caad4baf6385f3b29192d4ad3615d20d785",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
-      "sql_sha256": "98f219188f5390283d41da6945853f4fb6c13888d5441a9bfab4d762987a76b3"
+      "plan_sha256": "7c040378f228cce5b0a3738c5d727f39e9333015c88d3de553b779869d89914a",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "fb6ec20b3257b14158f3b0cd363617675752e43d19ff9bd383b7dd9cda3e88a0"
     },
     "16/registry-single-outside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
       "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "bf0bb8ec4c2f3a18daece6c5e35b4caad4baf6385f3b29192d4ad3615d20d785",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up",
-      "sql_sha256": "98f219188f5390283d41da6945853f4fb6c13888d5441a9bfab4d762987a76b3"
+      "plan_sha256": "7c040378f228cce5b0a3738c5d727f39e9333015c88d3de553b779869d89914a",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
+      "sql_sha256": "fb6ec20b3257b14158f3b0cd363617675752e43d19ff9bd383b7dd9cda3e88a0"
     },
     "17/denormalized-shared-inside/off-large-narrow-count": {
       "kind": "rescan",

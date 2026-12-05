@@ -132,6 +132,206 @@ def _nodes(node):
         yield from _nodes(child)
 
 
+@pytest.mark.parametrize("storage", ["denormalized", "registry"])
+@pytest.mark.parametrize("action", ["denied", "exclusion"])
+def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path):
+    """A small reached frontier must probe edges, not rescan the component."""
+    if connection.vendor not in {"postgresql", "sqlite"}:
+        pytest.skip("PostgreSQL and SQLite recursive-step plan guards")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    local = install_schema("""
+        definition auth/user {}
+        definition cost/group { relation member: auth/user | cost/group#member }
+        definition cost/doc {
+            relation viewer: auth/user
+            relation group: cost/group#member
+            permission denied = group
+            permission exclusion = viewer - group
+        }
+    """)
+    count = 20_000
+    facts = [
+        ("cost/group", str(i // 10), "member", "cost/group", str(i), "member")
+        for i in range(1, count)
+    ]
+    facts.extend(
+        [
+            ("cost/group", str(count - 1), "member", "auth/user", "member", ""),
+            ("cost/doc", "one", "viewer", "auth/user", "member", ""),
+            ("cost/doc", "one", "group", "cost/group", "300", "member"),
+        ]
+    )
+    model = active_relationship_model()
+    refs = (
+        RebacResource.upsert_refs_bulk(
+            sorted({(r[0], r[1]) for r in facts} | {(r[3], r[4]) for r in facts}),
+            using="default",
+        )
+        if storage == "registry"
+        else {}
+    )
+    rows = []
+    for rt, rid, relation, st, sid, qualifier in facts:
+        identity = (
+            {"resource_fk_id": refs[(rt, rid)], "subject_fk_id": refs[(st, sid)]}
+            if refs
+            else {"resource_type": rt, "resource_id": rid, "subject_type": st, "subject_id": sid}
+        )
+        rows.append(model(**identity, relation=relation, optional_subject_relation=qualifier))
+    model._base_manager.bulk_create(rows, batch_size=1000)
+    _analyze()
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        if "WITH RECURSIVE" in sql and "rebac_sets" in sql:
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = local.check_access(
+            subject=MEMBER, action=action, resource=ObjectRef("cost/doc", "one")
+        )
+    assert answer.result.value == ("NO_PERMISSION" if action == "denied" else "HAS_PERMISSION")
+    assert len(statements) == (2 if action == "denied" else 1)
+    plans = []
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            prefix = (
+                "EXPLAIN (ANALYZE, FORMAT JSON) "
+                if connection.vendor == "postgresql"
+                else "EXPLAIN QUERY PLAN "
+            )
+            cursor.execute(prefix + sql, params)
+            plans.append(
+                cursor.fetchone()[0][0] if connection.vendor == "postgresql" else cursor.fetchall()
+            )
+    (tmp_path / f"{storage}-{action}-closure-plans.json").write_text(
+        json.dumps(plans, indent=2) + "\n"
+    )
+    if connection.vendor == "postgresql":
+        steps = [
+            node["Plans"][1]
+            for plan in plans
+            for node in _nodes(plan["Plan"])
+            if node.get("Node Type") == "Recursive Union"
+        ]
+        assert steps
+        assert any(
+            node.get("Node Type") == "WorkTable Scan" and node["Actual Loops"] > 1
+            for step in steps
+            for node in _nodes(step)
+        )
+        assert not [
+            node
+            for step in steps
+            for node in _nodes(step)
+            if node.get("Actual Loops", 0) > 1
+            and node.get("Actual Rows", 0) + node.get("Rows Removed by Filter", 0) >= count // 2
+        ], "recursive step rescans the edge component"
+    elif storage == "denormalized":
+        for plan in plans:
+            steps = [row[0] for row in plan if row[3] == "RECURSIVE STEP"]
+            assert steps
+            for step in steps:
+                children = [row[3] for row in plan if row[1] == step]
+                # Django aliases the work table (for example U1). The only
+                # other input in this denormalized step is the tuple table.
+                work = [i for i, text in enumerate(children) if text.startswith("SCAN ")]
+                probe = [
+                    i
+                    for i, text in enumerate(children)
+                    if "rebac_rel_subset_idx" in text
+                    and "subject_type=? AND subject_id=? AND optional_subject_relation=?" in text
+                ]
+                assert len(work) == len(probe) == 1 and work[0] < probe[0], children
+
+
+@pytest.mark.django_db(transaction=True)
+def test_empty_registry_closure_bounds_index_probes(settings, tmp_path):
+    """Small estimates must not multiply index probes ahead of an empty closure."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL registry identity-join plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    local = install_schema("""
+        caveat flag(on bool, n int) { on && n >= -1 }
+        definition auth/user {}
+        definition cost/group {
+            relation member: auth/user | cost/group#member with flag
+        }
+        definition cost/doc {
+            relation reader: cost/group#member | auth/user with flag
+            permission read = reader
+        }
+    """)
+    # Keep the empty-table estimates through the load. An analyzed large
+    # component alone misses the identity product this guard protects against.
+    _analyze()
+    count = 2_000
+    local.write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("cost/group", "root"),
+                "member",
+                SubjectRef.of("cost/group", f"g{i}", "member"),
+                caveat_name="flag",
+                caveat_context={"n": i},
+            )
+            for i in range(count)
+        ]
+        + [
+            RelationshipTuple(
+                ObjectRef("cost/doc", "one"),
+                "reader",
+                SubjectRef.of("cost/group", "root", "member"),
+            ),
+            RelationshipTuple(
+                ObjectRef("cost/doc", "one"),
+                "reader",
+                MEMBER,
+                caveat_name="flag",
+                caveat_context={"n": -1},
+            ),
+        ]
+    )
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        if "WITH RECURSIVE" in sql and "rebac_sets" in sql:
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = local.check_access(
+            subject=MEMBER, action="read", resource=ObjectRef("cost/doc", "one")
+        )
+    assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
+    plans = []
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+            plans.append(cursor.fetchone()[0][0])
+    (tmp_path / "empty-registry-closure-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
+    steps = [
+        node["Plans"][1]
+        for plan in plans
+        for node in _nodes(plan["Plan"])
+        if node.get("Node Type") == "Recursive Union"
+    ]
+    assert steps
+    assert all(
+        node["Actual Rows"] == 0
+        for step in steps
+        for node in _nodes(step)
+        if node.get("Node Type") == "WorkTable Scan"
+    )
+    assert not [
+        node
+        for step in steps
+        for node in _nodes(step)
+        if node.get("Relation Name") and node["Actual Loops"] > count * 4
+    ], "recursive step repeats index probes for registry identity combinations"
+
+
 def _analyze():
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:

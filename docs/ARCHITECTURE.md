@@ -1178,6 +1178,9 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
+Within each snapshot batch, subjects sharing every other identity field use one
+membership predicate. The two ends are never matched as independent sets, and
+the rows are still locked in binary identity order.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,
@@ -2084,6 +2087,26 @@ point. Residual caveat provenance uses an iterative worklist over reached
 predecessors. Chain length does not grow the Python stack. A profile prunes a
 component only if it has no key for it and all external seeds are decidable
 from stored membership.
+
+Stored closures carry the full type/id/relation key. Lower bounds and
+denormalized upper bounds join all three columns, letting a small work table
+drive SQLite's composite subject index. Registry upper bounds also carry the
+resource foreign key and join it to the next tuple's subject foreign key:
+this key already identifies the type and id. They join the relation too when
+the component contains several relations. A singleton's relation is fixed by
+its seeds and edges, so its registry upper-bound join omits that redundant
+term. The step matches stored identities without rejoining wire ids through
+both registry aliases, bounding repeated edge probes for irrelevant caveated
+targets even with small table estimates. Neither bound materializes the whole
+edge component for repeated scans at each step. The database still chooses the
+join order; an empty frontier does not promise zero work on candidate edges.
+When a component contains one relation, its seeds and edges already fix the
+type and relation, so the result normally omits that redundant filter. It would
+make PostgreSQL underestimate the closure and repeatedly scan it in child
+scopes. Upper bounds retain the filter: their smaller estimate
+keeps anti-membership on indexed banned-tuple probes instead of scanning all
+candidate bans for each caller. Components spanning several relations always
+select the requested type and relation from the typed result.
 
 The compiler reads model rows through `_base_manager` and applies no
 application filter, so soft-deleted rows are read like any other.

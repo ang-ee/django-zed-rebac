@@ -948,33 +948,42 @@ class Compiler:
             QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte).values("resource_id"))
         )
 
-    def _sets_closure(self, seed: QuerySet[Any], edges: Any) -> QuerySet[Any]:
+    def _sets_closure(
+        self, seed: QuerySet[Any], edges: Any, *, singleton: bool, bound: Bound
+    ) -> QuerySet[Any]:
         """Actor-side stored subject sets to a fixed point, data cycles included.
 
         The union drops rows already reached, so the recursion ends when no
         new set appears.
         """
 
-        def body(cte: CTE) -> QuerySet[Any]:
-            step = (
-                cte.join(
-                    edges,
-                    subject_type=cte.col.resource_type,
-                    subject_id=cte.col.resource_id,
-                    subject_relation=cte.col.relation,
-                )
-                .order_by()
-                .values("resource_type", "resource_id", "relation")
-            )
-            return seed.union(step)
+        # Lower bounds and denormalized storage use typed wire joins. Registry
+        # upper bounds match the stored identity FK instead of joining wire
+        # identities through both registry aliases. The FK includes the type;
+        # a singleton's relation is already fixed by its seeds and edges.
+        columns: tuple[str, ...] = ("resource_type", "resource_id", "relation")
+        registry = bound is Bound.UPPER and app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry"
+        if registry:
+            columns += ("resource_fk_id",)
+        name = "rebac_sets" if singleton else f"rebac_sets_{len(self._set_components)}"
 
-        cte = CTE.recursive(body, name=self._cte_name(f"rebac_sets_{len(self._set_components)}"))
+        def body(cte: CTE) -> QuerySet[Any]:
+            join = {
+                "subject_type": cte.col.resource_type,
+                "subject_id": cte.col.resource_id,
+                "subject_relation": cte.col.relation,
+            }
+            if registry:
+                join = {"subject_fk_id": cte.col.resource_fk_id}
+                if not singleton:
+                    join["subject_relation"] = cte.col.relation
+            step = cte.join(edges, **join).order_by().values(*columns)
+            return seed.values(*columns).union(step)
+
+        cte = CTE.recursive(body, name=self._cte_name(name))
         return cast(
             QuerySet[Any],
-            with_cte(
-                cte,
-                select=self._cte_queryset(cte).values("resource_type", "resource_id", "relation"),
-            ),
+            with_cte(cte, select=self._cte_queryset(cte).values(*columns)),
         )
 
     def _not_converged(self, edges: Any, closure: QuerySet[Any], known: Q) -> Q:
@@ -1111,9 +1120,20 @@ class Compiler:
             closure = self._sets_closure(
                 self._tuples().filter(seeds).order_by().values(*columns),
                 self._tuples().filter(edges),
+                singleton=len(component) == 1,
+                bound=bound,
             )
             self._set_components[memo] = closure
-        selected = closure.filter(resource_type=key[0], relation=key[1]).values("resource_id")
+        # A singleton component emits only this type/relation, in both its
+        # seeds and recursive steps. Filtering those constant columns again
+        # makes PostgreSQL underestimate the closure and rescan it in child
+        # scopes. Upper bounds retain the smaller estimate:
+        # anti-membership then probes banned tuples instead of scanning all
+        # candidates for every caller. Multi-relation selections are required.
+        selected = closure
+        if len(component) > 1 or bound is Bound.UPPER:
+            selected = selected.filter(resource_type=key[0], relation=key[1])
+        selected = selected.values("resource_id")
         every = self._tuples().filter(resource_type=key[0], relation=key[1])
         return self._wire_membership(at, every, selected)
 

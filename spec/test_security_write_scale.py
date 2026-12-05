@@ -109,6 +109,9 @@ def test_seventy_thousand_relationships_sync_retirement(tmp_path, monkeypatch):
         assert_retired()
     finally:
         reset_backend()
+        # Match security_world: transaction-test teardown preserves sequences,
+        # but the next committed fixture's grants name freshly generated IDs.
+        call_command("flush", database="default", interactive=False, verbosity=0)
 
 
 @pytest.mark.django_db(transaction=True)
