@@ -128,6 +128,64 @@ def test_dynamic_numbers_are_json_doubles(oracle_channel, parameter):
     assert_surfaces(oracle_channel, f"x {parameter}", expression, {"x": value}, pinned=True)
 
 
+@pytest.mark.contract("SEM.caveat-runtime-error")
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize(
+    "parameter,expression,workaround,value",
+    [
+        (parameter, expression, workaround, value)
+        for parameter, expressions in (
+            ("any", ("map", "list")),
+            ("map<any>", ("map",)),
+            ("list<any>", ("list",)),
+        )
+        for kind in expressions
+        for expression, workaround, value in (
+            [("attrs.n == 1", "attrs.n == 1.0", {"n": 1})]
+            if kind == "map"
+            else [
+                ("1 in attrs", "1.0 in attrs", [1]),
+                ("attrs[0] == 1", "attrs[0] == 1.0", [1]),
+                ("attrs == [1, 2]", "attrs == [1.0, 2.0]", [1, 2]),
+            ]
+        )
+    ],
+)
+def test_dynamic_number_comparison_divergence(
+    oracle_channel, parameter, expression, workaround, value, pinned
+):
+    actor = subject("auth/user:1")
+    context = {} if pinned else {"attrs": value}
+    for body, refused in ((expression, True), (workaround, False)):
+        scenario = world(
+            f"""
+            caveat condition(attrs {parameter}) {{ {body} }}
+            definition auth/user {{}}
+            definition spec/doc {{
+                relation reader: auth/user with condition
+                permission read = reader
+            }}
+            """,
+            [
+                edge(
+                    "spec/doc:1#reader@auth/user:1",
+                    caveat="condition",
+                    context=(("attrs", value),) if pinned else (),
+                )
+            ],
+        )
+        oracle = SpiceDB(oracle_channel)
+        oracle.materialize(scenario)
+        expected = oracle.decision(actor, "read", "spec/doc", "1", context)
+        assert expected == ("HAS_PERMISSION", ())
+        with materialize(scenario), library.observation_scope():
+            if refused:
+                with pytest.raises(CaveatUnsupportedError):
+                    library.decision(actor, "read", "spec/doc", "1", context)
+            else:
+                assert library.decision(actor, "read", "spec/doc", "1", context) == expected
+
+
 RESERVED = (
     "true false null in as break const continue else for function if import "
     "let loop package namespace return var void while"
@@ -212,8 +270,8 @@ def test_unrelated_caveats_do_not_consume_context(oracle_channel):
         assert library.decision(subject("auth/user:1"), "read", "spec/doc", "1", context) == (
             oracle.decision(subject("auth/user:1"), "read", "spec/doc", "1", context)
         )
-        # Actor-scoped preparation cannot be reused for a different actor in a
-        # bulk request, even when the permission and request context are equal.
+        # Shared bulk preparation must include both actors, even when the
+        # permission and request context are equal.
         context = {"on": True, "n": 1}
         answers = backend().check_bulk_permissions(
             [

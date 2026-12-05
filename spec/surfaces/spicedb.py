@@ -88,7 +88,8 @@ class SpiceDB:
                 subject=subject_ref(actor),
                 permission=permission,
                 resource=object_ref(type_, id_),
-                context=context,
+                # SpiceDB omits empty Structs in the echoed request pairs.
+                context=context or None,
             )
             for actor, permission, type_, id_, context in questions
         ]

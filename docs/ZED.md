@@ -779,6 +779,11 @@ another CEL built-in. CEL reserved words (`true`, `in`, `for`, etc.) and
 unbindable package-prefix names such as `google` are refused when loading the
 schema. `any`, map and list context is converted recursively
 to CEL values: `!has(attrs.blocked)` with `attrs={"blocked": true}` denies.
+Numbers inside `any`, `map<any>` and `list<any>` are CEL doubles. Compare them
+with double literals: use `attrs.n == 1.0`, `1.0 in attrs`, `attrs[0] == 1.0`
+and `attrs == [1.0, 2.0]`. cel-python 0.5 raises for the corresponding integer
+literals where SpiceDB answers; see the
+[deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite).
 Collection element types are checked recursively; strings and booleans require
 their JSON types. Numeric parameters accept numbers and decimal strings, with
 no fractional part for integers. Bytes are base64 strings, timestamps are

@@ -5167,6 +5167,12 @@ other. A mismatch shrinks to a counterexample and remains a failure.
     diagrams in caveated stored subject-set components;
   - CEL package-prefix parameter names that cel-python cannot bind (currently
     `google`) are refused at schema load, although SpiceDB accepts them;
+  - JSON numbers in `any`, `map<any>` and `list<any>` become CEL doubles.
+    cel-python 0.5 cannot compare those doubles with CEL integers: expressions
+    such as `attrs.n == 1`, `1 in attrs`, `attrs[0] == 1` and
+    `attrs == [1, 2]` raise `CaveatUnsupportedError` where SpiceDB answers.
+    This fails closed. Use double literals (`attrs.n == 1.0`, `1.0 in attrs`,
+    `attrs[0] == 1.0`, `attrs == [1.0, 2.0]`) for dynamic numeric values;
   - caveat conversion refuses integers outside the signed 64-bit range (also
     the upper limit for `uint` context), fractional numeric strings that
     SpiceDB rounds to integers (`"1.000000000000000000001"`), and numeric strings

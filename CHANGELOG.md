@@ -131,6 +131,10 @@ Upgrade in this order. The policy preparation can be done without an outage on
 
 ### Corrected contract
 
+- Bulk checks share caveat preparation across the chunk's actors for each
+  permission and context, while excluding caveats unrelated to those actors.
+- Documented the fail-closed dynamic-number comparison difference from SpiceDB:
+  use double literals such as `1.0` with `any`, `map<any>` and `list<any>`.
 - Ordinary Django views, including admin, bound methods, partials and variadic
   callbacks, retain their configured identity at `process_view`. Identified DRF
   wrappers stay anonymous until their identity permission runs; W018 reports

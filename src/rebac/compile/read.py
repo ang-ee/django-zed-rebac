@@ -452,13 +452,13 @@ class _Operation:
                 context=self.context,
                 using=self.using,
                 caveated=caveated,
-                actor=self.actor if self.actor.subject_id else None,
+                actors=(self.actor,) if self.actor.subject_id else None,
                 program=self.policy.program,
             )
         return found
 
     def adopt(self, key: Key, verdicts: CaveatVerdicts) -> None:
-        """Use verdicts prepared by another operation for the same key and context."""
+        """Use verdicts for the same key/context prepared for a union including this actor."""
         self._verdicts[key] = verdicts
 
     def compiler(
@@ -1553,6 +1553,31 @@ def _answer(
 # ---------- Bulk checks ----------
 
 
+def _bulk_context_key(context: Mapping[str, Any] | None) -> Hashable | None:
+    """Group JSON contexts within one chunk, preserving scalar and container types.
+
+    Nested mutable values still bypass the evaluator's long-lived cache. Here
+    their value is used only to share preparation in the current bulk call.
+    """
+    scalar = _ctx_key(dict(context)) if context else ()
+    if scalar is not None:
+        return scalar
+
+    def freeze(value: Any) -> Hashable:
+        if type(value) in (str, bytes, bool, int, float, type(None)):
+            return type(value), value
+        if type(value) is list:
+            return list, tuple(freeze(item) for item in value)
+        if type(value) is dict and all(type(key) is str for key in value):
+            return dict, tuple((key, freeze(value[key])) for key in sorted(value))
+        raise TypeError("Context cannot be grouped safely")
+
+    try:
+        return "nested", freeze(dict(context or {}))
+    except TypeError, RecursionError:
+        return None
+
+
 @schema_operation
 def check_many(
     *, backend: LocalBackend, items: Sequence[CheckItem], using: str
@@ -1593,11 +1618,18 @@ def check_many(
 def _check_chunk(
     backend: LocalBackend, policy: _Policy, items: Sequence[CheckItem], using: str
 ) -> list[CheckResult]:
-    """The point checks of up to ``_BULK`` items, by three statements at most."""
+    """Share up to three probe rounds, plus preparation, for ``_BULK`` items.
+
+    Caveats need one preparation query per permission/context and actor union.
+    Profiles, row types, residuals and SQL-size splits may add statements; a
+    warm flat caveated batch that fits one probe and grants every item uses two statements.
+    Contexts that cannot be grouped safely retain per-operation preparation.
+    """
     operations: dict[tuple[SubjectRef, Hashable], _Operation] = {}
+    groups: dict[tuple[Key, Hashable], list[_Operation]] = {}
     asked: list[tuple[_Operation, Key, str]] = []
     for item in items:
-        context = _ctx_key(dict(item.context)) if item.context else ()
+        context = _bulk_context_key(item.context)
         operation = operations.get((item.subject, context)) if context is not None else None
         if operation is None:
             operation = _Operation.begin(backend, item.subject, using, item.context, policy)
@@ -1605,6 +1637,25 @@ def _check_chunk(
                 operations[item.subject, context] = operation
         key = item.resource.resource_type, item.action
         asked.append((operation, key, item.resource.resource_id))
+        if context is not None:
+            groups.setdefault((key, context), []).append(operation)
+    for (key, _context), group in groups.items():
+        caveated = policy.caveated.get(key)
+        if caveated is None:
+            caveated = policy.caveated[key] = caveated_relations(policy.schema, key)
+        verdicts = CaveatVerdicts.prepare(
+            policy.schema,
+            key,
+            context=group[0].context,
+            using=using,
+            caveated=caveated,
+            actors=(operation.actor for operation in group)
+            if all(operation.actor.subject_id for operation in group)
+            else None,
+            program=policy.program,
+        )
+        for operation in group:
+            operation.adopt(key, verdicts)
     # The row types every bound of the chunk compiles with: one read per
     # resource type and set of columns.
     wanted: dict[tuple[str, tuple[str, ...]], set[str]] = {}
