@@ -1186,14 +1186,27 @@ Denials and pinned instance bypasses preserve their decided actor while recordin
 Audited entry points are the top-level relationship write/delete helpers,
 identity cleanup after model deletion, `sync --prune-stale` tuple retirement,
 SchemaOverride create/update/delete (including queryset update and bulk_update),
-and effective public bypasses. Override events contain stored before/after values.
+and, with `REBAC_AUDIT_BYPASSES = True`, effective public bypasses. Override events contain stored before/after values.
 Policy model managers emit one `schema.sync` event per changed outer write-owner
 transaction, including a `schema_changes()` block. `rebac sync` emits one such row
 when it changes policy, none for `--check` or an unchanged sync. These events are
 written inside the policy transaction and roll back with it. Backend relationship
 methods and direct relationship model writes are low-level, unaudited entry points;
 use the top-level helpers for an audit trail. Top-level relationship helpers write audit rows inside the relationship transaction, so an audit failure rolls back the mutation. TOUCH records the stored before/after caveat name, context and expiration; revoke records the removed metadata. Cleanup captures both identities in one query and inserts audit events in bounded batches.
-Queryset bypasses are audited at the first evaluation or write of any
+**Bypass rows are opt-in.** `REBAC_AUDIT_BYPASSES = False` (the default)
+suppresses library-generated `sudo.bypass` rows for every public bypass, including
+sync/async blocks, queryset and instance bypasses, embedded/captured bypasses and
+middleware superuser elevation. It adds no audit statement and changes no
+permission, reason requirement or `REBAC_ALLOW_SUDO` gate. Other audit kinds,
+`REBAC_AUDIT_DENIALS` and explicit public audit emissions retain their own rules.
+The setting is consulted whenever a bypass would emit a row, through the normal
+settings proxy, rather than frozen at startup. An off use does not count as an
+audited use; enabling it later allows the same entry to write its first row.
+Existing rows are untouched. Deployments own retention and may prune old bypass
+rows, for example
+`PermissionAuditEvent.objects.filter(kind="sudo.bypass", occurred_at__lt=cutoff).delete()`.
+
+With `REBAC_AUDIT_BYPASSES = True`, queryset bypasses are audited at the first evaluation or write of any
 queryset derived from the `sudo()` or `system_context()` call, once per actor
 and evaluator scope; instance bypasses at the first validation, check or write
 under the same actor and evaluator-scope rule. Block bypasses emit at entry,
@@ -1206,7 +1219,7 @@ initialisation. See [Bypass audit granularity](#with_actor-vs-sudo--distinct-ver
 for compilation, failed statements, and Django query classes without an
 execution hook.
 Engine-internal captures use a private non-audited path. An audit row is durable
-only when its enclosing transaction commits. Append-only.
+only when its enclosing transaction commits. The library appends; deployments may prune.
 
 **Denied writes.** With `REBAC_AUDIT_DENIALS = True`, a write that a gate
 refuses also leaves one row: a save (the one `get_or_create()` or
@@ -1286,18 +1299,19 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_TRACKED_MODELS` | `[]` | `list[str]` \| `tuple[str, ...]` | Third-party backing models (`"app_label.ModelName"`), gated by explicit-sender receivers. User and Group are automatically tracked. |
 | `REBAC_STRICT_MODE` | `True` | `bool` | If `True`, queryset construction without an actor (and not in `sudo()`) raises `MissingActorError`. **Production default.** |
 | `REBAC_REQUIRE_SUDO_REASON` | `True` | `bool` | If `True`, `sudo()` calls without a `reason=...` raise. |
-| `REBAC_ALLOW_SUDO` | `True` | `bool` | Globally disable the request-path `sudo()` bypass. Strict tenants set `False`. **Does NOT gate `system_context()`** — framework-owned jobs (migrations, fixture seeders, asset loaders) must still be able to bypass even on strict tenants; the two surfaces are deliberately split. Every block-scoped `system_context()` entry still emits a `KIND_SUDO_BYPASS` audit row, same as block-scoped `sudo()`. |
+| `REBAC_ALLOW_SUDO` | `True` | `bool` | Globally disable the request-path `sudo()` bypass. Strict tenants set `False`. **Does NOT gate `system_context()`** — framework-owned jobs (migrations, fixture seeders, asset loaders) must still be able to bypass even on strict tenants; the two surfaces are deliberately split. With `REBAC_AUDIT_BYPASSES = True`, each block-scoped `system_context()` entry emits a `KIND_SUDO_BYPASS` row, as block-scoped `sudo()` does. |
 | `REBAC_AUTHENTICATION_MIDDLEWARE` | `"django.contrib.auth.middleware.AuthenticationMiddleware"` | `str` | Middleware path that populates `request.user`. `rebac.middleware.ActorMiddleware` must appear after this path. Frameworks that replace Django's stock auth middleware set this to their canonical middleware. |
 | `REBAC_ACTOR_RESOLVER` | `"rebac.actors.default_resolver"` | `str` | Dotted-path callable that resolves `request → SubjectRef`. Override for custom identity layers (e.g., agent grants). |
 | `REBAC_MCP_ACTOR_RESOLVER` | `"rebac.mcp.default_actor_resolver"` | `str` | Dotted-path callable `Context → SubjectRef | None`, consulted only without an ambient transport actor. The default declines. `rebac.mcp.metadata_actor_resolver` is an explicit opt-in for server-authenticated metadata. |
 | `REBAC_TYPE_PREFIX` | `""` | `str` \| `None` | Optional prefix for all generated resource types (multi-tenant SaaS). |
-| `REBAC_SUPERUSER_BYPASS` | `True` | `bool` | If `True`, active superusers short-circuit `has_perm`; `ActorMiddleware` opens `sudo("superuser-bypass")` only when the resolver returns that user's own subject. Each elevated request emits a `KIND_SUDO_BYPASS` audit row. The middleware bypass is suppressed when `REBAC_ALLOW_SUDO = False`; the `has_perm` superuser short-circuit is not. `system_context()` is also unaffected. Strict tenants set this to `False`. |
+| `REBAC_SUPERUSER_BYPASS` | `True` | `bool` | If `True`, active superusers short-circuit `has_perm`; `ActorMiddleware` opens `sudo("superuser-bypass")` only when the resolver returns that user's own subject. Each elevated request emits a `KIND_SUDO_BYPASS` row only with `REBAC_AUDIT_BYPASSES = True`. The middleware bypass is suppressed when `REBAC_ALLOW_SUDO = False`; the `has_perm` superuser short-circuit is not. `system_context()` is also unaffected. Strict tenants set this to `False`. |
 | `REBAC_USER_TYPE` | `"auth/user"` | `str` | Subject type of the installed user model when that model declares no `rebac_resource_type` of its own; `user_subject_type()` applies `REBAC_TYPE_PREFIX`. |
 | `REBAC_GROUP_TYPE` | `"auth/group"` | `str` | Subject type of `django.contrib.auth.models.Group` instances passed as actors. |
 | `REBAC_ANONYMOUS_TYPE` | `"auth/anonymous"` | `str` | Subject type of the anonymous actor (`anonymous_actor()`, the `anonymous` schema keyword, the `auth/anonymous:*` wildcard). |
 | `REBAC_UNIVERSAL_ADMIN_ROLE` | `None` | `str \| None` | An application-owned role reference (`<namespace>/role:<name>`) that every role definition is expected to admit as a member; `rebac.W004` names a role definition that does not. The setting grants nothing: its members hold what the policy's relations and the role's membership rows give them. Opt-in; the engine assumes no consumer namespace. |
 | `REBAC_RESOURCE_ID_ATTR` | `"pk"` | `str` | Attribute read as a resource's identity when a model sets no `Meta.rebac_id_attr`; consumers with public ids (sqid, slug) flip it globally. |
 | `REBAC_USER_ID_ATTR` | `"pk"` | `str` | The same for the actor side of `to_subject_ref()` on `User` / `Group` instances; `Meta.rebac_id_attr` still wins. |
+| `REBAC_AUDIT_BYPASSES` | `False` | `bool` | Opt in to library-generated `sudo.bypass` rows at every bypass entry point. Read when a row would be emitted; off adds no audit statement and changes no bypass authority, reason requirement or other audit kind. Existing rows are untouched. A malformed value reads as `True` and reports `rebac.E028`, like other audit settings. |
 | `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
@@ -1330,7 +1344,7 @@ value it does not accept is read in one of three ways:
 - **Closed** (a boolean): the reading that widens nothing. On for a protection,
   auditing or the lint (`REBAC_ENABLED`, `REBAC_STRICT_MODE`,
   `REBAC_REQUIRE_SUDO_REASON`, `REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL`,
-  `REBAC_AUDIT_DENIALS`, `REBAC_LINT_BARE_PREFETCH`); off for a loosening or a
+  `REBAC_AUDIT_DENIALS`, `REBAC_AUDIT_BYPASSES`, `REBAC_LINT_BARE_PREFETCH`); off for a loosening or a
   mechanism that skips or shortens a permission statement (`REBAC_ALLOW_SUDO`,
   `REBAC_SUPERUSER_BYPASS`, `REBAC_TRUSTED_IDS`, `REBAC_STRUCTURAL_PREFETCH`,
   `REBAC_ACTOR_PROFILES`, `REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_CHECK_ROW_SCOPE`, `REBAC_ROW_SCOPE`, `REBAC_BOUNDED_WALK`,
@@ -1515,7 +1529,7 @@ No permission statement is issued on any of these paths, and no bypass audit row
 1. `RebacBackend.has_perm(user, perm[, obj])` returns `True` immediately (this section's existing behaviour). Used by Django admin's "can the user see this row / use this app" probes.
 2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so ambient querysets such as `Model.objects.all()` bypass row scoping. An explicit `Model.objects.with_actor(superuser)` remains scoped to that actor, as does `RebacFilterBackend`; an explicit actor takes priority over ambient sudo.
 
-The middleware path routes through the public `sudo()` API, so each elevated request emits a `KIND_SUDO_BYPASS` audit row (consistent with the strict-mode invariant that bypasses are auditable) and obeys `REBAC_ALLOW_SUDO` — when sudo is globally disabled, the middleware short-circuit is suppressed too (fail-closed: a tenant that turned sudo off shouldn't get an implicit superuser elevation). Strict tenants disable both surfaces by setting `REBAC_SUPERUSER_BYPASS = False`.
+The middleware path routes through the public `sudo()` API, so each elevated request emits a `KIND_SUDO_BYPASS` audit row when `REBAC_AUDIT_BYPASSES = True` and obeys `REBAC_ALLOW_SUDO` — when sudo is globally disabled, the middleware short-circuit is suppressed too (fail-closed: a tenant that turned sudo off shouldn't get an implicit superuser elevation). Strict tenants disable both surfaces by setting `REBAC_SUPERUSER_BYPASS = False`.
 
 ---
 
@@ -1863,12 +1877,13 @@ instance marker that carries the decision is removed on every outermost
 exit and is not pickled. The instance's pinned actor outranks an ambient
 bypass, as everywhere: an instance bypass (`sudo`) or a queryset's unscoped
 insertion authority makes every row visible during the validation step,
-sharing the bypass's own audit entry and reason with the save. With no actor
+sharing the bypass's reason with the save and, with `REBAC_AUDIT_BYPASSES = True`,
+its audit entry. With no actor
 and no bypass the rules run as they are, and strict mode refuses the
 actor-less read. Models without
 resource policy and steps without a cross-row rule run unchanged, with no
 rehearsal. A `ModelForm` makes the two direct calls separately, so it pays
-two rehearsals and two audit rows per `is_valid()`; one decision per form is
+two rehearsals per `is_valid()` (and two bypass rows when auditing is enabled); one decision per form is
 a later optimisation. Known limitation: Django's `clean_fields()` validates
 a foreign key through `_base_manager`, so a hidden row's id passes where a
 nonexistent id does not; that existence oracle predates this section and is
@@ -2419,7 +2434,7 @@ statement's collector; (b) the
 field-read guard reads the schema revision and may run row-independent field
 permission probes when an actor-scoped subquery renders inside a plain outer
 query; these executions own their collector and clock; (c) the
-embedded-bypass audit writes at render for a statement whose query class REBAC
+embedded-bypass audit, when enabled, writes at render for a statement whose query class REBAC
 does not hook (see [Bypass audit granularity](#with_actor-vs-sudo--distinct-verbs));
 (d) a REBAC queryset that Django resolves only while compiling the outer
 statement (a `Subquery` in `ORDER BY`, a REBAC `Subquery` as an INSERT value)
@@ -3805,11 +3820,11 @@ the other read.
 [Borrowed from Odoo's `with_user` / `sudo` distinction. Adapted with mandatory `reason` and a generic actor type.]
 
 - `with_actor(actor)` — re-evaluate all checks **as** `actor`. The originating actor (`current_actor()`) is unchanged — `with_actor()` does NOT mutate the ContextVar; the new scope lives on the queryset clone. Audit events record both the originating actor and the queryset's pinned actor. Mirrors Odoo's `with_user(u)`, generalised to any subject type.
-- `sudo(reason=...)` — request-path bypass of all REBAC checks. `current_actor()` still returns the originating subject; only `is_sudo()` flips. Mirrors Odoo's `env.su` / `env.user` independence. Mandatory `reason`. Every public bypass is audited at first use: block at entry, queryset at evaluation or write, instance at check or write. Rows follow the enclosing transaction's commit or rollback. **Gated by `REBAC_ALLOW_SUDO`** — strict tenants disable it.
+- `sudo(reason=...)` — request-path bypass of all REBAC checks. `current_actor()` still returns the originating subject; only `is_sudo()` flips. Mirrors Odoo's `env.su` / `env.user` independence. Mandatory `reason`. With `REBAC_AUDIT_BYPASSES = True`, every public bypass is audited at first use: block at entry, queryset at evaluation or write, instance at check or write. Rows follow the enclosing transaction's commit or rollback. **Gated by `REBAC_ALLOW_SUDO`** — strict tenants disable it.
 - `instance.unsudo()` — clears only a per-instance sudo pin and returns the instance. It does not bind an actor; use `with_actor(actor)` when the intent is to leave sudo under a concrete subject.
 - `system_context(reason=...)` — same bypass semantics as `sudo()` (same block-scoped audit kind, same reason requirement, same non-propagation through traversal), but intended for framework-owned jobs running outside a request: migrations, fixture seeders, asset loaders, scheduled maintenance. **Not gated by `REBAC_ALLOW_SUDO`** — a tenant who has disabled request-path sudo still needs to run migrations. Choose `sudo()` for request-path elevation (admin views, override layer); choose `system_context()` for framework jobs.
 
-**Bypass audit granularity.** A block-scoped `sudo()` or `system_context()`
+**Bypass audit granularity (with `REBAC_AUDIT_BYPASSES = True`).** A block-scoped `sudo()` or `system_context()`
 emits one `KIND_SUDO_BYPASS` row at each entry. An explicit queryset bypass
 is an entry: the querysets derived from one `sudo()` or `system_context()`
 call (by `filter()`, `values()`, `get()`, `count()`, `update()`, `delete()`
@@ -3888,12 +3903,12 @@ gates call the strict path and raise `MissingActorError`.
 
 `rebac.actors.resolve()` owns the shared precedence and strict-mode error for
 row, relation, and ambient operations. Querysets handle aggregate fail-closed
-and bypass-audit timing; instances handle insertion scope and emit their own
-lazy bypass audit after resolving an explicit instance sudo.
+and bypass-audit timing; instances handle insertion scope and, when auditing is
+enabled, emit their own lazy bypass audit after resolving an explicit instance sudo.
 
 Resolution order:
 
-1. **Per-queryset or per-instance sudo**, set via `.sudo(reason=...)`. Bypasses scoping; logs a structured audit event.
+1. **Per-queryset or per-instance sudo**, set via `.sudo(reason=...)`. Bypasses scoping; logs a structured audit event when `REBAC_AUDIT_BYPASSES = True`.
 2. **Per-queryset or per-instance actor**, set via `.with_actor(actor)` / `.as_user(user)` / `.as_agent(agent, on_behalf_of=u)`. Stored on the queryset or instance — not on a ContextVar — so it survives chaining and DOESN'T leak across queryset boundaries. A related manager transfers its source instance's pin to its own fresh queryset after an explicit queryset pin.
 3. **Ambient sudo**, set by `with sudo(...)` / `with system_context(...)`, only when no explicit actor is pinned.
 4. **Implicit from `current_actor()`**, the contextvar populated by middleware (see [§ Middleware](#middleware)) or explicit task actor scopes.
@@ -3917,7 +3932,7 @@ tracked model's callable attribute named `actor` does not become an actor scope.
 | `instance.save()` (loaded/non-adding instance) | `write` on the row | `RebacMixin.save_base`, before consumer `pre_save`. |
 | `instance.save()` (new instance) | `create` on the proposed row's forward relations | `save_base` projects the constructed candidate into `check_new`. |
 | `instance.check_access("create")` / `has_access("create")` (new instance) | `create` on the proposed row's forward relations | The same projection into `check_new`, on the instance as it is now: without a caveat context it is the decision the save gate makes on the same alias, so a caller can check before validating or saving. What `save()` prepares later (an override, Django's refresh of a related object saved after it was assigned) is not seen. A context the caller supplies is used, though `save()` supplies none; a `consistency` the backend refuses is refused, and the candidate's reads take none. It can answer `CONDITIONAL_PERMISSION`, and raises what the projection raises (an invalid field value, an unavailable related row, `SchemaError` or another error from `proposed_relationships()`), as the save gate would. Any other action on a new instance asks the model-level sentinel; a loaded instance is checked as the row it is. |
-| `instance.check_save(*, using=None, update_fields=None)` | What the instance's first save through `save()` with the same arguments meets at the gates | Runs `save()` itself (the model's override; Django's preparation: a deferred instance's loaded fields, the key of a related object saved after it was assigned, the checks on `update_fields`; the redacted rewrite; the gates: the create candidate, or `write`, `write__<field>` on changed fields, a moving edge, expression reads, redacted writes, and the backed-edge gate) inside a transaction on the write alias that it rolls back, and stops where Django would send `pre_save` and write. `HAS_PERMISSION` when that save passes the gates or writes nothing, `NO_PERMISSION` with the denial's reason otherwise, even when an override swallows the denial. Nothing is audited inside: the instance's own bypass is taken, and audited, before; another bypass is left for the real save; no denial is audited. Other model instances the override saves get back their primary key and state. Not covered: a second save of the instance in the same override, `pre_save`/`post_save` receivers, effects outside that transaction (another alias, a durable block, anything outside the database). A caller that runs validation with more access than the actor (unique checks under `system_context`) asks it first, so validation never answers for a save the gates would refuse. The verdict covers the fields the save writes: without `update_fields`, `save()` leaves the fields redacted at load out of the write, even when assigned, and the check passes without them. Such a caller excludes the fields the actor may not read from the validation (`instance.validate_unique(exclude=redacted_fields(instance))`), or it answers for values the actor can neither read nor write. |
+| `instance.check_save(*, using=None, update_fields=None)` | What the instance's first save through `save()` with the same arguments meets at the gates | Runs `save()` itself (the model's override; Django's preparation: a deferred instance's loaded fields, the key of a related object saved after it was assigned, the checks on `update_fields`; the redacted rewrite; the gates: the create candidate, or `write`, `write__<field>` on changed fields, a moving edge, expression reads, redacted writes, and the backed-edge gate) inside a transaction on the write alias that it rolls back, and stops where Django would send `pre_save` and write. `HAS_PERMISSION` when that save passes the gates or writes nothing, `NO_PERMISSION` with the denial's reason otherwise, even when an override swallows the denial. Nothing is audited inside: the instance's own bypass is taken before, and audited when `REBAC_AUDIT_BYPASSES = True`; another bypass is left for the real save; no denial is audited. Other model instances the override saves get back their primary key and state. Not covered: a second save of the instance in the same override, `pre_save`/`post_save` receivers, effects outside that transaction (another alias, a durable block, anything outside the database). A caller that runs validation with more access than the actor (unique checks under `system_context`) asks it first, so validation never answers for a save the gates would refuse. The verdict covers the fields the save writes: without `update_fields`, `save()` leaves the fields redacted at load out of the write, even when assigned, and the check passes without them. Such a caller excludes the fields the actor may not read from the validation (`instance.validate_unique(exclude=redacted_fields(instance))`), or it answers for values the actor can neither read nor write. |
 | `instance.delete()` | `delete` on the row, and `write` on the declaring rows of every backed edge the collection changes | `RebacMixin.delete` and the collection owner, before any row is removed; explicit-sender `pre_delete` checks rows a collection no owner started reaches. |
 | `Model.objects.update(**kwargs)` | `write` on each affected row and every resource row whose backed FK edge changes | Under an actor the statement acts on the rows the queryset's scope admits (its action, `read` by default), the rows `count()` counts: a row outside the scope is not part of it, is neither checked nor written, and never causes a refusal. The primary keys of the rows in scope are selected; every one must be in the actor's `write` scope, and in `write__<field>` for a gated field it sets, or the update raises; exactly those rows are written, by key (see [Writes](#writes)). When the update touches a column the policy reads, the selected rows are gated from their stored values against the value each is assigned; an expression is decided on the value the database computes for each row, and that value is what the `UPDATE` writes (see [Writes](#writes)). A watched column of a multi-table parent assigned an expression through the child is refused. Under an actor, `.distinct(*fields).update()` raises `TypeError`, as Django's `delete()` does: the rows `DISTINCT ON` selects are not the rows the UPDATE writes. |
 | `Model.objects.delete()` | `delete` on each row, and `write` on the declaring rows of every backed edge the collection changes | The same rows: under an actor, those the queryset's scope admits, selected by primary key. Every one must be in the actor's `delete` scope, or the delete raises; exactly those rows are deleted, by key. Django's collector gathers the cascade first; every resource model it reaches outside those rows is checked for `delete` as one batch for the same actor before any row is removed. |
@@ -4008,10 +4023,11 @@ and by instance `save()`.
 `QuerySet.explain()` applies the same actor scope as the query it describes.
 `RebacQuerySet.raw()` (also exposed on its manager by Django) cannot attach a REBAC scope to arbitrary SQL and therefore
 requires ambient sudo or `system_context`; it raises in ordinary actor scope
-and raises `MissingActorError` without an actor in strict mode. Explicit queryset
-sudo on `raw()` emits one bypass audit row; an ambient sudo block emits its row
-at entry. A `scoped()` queryset made in that block emits its own audit row if
-its bypass is first used after the block exits.
+and raises `MissingActorError` without an actor in strict mode. With `REBAC_AUDIT_BYPASSES = True`, explicit queryset
+sudo on `raw()` emits one bypass row, an ambient sudo block emits its row
+at entry, and a `scoped()` queryset made in that block emits its own row if
+its bypass is first used after the block exits. All these rows are suppressed
+when bypass auditing is off.
 
 **Failure mode for writes:** *all-or-nothing* over the rows a write acts on. A bulk `update()` or `delete()` under an actor acts on the rows its queryset's scope admits; any of them denied raises and rolls back. A row outside the scope is not part of the write: a filter that matches only such rows writes nothing and returns `0` (`(0, {})` for `delete()`), as when nothing matches, and a row outside the scope never decides whether the statement's rows are refused. A cascade reaches beyond the statement: a delete checks every row it cascades to for `delete`, one batch per collected resource model, before any row is removed, so deleting a row whose dependent row the actor cannot read can refuse, and Django's `PROTECT`/`RESTRICT` errors name the protected rows. **Failure mode for reads:** denied rows are absent from the queryset; no raise. List endpoints return `[]` rather than 403 when the user has no rows.
 Write expressions, including `F()` on an instance or in `update()` and
@@ -4644,7 +4660,7 @@ resolver installs the anonymous actor. Async resolvers are supported through
 `async_to_sync` in DRF's synchronous thread, including under ASGI. API keys,
 agent grants and `chain_resolvers` retain their declared scope. Only a resolver
 returning the authenticated active superuser's own subject may enter the
-middleware's audited superuser bypass; explicit queryset actors remain scoped.
+middleware's superuser bypass (audited with `REBAC_AUDIT_BYPASSES = True`); explicit queryset actors remain scoped.
 
 **Custom resolver warning:** DRF views can be CSRF-exempt. A resolver that reads
 session or cookie state instead of DRF's authenticated `request.user` can re-open
@@ -5025,7 +5041,7 @@ Odoo 19's `ir.rule` / `ir.model.access` / `env.su` / `with_user` system covers m
 
 **Odoo behaviour:** `record.sudo().lines.user_id` reads `record`, AND its `lines`, AND each line's `user_id` in sudo, because the `env` propagates across every recordset traversal. Once a developer writes `.sudo()` anywhere, every related read in the same chain bypasses checks. This is the canonical source of "I only sudoed for one thing" privilege-escalation bugs in mature Odoo deployments.
 
-**Our behaviour:** `instance.sudo(reason=...)` flips the bypass flag for *this instance only*. Any FK accessor, reverse-FK manager, M2M traversal, or chained queryset on it re-resolves the actor against the carrying scope (`current_actor()`, or the queryset's pinned actor) — it does NOT inherit the sudo flag. An ambient `with sudo(reason="..."):` block does cover related reads without a pinned actor. Otherwise, call `.sudo(reason="...")` explicitly on the inner queryset; the audit log records each bypass independently.
+**Our behaviour:** `instance.sudo(reason=...)` flips the bypass flag for *this instance only*. Any FK accessor, reverse-FK manager, M2M traversal, or chained queryset on it re-resolves the actor against the carrying scope (`current_actor()`, or the queryset's pinned actor) — it does NOT inherit the sudo flag. An ambient `with sudo(reason="..."):` block does cover related reads without a pinned actor. Otherwise, call `.sudo(reason="...")` explicitly on the inner queryset; with `REBAC_AUDIT_BYPASSES = True`, the audit log records each bypass independently.
 
 **Why:** transitive sudo is a contagion. Cutting it at every relationship boundary forces each bypass to be greppable, auditable, and intentional. The cost is verbosity; the win is "no surprise sudo".
 
