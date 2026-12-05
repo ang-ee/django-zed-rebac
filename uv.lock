@@ -390,7 +390,7 @@ postgres = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cel-python", marker = "extra == 'caveats'", specifier = ">=0.4,<0.6" },
+    { name = "cel-python", marker = "extra == 'caveats'", specifier = ">=0.5,<0.6" },
     { name = "channels", marker = "extra == 'strawberry'", specifier = ">=4.0" },
     { name = "django", specifier = ">=6.1,<6.2" },
     { name = "django-cte", specifier = ">=5.0.1,<5.1" },
