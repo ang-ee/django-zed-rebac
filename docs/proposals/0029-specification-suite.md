@@ -1,6 +1,9 @@
 # Proposal 0029: the public specification becomes the CI gate
 
-**Status:** accepted for the 0.42.0 cutover (2026-12-04).
+**Status:** accepted for the 0.42.0 cutover (2026-12-04). The matrix sizing and
+measurements below record the initial cutover; current shard counts, timing
+refresh and release dispatch instructions are in
+[ARCHITECTURE.md § Test tiers](../ARCHITECTURE.md#test-tiers) and CONTRIBUTING.md.
 **Supersedes:** [0010 — test suite tiers](0010-test-suite-tiers.md).
 
 ## Decision

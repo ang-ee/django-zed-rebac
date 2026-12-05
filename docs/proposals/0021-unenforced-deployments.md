@@ -62,7 +62,9 @@ the same change. That amendment is the owner's to accept with the proposal.
 
 ## Tests
 
-`tests/test_enforcement_off.py`: the default still enforces; reads with no actor, an actor that holds nothing and
+The `ENF.disabled-*` contracts in `spec/contracts.toml` specify these observations
+(catalogue coverage is reported separately from test success): the default still enforces;
+reads with no actor, an actor that holds nothing and
 one that holds something return every row with no permission statement; `rebac_select_related` and
 `rebac_prefetch_related` issue Django's statements alone; no field is redacted; every check allows; every write is
 allowed without an actor; a guarded function runs; relationships written meanwhile decide again when the setting

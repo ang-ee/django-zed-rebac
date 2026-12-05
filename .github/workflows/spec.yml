@@ -57,7 +57,6 @@ jobs:
       SPEC_PROFILE: ${{ inputs.profile }}
       SPEC_SEED: ${{ github.run_id }}
       SPEC_WORKERS: 3
-      SPEC_RESULTS: ${{ runner.temp }}/spec-results
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
@@ -78,6 +77,8 @@ jobs:
           eval "$(make -s spicedb-up)"
           echo "REBAC_TEST_SPICEDB_ENDPOINT=$REBAC_TEST_SPICEDB_ENDPOINT" >> "$GITHUB_ENV"
       - name: Run specification shard (seed and wall time printed)
+        env:
+          SPEC_RESULTS: ${{ runner.temp }}/spec-results
         run: make spec-ci
       - name: Keep nightly examples even after a failure
         if: always() && inputs.profile == 'nightly'

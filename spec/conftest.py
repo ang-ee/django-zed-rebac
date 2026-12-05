@@ -164,7 +164,7 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     pytest-django has already applied its worker suffix. Only test database
     names change; the two configured authorization stores remain distinct.
     """
-    if group := pytestconfig.getoption("group"):
+    if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
         for database in settings.DATABASES.values():
             if database["ENGINE"] == "django.db.backends.postgresql":

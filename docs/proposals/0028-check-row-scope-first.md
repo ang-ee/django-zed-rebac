@@ -79,7 +79,7 @@ eligible uses under exclusions (0027) only narrow that row scope. Selected arms,
 identity conversions and policy fences are checked by the executing statement.
 
 This is a tested cross-surface contract, not implication by construction between two point
-predicates. `tests/reference_harness.py::assert_scope_matches` already compares these surfaces;
+predicates. `spec/test_read_surfaces.py` compares these public surfaces;
 `held`, `held_many` and queryset writes already authorize from the row scope. The known nullable
 `Compiler._flat_self_fk` discrepancy is in the safe direction: the scope can be narrower than the
 point. It is not repaired here, and a miss recovers through the point. New differential tests exercise

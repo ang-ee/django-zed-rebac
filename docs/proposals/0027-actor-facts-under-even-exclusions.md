@@ -396,9 +396,10 @@ budget do not change. Mode-specific statements and additional answer combination
 
 ## Verification required of the build
 
-Use `tests/test_even_exclusion_facts.py`, with policies and generators in
-`tests/mechanism_policies.py`, both storage layouts. Keep small cases fast and mark heavy generated
-cases `slow`, following `policies.seeds` and the reach module. The build brief owns the exact commands.
+The original build used the now-retired even-exclusion suite and mechanism
+generator in both storage layouts. Current public semantic and consistency
+observations live in `spec/test_read_surfaces.py` and `spec/test_read_consistency.py`;
+the mechanism is selected at run level. The historical build obligations follow.
 
 1. Correct-fact on/off equality over the existing generators and a generator with logical exclusion
    depths 1–4, aliases, recursive targets, unions and intersections between the levels. Include a multi-valued every-link
@@ -458,7 +459,7 @@ memo regressions, plus inspection, carry those obligations. These are the review
 additional verification runs by the builder.
 
 The focused build verification (PostgreSQL, server binding) measured the synthetic two-hop fixture
-in `tests/test_even_exclusion_facts.py::test_motivating_read_shrinks_its_recursive_target`:
+in the now-retired motivating-read regression:
 
 | Storage | Off: bytes / id sets | On: bytes / id sets | Same `record_read` granting: bytes / id sets |
 |---|---:|---:|---:|
@@ -541,7 +542,7 @@ owners; this proposal authorizes no new runtime module, registry, evaluator cach
 | `src/rebac/compile/program.py` | Polarity-aware discovery composed with decided arms and mode memo | 25–45 |
 | `src/rebac/compile/read.py` | Explicit data-only mode, scope pin/key and discovery preparation | 25–45 |
 | `src/rebac/conf.py` | Default and typed setting | 2–5 |
-| `tests/test_even_exclusion_facts.py`, existing key pins and `tests/mechanism_policies.py` | Named regressions, forced-fact properties, generator, surface/key/settings coverage | 400–700 |
+| Original even-exclusion suite, key pins and mechanism generator (now retired) | Named regressions, forced-fact properties, generator, surface/key/settings coverage | 400–700 |
 | `tests/bench/run.py`, benchmark documentation and the synthetic fixture | Mechanism entries, motivating fixture and separate batch/data reporting; no run | 300–700, mostly fixture data |
 | Architecture, changelog and this proposal's status/evidence | Accepted behavior and measured limitations | 60–120 |
 

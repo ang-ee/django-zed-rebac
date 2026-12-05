@@ -90,7 +90,8 @@ jobs:
       - name: Verify release version
         run: |
           uv sync --no-dev
-          export REBAC_INSTALLED_VERSION="$(uv run --no-sync python -c 'import rebac; print(rebac.__version__)')"
+          REBAC_INSTALLED_VERSION="$(uv run --no-sync python -c 'import rebac; print(rebac.__version__)')"
+          export REBAC_INSTALLED_VERSION
           python - <<'PY'
           import os
           import pathlib

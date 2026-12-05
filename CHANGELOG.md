@@ -9,8 +9,11 @@ Planned release: **0.42.0**. The package version is unchanged until release.
 
 ### Breaking / Upgrading
 
-Upgrade in this order. The policy preparation can be done without an outage on
-**0.41.4**; the database migrations still require maintenance.
+Upgrade in this order. Run **steps 1–3 on 0.41.4** before upgrading; that
+preparation can be done without an outage. **Steps 4–7 ship in the same deploy
+as step 8**, because they use APIs introduced in 0.42.0. The DRF identity
+permission configuration in step 5 is required in that deploy: identified DRF
+views remain anonymous until it runs. The database migrations require maintenance.
 
 1. **Prepare backed-edge write permissions on 0.41.4.** For each declaring
    resource type with permissions, prepare the relations or roles that a
@@ -141,8 +144,6 @@ Upgrade in this order. The policy preparation can be done without an outage on
   written by others on a reached path can. Point, bulk and preflight checks raise;
   enumeration keeps the definite lower bound and DRF object checks deny (403).
   Full and partial contexts use the same evaluator, including macro errors.
-- Audit events record decided and ambient actors and cover relationship metadata
-  changes, override updates, identity cleanup, policy writes and sync retirement.
 - A write never widens what anyone can do (invariant 5d, proposal 0011). A
   delete an owner collects (a `RebacMixin` or `RebacTrackedMixin` instance,
   queryset or base manager) checks `write` on the declaring rows of every edge
@@ -209,7 +210,6 @@ Upgrade in this order. The policy preparation can be done without an outage on
   the left intersection operand remains a grant. Subject lookup also respects
   LookupSubjects' narrower qualified-wildcard rule and removes every Check denial.
 - Expiration modifiers are accepted on alternatives before `|`.
-
 - Create admission defers to the candidate model save gate, allowing creation in
   an authorized empty parent. Requests begin anonymous; once the view or DRF
   permission hook installs an identity, it persists through rendering, response
@@ -219,7 +219,13 @@ Upgrade in this order. The policy preparation can be done without an outage on
   locks and choose batches in the same binary relationship-identity order,
   independent of the database's locale collation.
 - Registered `@rebac_subject` Django models supply identity mappings for canonical subject validation, reverse subject lookup and permission read compilation.
-- Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`. Added `omitted_fields()` for serializers.
+- Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`.
+
+### Added
+
+- `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
+- Audit events record decided and ambient actors and cover relationship metadata
+  changes, override updates, identity cleanup, policy writes and sync retirement.
 
 ## [0.41.4] — 2026-12-03
 

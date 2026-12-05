@@ -15,8 +15,8 @@ own `write`. Not gated, as documented: types with no permissions, the
 queryset `update()`, `bulk_create()` and `bulk_update()` of third-party
 models, raw SQL, and a delete that starts at a model with no write owner and
 collects no owned or tracked row. The current contract is ARCHITECTURE.md
-§ Writes (backed-edge gates); `spec/test_write_gates.py` asserts each case
-`tests/test_security_proposal_0011.py` pins. Not implemented: the
+§ Writes (backed-edge gates); `spec/test_write_gates.py` observes the corrected
+write contracts through the public API. Not implemented: the
 `// rebac:write_permission` directive and `rebac.E020` (Rule, Design 4). A
 type that has permissions but none named `write` refuses its backed-edge
 writes meanwhile (`PermissionDenied` naming the missing permission, or
@@ -31,8 +31,8 @@ permission edge. Changing that column changes who can read what, so the change
 needs an authorization decision. Invariant 5d (added with 0.24.0) states the
 rule for the common paths, and the code gates M2M writes, reverse-FK accessors,
 tracked saves and symmetrical mirror edges. Three groups of paths are still
-ungated or gated against the wrong actor. Each is pinned by a strict expected
-failure in `tests/test_security_proposal_0011.py` naming this proposal.
+ungated or gated against the wrong actor in the original proposal. The corrected
+contracts are now observed in `spec/test_write_gates.py`.
 
 1. **Deletes and collector side effects.** `RebacMixin.delete()` and queryset
    `delete()` lift backed edges on another type without checking that type's

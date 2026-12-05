@@ -19,6 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
+      - name: Validate workflows with pinned actionlint
+        env:
+          GOBIN: ${{ runner.temp }}/actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$GOBIN/actionlint" -color
+      - name: Check dependency lock
+        run: uv lock --check
       - name: Install dependencies
         run: uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres
       - name: Start pinned SpiceDB

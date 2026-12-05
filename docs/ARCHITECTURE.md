@@ -1692,9 +1692,8 @@ wildcard still excludes qualified actors. Caveat-conditional outcomes propagate 
 parameters. The dispatch (operator precedence, sub-permission cycle
 detection, ``anonymous`` / ``authenticated`` built-ins, tri-state
 combinators, ``REBAC_DEPTH_LIMIT``) uses ``rebac.schema.walker``. Persisted
-checks, including caveated checks, use the compiler; a frozen copy of an
-earlier scalar walker (`tests/reference_oracle.py`) serves only as a test
-oracle.
+checks, including caveated checks, use the compiler. The public preflight
+observations in `spec/test_preflight_semantics.py` compare with SpiceDB.
 
 Unfiltered const-backed relations are injected into the virtual overlay from the
 schema. If a new `blog/post` declares `relation admin: platform/role //
@@ -2149,8 +2148,8 @@ with two deliberate exceptions, in both of which the SQL is Django's own:
    about ten times and depends only on the identity field, the direction and
    the connection. Django compiles that guard once around a placeholder; each
    use compiles its own expression once and takes the placeholder's
-   positions. `tests/test_codec_cache.py` pins the cached SQL and parameters
-   equal to the uncached ones for integer, text and UUID identities.
+   positions. Public canonical-identity behavior is covered by
+   `spec/test_security_relationships.py`; the old SQL-cache unit pins are retired.
 
 #### Inline permission scopes
 
@@ -2270,12 +2269,9 @@ module that uses django-cte's private API. It owns JIT mixin construction,
 from `generate_cte_sql` (including `QJoin`/empty-left-join handling). Frozen
 Django-produced bodies still go through public `CTE`/`with_cte` for prefix
 rendering. django-cte is constrained to `>=5.0.1,<5.1`, tested on 5.0.1.
-`tests/test_cte_adapter.py` pins token-normalised source for `jitmixin`, `query`,
-`join` and `cte`, and the final compiler MRO (audit before statement before CTE);
-`tests/test_compile_ctes.py` covers application CTEs, UNION column
-names, empty left joins, EXPLAIN, parameters, mutation state and pickle
-round-trips. These pins protect this repository's tested lockfile; consumers can
-resolve another 5.0.x patch without running them. On each assembled-SQL cache
+The source-snapshot and compiler-MRO unit pins were retired with the legacy
+suite; public read behavior is observed in `spec/test_read_surfaces.py` and
+`spec/test_databases.py`. On each assembled-SQL cache
 miss, a runtime guard verifies definition order, parameter order and the
 unchanged body suffix, raising `SchemaError` if django-cte changes that contract.
 The minimal upstream seam needed is a public, per-query compilation
@@ -2899,7 +2895,7 @@ Only that ordinary path answers NO, CONDITIONAL or a depth error. A stale choice
 work but cannot be the reason an executed concrete single check denies.
 
 The soundness contract is the existing tested implication from a model-row LOWER to a point LOWER
-at that row's canonical id (`tests/reference_harness.py::assert_scope_matches`). `held`, `held_many`
+at that row's canonical id (`spec/test_read_surfaces.py`). `held`, `held_many`
 and queryset writes already authorize this way. The known nullable `_flat_self_fk` discrepancy makes
 the scope narrower; this check recovers on its miss. No point compiler receives new facts, and no
 point statement key or decision cache changes. An unsupported identity raises `rebac.E014` on an
@@ -3001,7 +2997,7 @@ The contract:
   `folder#view = viewer + project->access` with `project#access = member +
   folder->view` is the nested shape. Over a data cycle a check that is not
   granted within the bound raises instead of answering `NO`
-  (`tests/test_compile_regressions.py` pins it as an expected failure).
+  (`spec/test_divergences.py::test_d2_data_cycles` observes this refusal).
 
 A recursive component is refused in two cases:
 
@@ -5039,6 +5035,10 @@ retain examples under `spec/.hypothesis`. Generation, targeting and shrinking
 remain enabled. Pytest order is randomized with a printed seed (`SPEC_SEED`,
 137 locally and the workflow run ID in CI); it does not reseed each test.
 An unavailable oracle is an error, never a skipped pass.
+The 16-level caveat diamond compares with SpiceDB in every profile. The 22-level
+oracle comparison runs only in `nightly`: that RPC took about 33 seconds alone
+and exceeded its 120-second deadline under load. Both library-side budget
+assertions remain in every profile, including `pr`.
 
 ### The policy benchmark and retained checks
 
@@ -5069,17 +5069,17 @@ alone, without other workers competing for its planning and memory budgets.
 |---|---|---|
 | Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
 | Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
-| Pull request | `make spec-ci`, `pr`, plus `make quality` | Four configurations below, four pytest-split shards each, three workers per shard. Test commands have an 11-minute budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
+| Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below: four pytest-split shards per SQLite configuration, eight per PostgreSQL configuration, three workers per shard. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands have an 11-minute budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
 | Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
 Pull-request configurations, also reused by the nightly:
 
-| Configuration | Layout | Mechanisms | Scope | Second database |
-|---|---|---|---|---|
-| Python 3.14.9 SQLite | denormalized | default | request | same |
-| PostgreSQL 16, server binding | denormalized | on | request | other (SQLite) |
-| PostgreSQL 16, client binding | registry | default | none | same (PostgreSQL) |
-| Python 3.14.10 SQLite 3.54 | denormalized | default | request | same; semantic modules only |
+| Configuration | Shards | Layout | Mechanisms | Scope | Second database |
+|---|---|---|---|---|---|
+| Python 3.14.9 SQLite | 4 | denormalized | default | request | same |
+| PostgreSQL 16, server binding | 8 | denormalized | on | request | other (SQLite) |
+| PostgreSQL 16, client binding | 8 | registry | default | none | same (PostgreSQL) |
+| Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
 
 The SQLite 3.54 semantic modules are explicitly listed in
 `.github/workflows/run-spec.py`: `test_semantics.py`, `test_semantics_fixes.py`,
@@ -5095,34 +5095,49 @@ The matrix runner is shared by CI and local release verification. For example,
 `make spec-ci SPEC_CONFIG=postgres-server SPEC_SHARD=2 SPEC_PROFILE=pr`
 reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
 `.github/workflows/spec-durations.json`; it partitions by node ID independently
-of random ordering. The weights are seeded by the complete SQLite/dev run; they balance work, not
-absolute PR-runtime estimates. The committed input must stay unchanged for a whole matrix.
+of random ordering. The weights remain seeded by an earlier SQLite/dev run;
+they balance work, not absolute PR-runtime estimates. The committed input must
+stay unchanged for a whole matrix.
 Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
 and prints each shard's actual wall time and seed in the job summary. Refresh
-split weights deliberately between runs, never while shards are running.
-Pre-cutover measurements put full `pr` runs at 7–17 minutes on three local
-workers. The cutover verification measured `make check` at 175.10 seconds,
-including quality and all 320 specification tests. All four SQLite 3.54
-semantic shards passed locally, taking 60.77–258.87 seconds each. Several other PR shards reached
-the 660-second command budget with properties still unfinished. The local
-PostgreSQL server was 18.6, not CI's pinned 16. **The 12-minute passing budget
-is not yet qualified**: the limit fails an over-budget shard, it does not make
-that shard pass. The coordinator must check actual GitHub timings on the PR;
-use the recorded per-test measurements when revising the partition between runs.
+split weights deliberately between runs, never while shards are running. After
+the first complete green PR CI run, download all `spec-pr-*` artifacts, verify
+every wall summary is a successful `pr` shard, and merge per-test timings by
+taking the maximum for each node across configurations. Write sorted JSON with a
+trailing newline, review the diff, and verify the next PR run's shard wall times.
+[CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-timing-weights) gives the commands and
+checks for a complete artifact set. Do not use nightly or failed-run timings.
+
+The suite now collects about 410 tests. The original cutover's smaller
+SQLite/dev suite plus quality took 175.10 seconds; allow minutes for `make check`.
+Later full PostgreSQL `pr` measurements took 21–24 minutes on four local workers.
+PostgreSQL therefore uses eight shards rather than SQLite's four; an individual
+test still cannot be split. Earlier four-shard runs hit the 660-second command
+budget, and the local PostgreSQL was 18.6 rather than CI's pinned 16.
+**The 12-minute passing budget is not yet qualified**: the coordinator must
+check actual green GitHub timings, including setup, after refreshing the weights.
 
 `.github/workflows/ci.yml` runs on pull requests and manual dispatch. Its
 `tier 1` aggregate runs even after a dependency fails or is skipped, and requires
 quality and every configuration/shard to succeed. Branch protection retains
 its current check name. `.github/workflows/release.yml` runs nightly on the
 default branch and on dispatch. A failure opens or updates one "Nightly failure"
-issue with the run and failing jobs; a successful run closes it. Nightly example
-databases are cached and failure artifacts include shrunk counterexamples.
+issue with the run and failing jobs; a successful run closes it. The issue job
+runs only when the workflow is not cancelled, leaving the issue unchanged on
+cancellation. Nightly example databases are cached and failure artifacts
+include shrunk counterexamples.
 
 Publishing, including a manual publish, requires both the merged PR's successful
 `tier 1` aggregate and the latest scheduled or dispatched Release run on the
 exact tagged commit to have completed successfully. An older successful nightly
-cannot hide a newer failed or pending run. Dispatch Release on that commit if
-there is no nightly for it yet; a tag alone cannot bypass the gate.
+cannot hide a newer failed or pending run. For the first release after the merge,
+dispatch `gh workflow run release.yml --ref main` immediately and confirm that
+the run's `headSha` is the merge commit intended for the tag. Dispatch accepts a
+branch or tag, not a SHA. Wait for the whole run, including scale and both schema
+vendors, to pass before tagging that commit; the publish job reads that result.
+If the tag already exists, dispatch `release.yml --ref <tag>`, wait for success
+and rerun the failed publish workflow. A run on a later `main` commit cannot
+qualify an earlier tag, and manual publishing uses the same gates.
 
 For local work, `make spec ARGS='path/to/test.py::test_name'` or
 `make test-fast` (`--lf --ff -x`) is the fix loop, with at most four workers.
@@ -5234,7 +5249,8 @@ Django and its development stubs to the audited 6.1 line; support for newer
 Django feature releases requires verification of the ORM hooks this package uses
 (the private queryset, manager, validation and admin hooks it touches are
 listed in the 0.30.0 changelog entry), and of the query resolution an embedded
-queryset decided again relies on, pinned by `tests/test_django_query_resolution.py`:
+queryset decided again relies on (public nested-query observations are in
+`spec/test_databases.py`):
 a resolved `Query` resolved again into its statement gives the same statement
 (its outer references are already columns of that statement, and `bump_prefix`
 returns early when the prefixes differ); `WhereNode.resolve_expression` clones the
