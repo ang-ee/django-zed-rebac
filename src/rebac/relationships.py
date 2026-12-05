@@ -223,15 +223,19 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
 
 
 def _delete_audited(
-    rows: QuerySet[Any], *, actor: SubjectRef | None = None
+    rows: QuerySet[Any], *, actor: SubjectRef | None = None, auditing: bool | None = None
 ) -> tuple[int, dict[str, int]]:
-    """Lock identities in order, delete bounded key batches, and optionally audit."""
+    """Lock identities in order, delete bounded key batches, and optionally audit.
+
+    ``auditing`` carries the owning operation's decision when one delete spans
+    several calls; ``None`` decides here.
+    """
     from django.db import transaction
 
     from .audit import _audit_alias, audit_enabled
     from .models import PermissionAuditEvent
 
-    auditing = audit_enabled()
+    auditing = audit_enabled(auditing)
     alias = _audit_alias(rows.db) if auditing else rows.db
     with transaction.atomic(using=rows.db):
         captured = _capture(rows, metadata=auditing)
