@@ -321,26 +321,24 @@ class _Parser:
         relation_tok = self.expect("keyword", "relation")
         name = self.expect_name().value
         self.expect("punct", ":")
-        subjects = self._parse_subject_union()
+        subjects = []
         with_expiration = False
-        if self.at("keyword", "with"):
+        while True:
+            subjects.append(self._parse_subject_term())
+            if self.at("keyword", "with"):
+                self.consume()
+                ident = self.consume()
+                if ident.value != "expiration":
+                    raise ParseError(
+                        f"Expected 'expiration' after 'with' at line {ident.line}; got {ident.value!r}"
+                    )
+                with_expiration = True
+            if not self.at("punct", "|"):
+                break
             self.consume()
-            ident = self.consume()
-            if ident.value != "expiration":
-                raise ParseError(
-                    f"Expected 'expiration' after 'with' at line {ident.line}; got {ident.value!r}"
-                )
-            with_expiration = True
         last_token = self.tokens[self.pos - 1]
         backing = self._backing_between(start_line=relation_tok.line, end_line=last_token.line)
         return Relation(name, tuple(subjects), with_expiration, backing)
-
-    def _parse_subject_union(self) -> list[AllowedSubject]:
-        subjects = [self._parse_subject_term()]
-        while self.at("punct", "|"):
-            self.consume()
-            subjects.append(self._parse_subject_term())
-        return subjects
 
     def _parse_subject_term(self) -> AllowedSubject:
         type_tok = self.consume()
@@ -566,11 +564,23 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     """Find free CEL identifiers in cel-python's syntax tree."""
     from typing import Any
 
-    from ..caveats import _load_celpy
+    from ..caveats import _environment
     from ..errors import CaveatUnsupportedError
 
+    # CEL language definition: KEYWORD and RESERVED are not identifiers,
+    # even when cel-python's activation happens to accept their spelling.
+    reserved = set(
+        "true false null in as break const continue else for function if import "
+        "let loop package namespace return var void while".split()
+    )
+    if forbidden := declared & reserved:
+        return [
+            f"caveat {caveat_name}: parameter {name!r} is a CEL reserved word"
+            for name in sorted(forbidden)
+        ]
     try:
-        tree = _load_celpy().Environment().compile(expression)
+        environment = _environment()
+        tree = environment.compile(expression)
     except CaveatUnsupportedError as exc:
         return [f"caveat {caveat_name}: {exc}"]
     except Exception as exc:
@@ -595,6 +605,14 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     }
     free: set[str] = set()
     invalid: set[str] = set()
+    # Use the evaluator's binding path, without evaluating caller expressions.
+    # Package containers can win over values even when the name is declared.
+    activation = environment.program(tree).new_activation()
+    sentinel = object()
+    activation.identifiers.load_values(dict.fromkeys(sorted(declared), sentinel))
+    for name in sorted(declared):
+        if activation.resolve_variable(name) is not sentinel:
+            invalid.add(f"parameter {name!r} cannot be bound by CEL (reserved package prefix)")
 
     def bare_binding(node: Any) -> str | None:
         if getattr(node, "data", None) == "ident":
@@ -643,12 +661,14 @@ def _caveat_identifier_errors(caveat_name: str, expression: str, declared: set[s
     ]
 
 
-def validate_schema(schema: Schema) -> list[str]:
+def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> list[str]:
     """Cross-check references inside the schema. Returns a list of error strings.
 
-    Empty list means valid.
+    Empty list means valid. Fragments may defer types supplied by other apps.
     """
-    errors = subject_relation_errors(schema)
+    errors = subject_relation_errors(schema, allow_undefined_types=allow_undefined_types)
+    errors.extend(wildcard_arrow_errors(schema))
+    errors.extend(backing_errors(schema))
     caveat_names = {c.name for c in schema.caveats}
     for caveat in schema.caveats:
         declared = {param.name for param in caveat.params}
@@ -673,33 +693,7 @@ def validate_schema(schema: Schema) -> list[str]:
                     f"{definition.resource_type}#{relation.name}: "
                     "reserved built-in actors cannot be declared as relations"
                 )
-            if relation.backing is not None:
-                try:
-                    backing_from_dict(backing_to_dict(relation.backing))
-                except (ValueError, TypeError) as exc:
-                    errors.append(f"{definition.resource_type}#{relation.name}: {exc}")
-                if len(relation.allowed_subjects) != 1:
-                    errors.append(
-                        f"{definition.resource_type}#{relation.name}: "
-                        "backed relation must declare exactly one subject type"
-                    )
-                if relation.with_expiration:
-                    errors.append(
-                        f"{definition.resource_type}#{relation.name}: "
-                        "backed relation cannot use expiration"
-                    )
             for sub in relation.allowed_subjects:
-                if relation.backing is not None:
-                    if sub.wildcard or sub.relation or sub.id:
-                        errors.append(
-                            f"{definition.resource_type}#{relation.name}: "
-                            "backed relation must point at one concrete type"
-                        )
-                    if sub.with_caveat:
-                        errors.append(
-                            f"{definition.resource_type}#{relation.name}: "
-                            "backed relation cannot use a caveat"
-                        )
                 if sub.type in BUILTIN_ACTOR_TYPES:
                     errors.append(
                         f"{definition.resource_type}#{relation.name}: "
@@ -734,23 +728,96 @@ def validate_schema(schema: Schema) -> list[str]:
     return errors
 
 
-def subject_relation_errors(schema: Schema) -> list[str]:
-    """Validate SpiceDB's relation-only relationship-subject contract.
-
-    Source fragments may refer to a type supplied by another package, so an
-    absent target definition is deferred until the effective schema is built.
-    A present target definition owns its relation namespace completely.
-    """
+def backing_errors(schema: Schema) -> list[str]:
+    """Runtime and source validation share the same backing contracts."""
     errors: list[str] = []
     for definition in schema.definitions:
         for relation in definition.relations:
+            if relation.backing is not None:
+                try:
+                    backing_from_dict(backing_to_dict(relation.backing))
+                except (ValueError, TypeError) as exc:
+                    errors.append(f"{definition.resource_type}#{relation.name}: {exc}")
+                if len(relation.allowed_subjects) != 1:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: "
+                        "backed relation must declare exactly one subject type"
+                    )
+                if relation.with_expiration:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: "
+                        "backed relation cannot use expiration"
+                    )
+            for sub in relation.allowed_subjects:
+                if relation.backing is not None:
+                    if sub.wildcard or sub.relation or sub.id:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            "backed relation must point at one concrete type"
+                        )
+                    if sub.with_caveat:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            "backed relation cannot use a caveat"
+                        )
+    return errors
+
+
+def _references_wildcard(
+    schema: Schema, type_: str, name: str, memo: dict[tuple[str, str], bool]
+) -> bool:
+    """Memoize the least fixed point once, including cycles and shared diamonds."""
+    if not memo:
+        parents: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        pending = []
+        for definition in schema.definitions:
+            for relation in definition.relations:
+                key = definition.resource_type, relation.name
+                memo[key] = any(subject.wildcard for subject in relation.allowed_subjects)
+                if memo[key]:
+                    pending.append(key)
+                for subject in relation.allowed_subjects:
+                    if subject.relation:
+                        parents.setdefault((subject.type, subject.relation), set()).add(key)
+        while pending:
+            for parent in sorted(parents.get(pending.pop(), ())):
+                if not memo[parent]:
+                    memo[parent] = True
+                    pending.append(parent)
+    return memo.get((type_, name), False)
+
+
+def subject_relation_errors(schema: Schema, *, allow_undefined_types: bool = False) -> list[str]:
+    """Effective subject types, relation suffixes and transitive wildcards.
+
+    Source fragments may defer absent types until every app has contributed.
+    SpiceDB exempts subject-set references within the declaring type from
+    its transitive-wildcard refusal; cross-type references have no exemption.
+    """
+    errors: list[str] = []
+    wildcard_memo: dict[tuple[str, str], bool] = {}
+    for definition in schema.definitions:
+        for relation in definition.relations:
             for subject in relation.allowed_subjects:
-                if not subject.relation:
-                    continue
                 target = schema.get_definition(subject.type)
                 if target is None:
+                    if not allow_undefined_types:
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            f"undefined subject type {subject.type!r}"
+                        )
+                    continue
+                if not subject.relation:
                     continue
                 if any(item.name == subject.relation for item in target.relations):
+                    if subject.type != definition.resource_type and _references_wildcard(
+                        schema, subject.type, subject.relation, wildcard_memo
+                    ):
+                        errors.append(
+                            f"{definition.resource_type}#{relation.name}: "
+                            f"{subject.type}#{subject.relation} includes a wildcard; "
+                            "wildcard relations cannot be transitively included"
+                        )
                     continue
                 target_kind = (
                     "names a permission"
@@ -764,6 +831,29 @@ def subject_relation_errors(schema: Schema) -> list[str]:
                     "use relation->permission in the resource permission, and migrate existing "
                     "tuples together with the schema"
                 )
+    return errors
+
+
+def wildcard_arrow_errors(schema: Schema) -> list[str]:
+    """No arrow may walk a relation that includes a wildcard, even indirectly."""
+    errors: list[str] = []
+    wildcard_memo: dict[tuple[str, str], bool] = {}
+
+    def visit(type_: str, name: str, expr: PermExpr) -> None:
+        if isinstance(expr, PermArrow) and _references_wildcard(
+            schema, type_, expr.via, wildcard_memo
+        ):
+            errors.append(
+                f"{type_}#{name}: relation {expr.via!r} includes a wildcard; "
+                "wildcard relations cannot be used on the left side of arrows"
+            )
+        elif isinstance(expr, PermBinOp):
+            visit(type_, name, expr.left)
+            visit(type_, name, expr.right)
+
+    for definition in schema.definitions:
+        for permission in definition.permissions:
+            visit(definition.resource_type, permission.name, permission.expression)
     return errors
 
 

@@ -13,9 +13,11 @@ touches a row: patched related managers, a replaced through-model manager,
 signals on third-party models, collector hooks, twelve `ContextVar`s. Four
 fix rounds in 0.24.0 each closed some write paths and opened others, because
 the gate re-implements Django's query semantics in Python and the engine
-never sees the statement Django is about to run. The remaining holes are
-pinned as strict expected failures (`tests/test_security_proposal_0011.py`,
-`_0012.py`, `_0013.py`) and are the acceptance suite for this release.
+never sees the statement Django is about to run. Since 0.42.0 the owners
+close the write paths proposals 0011 and 0013 listed, deciding a watched
+expression on the value the database computes (`spec/test_write_gates.py`);
+the stale-override behavior catalogued as `WRITE.override-stale` remains
+(proposal 0012).
 
 1.0 moves the integration to the one place every ORM statement passes
 through, Django's SQL compilers, and removes everything that existed to
@@ -26,10 +28,10 @@ so the storage and identity changes ride with it.
 
 1. **Proposal 0013 spike: read scope at the compiler.** A `rebac.db.backends.postgresql`
    wrapper whose select compiler adds the scope predicate for the base-table
-   alias only. Gate: the SQL is byte-identical with `RebacQuerySet` on
-   `tests/test_queryset_permission_parity.py` and `tests/test_scope_*.py`,
-   SQLite and PostgreSQL. If it is not, the design is wrong at the cheapest
-   point to find out. Days, not weeks.
+   alias only. Use `spec/test_read_surfaces.py` for public-answer scenarios;
+   the spike must also compare base-table scope SQL byte for byte with
+   `RebacQuerySet`, on SQLite and PostgreSQL. If it differs, the design is
+   wrong at the cheapest point to find out. Days, not weeks.
 2. **Read scope for every alias.** Joined tables, `Subquery`, `Exists`,
    combined queries, prefetches; field read gates as `NULL` projection of
    gated columns. The scope of an alias is the compiled predicate at that
@@ -42,11 +44,9 @@ so the storage and identity changes ride with it.
    Delete the related-manager patches, the through-manager swap, the
    `_base_manager` injection, the tracked signals, `RebacTrackedMixin`,
    `REBAC_TRACKED_MODELS` and the write overrides on `RebacMixin` and
-   `RebacQuerySet`. Each pinned test in
-   `test_security_proposal_0011.py` and `_0013.py` turns green as its path
-   moves; that is the progress meter. Nothing is maintained after a write, so
-   this step exists for the gates alone; how far it goes follows the decision
-   on the gates (proposal 0015 § 13).
+   `RebacQuerySet`. `spec/test_write_gates.py` is its acceptance suite.
+   Nothing is maintained after a write, so this step exists for the gates
+   alone: invariant 5d stays (proposal 0015 § 13 is decided).
 4. **The actor carrier.** Open. The review of proposal 0013 after 0.25.0
    ([0013-review-engine-shape](./proposals/0013-review-engine-shape.md))
    found that `Query._hints` does not exist and that Django builds a fresh
@@ -71,8 +71,9 @@ so the storage and identity changes ride with it.
    engine's reason-string captures. **Overrides as AST operations** on named
    nodes, validated at save time, with stale narrowing overrides failing
    closed per name (proposal 0012's override half).
-8. The SpiceDB conformance suite remains planned in parallel with the above;
-   it does not touch the compilers.
+8. Extend the public specification and its contract coverage in parallel with
+   the above. The pinned SpiceDB conformance suite now runs from `spec/`;
+   it does not inspect the compilers.
 
 ### What 1.0 does not change
 
@@ -94,11 +95,11 @@ drop `with_actor` from `select_related`/`prefetch_related` workarounds.
 - Spike parity: byte-identical scope SQL on the parity suites.
 - Write cost: one gate query per affected declaring type per statement; a
   100,000-row update on SQLite and PostgreSQL completes within a budget still
-  to be set (there is no scale suite at the moment).
+  to be set; the retained scale suite measures read plans separately.
 - Query plans of compiled scopes on a PostgreSQL database of tens of millions
   of rows (proposal 0015, gate G1): under trial, not verified.
-- The 0.24.0 probe corpus (folded into
-  `tests/test_security_*.py`): every case denies.
+- Public security and write-gate regressions in `spec/test_security_*.py` and
+  `spec/test_write_gates.py` satisfy their declared contracts.
 - `make test-release` green on SQLite, PostgreSQL 16 and MySQL 8.4.
 
 ## Product roadmap
@@ -124,21 +125,18 @@ drop `with_actor` from `select_related`/`prefetch_related` workarounds.
 - [x] 0.23.0: complete subject expansion, W010, reference/differential suites
   and PostgreSQL CI.
 
-- [ ] SpiceDB conformance suite.
-  - Why: the differential oracle compares the compiled reads with the
-    library's own walker and reference model, which proves parity with the
-    library's reading of the semantics, not with SpiceDB. SpiceDB is the
-    contract (AGENTS.md invariant 1).
-  - Outcome: `pytest -m spicedb` checks generated schemas and data against a
-    pinned `spicedb serve-testing` container in dev and in a CI job, comparing
-    `CheckPermission` (including caveat `missing_required_context`),
-    `LookupResources` and `LookupSubjects`. Deliberate divergences (the depth
-    bound, data cycles, E016 refusals of recursive components, expiring
-    overrides, `check_new`) are listed in ARCHITECTURE and pinned by
-    tests. The in-process oracle then shrinks to a spec-written reference
-    model. ARCHITECTURE.md § SpiceDB conformance suite has the design.
-  - Include: the test-side projector of field, attribute and constant
-    backings into tuples; it seeds the `SpiceDBBackend` projector below.
+- [x] Public specification and pinned SpiceDB conformance suite (0.42.0).
+  - `make spec` compares generated schemas and facts with SpiceDB through
+    public check, lookup and queryset surfaces. Test-owned projections turn
+    field and constant backings into oracle tuples. The library's walker and
+    reference suites are retired; scale, benchmark, vendors and typing remain.
+  - PR and nightly gates use run-level dimensions and Hypothesis profiles;
+    see [ARCHITECTURE.md § Testing](./ARCHITECTURE.md#testing) and proposal 0029.
+    Deliberate divergences are listed in the architecture.
+  - Follow-ups: unnamed P1 catalogue entries report without failing for
+    0.42.0; complete that coverage in 0.42.x. Qualify shard budgets from green
+    PR CI timings before release. The test-side projector informs the remote
+    adapter below without becoming part of the runtime.
 
 - [ ] Implement `SpiceDBBackend`.
   - Why: the public backend boundary is in place, but

@@ -16,7 +16,7 @@ import logging
 import re
 import threading
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from importlib import import_module
@@ -644,12 +644,14 @@ def _log_served_as_anonymous(user: Any, exc: NoActorResolvedError) -> None:
     )
 
 
-def get_actor_resolver() -> Callable[[Any], SubjectRef | None]:
+def get_actor_resolver() -> Callable[[Any], SubjectRef | None | Awaitable[SubjectRef | None]]:
     """Look up the actor resolver from settings."""
     path = app_settings.REBAC_ACTOR_RESOLVER
     module_path, _, attr = path.rpartition(".")
     module = import_module(module_path)
-    resolver: Callable[[Any], SubjectRef | None] = getattr(module, attr)
+    resolver: Callable[[Any], SubjectRef | None | Awaitable[SubjectRef | None]] = getattr(
+        module, attr
+    )
     return resolver
 
 

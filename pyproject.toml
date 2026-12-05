@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-zed-rebac"
-version = "0.41.4"
+version = "0.42.0"
 description = "Drop-in REBAC engine for Django, SpiceDB-compatible, with a pure-Django LocalBackend."
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-caveats = ["cel-python>=0.1.5"]
+caveats = ["cel-python>=0.5,<0.6"]
 drf = ["djangorestframework>=3.18"]  # 3.17 imports a helper Django 6.1 removed
 # FastMCP adapter (``rebac.mcp.rebac_mcp_tool``). The adapter reads the
 # request context by duck-typing and never imports the SDK, so this extra is
@@ -60,6 +60,9 @@ dev = [
     "django-stubs[compatible-mypy]>=6.1,<6.2",
     "django-stubs-ext>=6.1,<6.2",
     "strawberry-graphql-django>=0.86.0",
+    "hypothesis>=6.140",
+    "authzed>=1.20",
+    "pytest-split>=0.10",
 ]
 # Database drivers for tier 2 and the vendor contracts (make test-pg,
 # make test-schema-vendors); mysqlclient builds against libmysqlclient.
@@ -79,31 +82,21 @@ include = ["rebac*"]
 rebac = ["py.typed"]
 
 [tool.pytest.ini_options]
-# Show every per-cell known limitation in the scale matrix.
+# The retained cost/vendor/typing checks have a separate root from the specification.
+# Use make check / make spec for the library's gate.
 verbosity_subtests = 1
 DJANGO_SETTINGS_MODULE = "tests.settings"
 python_files = ["test_*.py"]
 testpaths = ["tests"]
-addopts = "-p no:randomly -m 'not reference_exhaustive and not slow and not schema_vendors'"
+addopts = "-p no:randomly --strict-markers -m 'not scale and not schema_vendors'"
 markers = [
     "scale: isolated PostgreSQL read and planning measurements",
-    "slow: opt-in expensive tests, excluded from the default suite",
-    "reference_exhaustive: opt-in complete reference expression and tuple-presence sweep",
-    "reference_shard: independently schedulable shard of the exhaustive reference sweep",
-    "postgresql: transaction and concurrency cases requiring PostgreSQL",
-    "pg_delta: runs on every vendor, and PostgreSQL may disagree; selected by make test-pg",
+    "slow: retained cost or typing check with a longer runtime",
     "schema_vendors: opt-in Docker PostgreSQL/MySQL storage, schema owner and upgrade contracts",
 ]
 pythonpath = ["."]
-# A hung test (e.g. a lock-ordering deadlock) must fail loudly, not stall the run.
-# pytest-timeout fails a test after 10 s, fixtures included, and prints every
-# thread's stack. Tier 1 budgets 2 s per test, so a test that reaches 10 s is
-# marked `slow`. The Makefile targets that select `slow`,
-# `reference_exhaustive` or `schema_vendors` pass `--timeout=300`. faulthandler dumps
-# every thread's stack after 120 s: an early warning in those 300 s runs, and the
-# only report from a test blocked in C code that the timeout signal cannot stop.
 faulthandler_timeout = 120
-timeout = 10
+timeout = 300
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning:django.*",

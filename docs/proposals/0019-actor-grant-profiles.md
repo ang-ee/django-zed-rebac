@@ -139,14 +139,14 @@ longer issued, arms that are no longer compiled), the SQL text of the member sta
 check refreshes the profile. Where a count moved, the test now also asserts how many of its statements are the
 profile's. No test that compares decisions with the reference changed.
 
-`tests/test_actor_profiles.py` adds the contract's own cases: the counts, the library and behind-the-library
+The now-retired actor-profile suite added the contract's own cases: the counts, the library and behind-the-library
 grant, the consistency requirement, revocation, rollbacks of a grant and of a revocation, a transaction after a
 committed or rolled-back write, a transaction the application ends itself (PostgreSQL), nested subject sets and
 wildcards, a denied check after the profile moved, and the direction of staleness as a property. For random
 policies a profile with keys removed (none, each one, a random subset of each size) must only lose rows, for reads
 and for checks. The inherited-witness generator subtracts too rarely to show a missing arm under a subtraction, so
 a second generator makes every permission subtract. With the granting-position rule removed, 61 of those cases
-fail. `tests/test_constant_arms.py` gains an actor who is a member of another role, so the kept-false witness of
+fail. The now-retired constant-arm suite added an actor who is a member of another role, so the kept-false witness of
 proposal 0018 stays covered where the profile folds nothing.
 
 Measured on a consumer framework's composed policy (129 readable types), PostgreSQL 17, the prototype's setting

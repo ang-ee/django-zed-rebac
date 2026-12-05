@@ -145,8 +145,9 @@ Proposals 0009 and 0014 make the passes cheaper. They do not remove them.
 This proposal changes **how a permission is evaluated and what the library
 stores**. It changes **no authorization rule**: every gate that exists today
 (resource `write` / `create` / `delete`, field gates, invariant 5d and its
-entry points) keeps its rule, and `tests/test_security_*.py` stay valid as
-they are, except the cases that pin index drift.
+entry points) keeps its rule. Current public security and write observations
+live in `spec/test_security_*.py` and `spec/test_write_gates.py`; the legacy
+index-drift tests are retired.
 
 Simplifying the gates is a separate decision (§ 13). Once no write needs
 maintenance, the gates are the only reason left to intercept writes, and
@@ -215,7 +216,7 @@ At(type, ref, key, row)
   column. A `to_field` foreign key or a `Meta.rebac_id_attr` identity is
   therefore joined through the field it really refers to
   (`ResolvedFieldBacking.targets_identity_directly()` decides when the two
-  coincide, as today; `tests/test_virtual_live_backing.py` pins it).
+  coincide, as today; catalogue contract `SEM.field-forward` records the edge semantics).
 - **A model column is never converted.** Where a tuple column meets a model
   column, the tuple column is converted with the existing guarded
   `identity_codec(...).to_column()`, inside the tuple subquery. An invalid
@@ -395,12 +396,10 @@ Only a lower-bound SQL statement can return `HAS`. The other bounds may be
 queried separately to avoid repeating a large recursive expression in one
 SELECT; later statements may deny, report missing inputs or raise, but cannot
 combine their observations into an allow.
-Those are computed for that one object by the reference semantics
-(`tests/index_reference.py`: paths over caveat instances, independent of the
-order of arms and tuples), fed by queries for the tuples and columns on the
-object's paths. The frozen walker of `tests/index_oracle.py` is not the
-authority for missing parameters: `test_missing_parameters_do_not_depend_on_
-the_order_of_arms` shows why.
+The original build compared these bounds with an in-process reference over
+caveat instances, independent of arm and tuple order. That reference and the
+frozen walker are retired. Public caveat decisions and missing parameters now
+compare with SpiceDB in `spec/test_partial_caveat_surfaces.py`.
 
 ### 7. Time and the schema fence
 
@@ -605,7 +604,8 @@ positions, for a proposal of its own:
   tracked signals and the Python emulation of ORM expressions go.
 
 The second is the larger simplification and is a policy change, so it is
-the owner's decision, with `tests/test_security_*.py` as the bar.
+the owner's decision, with `spec/test_write_gates.py` and the enforcement
+contracts in `spec/contracts.toml` as the bar.
 
 ## Correctness
 
@@ -664,11 +664,11 @@ Changed, observably:
   instrumentation out of query-budget tests. Tier 1 and the PostgreSQL delta
   exercise the compiler before switching. Expected differences are listed
   by name (depth overflow), not tolerated in bulk.
-- **Reference semantics:** `tests/index_reference.py` stays the authority;
-  the reference and differential suites are retargeted from the index to
-  the compiler.
-- **Security suites:** `tests/test_security_*.py` unchanged, minus the cases
-  that pin drift.
+- **Reference semantics:** the original in-process reference was retargeted
+  from the index to the compiler. It is now retired; `spec/` uses pinned SpiceDB
+  as the semantics oracle (proposal 0029).
+- **Security suites:** current public observations live in `spec/test_security_*.py`
+  and `spec/test_write_gates.py`; the old index-drift cases are retired.
 - **No copy:** after any sequence of model writes no `rebac` table has a new
   row; after a raw fixture, a base-manager `update` and a through-row
   `create()`, reads are correct with no command run.

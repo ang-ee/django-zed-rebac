@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError, InterfaceError, router, transaction
 
+from .actors import current_actor
 from .conf import app_settings
 from .errors import PermissionDenied
 from .types import ObjectRef, SubjectRef
@@ -160,6 +161,7 @@ def _row_kwargs(
     *,
     kind: str,
     actor: SubjectRef | None,
+    origin: SubjectRef | None,
     target_repr: str,
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
@@ -170,21 +172,37 @@ def _row_kwargs(
     Shared between :func:`emit` and :func:`aemit` so the column set is
     defined exactly once and the two paths can't drift apart.
     """
+    origin = origin if origin is not None else current_actor()
     actor_type = actor.subject_type if actor is not None else ""
     actor_id = actor.subject_id if actor is not None else ""
-    # TODO(spec): populate origin from middleware impersonation chain when wired.
-    # The PermissionAuditEvent model does not currently carry origin_subject_*
-    # columns; the `origin` parameter is accepted for API stability, but until
-    # the migration grows the column it's discarded.
     return {
         "kind": kind,
         "actor_subject_type": actor_type,
         "actor_subject_id": actor_id,
+        "actor_subject_relation": actor.optional_relation if actor is not None else "",
+        "origin_subject_type": origin.subject_type if origin is not None else "",
+        "origin_subject_id": origin.subject_id if origin is not None else "",
+        "origin_subject_relation": origin.optional_relation if origin is not None else "",
         "target_repr": target_repr,
         "before": before,
         "after": after,
         "reason": reason,
     }
+
+
+def _audit_alias(using: str | None = None) -> str:
+    """Resolve audit routing; a transactional owner cannot silently override it."""
+    from django.core.exceptions import ImproperlyConfigured
+
+    from .models import PermissionAuditEvent
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    if using is not None and using != alias:
+        raise ImproperlyConfigured(
+            f"rebac.E030: audit writes route to {alias!r}, but their transaction uses {using!r}. "
+            "Co-locate PermissionAuditEvent with its transactional owners."
+        )
+    return alias
 
 
 def emit(
@@ -197,6 +215,7 @@ def emit(
     after: dict[str, Any] | None = None,
     reason: str = "",
     defer_to_commit: bool = True,
+    using: str | None = None,
 ) -> None:
     """Emit a `PermissionAuditEvent` (sync).
 
@@ -204,11 +223,7 @@ def emit(
         kind: One of `PermissionAuditEvent.KIND_*` constants.
         actor: The subject the action ran *as*. May be ``None`` for system
             events (e.g. sudo with no ambient actor).
-        origin: The originating subject when actor is reached via
-            impersonation / `agents/grant` mediation. The model column is
-            not yet defined; the parameter is accepted so callers can wire
-            it now and the persistence layer fills in once the schema
-            grows the column.
+        origin: The ambient subject when the action took effect.
         target_repr: Human-readable target string, e.g.
             ``"drive/file:abc#viewer @ auth/group:eng#member"``.
         before / after: JSON-serialisable diff payloads (optional).
@@ -224,10 +239,11 @@ def emit(
 
     Async callers should prefer :func:`aemit`.
     """
-    _ = origin  # accepted for API stability; column not yet defined.
+    using = _audit_alias(using)
     kwargs = _row_kwargs(
         kind=kind,
         actor=actor,
+        origin=origin,
         target_repr=target_repr,
         before=before,
         after=after,
@@ -238,13 +254,13 @@ def emit(
         # Late import — model loading must not block module import time.
         from .models import PermissionAuditEvent
 
-        PermissionAuditEvent.objects.create(**kwargs)
+        PermissionAuditEvent.objects.using(using).create(**kwargs)
 
     if defer_to_commit:
         # `on_commit` runs the callback immediately when called outside an
         # atomic block — that's the correct behaviour for the immediate-write
         # case the caller could have asked for explicitly.
-        transaction.on_commit(_write)
+        transaction.on_commit(_write, using=using)
     else:
         _write_now(_write)
 
@@ -256,7 +272,7 @@ def emit_bypass(reason: str, *, actor: SubjectRef | None) -> None:
     emit(
         PermissionAuditEvent.KIND_SUDO_BYPASS,
         actor=actor,
-        origin=actor,
+        origin=current_actor(),
         reason=reason,
         defer_to_commit=False,
     )
@@ -514,7 +530,7 @@ def emit_denial(denied: PermissionDenied) -> None:
     emit(
         kind,
         actor=actor,
-        origin=actor,
+        origin=current_actor(),
         target_repr=f"{resource}#{action}",
         reason=f"denied: {actor} cannot {action} {resource}",
         defer_to_commit=False,
@@ -531,6 +547,7 @@ async def aemit(
     after: dict[str, Any] | None = None,
     reason: str = "",
     defer_to_commit: bool = True,
+    using: str | None = None,
 ) -> None:
     """Async sibling of :func:`emit`.
 
@@ -541,10 +558,11 @@ async def aemit(
     on_commit hook itself is sync, but it fires at transaction-commit
     time, which is also when sync code unwinds — no async/sync mismatch).
     """
-    _ = origin  # accepted for API stability; column not yet defined.
+    using = _audit_alias(using)
     kwargs = _row_kwargs(
         kind=kind,
         actor=actor,
+        origin=origin,
         target_repr=target_repr,
         before=before,
         after=after,
@@ -556,7 +574,7 @@ async def aemit(
         def _write() -> None:
             from .models import PermissionAuditEvent
 
-            PermissionAuditEvent.objects.create(**kwargs)
+            PermissionAuditEvent.objects.using(using).create(**kwargs)
 
         # ``transaction.on_commit`` inspects the current thread's
         # connection (atomic block? autocommit?) and either queues the
@@ -568,12 +586,12 @@ async def aemit(
         # ``on_commit`` sees is consistent, and the eventual ``_write``
         # callback runs in a non-loop context where sync DB calls are
         # legal.
-        await sync_to_async(transaction.on_commit, thread_sensitive=True)(_write)
+        await sync_to_async(transaction.on_commit, thread_sensitive=True)(_write, using=using)
         return
 
     from .models import PermissionAuditEvent
 
-    await PermissionAuditEvent.objects.acreate(**kwargs)
+    await PermissionAuditEvent.objects.using(using).acreate(**kwargs)
 
 
 async def aemit_bypass(reason: str, *, actor: SubjectRef | None) -> None:
@@ -583,7 +601,7 @@ async def aemit_bypass(reason: str, *, actor: SubjectRef | None) -> None:
     await aemit(
         PermissionAuditEvent.KIND_SUDO_BYPASS,
         actor=actor,
-        origin=actor,
+        origin=current_actor(),
         reason=reason,
         defer_to_commit=False,
     )

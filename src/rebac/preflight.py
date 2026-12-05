@@ -260,7 +260,7 @@ def check_new(
             )
         else:
             # Direct-relation fallback shares the walker's relation callback.
-            verdict = ctx.resolve_relation(ctx, definition, _VIRTUAL_RESOURCE_ID, action, 0)
+            verdict = ctx.resolve_relation(ctx, definition, _VIRTUAL_RESOURCE_ID, action, 0, False)
     except _UnknownRelation as exc:
         return CheckResult.no(reason=f"unknown proposed relation: {exc}")
 
@@ -301,8 +301,16 @@ def _merge_const_backed_relationships(
     return merged
 
 
-def _stored_row_check(backend: LocalBackend, using: str | None, **question: Any) -> CheckResult:
+def _stored_row_check(
+    backend: LocalBackend, using: str | None, *, constraint: bool, **question: Any
+) -> CheckResult:
     """A point check about a stored row the candidate reaches, on the write's alias if named."""
+    if constraint:
+        # This is a required/excluded operand, not a new granting question.
+        # Keep it out of the ordinary point-check cache and row-scope shortcut.
+        return backend._decide_on(
+            using if using is not None else backend._check_alias(), constraint=True, **question
+        )
     if using is None:
         return backend.check_access(**question)
     return backend._check_on(using, **question)
@@ -332,6 +340,7 @@ def _build_ctx(
         resource_id: str,
         relation: str,
         depth: int,
+        constraint: bool,
     ) -> bool | None:
         del resource_id  # virtual — relation lookup is dict-only
         relation_def = find_relation(definition, relation)
@@ -347,6 +356,7 @@ def _build_ctx(
             using=using,
             candidates=candidates,
             depth=depth,
+            constraint=constraint,
         )
 
     def resolve_arrow(
@@ -356,6 +366,7 @@ def _build_ctx(
         via: str,
         target: str,
         depth: int,
+        constraint: bool,
     ) -> bool | None:
         del resource_id  # virtual — arrow walks the dict, not rows
         via_relation = find_relation(definition, via)
@@ -377,6 +388,7 @@ def _build_ctx(
             result = _stored_row_check(
                 backend,
                 using,
+                constraint=constraint,
                 subject=ctx.subject,
                 action=target,
                 resource=ObjectRef(target_subject.subject_type, target_subject.subject_id),
@@ -410,6 +422,7 @@ def _virtual_membership(
     using: str | None,
     candidates: Sequence[SubjectRef],
     depth: int,
+    constraint: bool,
 ) -> bool | None:
     """Tri-state membership lookup against a virtual list of subjects.
 
@@ -417,8 +430,8 @@ def _virtual_membership(
 
     * it equals the actor exactly, or
     * it is a ``<type>:*`` wildcard for the actor's type (only valid for
-      direct, non-subject-set actors — mirrors
-      ``LocalBackend._has_direct_relation`` wildcard handling), or
+      direct actors in granting positions, or also qualified actors in
+      required/excluded positions), or
     * it is a subject-set ref like ``auth/group:eng#member`` and the
       actor has ``member`` on ``auth/group:eng`` per the active backend.
 
@@ -428,7 +441,12 @@ def _virtual_membership(
     saw_conditional = False
     for candidate in candidates:
         verdict = _candidate_matches(
-            ctx=ctx, backend=backend, using=using, candidate=candidate, depth=depth
+            ctx=ctx,
+            backend=backend,
+            using=using,
+            candidate=candidate,
+            depth=depth,
+            constraint=constraint,
         )
         if verdict is True:
             return True
@@ -446,6 +464,7 @@ def _candidate_matches(
     using: str | None,
     candidate: SubjectRef,
     depth: int,
+    constraint: bool,
 ) -> bool | None:
     subject = ctx.subject
     if (
@@ -455,7 +474,7 @@ def _candidate_matches(
     ):
         return True
     if (
-        not subject.optional_relation
+        (constraint or not subject.optional_relation)
         and not candidate.optional_relation
         and candidate.subject_type == subject.subject_type
         and candidate.subject_id == "*"
@@ -476,6 +495,7 @@ def _candidate_matches(
     result = _stored_row_check(
         backend,
         using,
+        constraint=constraint,
         subject=subject,
         action=candidate.optional_relation,
         resource=ObjectRef(candidate.subject_type, candidate.subject_id),

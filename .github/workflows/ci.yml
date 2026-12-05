@@ -1,102 +1,62 @@
 name: CI
 
-# Tier 1 and tier 2 (docs/ARCHITECTURE.md § Test tiers) as parallel jobs.
-# Tier 1 is the gate for merging and for publishing: Publish to PyPI reads the
-# result of the `tier 1` job of the pull request merged as the tagged commit,
-# not of this whole run. Tier 3 runs in release.yml.
-
-# CI runs once per change, in its pull request. main requires the `tier 1`
-# check and branches up to date before merging, so the tree a pull request
-# tested is the tree that lands: pushes to main and tags run no CI. Run it by
-# hand on main when a commit lands without a pull request.
-# Tier 1 and tier 2 run on Python 3.14.9, whose bundled SQLite is 3.53.1.
-# SQLite 3.54 counts a copy of a common table expression at every reference to
-# it and refuses a statement at 1,000 cursors. The library writes such a
-# statement's id sets in place there, but a recursive closure past the limit is
-# still refused (docs/ARCHITECTURE.md, Known limits), and the tests of those
-# reads can only state the refusal. The pinned jobs read them; their install
-# step fails on a newer SQLite rather than run the other expectations unnoticed.
-# The `tier 1, SQLite 3.54` job runs the same gate on Python 3.14.10 (SQLite 3.54.1).
-
 on:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    # Branch protection requires this check name; the matrix is in pyproject.
-    name: tier 1
+  quality:
+    name: quality
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies
-        run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Lint, format, types and the SQLite suite
-        run: make check
-
-  sqlite-3-54:
-    name: tier 1, SQLite 3.54
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies
-        run: |
-          uv sync --locked --python 3.14.10 --managed-python --extra caveats --extra drf --extra strawberry
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 54), "this job is for a SQLite that counts the copies of a common table expression"'
-      - name: Lint, format, types and the SQLite suite
-        run: make check
-
-  # Twice: with Django's default client-side binding, and with server-side
-  # binding and every statement prepared, where PostgreSQL must type each
-  # parameter from its context (REBAC_TEST_POSTGRES_BINDING, tests/settings_postgres.py).
-  postgres-delta:
-    name: postgres-delta (${{ matrix.binding }} binding)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        binding: [client, server]
-    services:
-      postgres:
-        image: postgres:16
+      - uses: astral-sh/setup-uv@v7
+      - name: Validate workflows with pinned actionlint
         env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: rebac-test
-          POSTGRES_DB: rebac_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d rebac_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test
-      REBAC_TEST_POSTGRES_BINDING: ${{ matrix.binding }}
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies and PostgreSQL driver
+          GOBIN: ${{ runner.temp }}/actionlint
         run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: PostgreSQL delta
-        run: make test-pg
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$GOBIN/actionlint" -color
+      - name: Check dependency lock
+        run: uv lock --check
+      - name: Install dependencies
+        run: uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres
+      - name: Start pinned SpiceDB
+        run: |
+          eval "$(make -s spicedb-up)"
+          echo "REBAC_TEST_SPICEDB_ENDPOINT=$REBAC_TEST_SPICEDB_ENDPOINT" >> "$GITHUB_ENV"
+      - name: Ruff, format, strict mypy, Pyright and manager typing
+        run: make quality
+
+  specification:
+    uses: ./.github/workflows/spec.yml
+    with:
+      profile: pr
+
+  gate:
+    # Branch protection and publish-pypi.yml depend on this exact name.
+    name: tier 1
+    if: always()
+    needs: [quality, specification]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require every job and every shard
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python - <<'PY'
+          import json, os
+          results = json.loads(os.environ["RESULTS"])
+          for name, job in results.items():
+              print(f"{name}: {job['result']}")
+          assert all(job["result"] == "success" for job in results.values()), results
+          PY

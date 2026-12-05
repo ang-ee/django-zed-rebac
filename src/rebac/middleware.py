@@ -1,4 +1,4 @@
-"""ActorMiddleware — populates `current_actor()` from `request.user`.
+"""ActorMiddleware — starts anonymous, then installs the resolved view identity.
 
 Also brackets each request with an evaluator scope
 (per-request permission check cache) and a Zookie scope (write-then-read
@@ -23,24 +23,84 @@ sync-only path produces. When mounted in a sync (WSGI) stack the
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
-from asgiref.sync import iscoroutinefunction, markcoroutinefunction, sync_to_async
+from asgiref.sync import async_to_sync, iscoroutinefunction, markcoroutinefunction
 
-from .actors import _current_actor, asudo, get_actor_resolver, sudo, to_subject_ref
+from .actors import (
+    _current_actor,
+    _sudo_state,
+    anonymous_actor,
+    enforcing,
+    get_actor_resolver,
+    sudo,
+    to_subject_ref,
+)
 from .conf import app_settings
 from .consistency import current_zookie, zookie_scope
 from .evaluator import evaluator_scope
-from .types import Zookie
+from .types import SubjectRef, Zookie
+
+# None outside middleware; the pair caches the authenticated request's resolver
+# answer. ContextVar replacement (not a mutable request holder) follows Django's
+# native sync_to_async/async_to_sync context propagation in both directions.
+_request_identity: ContextVar[tuple[Any, SubjectRef | None] | None] = ContextVar(
+    "rebac_request_identity", default=None
+)
+
+
+@contextmanager
+def _request_scope() -> Iterator[None]:
+    actor_token = _current_actor.set(anonymous_actor())
+    sudo_token = _sudo_state.set(None)
+    identity_token = _request_identity.set((None, None))
+    try:
+        yield
+    finally:
+        _request_identity.reset(identity_token)
+        _sudo_state.reset(sudo_token)
+        _current_actor.reset(actor_token)
+
+
+def _resolve_actor(request: Any) -> SubjectRef | None:
+    """Resolve in Django's synchronous view/permission hook, including awaitables."""
+    result = get_actor_resolver()(request)
+    if inspect.isawaitable(result):
+
+        async def resolved() -> SubjectRef | None:
+            return await result
+
+        return async_to_sync(resolved)()
+    return result
+
+
+def _install_actor(request: Any, actor: SubjectRef | None) -> None:
+    """Install until the middleware's owning frame resets its tokens."""
+    _current_actor.set(actor)
+    _sudo_state.set(None)
+    _request_identity.set((request, actor))
+    if ActorMiddleware._should_sudo(request, actor):
+        # Audit through public sudo. Enter and exit on this thread: retaining a
+        # context-manager token across an ASGI thread boundary cannot be reset.
+        # Only its already-audited state lives until the middleware's reset.
+        with sudo(reason="superuser-bypass"):
+            bypass = _sudo_state.get()
+        _sudo_state.set(bypass)
 
 
 class ActorMiddleware:
-    """Reads `request.user` (via the configured resolver) and sets the
-    `current_actor()` ContextVar for the duration of the request. Also
+    """Starts each request with the anonymous actor and no sudo, then resolves
+    its view identity into the `current_actor()` ContextVar. Also
     opens per-request evaluator + Zookie scopes, handles the superuser
     bypass, and (opt-in) rehydrates / persists a Zookie via header or
     session transport.
+
+    Resolution starts in process_view for ordinary Django views. Identified
+    DRF views and their wrappers remain anonymous; a DRF permission hook installs the
+    configured resolver's identity after authentication.
 
     Add to MIDDLEWARE *after* the middleware named by
     ``REBAC_AUTHENTICATION_MIDDLEWARE``.
@@ -93,14 +153,13 @@ class ActorMiddleware:
     ----------------
 
     When ``REBAC_SUPERUSER_BYPASS`` and ``REBAC_ALLOW_SUDO`` are both
-    True (the defaults) and the request user is an active superuser,
-    the request runs inside a ``sudo(reason="superuser-bypass")``
-    bracket. This mirrors the bypass that
+    True (the defaults) and the resolver returns the active superuser's own
+    subject, the resolved view scope runs inside a
+    ``sudo(reason="superuser-bypass")`` bracket. This mirrors the bypass that
     ``rebac.backends.auth.RebacBackend.has_perm`` already applies to
     ``user.has_perm(perm, obj)`` checks, but at the QuerySet layer:
-    ``Model.objects.with_actor(superuser).filter(...)`` returns every
-    row instead of ``accessible()``-scoped, matching the legacy
-    contrib.auth contract that admin sees everything.
+    ``Model.objects.all()`` returns every row. Explicit
+    ``Model.objects.with_actor(superuser)`` remains scoped to that actor.
 
     Routing through the public ``sudo()`` context manager means each
     superuser request emits a ``KIND_SUDO_BYPASS`` audit row — that's
@@ -128,71 +187,40 @@ class ActorMiddleware:
     def __call__(self, request: Any) -> Any:
         if self._async_mode:
             return self.__acall__(request)
-        resolver = get_actor_resolver()
-        actor_ref = resolver(request)
-        use_sudo = self._should_sudo(request, actor_ref)
-        # ``set`` is the LAST step before ``try:`` so the matching
-        # ``reset`` in ``finally`` is unconditional — every successful
-        # ``set`` must be paired with a ``reset``. Anything that can
-        # raise (the resolver, ``_should_sudo``) must do so *before*
-        # the token is installed.
-        actor_token = _current_actor.set(actor_ref)
-        try:
-            initial_zookie = self._rehydrate_zookie(request)
-            with evaluator_scope():
-                with zookie_scope(initial=initial_zookie):
-                    if use_sudo:
-                        with sudo(reason="superuser-bypass"):
-                            response = self.get_response(request)
-                    else:
-                        response = self.get_response(request)
-                    # Persist Zookie BEFORE the scope exits so
-                    # ``current_zookie()`` still sees the post-write
-                    # token. Header transport only mutates response
-                    # headers; session transport mutates request.session.
-                    self._persist_zookie(request, response)
-                    return response
-        finally:
-            _current_actor.reset(actor_token)
+        if not enforcing():
+            return self.get_response(request)
+        with _request_scope(), evaluator_scope():
+            with zookie_scope(initial=self._rehydrate_zookie(request)):
+                response = self.get_response(request)
+                self._persist_zookie(request, response)
+                return response
 
     async def __acall__(self, request: Any) -> Any:
-        """Async mirror of :meth:`__call__`.
+        """Django adapts process_view and synchronous DRF hooks to its worker."""
+        if not enforcing():
+            return await self.get_response(request)
+        with _request_scope(), evaluator_scope():
+            with zookie_scope(initial=await self._arehydrate_zookie(request)):
+                response = await self.get_response(request)
+                await self._apersist_zookie(request, response)
+                return response
 
-        ``evaluator_scope`` and ``zookie_scope`` are sync
-        ``@contextmanager``\\ s over ContextVars — safe inside
-        ``async def``. The superuser bracket uses :func:`rebac.asudo`
-        so the audit row is written via ``acreate`` on the event loop
-        instead of hopping to a worker thread. Session-transport reads
-        and writes go through the session backend's ``aget``/``aset``.
-        """
-        resolver = get_actor_resolver()
-        actor_ref = await _aresolve_actor(resolver, request)
-        # A custom resolver may leave Django's lazy session user unresolved.
-        # The superuser probe can therefore perform its own synchronous lookup.
-        use_sudo = await sync_to_async(self._should_sudo, thread_sensitive=True)(request, actor_ref)
-        # Install the actor token *immediately* before ``try:`` so the
-        # ``finally`` block always pairs with the ``set``. The earlier
-        # ordering put ``await self._arehydrate_zookie(...)`` between
-        # ``set`` and ``try:`` — under client-disconnect
-        # ``asyncio.CancelledError`` mid-await the token leaked
-        # because ``finally`` was not yet in scope. This is the same
-        # ordering invariant the sync path uses.
-        actor_token = _current_actor.set(actor_ref)
-        try:
-            initial_zookie = await self._arehydrate_zookie(request)
-            with evaluator_scope():
-                with zookie_scope(initial=initial_zookie):
-                    if use_sudo:
-                        async with asudo(reason="superuser-bypass"):
-                            response = await self.get_response(request)
-                    else:
-                        response = await self.get_response(request)
-                    await self._apersist_zookie(request, response)
-                    return response
-        finally:
-            _current_actor.reset(actor_token)
+    def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
+        if not enforcing():
+            return
+        from ._view_boundary import view_boundary
 
-    def _should_sudo(self, request: Any, actor_ref: Any) -> bool:
+        # Never resolve the Django session user for a DRF callback. This hook
+        # precedes even custom dispatch/authentication. Classification is shared
+        # with the URL check and cached by callback identity.
+        if view_boundary(view_func) is not None:
+            _current_actor.set(anonymous_actor())
+            _sudo_state.set(None)
+            return
+        _install_actor(request, _resolve_actor(request))
+
+    @staticmethod
+    def _should_sudo(request: Any, actor_ref: Any) -> bool:
         """Whether the superuser bypass applies for this request."""
         user = getattr(request, "user", None)
         return bool(
@@ -201,7 +229,7 @@ class ActorMiddleware:
             and user is not None
             and getattr(user, "is_active", False)
             and getattr(user, "is_superuser", False)
-            and self._is_own_superuser_actor(actor_ref, user)
+            and ActorMiddleware._is_own_superuser_actor(actor_ref, user)
         )
 
     @staticmethod
@@ -318,27 +346,6 @@ class ActorMiddleware:
         """
         name = app_settings.REBAC_ZOOKIE_HEADER_NAME.upper().replace("-", "_")
         return f"HTTP_{name}"
-
-
-async def _aresolve_actor(
-    resolver: Callable[[Any], Any],
-    request: Any,
-) -> Any:
-    """Invoke the actor resolver, awaiting it if it's a coroutine fn.
-
-    Synchronous resolvers run in a thread: even the default resolver's
-    ``request.user`` access may load a session and user from the database.
-    Async resolvers are awaited directly on the event loop.
-    """
-    if iscoroutinefunction(resolver):
-        result = cast(Awaitable[Any], resolver(request))
-        return await result
-    result_sync = await sync_to_async(resolver, thread_sensitive=True)(request)
-    if inspect.isawaitable(result_sync):
-        # Resolver returned a coroutine without being declared async
-        # (e.g. wrapped via decorator). Await it.
-        return await result_sync
-    return result_sync
 
 
 async def _session_aget(session: Any, key: str) -> Any:

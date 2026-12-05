@@ -1,0 +1,98 @@
+name: Specification matrix
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One suite path for CI. Make and the matrix runner consume the same variable.
+env:
+  SPEC_ROOT: spec/
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      configurations: ${{ steps.matrix.outputs.configurations }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: matrix
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: echo "configurations=$(python .github/workflows/run-spec.py matrix --profile "$PROFILE")" >> "$GITHUB_OUTPUT"
+
+  specification:
+    name: ${{ matrix.configuration }} / shard ${{ matrix.shard }}
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.profile == 'nightly' && 360 || 12 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.configurations) }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: rebac-test
+          POSTGRES_DB: rebac_test_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d rebac_test_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test_ci
+      REBAC_SPEC_SECOND_POSTGRES_NAME: rebac_test_ci_two
+      SPEC_CONFIG: ${{ matrix.configuration }}
+      SPEC_SHARD: ${{ matrix.shard }}
+      SPEC_PROFILE: ${{ inputs.profile }}
+      SPEC_SEED: ${{ github.run_id }}
+      SPEC_WORKERS: 3
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Install dependencies
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: uv sync --locked --python "$PYTHON_VERSION" --managed-python --extra caveats --extra drf --extra strawberry --group postgres
+      - name: Restore nightly Hypothesis examples
+        if: inputs.profile == 'nightly'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SPEC_ROOT }}.hypothesis
+          key: hypothesis-${{ matrix.configuration }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            hypothesis-${{ matrix.configuration }}-${{ matrix.shard }}-
+      - name: Start pinned SpiceDB
+        run: |
+          eval "$(make -s spicedb-up)"
+          echo "REBAC_TEST_SPICEDB_ENDPOINT=$REBAC_TEST_SPICEDB_ENDPOINT" >> "$GITHUB_ENV"
+      - name: Run specification shard (seed and wall time printed)
+        env:
+          SPEC_RESULTS: ${{ runner.temp }}/spec-results
+        run: make spec-ci
+      - name: Keep nightly examples even after a failure
+        if: always() && inputs.profile == 'nightly'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SPEC_ROOT }}.hypothesis
+          key: hypothesis-${{ matrix.configuration }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save measurements and counterexamples, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spec-${{ inputs.profile }}-${{ matrix.configuration }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/spec-results/
+            ${{ env.SPEC_ROOT }}.hypothesis/
+          include-hidden-files: true
+          if-no-files-found: warn

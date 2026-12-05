@@ -1,10 +1,18 @@
 # Proposal 0013: integrate at the ORM's SQL compilers, not at the models
 
 **Status:** open, narrowed by
-[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10. The read
-half stands. The write half is not needed for maintenance; how far it is
-needed for the gates follows § 13 of that proposal. The expected failures in
-`tests/test_security_proposal_0013.py` stay pinned.
+[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10: nothing is
+maintained after a write. The read half, the database backend wrappers, the
+compilers and `rebac.E022` are not implemented. The write-gate cases are met
+in 0.42.0 by the current owners: an expression assigned to a watched column
+is decided on the value the database computes for each row, and that value is
+what the `UPDATE` writes, with no reading of a `Case` in Python; write
+expressions are inspected as Django resolved them (a `Q` in a `When`, an
+`F()` over an annotation or alias); a multi-table child's related-manager
+calls and writes of its parent's columns are gated on the declaring parent;
+a through model's `_base_manager` and a base-manager `update()` of a watched
+scalar column are gated. `spec/test_write_gates.py` observes those corrected
+contracts through the public API.
 
 ## Problem
 
@@ -171,8 +179,8 @@ This proposal replaces proposal 0011 and the maintenance half of proposal
   compiler emits and the gate decision are compared with the 0.24 behaviour
   on SQLite and PostgreSQL; the read scope SQL for base-table queries is
   byte-identical.
-- The strict expected failures in `tests/test_security_proposal_0013.py`
-  become ordinary tests: a crafted `Case` whose leading arm SQL evaluates
+- The write contracts now observed in `spec/test_write_gates.py` remain
+  ordinary passing tests: a crafted `Case` whose leading arm SQL evaluates
   first (negated `Q`, `F("pk")`, string or `Value` pk); literal SQL behind a
   `Q` in a `When` or an `F()` over a destination annotation; a multi-table
   child's related-manager call; through-model `_base_manager` writes; a
@@ -189,9 +197,9 @@ This proposal replaces proposal 0011 and the maintenance half of proposal
 ## Decision gate
 
 Before implementation: a spike that installs the PostgreSQL wrapper and
-rewrites only the read scope for the base-table alias, run against
-`tests/test_queryset_permission_parity.py` and `tests/test_scope_*.py`. If the
-emitted SQL is not byte-identical with `RebacQuerySet` for those suites, the
+rewrites only the read scope for the base-table alias. Use the public-answer
+scenarios in `spec/test_read_surfaces.py` and separately compare the spike's
+emitted base-table SQL byte for byte with `RebacQuerySet`. If it differs, the
 design is wrong at the cheapest point to find out.
 
 ## Not in scope

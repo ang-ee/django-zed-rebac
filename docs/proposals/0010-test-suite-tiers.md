@@ -1,8 +1,8 @@
 # Proposal 0010: a tiered test suite, with the security and coverage gaps closed
 
-**Status:** shipped in 0.24.0 (2026-10-01): `make check`, `make test-pg` and
-`make test-release`, the nightly Release workflow, and the pinned expected
-failures for proposals 0011 to 0013 (`docs/ARCHITECTURE.md § Test tiers`).
+**Status:** superseded by [0029 — specification suite](0029-specification-suite.md)
+for the 0.42.0 cutover (2026-12-04). Originally shipped in 0.24.0. The old tier
+selections, reference oracle and expected-failure policy below are historical.
 
 ## Problem
 
@@ -123,36 +123,37 @@ tests that failed only on PostgreSQL in CI runs 36662724583, 36663784437 and
 
 ### 4. Defect tests (strict expected failures)
 
-New files, so they do not collide with existing suites:
+Historical case families from the retired suite (current coverage is catalogued in
+`spec/contracts.toml`):
 
-| File | Cases |
+| Historical case family | Cases |
 |---|---|
-| `tests/test_security_middleware_bypass.py` | superuser `request.user` with a resolver returning a different actor, sync and async: not sudo, queryset scoped |
-| `tests/test_security_adapters.py` | DRF object permission on an unresolvable instance; MCP `id_arg=""`; `create_relations` with `"type:"`; non-canonical ids (`"01"`, `" 1"`, `"+1"`) against a type-level grant with a concrete ban |
-| `tests/test_security_sudo_audit.py` | queryset `.sudo()`, `.system_context()` and instance `.sudo()` each write a `sudo.bypass` row; the row survives an outer rollback |
-| `tests/test_security_caveat_none.py` | a declared parameter passed as `None` yields CONDITIONAL on `check_access`, `accessible` and a scoped queryset |
-| `tests/test_security_pickle_queryset.py` | a pickled sudo or actor-pinned queryset restores without either |
-| `tests/test_security_related_writes.py` | reverse-FK and M2M `add`/`remove`/`set`/`clear` by a read-only actor and with no actor; `Relationship.objects` delete then check; `update(x=F(gated))`; `refresh_from_db()` on a redacted instance; bulk-guard message carries no foreign ids |
-| `tests/test_security_strict_terminals.py` | every terminal queryset method without an actor in strict mode raises `MissingActorError`, parametrized |
-| `tests/test_security_identity.py` | `grant_subject_ref` collisions; override naming an undefined relation is refused; `has_module_perms` with only expired, caveated or banned rows |
+| Middleware bypass | superuser `request.user` with a resolver returning a different actor, sync and async: not sudo, queryset scoped |
+| Adapters | DRF object permission on an unresolvable instance; MCP `id_arg=""`; `create_relations` with `"type:"`; non-canonical ids (`"01"`, `" 1"`, `"+1"`) against a type-level grant with a concrete ban |
+| Sudo audit | queryset `.sudo()`, `.system_context()` and instance `.sudo()` each write a `sudo.bypass` row; the row survives an outer rollback |
+| Null caveat context | a declared parameter passed as `None` yields CONDITIONAL on `check_access`, `accessible` and a scoped queryset |
+| Pickle authority | a pickled sudo or actor-pinned queryset restores without either |
+| Related writes | reverse-FK and M2M `add`/`remove`/`set`/`clear` by a read-only actor and with no actor; `Relationship.objects` delete then check; `update(x=F(gated))`; `refresh_from_db()` on a redacted instance; bulk-guard message carries no foreign ids |
+| Strict queryset terminals | every terminal queryset method without an actor in strict mode raises `MissingActorError`, parametrized |
+| Identity | `grant_subject_ref` collisions; override naming an undefined relation is refused; `has_module_perms` with only expired, caveated or banned rows |
 
 A case whose current behaviour turns out correct lands as an ordinary passing
 test. A case that fails is `xfail(strict=True)` with the defect named.
 
 ### 5. Coverage tests
 
-| File | Cases |
+| Historical case family | Cases |
 |---|---|
-| `tests/test_admin.py` (settings variant with admin, sessions, messages) | changelists load; relationship and audit admins are read-only; override add sets `created_by` and audits |
-| `tests/test_commands_check_explain.py` | `rebac check` ok and parse error; `rebac explain` hit, miss, with an override |
-| `tests/test_public_api.py` | every name in `rebac.__all__` resolves; error hierarchy; documented public list matches |
-| `tests/test_backend_selection.py` | local backend caching, unknown backend value |
-| `tests/test_checks_and_conf.py` | E001, E002, E006, W001, W005, W101 triggered and silent; the W006 test fixed |
-| `tests/test_parser.py` | `-` associativity and precedence against `&`; block comments; unterminated string, comment, caveat body; duplicate relation or permission in a definition |
-| `tests/test_build_zed.py` | through `call_command`; output re-parses; two subprocesses with different `PYTHONHASHSEED` give identical bytes; `use expiration` emitted |
-| `tests/test_drf.py` | a `ModelViewSet` through `APIRequestFactory`: list, retrieve, create, update, destroy |
-| `tests/test_caveats.py` | one caveat per parameter type; compile error; runtime error |
-| `tests/test_permissions_mixin.py`, `tests/test_auth_backend.py` | `get_*_permissions`; the async methods |
+| Admin (settings variant with admin, sessions, messages) | changelists load; relationship and audit admins are read-only; override add sets `created_by` and audits |
+| Check/explain commands | `rebac check` ok and parse error; `rebac explain` hit, miss, with an override |
+| Public API | every name in `rebac.__all__` resolves; error hierarchy; documented public list matches |
+| Backend selection | local backend caching, unknown backend value |
+| Checks and settings | E001, E002, E006, W001, W005, W101 triggered and silent; the W006 test fixed |
+| Parser | `-` associativity and precedence against `&`; block comments; unterminated string, comment, caveat body; duplicate relation or permission in a definition |
+| Schema build | through `call_command`; output re-parses; two subprocesses with different `PYTHONHASHSEED` give identical bytes; `use expiration` emitted |
+| DRF | a `ModelViewSet` through `APIRequestFactory`: list, retrieve, create, update, destroy |
+| Caveats | one caveat per parameter type; compile error; runtime error |
+| Permission mixin and auth backend | `get_*_permissions`; the async methods |
 
 The same rule applies: a test that exposes a defect is a strict expected
 failure.
@@ -162,7 +163,7 @@ failure.
 - Merge the `actor` axis of `test_positive_recursion_has_no_read_depth_limit`
   into one loop per chain (24 cases to 8; the chain and grant are identical).
 - Make `test_tuple_maintenance_and_rebuild_use_write_alias` run with
-  `tests.backend_setup.sqlite_alias`; it skips today because no second alias
+  the retired SQLite-alias fixture; it skips today because no second alias
   exists.
 
 Not done here, each needs a comparison run first: dropping the storage axis from

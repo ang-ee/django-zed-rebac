@@ -36,7 +36,7 @@ ROWS = 200
 def test_benchmark_scope() -> None:
     active = install_schema(SCHEMA)
     Post._base_manager.bulk_create([Post(title=f"post {number}") for number in range(ROWS)])
-    actor = SubjectRef.of("auth/user", "alice")
+    actor = SubjectRef.of("auth/user", "1")
     resource = ObjectRef("blog/post", str(Post._base_manager.values_list("pk", flat=True)[0]))
 
     def measure(fn, repetitions=11):
@@ -70,7 +70,7 @@ def test_benchmark_scope() -> None:
     compile_ms, _ = measure(lambda: Post._base_manager.filter(predicate).query.sql_with_params())
     scoped_ms, scoped = measure(lambda: scoped_sql(actor))
     sql, params = scoped
-    new_actor_ms, _ = measure(lambda: scoped_sql(SubjectRef.of("auth/user", "bob")), repetitions=1)
+    new_actor_ms, _ = measure(lambda: scoped_sql(SubjectRef.of("auth/user", "2")), repetitions=1)
     read.reset()
     cold_ms, _ = measure(lambda: scoped_sql(actor), repetitions=1)
     rows_ms, found = measure(rows)

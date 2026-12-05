@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from itertools import batched
-from typing import Any, cast
-from weakref import WeakSet
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakKeyDictionary, WeakSet
 
 from django.apps import apps
 from django.db import connections, models, router
 from django.db.models import Model
+from django.db.models.deletion import Collector, get_candidate_relations_to_delete
 from django.db.models.functions import Cast
 from django.db.models.signals import (
     class_prepared,
@@ -29,12 +32,24 @@ from .errors import PermissionDenied
 from .resources import model_resource_type, to_object_ref
 from .types import ObjectRef, SubjectRef
 
+if TYPE_CHECKING:
+    from .watch import GatePolicy, WatchSpec
+
 # Weak sets retain no isolated app registry after its classes disappear.
 _owned: WeakSet[type[Model]] = WeakSet()
 _subjects: WeakSet[type[Model]] = WeakSet()
 _tracked: WeakSet[type[Model]] = WeakSet()
 _throughs: WeakSet[type[Model]] = WeakSet()
 _through_candidates: WeakSet[type[Model]] = WeakSet()
+# Models a foreign key with a value-writing ``on_delete`` points at (``_connect_value_targets``).
+_value_targets: WeakSet[type[Model]] = WeakSet()
+
+# The ``on_delete`` handlers that remove the dependant rows or leave or refuse
+# them. Any other one, ``SET_NULL``, ``SET_DEFAULT``, ``SET()``, a custom
+# handler, ``DB_SET_NULL`` or ``DB_SET_DEFAULT``, writes a value into them.
+_REMOVING_OR_KEEPING = frozenset(
+    {models.CASCADE, models.DB_CASCADE, models.PROTECT, models.RESTRICT, models.DO_NOTHING}
+)
 
 
 class _PreGatedThroughWrite:
@@ -227,11 +242,9 @@ def connect_tracked_signals() -> None:
     # Setting overrides may remove tracked classes; update only changed senders.
     for model in tuple(_tracked):
         if not tracked_model(model):
-            for signal, handler in (
-                (pre_save, _tracked_pre_save),
-                (pre_delete, _rebac_pre_delete),
-            ):
-                signal.disconnect(sender=model, dispatch_uid=handler.__name__)
+            pre_save.disconnect(sender=model, dispatch_uid=_tracked_pre_save.__name__)
+            if model not in _value_targets:
+                pre_delete.disconnect(sender=model, dispatch_uid=_rebac_pre_delete.__name__)
             _tracked.discard(model)
             if not model_can_resolve_subject(model):
                 post_delete.disconnect(sender=model, dispatch_uid="_rebac_cascade_resource")
@@ -242,8 +255,35 @@ def connect_tracked_signals() -> None:
             _throughs.discard(model)
     for model in apps.get_models(include_auto_created=True):
         _register_model(model)
+    _connect_value_targets()
     _own_through_managers()
     _wrap_related_m2m_writes()
+    _wrap_related_fk_writes()
+
+
+def _connect_value_targets() -> None:
+    """Gate the deletes of every model a foreign key with a value-writing ``on_delete`` points at.
+
+    Django applies such an ``on_delete`` to the dependants as an update, or
+    the database does, with no signal for the dependant rows: only a receiver
+    of the deleted model sees the delete. Each such model, its proxies
+    included, gets the receiver a tracked third-party model has, whatever its
+    tracking; an owned or tracked model already has it. The set is read from
+    the registry's foreign keys, not from a policy: whether a column is
+    watched is decided by the policy in force when the delete runs.
+    """
+    targets = {
+        field.related_model._meta.concrete_model
+        for model in apps.get_models()
+        for field in model._meta.local_fields
+        if isinstance(field, models.ForeignKey)
+        and field.remote_field.on_delete not in _REMOVING_OR_KEEPING
+    }
+    for model in apps.get_models():
+        if model._meta.concrete_model in targets and model not in _value_targets:
+            _value_targets.add(model)
+            if model not in _owned and model not in _tracked:
+                _connect(pre_delete, _rebac_pre_delete, model)
 
 
 def _own_through_managers() -> None:
@@ -256,12 +296,129 @@ def _own_through_managers() -> None:
             manager for manager in through._meta.local_managers if manager.name != "objects"
         ]
         through.add_to_class("objects", TrackedManager())
+        through.add_to_class("_rebac_base", TrackedManager())
+        through._meta.base_manager_name = "_rebac_base"
+        through.add_to_class("save_base", _through_save_base)
+        through.add_to_class("delete", _through_delete)
         cast(Any, through._meta)._expire_cache()
         cast(Any, through)._rebac_owned_through_manager = True
 
 
+def _through_save_base(
+    self: Model,
+    raw: bool = False,
+    force_insert: Any = False,
+    force_update: bool = False,
+    using: str | None = None,
+    update_fields: Iterable[str] | None = None,
+) -> None:
+    """The save owner of an automatically created through model.
+
+    Django sends no ``pre_save`` for such a model, so the gate runs here,
+    before the SQL: a new row is gated as an insert of its pair, a loaded row
+    as an update of the stored row to the values it carries.
+    """
+    from .actors import bypassing
+    from .watch import model_write
+
+    alias = using or router.db_for_write(type(self), instance=self)
+    with audit_denials(), model_write(model=type(self), using=alias):
+        if not raw and not bypassing():
+            if self._state.adding:
+                _gate_backed_rows([self], using=alias)
+            else:
+                names = set(update_fields) if update_fields is not None else None
+                values = {
+                    field.attname: getattr(self, field.attname)
+                    for field in self._meta.concrete_fields
+                    if not field.primary_key
+                    and (names is None or {field.name, field.attname} & names)
+                }
+                rows = _stored(type(self), alias).filter(pk=self.pk)
+                for name, value in _gate_backed_update(rows, values, keys=[self.pk]).items():
+                    setattr(self, name, value)
+        Model.save_base(self, raw, force_insert, force_update, alias, update_fields)
+
+
+def _through_delete(
+    self: Model, using: str | None = None, keep_parents: bool = False
+) -> tuple[int, dict[str, int]]:
+    """The delete owner of an automatically created through model.
+
+    Django sends no ``pre_delete`` for such a model; the stored pair is gated
+    as a removal before the SQL.
+    """
+    from .actors import bypassing
+    from .watch import model_write
+
+    alias = using or router.db_for_write(type(self), instance=self)
+    with audit_denials(), model_write(model=type(self), using=alias):
+        _gate_backed_rows(
+            _stored(type(self), alias).filter(pk=self.pk),
+            using=alias,
+            deleting=True,
+            bypass=bypassing(),
+        )
+        return Model.delete(self, using=alias, keep_parents=keep_parents)
+
+
+def _wrap_related_fk_writes() -> None:
+    """Run reverse foreign key and GenericRelation manager writes under the source instance's actor.
+
+    Django's ``add(bulk=True)``, ``remove()``, ``clear()`` and ``set()`` write
+    through the related model's managers, whose gates resolve the ambient
+    actor. The actor pinned on the manager's instance becomes that ambient
+    actor for the call, with no ambient ``sudo()`` in effect, so the pin
+    outranks both. An instance without a pin leaves the ambient state as it
+    is; an instance's ``sudo()`` never reaches the manager. Django's router
+    ``instance`` hint carries no authority.
+    """
+    from django.contrib.contenttypes.fields import GenericRelation
+
+    from .actors import _as_actor_only
+    from .mixins import RebacMixin
+
+    descriptors: list[Any] = []
+    for source in apps.get_models():
+        if tracked_model(source):
+            descriptors.extend(
+                getattr(field.remote_field.model, field.remote_field.get_accessor_name(), None)
+                for field in source._meta.local_fields
+                if isinstance(field, models.ForeignKey) and not field.remote_field.hidden
+            )
+        descriptors.extend(
+            getattr(source, field.name, None)
+            for field in source._meta.private_fields
+            if isinstance(field, GenericRelation) and tracked_model(field.related_model)
+        )
+    for descriptor in descriptors:
+        manager_class = getattr(descriptor, "related_manager_cls", None)
+        if manager_class is None or manager_class.__dict__.get("_rebac_fk_gate_wrapped"):
+            continue
+        for operation in ("add", "remove", "clear", "set"):
+            original = getattr(manager_class, operation, None)
+            if original is None:
+                continue
+
+            def guarded(self: Any, *args: Any, _original: Any = original, **kwargs: Any) -> Any:
+                owner = self.instance
+                actor = owner.actor() if isinstance(owner, RebacMixin) else None
+                scope = _as_actor_only(actor) if actor is not None else nullcontext()
+                with audit_denials(), scope:
+                    return _original(self, *args, **kwargs)
+
+            setattr(manager_class, operation, guarded)
+        manager_class._rebac_fk_gate_wrapped = True
+
+
 def _wrap_related_m2m_writes() -> None:
-    """Preflight related-manager calls outside Django's internal atomic block."""
+    """Preflight related-manager calls outside Django's internal atomic block.
+
+    The call itself runs as the actor pinned on the manager's instance, with
+    no ambient ``sudo()`` in effect, as a reverse foreign key manager's does
+    (``_wrap_related_fk_writes``): the writes Django and a consumer's
+    ``m2m_changed`` receiver make during it are gated as that actor's.
+    """
     for source in apps.get_models():
         for field in source._meta.local_many_to_many:
             through = field.remote_field.through
@@ -321,16 +478,17 @@ def _wrap_related_m2m_writes() -> None:
                                         args = (values, *args[1:])
                                     else:
                                         kwargs["objs"] = values
-                            from .actors import actor_context
+                            from .actors import _as_actor_only
                             from .mixins import RebacMixin
 
-                            pinned = getattr(self.instance, "actor", None)
                             carried = (
-                                pinned()
-                                if isinstance(self.instance, RebacMixin) and callable(pinned)
+                                self.instance.actor()
+                                if isinstance(self.instance, RebacMixin)
                                 else None
                             )
-                            scope = actor_context(carried) if carried is not None else nullcontext()
+                            scope = (
+                                _as_actor_only(carried) if carried is not None else nullcontext()
+                            )
                             # Only the pairs gated above are exempt from the
                             # per-row gates below; a consumer m2m_changed
                             # handler writing other through rows during the
@@ -387,7 +545,9 @@ def _stored(model: type[Model], using: str) -> models.QuerySet[Any]:
     return rows
 
 
-def cleanup_identities(identities: Iterable[ObjectRef], *, using: str) -> None:
+def cleanup_identities(
+    identities: Iterable[ObjectRef], *, using: str, actor: SubjectRef | None = None
+) -> None:
     """Remove the tuples that name deleted objects, at either end."""
     from django.db import transaction
 
@@ -398,22 +558,23 @@ def cleanup_identities(identities: Iterable[ObjectRef], *, using: str) -> None:
         RelationshipRegistryQuerySet,
         _identity_query,
     )
+    from .relationships import _delete_audited
 
     identities = sorted(set(identities), key=str)
     if not identities or not router.allow_migrate_model(using, active_relationship_model()):
         return
     with transaction.atomic(using=using):
         for batch in batched(identities, 200, strict=False):
+            rows = cast(
+                RelationshipQuerySet | RelationshipRegistryQuerySet,
+                active_relationship_model().objects.using(using),
+            ).referencing(batch)
+            _delete_audited(rows, actor=actor)
             if app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry":
                 # A registry resource row is the identity; its tuples cascade.
                 RebacResource.objects.using(using).filter(
                     _identity_query(batch, include_subjects=False)
                 ).delete()
-            else:
-                cast(
-                    RelationshipQuerySet | RelationshipRegistryQuerySet,
-                    active_relationship_model().objects.using(using),
-                ).referencing(batch).delete()
         mark_relationships_changed()
 
 
@@ -424,13 +585,22 @@ def _rebac_pre_delete(
     origin: Any = None,
     **kwargs: Any,
 ) -> None:
+    from .actors import bypassing
     from .managers import RebacQuerySet, TrackedQuerySet
     from .mixins import RebacMixin, _gate_delete, delete_scope
 
     scope = delete_scope(origin, using)
+    if scope is None:
+        # A collection no owner started (the delete of a tracked third-party
+        # row, or of a model a value-writing on_delete points at): gated here,
+        # before the collector writes (``_gate_unowned_row``).
+        covered = not bypassing() and _gate_unowned_row(sender, instance, using, origin)
+        if isinstance(instance, RebacMixin) and not covered:
+            _gate_delete(sender, instance, scope=None, using=using)
+        return
     # Scoped roots were gated by their owner; base-manager roots are explicitly
     # unscoped. Only rows actually covered by that root operation can skip.
-    covered = scope is not None and (
+    covered = (
         origin is instance
         or instance.pk in scope.covered_pks.get(sender, set())
         or (
@@ -443,9 +613,116 @@ def _rebac_pre_delete(
         _gate_delete(
             sender,
             instance,
-            scope=(scope.actor, scope.unscoped) if scope is not None else None,
+            scope=(scope.actor, scope.unscoped or not scope.checks_delete),
             using=using,
         )
+
+
+@dataclass(frozen=True)
+class _UnownedDelete:
+    """A delete no owner started, as gated at the first row Django signals."""
+
+    origin: Any
+    policy: GatePolicy | None
+    # The rows whose removal and dependants the batch gated, and the resource
+    # rows whose ``delete`` it checked, as ``(model, pk)``.
+    gated: frozenset[tuple[type[Model], Any]]
+    authorized: frozenset[tuple[type[Model], Any]]
+
+
+# Keyed, weakly, by the atomic block ``Collector.delete()`` opens around its
+# signals and writes (the connection's innermost block while a receiver runs),
+# so an entry goes with its delete, refused or done.
+_unowned_deletes: ContextVar[WeakKeyDictionary[Any, _UnownedDelete] | None] = ContextVar(
+    "rebac_unowned_deletes", default=None
+)
+
+
+def _gate_unowned_row(sender: type[Model], instance: Model, using: str, origin: Any) -> bool:
+    """Gate a row of a delete no owner started; return whether its ``delete`` was checked.
+
+    Django sends ``pre_delete`` for every collected row inside the
+    transaction ``Collector.delete()`` opens, before it writes anything. The
+    first row re-collects the delete from its origin, as Django collected it,
+    and gates that collection as one batch under the ambient actor
+    (``_gate_unowned_collection``); every later row of the same delete is
+    found in it. A row the batch does not hold is gated on its own: every row
+    of a delete with no origin, and a row Django collected that no longer
+    depended on the root when the batch collected again.
+    """
+    collection = None
+    blocks = connections[using].atomic_blocks
+    if isinstance(origin, (Model, models.QuerySet)) and blocks:
+        kept = _unowned_deletes.get()
+        if kept is None:
+            kept = WeakKeyDictionary()
+            _unowned_deletes.set(kept)
+        collection = kept.get(blocks[-1])
+        if collection is None or collection.origin is not origin:
+            collection = kept[blocks[-1]] = _gate_unowned_collection(origin, using)
+    key = (sender, instance.pk)
+    if collection is not None and key in collection.authorized:
+        return True
+    if collection is None or key not in collection.gated:
+        from .watch import gate_policy
+
+        policy = collection.policy if collection is not None else gate_policy(using)
+        if policy is not None:
+            _gate_unowned_dependants(using, sender, [instance], policy)
+            _gate_backed_rows([instance], using=using, deleting=True)
+    return False
+
+
+def _gate_unowned_collection(origin: Any, using: str) -> _UnownedDelete:
+    """Gate the collection of a delete no owner started, from its origin.
+
+    The collection is Django's for the origin (the instance, or the queryset
+    on the delete's alias), collected as an owned delete is
+    (``_GateCollector``), so that it also holds the rows a gate reads that
+    Django removes without ``pre_delete``, such as the through rows of a fast
+    delete. It applies only ``CASCADE`` and ``DB_CASCADE`` (``updates=False``):
+    Django's own collection ran every other handler once, and
+    ``_gate_unowned_dependants`` gates what they write. The dependants of
+    every collected model are gated first
+    (``_gate_unowned_dependants``, which refuses a ``DB_CASCADE`` into rows a
+    gate reads); then every collected row is gated as a removal, except the
+    edges of resources the same delete removes; then ``delete`` is checked on
+    the collected resource rows, one batch per model. A ``RebacMixin`` origin
+    instance is left to its own receiver, which gates it alone, with its pin.
+    """
+    from .actors import resolve
+    from .mixins import RebacMixin, authorize_deletes
+    from .watch import gate_policy, model_write
+
+    single = isinstance(origin, Model)
+    with model_write(model=type(origin) if single else origin.model, using=using):
+        policy = gate_policy(using)
+        if policy is None:
+            return _UnownedDelete(origin, None, frozenset(), frozenset())
+        collector = _GateCollector(using, origin, policy, updates=False)
+        collector.collect(cast(Any, [origin] if single else origin.using(using)))
+        data = {model: list(cast(Iterable[Model], rows)) for model, rows in collector.data.items()}
+        removed = _removed_resources(data)
+        if isinstance(origin, RebacMixin):
+            data[type(origin)] = [row for row in data[type(origin)] if row is not origin]
+        ordered = sorted(
+            ((model, rows) for model, rows in data.items() if rows),
+            key=lambda item: item[0]._meta.label_lower,
+        )
+        # A refusal of what Django or the database does to dependants comes first.
+        for model, rows in ordered:
+            _gate_unowned_dependants(using, model, rows, policy)
+        for _model, rows in ordered:
+            _gate_backed_rows(rows, using=using, deleting=True, exempt=removed)
+        actor, unscoped = resolve(mode="ambient", strict=False, subject_label="Cascaded delete")
+        covered: dict[type[Model], set[Any]] = {}
+        authorize_deletes(data, actor=actor, unscoped=unscoped, using=using, covered=covered)
+    return _UnownedDelete(
+        origin,
+        policy,
+        frozenset((model, row.pk) for model, rows in data.items() for row in rows),
+        frozenset((model, pk) for model, pks in covered.items() for pk in pks),
+    )
 
 
 def _rebac_cascade_resource(
@@ -537,7 +814,6 @@ def _gate_m2m(
     """
     from .actors import enforcing, is_sudo
     from .mixins import RebacMixin
-    from .resources import model_for_resource_type
     from .watch import gate_policy
 
     pinned = getattr(instance, "actor", None)
@@ -557,35 +833,16 @@ def _gate_m2m(
     types = {owner_type} if owner_type is not None else set()
     if watched is not None:
         types.update(watched.resource_types)
-    types = {type_ for type_ in types if program.has_node(type_, "write")}
+    types = {type_ for type_ in types if program.gates_edges(type_)}
     if not types or pk_set == set():
         return set()
     actor, bypass = _edge_actor(instance, relation=True)
     if bypass:
         return set()
-    instance_model = instance._meta.concrete_model
-    assert instance_model is not None
-    pairs, other_ids = _through_edges(sender, instance, reverse, pk_set, using)
-    owner_pks: dict[type[Model], set[Any]] = {instance_model: {instance.pk}}
-    other_model = model._meta.concrete_model
-    assert other_model is not None
-    owner_pks.setdefault(other_model, set()).update(other_ids)
-    backing_ids = _affected_backing_ids(
-        program, using=using, owner_pks=owner_pks, through=sender, resource_types=types
-    )
-    for resource_type in sorted(types):
-        resource_model = model_for_resource_type(resource_type)
-        ids: set[str] = backing_ids.get(resource_type, set())
-        if resource_model is not None and resource_model._meta.concrete_model is instance_model:
-            ids.add(to_object_ref(instance).resource_id)
-        if (
-            resource_model is not None
-            and resource_model._meta.concrete_model is model._meta.concrete_model
-        ):
-            for row in resource_model._base_manager.using(using).filter(pk__in=other_ids):
-                ids.add(to_object_ref(row).resource_id)
-        if ids:
-            _check_edge_writes(actor, resource_type, ids, using=using)
+    # The pairs in the through table's own field order: their source column
+    # names the declaring owner, also when the instance is a multi-table child.
+    pairs, _ = _through_edges(sender, instance, reverse, pk_set, using)
+    _gate_direct_through_rows({sender: pairs}, using, actor=actor, bulk=False)
     return pairs
 
 
@@ -754,8 +1011,19 @@ def _check_edge_writes(
 ) -> None:
     """``write`` on the rows an edge's change reaches, decided on the alias of the write."""
     from .backends import backend
+    from .watch import gate_policy
 
     assert actor is not None
+    program = gate_policy(using)
+    if program is not None and not program.has_node(resource_type, "write"):
+        # The type has permissions (``GatePolicy.gates_edges``) and none of
+        # them decides a write: no actor can be checked, so none is admitted.
+        raise BackedEdgeDenied(
+            f"{resource_type} declares no write permission, so a write that changes "
+            "its backed edges is refused. Declare `permission write`, or write under sudo().",
+            actor,
+            ObjectRef(resource_type, sorted(ids)[0]),
+        )
     active = backend()
     from .backends.local import LocalBackend
 
@@ -792,24 +1060,33 @@ def _gate_backed_rows(
     using: str,
     names: Iterable[str] | None = None,
     proposed: dict[str, Any] | None = None,
+    projected: dict[Any, dict[str, Any]] | None = None,
     actor: SubjectRef | None = None,
     bypass: bool = False,
     deleting: bool = False,
+    exempt: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> None:
-    """Batch the backed-edge gate for signal-free queryset writes."""
+    """Batch the backed-edge gate for signal-free queryset writes.
+
+    ``proposed`` is one set of values for every row, ``projected`` the values
+    of each row by primary key; a row ``projected`` omits keeps its stored
+    values. ``exempt`` names, by type, the resources the same delete removes:
+    their own edges go with them and need no ``write``. A row ``deleting``
+    removes is gated for the columns of its own table (``_removed_fields``).
+    """
     if bypass:
         return
     changed_names = set(names) if names is not None else None
     materialized = list(rows)
     pre_gated = _related_m2m_write.get()
-    if pre_gated is not None and materialized and proposed is None:
+    if pre_gated is not None and materialized and proposed is None and projected is None:
         # The related-manager wrapper checked exactly these pairs as inserts
         # or deletes; rows a consumer handler adds during the call, and any
         # update that would move a gated pair elsewhere, are still gated here.
         materialized = [row for row in materialized if not pre_gated.covers_row(row)]
         if not materialized:
             return
-    from .watch import gate_policy
+    from .watch import gate_policy, lineage_watch
 
     program = gate_policy(using)
     if program is None:
@@ -822,13 +1099,13 @@ def _gate_backed_rows(
     for model, pks in model_pks.items():
         if not _current_watch(model, using, changed_names):
             continue
-        watch = program.watched.get(model._meta.label_lower)
+        watch = lineage_watch(program.watched, model)
         if watch is None:
             continue
         columns = sorted(
             {
                 field.attname
-                for field in model._meta.concrete_fields
+                for field in (_removed_fields(model) if deleting else model._meta.concrete_fields)
                 if {field.name, field.attname} & watch.fields
                 and (changed_names is None or {field.name, field.attname} & changed_names)
             }
@@ -844,50 +1121,16 @@ def _gate_backed_rows(
         last_row = row
         if row._meta.auto_created:
             _collect_through_pair(row, through_pairs)
-        if proposed is not None:
-            watch = program.watched.get(row._meta.label_lower)
+        changes = projected.get(row.pk, {}) if projected is not None else proposed
+        if changes is not None:
+            watch = lineage_watch(program.watched, type(row))
             for field in row._meta.concrete_fields:
                 if watch is None or not {field.name, field.attname} & watch.fields:
                     continue
-                key = field.name if field.name in proposed else field.attname
-                if key not in proposed:
+                key = field.name if field.name in changes else field.attname
+                if key not in changes:
                     continue
-                value = proposed[key]
-                if isinstance(value, Cast):
-                    value = value.source_expressions[0]
-                if isinstance(value, models.Case):
-                    # Only ``bulk_update``'s shape resolves: every arm is a
-                    # ``When(pk=<literal>, then=Value(...))``. Any other arm
-                    # (a non-pk condition, an expression result) could shadow
-                    # a row's value in SQL, so the whole Case is refused.
-                    literal_arms = [
-                        when
-                        for when in value.cases
-                        if isinstance(when, models.When)
-                        and isinstance(when.result, models.Value)
-                        and len(when.condition.children) == 1
-                        and isinstance(when.condition.children[0], tuple)
-                        and when.condition.children[0][0] == "pk"
-                    ]
-                    if len(literal_arms) != len(value.cases):
-                        raise _unresolved_backed_write(row, actor)
-                    matched = [
-                        when.result.value
-                        for when in literal_arms
-                        if when.condition.children[0] == ("pk", row.pk)
-                    ]
-                    # The rows here are the statement's own (the owner froze
-                    # them before the SQL), so every one of them is written:
-                    # a row without exactly one ``When(pk=...)`` literal, or a
-                    # ``Case`` whose default is not NULL (``bulk_update`` sets
-                    # none), cannot be resolved and is refused.
-                    default = value.default
-                    if (
-                        not (isinstance(default, models.Value) and default.value is None)
-                        or len(matched) != 1
-                    ):
-                        raise _unresolved_backed_write(row, actor)
-                    value = matched[0]
+                value = changes[key]
                 if callable(getattr(value, "resolve_expression", None)):
                     raise _unresolved_backed_write(row, actor)
                 if isinstance(value, Model):
@@ -899,11 +1142,11 @@ def _gate_backed_rows(
     candidates = _batched_backed_field_candidates(
         materialized, stored, program, using, changed_names, deleting=deleting
     )
-    _gate_direct_through_rows(through_pairs, using)
-    if not candidates:
-        return
+    _gate_direct_through_rows(through_pairs, using, actor=actor, exempt=exempt)
     candidates = {
-        type_: ids for type_, ids in candidates.items() if program.has_node(type_, "write")
+        type_: remaining
+        for type_, ids in candidates.items()
+        if program.gates_edges(type_) and (remaining := ids - set(exempt.get(type_, ())))
     }
     if not candidates:
         return
@@ -917,6 +1160,389 @@ def _gate_backed_rows(
         _check_edge_writes(actor, resource_type, ids, using=using, bulk=True)
 
 
+def _gate_backed_update(
+    rows: models.QuerySet[Any],
+    values: dict[str, Any],
+    *,
+    keys: Sequence[Any],
+    actor: SubjectRef | None = None,
+) -> dict[str, Any]:
+    """Gate a queryset update of watched columns; return the values to write.
+
+    ``rows`` is the statement as the caller built it and ``keys`` the primary
+    keys its owner selected; the statement writes no other row. Django
+    resolves the assignments in an ``UpdateQuery`` of ``rows``, with its
+    annotations and its refusal of joined references. A literal value is
+    gated on every keyed row, from the row's stored values. An expression
+    assigned to a watched column is evaluated by the database: the keyed rows
+    are read under a row lock, a ``SELECT`` of ``rows`` computes each row's
+    value, and each row is gated with the value computed for it. The returned
+    assignment writes exactly that value to that row and leaves any other row
+    unchanged, so the ``UPDATE`` writes no value the gate did not decide on.
+    """
+    from django.db.models.sql.subqueries import UpdateQuery
+
+    from .managers import RebacQuerySet
+    from .watch import gate_policy, model_is_watched
+
+    program = gate_policy(rows.db)
+    if program is None:
+        return values
+    query: Any = rows.query.chain(UpdateQuery)
+    query.add_update_values(values)
+    computed = [
+        field
+        for field, _, value in query.values
+        if callable(getattr(value, "resolve_expression", None))
+        and model_is_watched(program.watched, rows.model, (field.attname,))
+    ]
+    stored = _stored(rows.model, rows.db).filter(pk__in=keys)
+    if not computed:
+        _gate_backed_rows(stored, using=rows.db, names=values, proposed=values, actor=actor)
+        return values
+    names = {name for field in computed for name in (field.name, field.attname)}
+    given = {name: value for name, value in values.items() if name not in names}
+    locked = list(stored)
+    selection = (
+        rows._system_capture(reason="rebac.write.destinations")
+        if isinstance(rows, RebacQuerySet)
+        else rows
+    )
+    aliases = {
+        f"_rebac_destination_{index}": values.get(field.name, values.get(field.attname))
+        for index, field in enumerate(computed)
+    }
+    projected = {
+        item["pk"]: {
+            field.attname: None if item[alias] is None else field.to_python(item[alias])
+            for field, alias in zip(computed, aliases, strict=True)
+        }
+        for item in selection.order_by().annotate(**aliases).values("pk", *aliases)
+    }
+    _gate_backed_rows(
+        locked,
+        using=rows.db,
+        names=values,
+        projected={row.pk: {**given, **projected.get(row.pk, {})} for row in locked},
+        actor=actor,
+    )
+    # The shape of Django's own bulk_update(), with the stored value as default.
+    cast_case = connections[rows.db].features.requires_casted_case_in_updates
+    for field in computed:
+        case = models.Case(
+            *(
+                models.When(pk=pk, then=models.Value(assigned[field.attname], output_field=field))
+                for pk, assigned in projected.items()
+            ),
+            default=models.F(field.attname),
+            output_field=field,
+        )
+        given[field.attname] = Cast(case, output_field=field) if cast_case else case
+    return given
+
+
+def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: bool) -> None:
+    """Gate a collected delete, before ``pre_delete`` and before any SQL.
+
+    Every collected row is gated as a removal; a resource the same delete
+    removes needs no ``write`` for its own edges. A watched ``DB_SET_NULL``
+    dependant becomes a collector update, so the ORM nulls the column, gated,
+    before the parent row goes; a watched ``DB_SET_DEFAULT`` dependant is
+    refused, its value being the database's to compute. Each update of a
+    watched column is gated on the rows it selects now and frozen to them:
+    Django then writes exactly those rows, by key.
+    """
+    from .watch import gate_policy, model_is_watched
+
+    if bypass:
+        return
+    using = collector.using
+    policy = gate_policy(using)
+    if policy is None:
+        return
+    # django-stubs types the collector's row arguments with a protocol that
+    # neither a list nor a queryset satisfies for every checker.
+    native: Any = collector
+    collected = sorted(collector.data.items(), key=lambda item: item[0]._meta.label_lower)
+    removed = _removed_resources(dict(collected))
+    for model, instances in collected:
+        rows: list[Model] = list(cast(Iterable[Model], instances))
+        _gate_backed_rows(rows, using=using, actor=actor, deleting=True, exempt=removed)
+        for field in _referencing_keys(model):
+            operation = field.remote_field.on_delete
+            if operation not in (models.DB_SET_NULL, models.DB_SET_DEFAULT):
+                continue
+            if not model_is_watched(policy.watched, field.model, (field.name,)):
+                continue
+            for batch in native.get_del_batches(rows, [field]):
+                dependants = native.related_objects(field.model, [field], batch)
+                if operation is models.DB_SET_NULL:
+                    native.add_field_update(field, None, dependants)
+                elif dependants.exists():
+                    raise _on_delete_refused(model, field)
+    updates = native.field_updates
+    for (updated, value), batches in list(updates.items()):
+        if not model_is_watched(policy.watched, updated.model, (updated.name,)):
+            continue
+        if callable(getattr(value, "resolve_expression", None)):
+            raise PermissionDenied(
+                f"Cannot delete: on_delete of {updated.model.__name__}.{updated.name} assigns "
+                "an expression to a column a permission backing reads, and the gate decides "
+                "on values. Use a literal value, or delete under sudo()."
+            )
+        frozen = [list(batch) for batch in batches]
+        _gate_backed_rows(
+            [row for part in frozen for row in part],
+            using=using,
+            names=(updated.name,),
+            proposed={updated.name: value},
+            actor=actor,
+        )
+        updates[updated, value] = frozen
+
+
+class _GateCollector(Collector):
+    """Django's collector for a delete the write gates decide on.
+
+    Collection is forced where a gate, or the removal of a deleted subject's
+    tuples, needs the rows (``collects``): such a model is never
+    fast-deleted, and a ``DB_CASCADE`` into it is collected as a ``CASCADE``,
+    as Django's forced collection does. Any other model keeps Django's fast
+    delete, and a ``DB_CASCADE`` into it is left to the database.
+
+    With ``updates=False`` it collects only the rows the delete removes, for
+    a gate to read: every ``on_delete`` other than ``CASCADE`` and
+    ``DB_CASCADE`` is given no dependant, so Django calls no ``SET()`` of a
+    callable, ``SET_DEFAULT`` or other handler (one marked
+    ``lazy_sub_objs``, such as ``SET_NULL``, is called with no rows). Such a
+    collector is never used to delete.
+    """
+
+    def __init__(
+        self, using: str, origin: Any, policy: GatePolicy | None, *, updates: bool = True
+    ) -> None:
+        super().__init__(using, origin=origin, force_collection=True)
+        self.policy = policy
+        self.updates = updates
+        self._collects: dict[tuple[type[Model], Any], bool] = {}
+
+    def collects(self, model: type[Model], from_field: Any = None) -> bool:
+        """Whether the delete collects ``model``'s rows, reached through ``from_field``.
+
+        It does for rows whose tuples it removes, rows a gate decides on or
+        whose dependants' database ``on_delete`` a gate decides on
+        (``_database_cascade_gated``), and the rows of an automatically
+        created through model reached other than from their owner, whose row
+        stays and whose ``write`` is asked for the M2M rows it loses.
+        """
+        key = (model, from_field)
+        if key not in self._collects:
+            watched = self.policy.watched if self.policy is not None else MappingProxyType({})
+            owner = model._meta.auto_created
+            self._collects[key] = _database_cascade_gated(model, watched, identities=True) or (
+                self.policy is not None
+                and isinstance(owner, type)
+                and (owner_type := model_resource_type(owner)) is not None
+                and self.policy.gates_edges(owner_type)
+                and from_field is not _through_source(model)
+            )
+        return self._collects[key]
+
+    def can_fast_delete(self, objs: Any, from_field: Any = None) -> bool:
+        model = objs._meta.model if hasattr(objs, "_meta") else getattr(objs, "model", None)
+        if isinstance(model, type) and self.collects(model, from_field):
+            return False
+        # Django's own answer, as an unforced collection gives it.
+        return Collector(self.using, origin=self.origin).can_fast_delete(objs, from_field)
+
+    def related_objects(self, related_model: Any, related_fields: Any, objs: Any) -> Any:
+        rows = super().related_objects(related_model, related_fields, objs)
+        if not self.updates and any(
+            field.remote_field.on_delete not in (models.CASCADE, models.DB_CASCADE)
+            for field in related_fields
+        ):
+            # Django calls a handler not marked ``lazy_sub_objs`` only when
+            # dependants exist; SET_NULL and SET(value) record no row.
+            return rows.none()
+        if all(
+            field.remote_field.on_delete is models.DB_CASCADE
+            and not self.collects(related_model, field)
+            for field in related_fields
+        ):
+            # Collection is forced for every DB_CASCADE: the rows of one no
+            # gate reads are left to the database.
+            return rows.none()
+        return rows
+
+
+def _through_source(through: type[Model]) -> models.ForeignKey[Any, Any] | None:
+    """The column of an automatically created through model that names its owner row."""
+    # The owner model; django-stubs types the option as a bool.
+    owner: Any = through._meta.auto_created
+    return next(
+        (
+            field
+            for field in through._meta.fields
+            if isinstance(field, models.ForeignKey) and field.remote_field.model is owner
+        ),
+        None,
+    )
+
+
+def _removed_fields(model: type[Model]) -> Sequence[models.Field[Any, Any]]:
+    """The columns a delete of ``model``'s rows removes: those of its own table.
+
+    A multi-table parent's columns stay with the parent row that
+    ``delete(keep_parents=True)`` keeps; a parent row the delete removes is
+    collected, and gated, as a row of its own.
+    """
+    concrete = model._meta.concrete_model
+    assert concrete is not None
+    return concrete._meta.local_concrete_fields
+
+
+def _removed_resources(data: Mapping[type[Model], Iterable[Model]]) -> dict[str, set[str]]:
+    """The resources a collected delete removes, by type: their own edges need no ``write``."""
+    removed: dict[str, set[str]] = {}
+    for model, rows in data.items():
+        resource_type = model_resource_type(model)
+        if resource_type is not None:
+            removed.setdefault(resource_type, set()).update(
+                to_object_ref(row).resource_id for row in rows
+            )
+    return removed
+
+
+def _gate_unowned_dependants(
+    using: str, model: type[Model], rows: list[Model], policy: GatePolicy
+) -> None:
+    """Gate what a delete no owner collected does to the dependants of ``rows``.
+
+    Django writes these past every owner. A watched column that ``SET_NULL``,
+    ``SET_DEFAULT`` of a constant default, ``SET()`` of a value or
+    ``DB_SET_NULL`` changes is gated as the update to the value written,
+    under the ambient actor. A watched column that ``DB_SET_DEFAULT``,
+    ``SET_DEFAULT`` of a callable default, ``SET()`` of a callable or another
+    handler changes, and a ``DB_CASCADE`` into rows a gate decides on, are
+    refused while such dependants exist: the database, or code Django ran
+    while it collected, computes what is written or removed, and no gate sees
+    it. ``CASCADE`` rows are collected, and gated as removals.
+    """
+    from .watch import model_is_watched
+
+    native: Any = Collector(using=using)
+    for field in _referencing_keys(model):
+        operation = field.remote_field.on_delete
+        dependant = field.model
+        if operation is models.DB_CASCADE:
+            if not _database_cascade_gated(dependant, policy.watched):
+                continue
+            value: Any = _COMPUTED
+        elif operation in _REMOVING_OR_KEEPING:
+            continue
+        elif not model_is_watched(policy.watched, dependant, (field.name,)):
+            continue
+        else:
+            value = _on_delete_value(field)
+        for batch in native.get_del_batches(rows, [field]):
+            dependants = native.related_objects(dependant, [field], batch)
+            if value is not _COMPUTED:
+                _gate_backed_rows(
+                    dependants,
+                    using=using,
+                    names=(field.name,),
+                    proposed={field.name: value},
+                )
+            elif dependants.exists():
+                raise _on_delete_refused(model, field)
+
+
+_COMPUTED = object()
+
+
+def _on_delete_value(field: models.ForeignKey[Any, Any]) -> Any:
+    """The value the ``on_delete`` of ``field`` writes, or ``_COMPUTED``.
+
+    ``SET_NULL`` and ``DB_SET_NULL`` write ``None``, ``SET_DEFAULT`` the
+    field's constant default and ``SET()`` its value. ``SET_DEFAULT`` of a
+    callable default, ``SET()`` of a callable, any other handler and
+    ``DB_SET_DEFAULT`` compute the value they write; no callable is run here.
+    """
+    operation = field.remote_field.on_delete
+    if operation in (models.SET_NULL, models.DB_SET_NULL):
+        return None
+    if operation is models.SET_DEFAULT:
+        return _COMPUTED if field.has_default() and callable(field.default) else field.get_default()
+    deconstruct: Any = getattr(operation, "deconstruct", None)
+    if deconstruct is not None:
+        path, args, _ = deconstruct()
+        if path == "django.db.models.SET" and not callable(args[0]):
+            return args[0]
+    return _COMPUTED
+
+
+def _database_cascade_gated(
+    model: type[Model],
+    watched: Mapping[str, WatchSpec],
+    *,
+    identities: bool = False,
+    seen: frozenset[type[Model]] = frozenset(),
+) -> bool:
+    """Whether removing rows of ``model`` reaches what a gate decides on.
+
+    It does for a resource or watched model, and for one whose dependants'
+    database ``on_delete`` changes a watched column (``DB_SET_NULL``,
+    ``DB_SET_DEFAULT``) or removes such rows (``DB_CASCADE``). With
+    ``identities``, a model whose rows are subjects counts too: the tuples
+    that name a deleted subject are removed after the delete.
+    """
+    from .watch import model_is_watched
+
+    if model in seen:
+        return False
+    if model_resource_type(model) is not None or model_is_watched(watched, model):
+        return True
+    if identities and model_can_resolve_subject(model):
+        return True
+    for field in _referencing_keys(model):
+        operation = field.remote_field.on_delete
+        if operation in (models.DB_SET_NULL, models.DB_SET_DEFAULT) and model_is_watched(
+            watched, field.model, (field.name,)
+        ):
+            return True
+        if operation is models.DB_CASCADE and _database_cascade_gated(
+            field.model, watched, identities=identities, seen=seen | {model}
+        ):
+            return True
+    return False
+
+
+def _referencing_keys(model: type[Model]) -> list[models.ForeignKey[Any, Any]]:
+    """The foreign keys whose ``on_delete`` a delete of ``model`` rows applies, as Django finds them."""
+    return [cast(Any, related).field for related in get_candidate_relations_to_delete(model._meta)]
+
+
+def _on_delete_refused(model: type[Model], field: models.ForeignKey[Any, Any]) -> PermissionDenied:
+    operation = field.remote_field.on_delete
+    if operation is models.DB_CASCADE:
+        change, reason = (
+            f"the database would apply {operation} to",
+            "no gate sees the rows the database removes",
+        )
+    elif operation is models.DB_SET_DEFAULT:
+        change, reason = (
+            f"the database would apply {operation} to",
+            "the database computes the value it writes",
+        )
+    else:
+        change, reason = "on_delete would change", "its handler computes the value it writes"
+    return PermissionDenied(
+        f"Cannot delete {model.__name__}: {change} {field.model.__name__}.{field.name} rows "
+        f"that a permission gate decides on, and {reason}. Update or delete those rows "
+        "through the ORM first, or delete under sudo()."
+    )
+
+
 def _batched_backed_field_candidates(
     rows: list[Model],
     stored: dict[tuple[type[Model], Any], dict[str, Any]],
@@ -928,6 +1554,7 @@ def _batched_backed_field_candidates(
 ) -> dict[str, set[str]]:
     """Resolve each watched FK and reverse source once for a queryset write."""
     from .field_backing import resolve_attribute_backing
+    from .watch import lineage_watch
 
     groups: dict[
         tuple[type[Model], models.Field[Any, Any]],
@@ -935,18 +1562,18 @@ def _batched_backed_field_candidates(
     ] = {}
     for row in rows:
         model = type(row)
-        watch = program.watched.get(model._meta.label_lower)
+        watch = lineage_watch(program.watched, model)
         if watch is None:
             continue
         old_values = stored.get((model, row.pk), {})
-        for field in model._meta.concrete_fields:
+        for field in _removed_fields(model) if deleting else model._meta.concrete_fields:
             if changed_names is not None and not {field.name, field.attname} & changed_names:
                 continue
             if not {field.name, field.attname} & watch.fields:
                 continue
-            old = old_values.get(field.attname)
+            old = row.pk if field.primary_key else old_values.get(field.attname)
             new = None if deleting else getattr(row, field.attname)
-            if old == new:
+            if old == new and not deleting:
                 continue
             concrete = model._meta.concrete_model
             assert concrete is not None
@@ -1021,7 +1648,21 @@ def _collect_through_pair(row: Model, pairs: dict[type[Model], set[tuple[Any, An
     pairs.setdefault(type(row), set()).add((source_pk, target_pk))
 
 
-def _gate_direct_through_rows(pairs: dict[type[Model], set[tuple[Any, Any]]], using: str) -> None:
+def _gate_direct_through_rows(
+    pairs: dict[type[Model], set[tuple[Any, Any]]],
+    using: str,
+    *,
+    actor: SubjectRef | None = None,
+    bulk: bool = True,
+    exempt: Mapping[str, Collection[str]] = MappingProxyType({}),
+) -> None:
+    """``write`` on the owner row and every declaring resource a through pair reaches.
+
+    The pairs are ``(source, target)`` in the through table's field order, so
+    the owner is the row the source column names, the declaring parent of a
+    multi-table child included. Without ``actor`` the source row's carrying
+    actor, else the ambient one, decides.
+    """
     from .resources import model_for_resource_type
     from .watch import gate_policy
 
@@ -1044,7 +1685,7 @@ def _gate_direct_through_rows(pairs: dict[type[Model], set[tuple[Any, Any]]], us
         types = {owner_type} if owner_type is not None else set()
         if watched is not None:
             types.update(watched.resource_types)
-        types = {type_ for type_ in types if program.has_node(type_, "write")}
+        types = {type_ for type_ in types if program.gates_edges(type_)}
         if not types:
             continue
         source_ids = {source_pk for source_pk, _ in changed}
@@ -1052,7 +1693,9 @@ def _gate_direct_through_rows(pairs: dict[type[Model], set[tuple[Any, Any]]], us
         sources = list(owner_model._base_manager.using(using).filter(pk__in=source_ids))
         if not sources:
             continue
-        actor, bypass = _edge_actor(sources[0], relation=True)
+        resolved_actor, bypass = (
+            (actor, False) if actor is not None else _edge_actor(sources[0], relation=True)
+        )
         if bypass:
             continue
         target_model = target_field.remote_field.model
@@ -1078,8 +1721,9 @@ def _gate_direct_through_rows(pairs: dict[type[Model], set[tuple[Any, Any]]], us
                             pk__in=target_ids
                         )
                     )
+            ids -= set(exempt.get(resource_type, ()))
             if ids:
-                _check_edge_writes(actor, resource_type, ids, using=using, bulk=True)
+                _check_edge_writes(resolved_actor, resource_type, ids, using=using, bulk=bulk)
 
 
 def _gate_backed_field_change(
@@ -1101,9 +1745,7 @@ def _gate_backed_field_change(
     program = gate_policy(using)
     if program is None:
         return
-    candidates = {
-        type_: ids for type_, ids in candidates.items() if program.has_node(type_, "write")
-    }
+    candidates = {type_: ids for type_, ids in candidates.items() if program.gates_edges(type_)}
     if not candidates:
         return
     actor, bypass = _edge_actor(instance)
@@ -1122,14 +1764,14 @@ def _backed_field_change_candidates(
     deleting: bool = False,
     stored: dict[str, Any] | None = None,
 ) -> dict[str, set[str]]:
-    from .watch import gate_policy
+    from .watch import gate_policy, lineage_watch
 
     if not _current_watch(sender, using, update_fields):
         return {}
     program = gate_policy(using)
     if program is None:
         return {}
-    watch = program.watched.get(sender._meta.label_lower)
+    watch = lineage_watch(program.watched, sender)
     if watch is None:
         return {}
     candidates: dict[str, set[str]] = {}

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("django-zed-rebac")
 except PackageNotFoundError:
-    __version__ = "0.41.4"
+    __version__ = "0.42.0"
 
 from ._id import resource_id_attr, subject_id_attr
 from .actors import (
@@ -70,6 +70,7 @@ from .types import (
     PermissionResult,
     RelationshipTuple,
     SubjectRef,
+    WildcardSubject,
     Zookie,
 )
 
@@ -152,6 +153,7 @@ __all__ = [
     # types
     "ObjectRef",
     "SubjectRef",
+    "WildcardSubject",
     "CheckResult",
     "CheckItem",
     "PermissionResult",

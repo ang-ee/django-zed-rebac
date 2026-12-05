@@ -1,11 +1,6 @@
-"""DRF integration: RebacPermission + RebacFilterBackend.
+"""DRF permission hooks and explicit queryset scoping.
 
-Requires ``djangorestframework`` (the ``[drf]`` extra). This module is
-never imported by ``rebac/__init__.py`` — only consumers wiring the DRF
-integration import it, and they are expected to have DRF installed. A
-missing dependency therefore surfaces as a plain ``ImportError`` naming
-``rest_framework`` at the point of import, which is the correct
-fail-fast behaviour.
+ActorMiddleware owns the request lifetime; no DRF classes or responses are patched.
 """
 
 from __future__ import annotations
@@ -15,9 +10,9 @@ from typing import Any
 from rest_framework.filters import BaseFilterBackend
 from rest_framework.permissions import BasePermission
 
-from .actors import current_actor, enforcing, to_subject_ref
+from .actors import anonymous_actor, enforcing
 from .backends import backend
-from .errors import NoActorResolvedError
+from .middleware import _install_actor, _request_identity, _resolve_actor
 from .resources import _resource_registry, model_resource_type, to_object_ref
 from .types import ObjectRef, SubjectRef
 
@@ -39,7 +34,16 @@ _DEFAULT_ACTION_MAP = {
 }
 
 
-class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-party base
+class RebacIdentity(BasePermission):  # type: ignore[misc]  # untyped third-party base
+    """Install the resolved DRF identity; leave admission to the application's policy."""
+
+    def has_permission(self, request: Any, view: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if enforcing():
+            _subject_from_request(request)
+        return True
+
+
+class RebacPermission(RebacIdentity):
     """Routes per-action permission through `backend().has_access`.
 
     Override `action_map` to customise:
@@ -60,17 +64,14 @@ class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-pa
     def has_permission(self, request: Any, view: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
         if not enforcing():
             return True
+        subject = _subject_from_request(request)
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
             return False
 
-        subject = _subject_from_request(request)
-        if subject is None:
-            return False
-
         # Read admission is separate from row authorization: empty lists are
         # valid, and DRF checks concrete detail objects after queryset scoping.
-        if rebac_action == "read":
+        if rebac_action in {"read", "create"}:
             return True
 
         model_cls = getattr(getattr(view, "queryset", None), "model", None)
@@ -88,12 +89,9 @@ class RebacPermission(BasePermission):  # type: ignore[misc]  # untyped third-pa
     def has_object_permission(self, request: Any, view: Any, obj: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
         if not enforcing():
             return True
+        subject = _subject_from_request(request)
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
-            return False
-
-        subject = _subject_from_request(request)
-        if subject is None:
             return False
 
         try:
@@ -115,20 +113,20 @@ class RebacFilterBackend(BaseFilterBackend):  # type: ignore[misc]  # untyped th
     """Scopes a viewset's queryset to the actor."""
 
     def filter_queryset(self, request: Any, queryset: Any, view: Any) -> Any:
-        if not hasattr(queryset, "as_user"):
+        if not enforcing() or not hasattr(queryset, "with_actor"):
             return queryset
-        subject = _subject_from_request(request)
-        if subject is None:
-            return queryset.none()
-        return queryset.with_actor(subject)
+        identity = _request_identity.get()
+        subject = identity[1] if identity is not None and identity[0] is request else None
+        return queryset.with_actor(subject if subject is not None else anonymous_actor())
 
 
-def _subject_from_request(request: Any) -> SubjectRef | None:
-    subject = current_actor()
-    if subject is not None:
-        return subject
-    user = getattr(request, "user", None)
-    try:
-        return to_subject_ref(user) if user is not None else None
-    except NoActorResolvedError:
-        return None
+def _subject_from_request(request: Any) -> SubjectRef:
+    identity = _request_identity.get()
+    if identity is not None and identity[0] is request and identity[1] is not None:
+        return identity[1]
+    resolved = _resolve_actor(request)
+    subject = resolved if resolved is not None else anonymous_actor()
+    # Direct as_view() calls have no middleware owner to reset ambient state.
+    if identity is not None:
+        _install_actor(request, subject)
+    return subject

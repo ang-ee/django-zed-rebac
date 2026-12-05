@@ -3,7 +3,241 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [Unreleased]
+## [0.42.0] — 2026-12-05
+
+### Breaking / Upgrading
+
+Upgrade in this order. Run **steps 1–3 on 0.41.4** before upgrading; that
+preparation can be done without an outage. **Steps 4–7 ship in the same deploy
+as step 8**, because they use APIs introduced in 0.42.0. The DRF identity
+permission configuration in step 5 is required in that deploy: identified DRF
+views remain anonymous until it runs. The database migrations require maintenance.
+
+1. **Prepare backed-edge write permissions on 0.41.4.** For each declaring
+   resource type with permissions, prepare the relations or roles that a
+   permission literally named `write` will use. Populate their grants on the
+   affected rows for actors that delete, re-parent or relink them, and update
+   callers to pin the intended actor or use administrative `sudo(reason=...)`.
+   Then publish `permission write` and sync, before upgrading: adding `write`
+   already enables the existing backed-edge gates on 0.41.4, so its grants and
+   callers must be ready first. `edit` or `update` does not substitute for `write`.
+   Types with no permissions, third-party queryset writes and raw SQL remain
+   outside these gates. Library-owned deletes collect in Python the rows a gate
+   reads (resource, subject and watched rows, M2M rows whose owner stays,
+   `DB_CASCADE` rows into those) and leave the rest to Django's fast delete or
+   `DB_CASCADE`; measure large deletions before deployment. A watched
+   `DB_SET_DEFAULT`, or a third-party delete whose `DB_CASCADE` would remove
+   resource or watched rows, is refused while dependants exist: change those rows
+   through the ORM first, or use an explicit administrative sudo scope.
+   - **Deletes from third-party rows:** a delete started at User, Group, a
+     `REBAC_TRACKED_MODELS` row or any model a foreign key with a value-writing
+     `on_delete` points at (a `@rebac_subject` model included) is refused,
+     unless under `sudo()`, while a dependant's watched foreign key has
+     `on_delete=SET(callable)` (Django's sentinel-user pattern), `SET_DEFAULT`
+     with a callable default, or a custom handler; `SET_DEFAULT` with a
+     constant default there needs `write` as an update to that default. Such a
+     delete also needs `write` on each remaining resource whose M2M rows it
+     removes, as an owned delete does.
+   - **Base-manager `bulk_create()`** of a `RebacMixin` model checks the backed
+     edges of the rows it inserts, under the ambient actor, and refuses an upsert
+     whose `update_fields` name a watched column unless under `sudo()`.
+   - **Pins over an ambient `sudo()`:** GenericRelation `add()`, `remove()`,
+     `clear()` and `set()` run as the instance's pinned actor, as reverse FK
+     managers do, and a pinned M2M related-manager call runs without the ambient
+     `sudo()`: writes a consumer's `m2m_changed` receiver makes during it are
+     checked as the pinned actor's. Consumer `pre_delete` and `post_delete`
+     receivers of an owned delete run as the delete's actor, without an ambient
+     `sudo()`.
+2. **Repair schemas on 0.41.4.** Declare every referenced subject type, including
+   `auth/user` and `auth/group` when used. Undefined types, cross-type
+   wildcard-bearing subject sets and wildcard arrow sources are now refused;
+   `rebac.E029` reports refused stored schemas. Replace a wildcard-bearing
+   `relation viewer: group#member` without interrupting access:
+
+   - Add `relation grp: group`, keep `viewer`, and set
+     `permission read = viewer + grp->member`; run `manage.py rebac sync`.
+   - Rewrite each `X#viewer@group:G#member` tuple as `X#grp@group:G`. The union
+     preserves access while tuples move. Coordinate writers to use `grp`.
+   - Remove `viewer`, set `permission read = grp->member`, and sync again.
+
+   Apply equivalent staged rewrites to every affected permission. Sync does not
+   rewrite relationship data. Run it without `--skip-checks`; admin-edited rows
+   require the documented `--force-overwrite` workflow.
+3. **Rename unbindable caveat parameters before upgrading.** Names such as
+   `google` are refused at schema load. Update the parameter declaration, CEL
+   expression, pinned relationship context and context supplied by callers.
+   For live traffic, introduce a replacement caveat with the new name, move its
+   relationships and callers, then remove the old caveat. Partial contexts now
+   short-circuit decided branches and report only remaining missing inputs;
+   former CONDITIONAL answers may become HAS or NO. Pinned context still wins.
+   Rename parameters named with CEL reserved words (`true`, `false`, `null`,
+   `in` and the rest of CEL's reserved list) the same way. The caveats extra now
+   requires `cel-python>=0.5,<0.6`: 0.4 can grant when a macro operand errors,
+   and the upper bound protects the evaluator internals the library uses. Typed
+   JSON inputs are checked recursively; bytes require base64 and timestamps RFC
+   3339. Numeric range and sub-microsecond precision refusals are documented
+   divergences.
+4. **Update subject-lookup consumers.** `lookup_subjects()` returns
+   `WildcardSubject(subject_type, excluded)` instead of bare wildcard
+   `SubjectRef` values. Use `covers(subject)` for concrete membership and inspect
+   explicit `SubjectRef` entries for qualified actors. Wildcard classes never
+   cover qualified actors, including the class enumerated for `authenticated`;
+   check `authenticated` directly for a qualified actor.
+5. **Configure HTTP identity.** Add `rebac.drf.RebacIdentity` to
+   `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]`, keeping existing admission
+   permissions, or use `RebacPermission` for action/object checks. Explicit view
+   permission lists must include one too. Identified DRF views stay anonymous
+   until their permission hook installs the configured resolver's authenticated
+   identity; views without either permission receive `rebac.W018`. API keys and
+   grants retain their scope. Custom resolvers must use DRF authentication,
+   not substitute session/cookie identity.
+   All requests, including ordinary Django requests, start anonymous with no sudo
+   until `process_view`. Inner middleware and unresolved error handlers now use
+   anonymous policy even in non-strict mode, instead of unscoped reads. At
+   `process_view`, ordinary Django views, including admin, bound methods,
+   partials and functions with `*args`/`**kwargs`, retain their configured identity
+   and own-subject superuser bypass. Explicit queryset actors remain scoped.
+   Preserve DRF wrapper metadata with `functools.wraps` or expose its `cls` /
+   `view_class`: forwarding through an arbitrary object's attribute or a dict,
+   or choosing a target dynamically, cannot be detected reliably. Such hidden
+   targets use the Django session identity, including its superuser bypass,
+   before a DRF identity hook runs, and W018 cannot report them. Review custom
+   forwarding views before deployment. Streaming after middleware exit needs an
+   explicit actor.
+6. **Configure MCP identity.** Authenticated ambient transport identity takes
+   precedence over a custom resolver. Anonymous context permits the resolver to
+   run and is retained if it declines. Client metadata is ignored by default.
+   Applications using verified, server-stamped metadata must explicitly configure
+   `metadata_actor_resolver`; never opt in for unverified client metadata.
+7. **Prepare relationship writers and audit routing.** Caveats and expiry are
+   mutable metadata: TOUCH replaces them; exact revoke ignores them. Non-empty
+   revoke `caveat_name`/`--caveat` is deprecated and warns. Duplicate batch
+   identities and non-canonical model-backed resource/subject IDs are refused.
+   Transactional mutations and their audit events commit together.
+   `PermissionAuditEvent` and each transactional owner must route to the same
+   database; prepare router configuration for the new `rebac.E030` check.
+8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
+   collapses duplicate identities, retaining the highest write witness (highest
+   primary key on ties), then replaces the unique constraints. This can narrow
+   access, including replacing an unconditional row with a conditional one.
+   WARNING logs identify retained and removed row IDs; full removed records,
+   including potentially sensitive caveat context, appear only at DEBUG. If
+   needed, securely retain that debug log alongside the backup. Migration 0012
+   adds audit actor/origin fields and audit kinds. Allow time for both migrations'
+   table/constraint DDL; PostgreSQL takes exclusive locks until each migration
+   commits. Reverse migration cannot restore collapsed data; restoration requires
+   the backup.
+9. **Check before resuming service.** Run `manage.py check` and
+   `manage.py rebac unset-ids --noncanonical --check` after migrating. Resolve
+   E029 schema and E030 audit-routing errors before resuming writers. Trusted-ID
+   behavior on malformed storage depends on the read mechanisms.
+
+### Corrected contract
+
+- View detection ignores unreadable closure cells and inspects only wrapper
+  metadata and direct references, so an ordinary view's helpers cannot make it
+  DRF. Checks and requests share a cache per callback, avoiding repeated
+  introspection. Hidden targets behind object attributes, dicts or helper bodies
+  still need explicit wrapper metadata.
+- Bulk checks share caveat preparation across the chunk's actors for each
+  permission and context, while excluding caveats unrelated to those actors.
+- Documented the fail-closed dynamic-number comparison difference from SpiceDB:
+  use double literals such as `1.0` with `any`, `map<any>` and `list<any>`.
+- Ordinary Django views, including admin, bound methods, partials and variadic
+  callbacks, retain their configured identity at `process_view`. Identified DRF
+  wrappers stay anonymous until their identity permission runs; W018 reports
+  missing identity permissions without warning on ordinary Django views.
+- Residual caveat evaluation refuses after 100,000 nonterminal diagram nodes or
+  200,000 distinct uncached Boolean reductions with `PermissionDepthExceeded`.
+  Ordinary row counts do not consume the budget; independently caveated data
+  written by others on a reached path can. Point, bulk and preflight checks raise;
+  enumeration keeps the definite lower bound and DRF object checks deny (403).
+  Full and partial contexts use the same evaluator, including macro errors.
+- A write never widens what anyone can do (invariant 5d, proposal 0011). A
+  delete an owner collects (a `RebacMixin` or `RebacTrackedMixin` instance,
+  queryset or base manager) checks `write` on the declaring rows of every edge
+  its collection changes, under the delete's own actor, for every Django and
+  database-level `on_delete`; a delete started at a third-party tracked row,
+  or at any model a foreign key with a value-writing `on_delete` points at,
+  is checked once for its whole collection, under the ambient actor. A
+  reverse FK `add(bulk=True)` checks the moved row; reverse FK and
+  GenericRelation managers use their instance's pin over an ambient `sudo()`;
+  through-model instances, both through managers, and base-manager updates
+  and `bulk_create()` of watched columns are gated; a multi-table child's
+  writes are gated on its parent. Not gated, as documented: types with no
+  permissions, third-party models' queryset `update()`, `bulk_create()` and
+  `bulk_update()`, raw SQL, and the `DB_CASCADE` and M2M rows of a delete
+  that starts at a model with no delete receiver and collects no row with one.
+- A delete no owner collects runs each `SET()` callable and callable default
+  once: the gate's second collection applies only `CASCADE` and `DB_CASCADE`.
+- A third-party delete is gated once per collection, not once per dependant:
+  deleting a user with 500 tracked dependants takes 47 statements instead of
+  3,035.
+- A delete collects in Python only the rows a gate or the removal of a deleted
+  subject's tuples reads, and leaves any other row to Django's fast delete or
+  `DB_CASCADE`: deleting a post with 20,000 unread M2M rows takes 17
+  statements instead of 218. The remaining cost: rows a gate reads (resource,
+  subject and watched rows, M2M rows whose owner stays, `DB_CASCADE` rows into
+  those) are loaded and deleted by key, 100 to a statement.
+- A multi-table child's `delete(keep_parents=True)` is checked for the columns
+  of its own table only.
+- An expression assigned to a watched column is decided on the value the
+  database computes for each row, and that value is written (proposal 0013):
+  any `Case` is accepted and decided on its result. Write-expression guards
+  read the resolved expression, so literal SQL in a `When` or behind an
+  annotation is refused on models with gated fields.
+- Missing parameters named like CEL built-ins remain unknown. Map and list values
+  are converted recursively to CEL values, fixing map field-presence checks.
+- `any` inputs become CEL values, fixing false allows from map presence checks.
+  CEL environment creation preserves the application's recursion limit.
+- Irrelevant caveated subject sets and arrow targets are filtered together before
+  residual reduction. Caveat preparation is scoped to actor-relevant rows; large
+  decided key sets no longer overflow SQL parameter limits.
+- Candidate preflight carries wildcard constraint semantics through subject sets
+  and arrows, including exclusions and the right side of intersections.
+- Self-FK cycles retain their documented depth refusal with every read mechanism.
+  Point and bulk denials for unknown subject types include a diagnostic reason.
+- Subject-set actors hold their own declared relation or permission on their own object on
+  every permission path, including arrows and exclusions. Subject lookup also
+  returns that reflexive subject set without requiring a tuple.
+- `lookup_subjects` returns the new public `WildcardSubject(subject_type, excluded)` for
+  wildcard classes, preserving exclusions through subtraction and intersection.
+  Concrete identities and subject sets remain `SubjectRef`. This changes the
+  result type for callers that previously compared wildcard entries directly
+  with `SubjectRef`. `authenticated` enumerates a class for any requested type
+  except the anonymous type; `anonymous` enumerates its canonical singleton.
+- Schema validation refuses cross-type inclusion of wildcard-bearing subject
+  sets (same-type references remain allowed), undefined subject types after app
+  schemas are assembled, and
+  arrows over wildcard relations, matching SpiceDB. Sync, check and build-zed
+  refuse these sources; the new `rebac.E029` system check reports source errors.
+- Stored subject-set membership follows a typed fixed-point closure across an
+  entire relation component, including multiple types and external subject-set
+  seeds. These components are exact beyond `REBAC_DEPTH_LIMIT`. `rebac.E016` now accepts
+  nonlinear nested-group components. Conditional checks use an iterative fixed
+  point: diamonds do not expand paths and deep chains do not exhaust Python's
+  stack. Wildcard reach validation is memoized too.
+- A wildcard grant excludes qualified actors, following LookupResources. The
+  right intersection operand and excluded expressions cover them as Check does;
+  the left intersection operand remains a grant. Subject lookup also respects
+  LookupSubjects' narrower qualified-wildcard rule and removes every Check denial.
+- Expiration modifiers are accepted on alternatives before `|`.
+- Create admission defers to the candidate model save gate, allowing creation in
+  an authorized empty parent. Requests begin anonymous; once the view or DRF
+  permission hook installs an identity, it persists through rendering, response
+  middleware and error handling until middleware exit.
+- Audited object cleanup and schema retirement delete captured relationship IDs
+  in bounded batches. Overlapping relationship TOUCH batches acquire snapshot
+  locks and choose batches in the same binary relationship-identity order,
+  independent of the database's locale collation.
+- Registered `@rebac_subject` Django models supply identity mappings for canonical subject validation, reverse subject lookup and permission read compilation.
+- Every explicit `rebac sync` publishes a fresh revision, including unchanged syncs. Only policy row changes emit `schema.sync`.
+
+### Added
+
+- `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
+- Audit events record decided and ambient actors and cover relationship metadata
+  changes, override updates, identity cleanup, policy writes and sync retirement.
 
 ## [0.41.4] — 2026-12-03
 

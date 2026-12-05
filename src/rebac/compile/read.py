@@ -63,7 +63,7 @@ from rebac.schema.ast import (
 )
 from rebac.schema.cache import SchemaSnapshot, schema_operation
 from rebac.schema.walker import find_permission, find_relation
-from rebac.types import CheckItem, CheckResult, ObjectRef, SubjectRef
+from rebac.types import CheckItem, CheckResult, ObjectRef, SubjectRef, WildcardSubject
 
 from . import At, Bound, Compiler, ctes
 from .conditions import CaveatVerdicts, caveated_relations
@@ -394,6 +394,7 @@ class _Operation:
     profile: frozenset[Key] | None = None
     # ``shape`` without the profile: what every actor of this shape shares.
     unprofiled: tuple[Any, ...] = ()
+    constraint: bool = False
 
     @classmethod
     def begin(
@@ -406,6 +407,7 @@ class _Operation:
         *,
         fresh: bool = False,
         use_profile: bool = True,
+        constraint: bool = False,
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
         profile = (
@@ -423,6 +425,7 @@ class _Operation:
             connections[using].vendor,
             app_settings.REBAC_DEPTH_LIMIT,
             active_relationship_model()._meta.label_lower,
+            constraint,
         )
         return cls(
             backend,
@@ -434,6 +437,7 @@ class _Operation:
             (*unprofiled, profile),
             profile=profile,
             unprofiled=unprofiled,
+            constraint=constraint,
         )
 
     def verdicts(self, key: Key) -> CaveatVerdicts:
@@ -443,12 +447,18 @@ class _Operation:
             if caveated is None:
                 caveated = self.policy.caveated[key] = caveated_relations(self.policy.schema, key)
             found = self._verdicts[key] = CaveatVerdicts.prepare(
-                self.policy.schema, key, context=self.context, using=self.using, caveated=caveated
+                self.policy.schema,
+                key,
+                context=self.context,
+                using=self.using,
+                caveated=caveated,
+                actors=(self.actor,) if self.actor.subject_id else None,
+                program=self.policy.program,
             )
         return found
 
     def adopt(self, key: Key, verdicts: CaveatVerdicts) -> None:
-        """Use verdicts prepared by another operation for the same key and context."""
+        """Use verdicts for the same key/context prepared for a union including this actor."""
         self._verdicts[key] = verdicts
 
     def compiler(
@@ -462,6 +472,7 @@ class _Operation:
         answers: Mapping[tuple[str, str, str], bool] | None = None,
         actor_identity: ActorOperands | None = None,
         even_exclusion_facts: bool = False,
+        subject_set_constraints: bool = True,
     ) -> Compiler:
         return Compiler(
             self.policy.schema,
@@ -481,6 +492,8 @@ class _Operation:
             fence=self.policy.fence,
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
+            subject_set_constraints=subject_set_constraints,
+            constraint=self.constraint,
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
@@ -1120,11 +1133,15 @@ def _point_statement(
         # Bound to an ObjectRef's id, which is a string, never None.
         at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False)
         point = PointRow(at.ref, row_types) if row_types is not None else None
-        compiler = operation.compiler(verdicts, point=point)
+        compiler = operation.compiler(
+            verdicts, point=point, subject_set_constraints=which != "subjects"
+        )
         if which == "depth":
             condition = compiler.depth_unknown(key, at)
         else:
-            condition = compiler.holds(key, at, Bound(which))
+            condition = compiler.holds(
+                key, at, Bound.LOWER if which == "subjects" else Bound(which)
+            )
         if is_false(condition):
             return False
         if point is not None:
@@ -1286,13 +1303,14 @@ def _point_result(
     witness: bool = False,
     fresh: bool = False,
     profile_read: bool = False,
+    constraint: bool = False,
 ) -> tuple[bool, bool, bool, _Policy]:
     """``types`` are the row types already read for the resource's id
     (``_key_types``); without them, they are read here. ``witness`` decides
     the permission's constant arms first (``_constant_witness``); ``fresh``
     keeps nothing of that decision. ``profile_read`` marks the decision made
     again after the actor's profile was read anew."""
-    operation = _Operation.begin(backend, actor, using, context, fresh=fresh)
+    operation = _Operation.begin(backend, actor, using, context, fresh=fresh, constraint=constraint)
     key = resource.resource_type, action
     if witness and _constant_witness(operation, key, recheck=True, fresh=fresh):
         # Decided by its own statement just now: a lower bound.
@@ -1326,6 +1344,7 @@ def _point_result(
             witness=witness,
             fresh=fresh,
             profile_read=True,
+            constraint=constraint,
         )
     recursive = _recursive(operation, key)
     # The bounds differ only where a caveat or a recursion is in reach.
@@ -1397,6 +1416,7 @@ def check(
     context: Mapping[str, Any] | None,
     using: str,
     fresh: bool = False,
+    constraint: bool = False,
 ) -> CheckResult:
     """The three-state answer of one point check.
 
@@ -1423,6 +1443,7 @@ def check(
             context=context,
             using=using,
             lower_only=True,
+            constraint=constraint,
         )[0]:
             return CheckResult.has()
         ids = accessible_ids(
@@ -1433,13 +1454,14 @@ def check(
             context=context,
             using=using,
         )
-        return CheckResult.has() if ids.exists() else CheckResult.no()
+        return CheckResult.has() if ids.exists() else _denial(schema, actor)
 
     from rebac.backends.local import uncommitted_relationship_writes
 
     policy = None
     if (
-        app_settings.REBAC_CHECK_ROW_SCOPE
+        not constraint
+        and app_settings.REBAC_CHECK_ROW_SCOPE
         and current_evaluator() is not None
         and context is None
         and not fresh
@@ -1459,8 +1481,9 @@ def check(
             actor=actor,
             context=context,
             using=using,
-            witness=True,
+            witness=not constraint,
             fresh=fresh,
+            constraint=constraint,
         )
     return _answer(
         lower,
@@ -1472,7 +1495,19 @@ def check(
         actor=actor,
         context=context,
         using=using,
+        constraint=constraint,
     )
+
+
+def _denial(schema: Schema, actor: SubjectRef) -> CheckResult:
+    # Built-ins may grant an undeclared actor type. Diagnose a denial without
+    # changing their type-independent semantics.
+    reason = (
+        f"unknown subject type: {actor.subject_type}"
+        if not is_anonymous_actor(actor) and schema.get_definition(actor.subject_type) is None
+        else None
+    )
+    return CheckResult.no(reason=reason)
 
 
 def _answer(
@@ -1486,12 +1521,14 @@ def _answer(
     actor: SubjectRef,
     context: Mapping[str, Any] | None,
     using: str,
+    constraint: bool = False,
 ) -> CheckResult:
     """The three-state answer of one point check from its bounds."""
     if lower:
         return CheckResult.has()
-    if not upper:
-        return CheckResult.no()
+    denial = _denial(policy.schema, actor)
+    if not upper or (deep and denial.reason is not None):
+        return denial
     # The residual evaluator is deliberately separate from the authority:
     # only the SQL lower bound above may allow.  A reduced Boolean formula
     # reports only the caveat instances that can still change this result.
@@ -1502,6 +1539,7 @@ def _answer(
         actor=actor,
         context=context,
         using=using,
+        constraint=constraint,
     )
     if uncertainty.depth_relevant or deep:
         raise PermissionDepthExceeded("Permission path exceeds REBAC_DEPTH_LIMIT")
@@ -1509,10 +1547,35 @@ def _answer(
         return CheckResult.conditional(tuple(sorted(uncertainty.missing)))
     # The metadata pass may have observed a concurrent change after the SQL
     # authority.  It cannot upgrade the result to HAS.
-    return CheckResult.no()
+    return _denial(policy.schema, actor)
 
 
 # ---------- Bulk checks ----------
+
+
+def _bulk_context_key(context: Mapping[str, Any] | None) -> Hashable | None:
+    """Group JSON contexts within one chunk, preserving scalar and container types.
+
+    Nested mutable values still bypass the evaluator's long-lived cache. Here
+    their value is used only to share preparation in the current bulk call.
+    """
+    scalar = _ctx_key(dict(context)) if context else ()
+    if scalar is not None:
+        return scalar
+
+    def freeze(value: Any) -> Hashable:
+        if type(value) in (str, bytes, bool, int, float, type(None)):
+            return type(value), value
+        if type(value) is list:
+            return list, tuple(freeze(item) for item in value)
+        if type(value) is dict and all(type(key) is str for key in value):
+            return dict, tuple((key, freeze(value[key])) for key in sorted(value))
+        raise TypeError("Context cannot be grouped safely")
+
+    try:
+        return "nested", freeze(dict(context or {}))
+    except TypeError, RecursionError:
+        return None
 
 
 @schema_operation
@@ -1555,25 +1618,44 @@ def check_many(
 def _check_chunk(
     backend: LocalBackend, policy: _Policy, items: Sequence[CheckItem], using: str
 ) -> list[CheckResult]:
-    """The point checks of up to ``_BULK`` items, by three statements at most."""
+    """Share up to three probe rounds, plus preparation, for ``_BULK`` items.
+
+    Caveats need one preparation query per permission/context and actor union.
+    Profiles, row types, residuals and SQL-size splits may add statements; a
+    warm flat caveated batch that fits one probe and grants every item uses two statements.
+    Contexts that cannot be grouped safely retain per-operation preparation.
+    """
     operations: dict[tuple[SubjectRef, Hashable], _Operation] = {}
-    prepared: dict[tuple[Key, Hashable], CaveatVerdicts] = {}
+    groups: dict[tuple[Key, Hashable], list[_Operation]] = {}
     asked: list[tuple[_Operation, Key, str]] = []
     for item in items:
-        context = _ctx_key(dict(item.context)) if item.context else ()
+        context = _bulk_context_key(item.context)
         operation = operations.get((item.subject, context)) if context is not None else None
         if operation is None:
             operation = _Operation.begin(backend, item.subject, using, item.context, policy)
             if context is not None:
                 operations[item.subject, context] = operation
         key = item.resource.resource_type, item.action
-        if context is not None and key not in operation._verdicts:
-            # Verdicts depend on the permission and the context, not on the actor.
-            if (key, context) in prepared:
-                operation.adopt(key, prepared[key, context])
-            else:
-                prepared[key, context] = operation.verdicts(key)
         asked.append((operation, key, item.resource.resource_id))
+        if context is not None:
+            groups.setdefault((key, context), []).append(operation)
+    for (key, _context), group in groups.items():
+        caveated = policy.caveated.get(key)
+        if caveated is None:
+            caveated = policy.caveated[key] = caveated_relations(policy.schema, key)
+        verdicts = CaveatVerdicts.prepare(
+            policy.schema,
+            key,
+            context=group[0].context,
+            using=using,
+            caveated=caveated,
+            actors=(operation.actor for operation in group)
+            if all(operation.actor.subject_id for operation in group)
+            else None,
+            program=policy.program,
+        )
+        for operation in group:
+            operation.adopt(key, verdicts)
     # The row types every bound of the chunk compiles with: one read per
     # resource type and set of columns.
     wanted: dict[tuple[str, tuple[str, ...]], set[str]] = {}
@@ -2529,31 +2611,32 @@ def lookup_subjects(
     subject_type: str,
     using: str,
     context: Mapping[str, Any] | None = None,
-) -> list[SubjectRef]:
-    """The subjects of a type that hold the permission on one resource.
+) -> list[SubjectRef | WildcardSubject]:
+    """Definite subjects, retaining wildcard classes and their finite exclusions.
 
-    Candidates are the subjects that tuples, backed columns and constants
-    name on a path from the resource; each is then tested by the lower bound.
+    All source arms supply identity distinctions, including subtraction's
+    right operand. An ordinary unnamed subject tests the class remainder;
+    checking the literal wildcard as an actor would lose its exclusions.
+    The compiled lower bound is the only authority for either decision.
     """
     policy = _policy(backend)
-    candidates = list(
-        named_subjects(
-            schema=policy.snapshot.schema,
-            resource=resource,
-            action=action,
-            subject_type=subject_type,
-            using=using,
-            program=_subjects_program(policy),
-        )
+    program = _subjects_program(policy)
+    candidates = named_subjects(
+        schema=policy.snapshot.schema,
+        resource=resource,
+        action=action,
+        subject_type=subject_type,
+        using=using,
+        program=program,
     )
     if not candidates:
         return []
-    # One read of the resource's content types serves every candidate.
     types = _key_types(policy, using, (resource.resource_type, action), (resource.resource_id,))
-    return [
-        candidate
-        for candidate in candidates
-        if _point_result(
+
+    has_wildcard = any(isinstance(candidate, WildcardSubject) for candidate in candidates)
+
+    def holds(candidate: SubjectRef) -> bool:
+        safe = _point_result(
             backend=backend,
             resource=resource,
             action=action,
@@ -2563,4 +2646,44 @@ def lookup_subjects(
             lower_only=True,
             types=types,
         )[0]
-    ]
+        if not safe or not candidate.optional_relation or not has_wildcard:
+            return safe
+        # SpiceDB's subject lookup does not expand a wildcard into qualified
+        # identities, even in an intersection. Intersect its compiled lower
+        # bound with the safe Check answer (which covers wildcard exclusions).
+        operation = _Operation.begin(backend, candidate, using, context, use_profile=False)
+        return _point(
+            operation,
+            (resource.resource_type, action),
+            resource.resource_id,
+            "subjects",
+            types.get(resource.resource_id),
+        )
+
+    concrete = [candidate for candidate in candidates if isinstance(candidate, SubjectRef)]
+    answers = {candidate: holds(candidate) for candidate in concrete}
+    if any(isinstance(candidate, WildcardSubject) for candidate in candidates):
+        named_ids = {candidate.subject_id for candidate in concrete} | program.named_ids(
+            subject_type
+        )
+        unnamed = "__rebac_lookup_subjects__"
+        while unnamed in named_ids:
+            unnamed += "_"
+        if holds(SubjectRef.of(subject_type, unnamed)):
+            wildcard = WildcardSubject(
+                subject_type,
+                frozenset(
+                    candidate
+                    for candidate, allowed in answers.items()
+                    if not allowed and not candidate.optional_relation
+                ),
+            )
+            return [
+                wildcard,
+                *(
+                    candidate
+                    for candidate, allowed in answers.items()
+                    if allowed and candidate.optional_relation
+                ),
+            ]
+    return [candidate for candidate, allowed in answers.items() if allowed]

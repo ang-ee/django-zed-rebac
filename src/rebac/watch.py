@@ -258,15 +258,37 @@ def model_lineage(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     )
 
 
-def model_is_watched(
-    watched: Mapping[str, WatchSpec], model: type[models.Model], names: Iterable[str] | None = None
-) -> bool:
-    specs = [
+def _lineage_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> list[WatchSpec]:
+    return [
         watch
         for candidate in model_lineage(model)
         if (watch := watched.get(candidate._meta.label_lower)) is not None
         and watch.model is candidate
     ]
+
+
+def lineage_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> WatchSpec | None:
+    """What a write to ``model``'s rows can change: its own watch, and those of
+    the models whose tables its rows span (a proxy's concrete model, a
+    multi-table child's ancestors)."""
+    specs = _lineage_specs(watched, model)
+    if not specs:
+        return None
+    if len(specs) == 1 and specs[0].model is model:
+        return specs[0]
+    return WatchSpec(
+        model._meta.label_lower,
+        frozenset().union(*(watch.fields for watch in specs)),
+        frozenset().union(*(watch.resource_types for watch in specs)),
+        any(watch.is_mixin for watch in specs),
+        model,
+    )
+
+
+def model_is_watched(
+    watched: Mapping[str, WatchSpec], model: type[models.Model], names: Iterable[str] | None = None
+) -> bool:
+    specs = _lineage_specs(watched, model)
     if names is None:
         return bool(specs)
     normalized = set(names)
@@ -292,6 +314,16 @@ class GatePolicy:
             any(permission.name == name for permission in definition.permissions)
             or any(relation.name == name for relation in definition.relations)
         )
+
+    def gates_edges(self, resource_type: str) -> bool:
+        """Whether a write that changes this type's backed edges is gated.
+
+        Every definition that declares a permission is; one without any (a
+        subject type such as ``auth/user``) is not. A gated type checks
+        ``write``, and refuses the write when it declares no ``write``.
+        """
+        definition = self.schema.get_definition(resource_type)
+        return definition is not None and bool(definition.permissions)
 
 
 _lock = Lock()
@@ -422,9 +454,12 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
     return list(queryset.order_by().values_list("pk", flat=True))
 
 
-def by_key[Rows: models.QuerySet[Any]](rows: Rows, keys: Sequence[Any]) -> Iterator[Rows]:
-    """``rows`` restricted to ``keys``, in parts that fit one statement each."""
+def by_key[Rows: models.QuerySet[Any]](
+    rows: Rows, keys: Sequence[Any]
+) -> Iterator[tuple[Sequence[Any], Rows]]:
+    """``rows`` restricted to ``keys``, in parts that fit one statement each,
+    with the keys of each part."""
     for chunk in batched(keys, KEY_CHUNK, strict=False):
-        yield rows.filter(pk__in=chunk)
+        yield chunk, rows.filter(pk__in=chunk)
     if not keys:
-        yield rows.filter(pk__in=())
+        yield (), rows.filter(pk__in=())

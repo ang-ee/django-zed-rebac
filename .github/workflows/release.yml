@@ -1,16 +1,5 @@
 name: Release
 
-# Tier 3 (docs/ARCHITECTURE.md § Test tiers): nightly on main and on demand.
-# Each part is an independent job, so one part's failure never hides another's
-# result. Publishing does not wait for this workflow; its nightly result on
-# main is the release evidence. `make test-release` runs the same parts
-# locally, in sequence.
-
-# The Python is pinned to 3.14.9, whose bundled SQLite is 3.53.1. SQLite 3.54
-# refuses a statement once the common table expressions it refers to unfold to
-# 1,000 cursors, and a wide policy's reads unfold to more (CHANGELOG, Unreleased).
-# The install step fails on a newer SQLite rather than let nine unrelated tests fail.
-
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -19,192 +8,113 @@ on:
 permissions:
   contents: read
 
-# A manual run while the nightly one is in progress waits for it.
 concurrency:
-  group: release-${{ github.ref }}
+  # Serializing across refs also prevents two runs opening the same issue.
+  group: release-verification
   cancel-in-progress: false
 
 jobs:
-  slow:
-    name: slow (SQLite)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies
-        run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Slow tests
-        run: make test-slow
+  specification:
+    uses: ./.github/workflows/spec.yml
+    with:
+      profile: nightly
 
-  # Under both bindings, as tier 2 in ci.yml: the whole suite reaches statement
-  # families that the tier 2 selection does not.
-  postgres:
-    name: whole suite (PostgreSQL 16, ${{ matrix.binding }} binding)
+  retained:
+    name: retained (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        binding: [client, server]
+        part: [scale, benchmark, vendors, typing]
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: rebac-test
-          POSTGRES_DB: rebac_test
+          POSTGRES_DB: rebac_test_ci
         ports:
           - 5432:5432
-        # Docker's default 64 MB /dev/shm is too small for parallel hash joins
-        # over the scale tables ("could not resize shared memory segment").
         options: >-
           --shm-size=1g
-          --health-cmd "pg_isready -U postgres -d rebac_test"
-          --health-interval 10s
+          --health-cmd "pg_isready -U postgres -d rebac_test_ci"
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
     env:
-      REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test
-      REBAC_TEST_POSTGRES_BINDING: ${{ matrix.binding }}
+      REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test_ci
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies and PostgreSQL driver
-        run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Whole suite including slow
-        run: make test-postgres
-
-  # Scale measurements run alone: parallel workers distort their timeouts
-  # and planner budgets (docs/ARCHITECTURE.md § Test tiers).
-  scale:
-    name: scale (PostgreSQL 16)
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: rebac-test
-          POSTGRES_DB: rebac_test
-        ports:
-          - 5432:5432
-        # Docker's default 64 MB /dev/shm is too small for parallel hash joins
-        # over the scale tables ("could not resize shared memory segment").
-        options: >-
-          --shm-size=1g
-          --health-cmd "pg_isready -U postgres -d rebac_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies and PostgreSQL driver
-        run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Scale matrix, alone
-        run: make test-pg-scale
-
-  # The sweep's target is 60 minutes on 16 workers, about four hours on one
-  # four-core runner, so it is split by expression shape: the five four-leaf
-  # shapes carry nearly all of the cost and take one job each; everything else
-  # in the module takes the sixth. The six selections partition the module's
-  # cases. If the test ids change, a shape job selects nothing and fails; no
-  # case drops out silently.
-  reference:
-    name: reference sweep (${{ matrix.part }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: up to three leaves, tuple presence
-            select: not leaves-4
-          - part: four leaves, shape 0
-            select: leaves-4-shape-0
-          - part: four leaves, shape 1
-            select: leaves-4-shape-1
-          - part: four leaves, shape 2
-            select: leaves-4-shape-2
-          - part: four leaves, shape 3
-            select: leaves-4-shape-3
-          - part: four leaves, shape 4
-            select: leaves-4-shape-4
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies
-        run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Reference sweep
-        env:
-          SELECT: ${{ matrix.select }}
-        run: make test-reference ARGS="-k '$SELECT'"
-
-  vendors:
-    name: vendor contracts (PostgreSQL 16, MySQL 8.4)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      # mysqlclient builds from source against the MySQL client library.
-      - name: Install the MySQL client library
+      - uses: astral-sh/setup-uv@v7
+      - name: Install MySQL build prerequisites
+        if: matrix.part == 'vendors'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libmysqlclient-dev pkg-config
-      - name: Install dependencies and both drivers
+      - name: Install dependencies
         run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry --group postgres --group mysql
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      # The fixtures start their own containers; pulling first keeps the
-      # download out of each test's timeout.
-      - name: Pull the database images
+          groups=(--group postgres)
+          if [ "$PART" = vendors ]; then groups+=(--group mysql); fi
+          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry "${groups[@]}"
+      - name: Pull vendor images outside test timeouts
+        if: matrix.part == 'vendors'
         run: |
           docker pull postgres:16
           docker pull mysql:8.4
-      - name: Vendor contracts
-        run: make test-schema-vendors
-
-  random:
-    name: random order (seed 137)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      # uv's managed Python bundles a current SQLite. The runner's system
-      # SQLite has a fixed parser stack that deep read plans overflow.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Install dependencies
+      - name: Run retained checks (scale has no parallel workers)
         run: |
-          uv sync --locked --python 3.14.9 --managed-python --extra caveats --extra drf --extra strawberry
-          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info < (3, 54), "SQLite 3.54 refuses wide statements: see CHANGELOG"'
-      - name: Tier 1 selection in random order
-        run: make test-random
+          case "$PART" in
+            scale) make test-pg-scale ;;
+            benchmark) make bench-smoke bench-scope ;;
+            vendors) make test-schema-vendors ;;
+            typing) make test-typing ;;
+          esac
+
+  nightly-issue:
+    name: Track nightly result
+    if: ${{ !cancelled() }}
+    needs: [specification, retained]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Open or update on failure; close on success
+        uses: actions/github-script@v8
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const repo = context.repo;
+            const results = JSON.parse(process.env.RESULTS);
+            const success = Object.values(results).every(job => job.result === 'success');
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...repo, state: 'open', per_page: 100,
+            });
+            const issue = issues.find(item => !item.pull_request && item.title === 'Nightly failure');
+            if (success) {
+              if (issue) await github.rest.issues.update({
+                ...repo, issue_number: issue.number, state: 'closed', state_reason: 'completed',
+              });
+              return;
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...repo, run_id: context.runId, filter: 'latest', per_page: 100,
+            });
+            const failed = jobs.filter(job => job.conclusion && job.conclusion !== 'success');
+            const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `Release verification failed on ${context.sha}.`, '', `[Workflow run](${url})`, '',
+              ...failed.map(job => `- [${job.name}](${job.html_url}): ${job.conclusion}`),
+              ...Object.entries(results).filter(([, job]) => job.result !== 'success')
+                .map(([name, job]) => `- ${name}: ${job.result}`),
+            ].join('\n');
+            if (issue) {
+              await github.rest.issues.update({...repo, issue_number: issue.number, body});
+            } else {
+              await github.rest.issues.create({...repo, title: 'Nightly failure', body});
+            }

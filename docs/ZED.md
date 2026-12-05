@@ -179,14 +179,26 @@ the next read: instance saves, queryset and M2M writes, bulk writes and
 fixtures alike.
 
 **Write owners for backing-path models.** A write to a column a backing reads
-changes who can read what, so it is gated (ARCHITECTURE.md § Writes).
+changes who can read what, so it is gated (ARCHITECTURE.md § Writes): the
+actor needs `write` on every row of the declaring type whose edge changes. A
+type that declares permissions but no `write` (one that calls it `edit`)
+refuses those writes, so declare `permission write` on every type with a
+backed relation.
 `RebacMixin` and `RebacTrackedMixin` write owners run the gate and the write in
 one transaction, including their unscoped base-manager bulk paths. First-party
 non-resource models on backing paths should inherit `RebacTrackedMixin`.
 Third-party models must be listed in
 `REBAC_TRACKED_MODELS = ["app_label.ModelName"]`; configured User and Group are
 automatically tracked. Unowned/untracked paths fail the `rebac.E018` check. A
-tracked third-party model is gated on instance saves by a `pre_save` receiver.
+tracked third-party model is gated on instance saves by a `pre_save` receiver,
+and on deletes by a `pre_delete` receiver that gates the whole collection
+once. The same delete receiver is connected, with no setting, to every model
+that a foreign key with `SET_NULL`, `SET_DEFAULT`, `SET()`, a custom handler,
+`DB_SET_NULL` or `DB_SET_DEFAULT` points at, such as a `@rebac_subject` model
+no setting tracks. Such a delete is refused, unless under `sudo()`, while it
+would apply `on_delete=SET()` of a callable, `SET_DEFAULT` with a callable
+default, or a custom handler, to a watched column of a dependant
+(ARCHITECTURE.md § Writes).
 The library opens no transaction for it; wrap the save in
 `transaction.atomic(using=...)` or enable `ATOMIC_REQUESTS` for the write alias
 so that the gate reads the stored row under a lock:
@@ -462,6 +474,11 @@ A recursive permission may combine union, arrows, intersection and exclusion.
 - one expression uses permissions of the component more than once:
   `read = parent->read + parent->read`.
 
+A component made only of stored subject-set relations can contain multiple
+internal edges. Its membership is exact at arbitrary depth, including across
+types and when other subject sets supply its seeds. It does not consume
+`REBAC_DEPTH_LIMIT`; the compiler computes the component's fixed point.
+
 Intersection with, and exclusion of, something outside the component is
 accepted: `read = (viewer + parent->read) - blocked` and
 `read = parent->read & member` both compile. A refused schema raises
@@ -496,6 +513,11 @@ excluded side is refused when it is written.
 
 A permission's SQL size follows its expression, times `REBAC_DEPTH_LIMIT` for
 a recursive part. It does not depend on the number of users or rows.
+
+A subject-set actor `T:s#r` holds the declared relation or permission `r` on `T:s` without
+needing a tuple. This base case applies on every path: a computed permission,
+an arrow, an intersection, or either side of an exclusion. `lookup_subjects`
+returns the qualified `SubjectRef` when a relation node admits it.
 
 ### Users and groups
 
@@ -573,8 +595,9 @@ write_relationships([
 **Wildcard rules:**
 
 - Only on read-shaped permissions. Schema authors must ensure wildcard relations never feed `write`/`delete`/`create` permissions; no automated check currently enforces this rule.
-- LocalBackend membership closure includes wildcard members of nested subject sets. A group containing `auth/user:*` matches every concrete user, including one without an interned identity; wildcard grants do not match subject-set actors themselves.
-- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. Prefer narrow shares when listing individual subjects matters.
+- Within one type, relations may include wildcard-bearing subject sets, including themselves. Cross-type inclusion of a wildcard-bearing subject set is refused, as in SpiceDB; use an arrow to the relation instead. An arrow's left-hand relation must not admit a wildcard, directly or transitively.
+- Enumeration describes wildcard classes rather than inventing an infinite list of unknown subjects. `lookup_subjects()` returns `WildcardSubject(subject_type, excluded)` for each class, including an unrestricted class with an empty `excluded` frozenset. Concrete subjects and subject sets remain `SubjectRef`; subtraction and intersection retain the excluded identities. Prefer narrow shares when listing individual subjects matters.
+- The `authenticated` built-in enumerates a wildcard class for every requested type except `REBAC_ANONYMOUS_TYPE`. The `anonymous` built-in enumerates that type's canonical singleton as a `SubjectRef`, not a wildcard class. Built-in results obey the same intersections and exclusions.
 - Wildcards are subject terms only. A resource ID of `"*"` is refused with `ValueError`; name a singleton resource with a concrete ID such as `"singleton"`.
 
 ### Hierarchical resources (folders → files)
@@ -751,6 +774,38 @@ result = backend().check_access(
 If you check WITHOUT supplying `ip`, the result is `CONDITIONAL_PERMISSION(missing=["ip"])`. The application can re-check with the missing field — useful for two-pass evaluation (cheap relationship check + expensive context resolution).
 A supplied `None` is also missing, including when stored relationship context
 pins the parameter to `None`; stored context still takes precedence.
+Already decided branches need no further input: `a && b` with `a=false`
+denies, and `a || b` with `a=true` allows. Conditional answers name only
+inputs still needed by the remaining expression.
+
+Missing parameters remain unknown even when named `type`, `string`, `int` or
+another CEL built-in. CEL reserved words (`true`, `in`, `for`, etc.) and
+unbindable package-prefix names such as `google` are refused when loading the
+schema. `any`, map and list context is converted recursively
+to CEL values: `!has(attrs.blocked)` with `attrs={"blocked": true}` denies.
+Numbers inside `any`, `map<any>` and `list<any>` are CEL doubles. Compare them
+with double literals: use `attrs.n == 1.0`, `1.0 in attrs`, `attrs[0] == 1.0`
+and `attrs == [1.0, 2.0]`. cel-python 0.5 raises for the corresponding integer
+literals where SpiceDB answers; see the
+[deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite).
+Collection element types are checked recursively; strings and booleans require
+their JSON types. Numeric parameters accept numbers and decimal strings, with
+no fractional part for integers. Bytes are base64 strings, timestamps are
+RFC 3339 strings, and durations use units from `h` to `ns` (`"1h30m"`).
+Invalid supplied types raise even when a Boolean branch would discard the value.
+Full and partial contexts share branch evaluation, so a decided Boolean branch
+can discard a macro error in the other branch.
+
+A check with a large undecided caveat expression can raise
+`PermissionDepthExceeded` after 100,000 nonterminal Boolean nodes or 200,000
+distinct uncached Boolean reductions, including intermediate diagrams in nested
+groups. Row counts and repeated or already-decided work do not consume this
+budget. Independent caveats in data others write on the path can trigger it.
+Supplying deciding context can avoid that residual. Enumeration continues to
+return only definite grants; DRF object permission checks deny (HTTP 403 for
+authenticated callers), while an object excluded by queryset scoping is 404.
+For numeric and time precision limits and the known-error-beside-unknown CEL
+difference from SpiceDB, see [the deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite-planned).
 
 **`LocalBackend` caveat support.** Backed by [`cel-python`](https://pypi.org/project/cel-python/). Most CEL types work out of the box (`int`, `string`, `bool`, `list`, `map`, `timestamp`, `duration`). The `ipaddress` type is **not** in `cel-python`'s built-ins — `LocalBackend` raises `CaveatUnsupportedError`. Rewrite the caveat to take strings and do CIDR matching server-side, or move to the future `SpiceDBBackend` once it lands.
 Schema checks parse CEL with cel-python and validate only free identifiers
@@ -1071,7 +1126,35 @@ ambient sudo bypass.
 
 ### DRF viewsets
 
-DRF integration requires NO additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
+With `ActorMiddleware`, requests start anonymous with no sudo at middleware
+entry, including middleware and error handlers before `process_view`. DRF API
+views, viewsets and `@api_view` functions retain that anonymous scope. Add `RebacPermission` or the always-allow
+`RebacIdentity` to the view's permission classes (or `DEFAULT_PERMISSION_CLASSES`)
+to install the configured resolver's answer after DRF authentication. Views without
+either stay anonymous and receive startup warning `rebac.W018`. Preserve wrapper
+metadata with `functools.wraps`, or expose its DRF `cls` / `view_class`. Ordinary
+Django views, including admin, methods, partials and variadic functions, receive
+the configured identity at `process_view`. Detection follows wrapper metadata
+and the view's direct closure/global references (including a directly named
+module callback), without inspecting helper bodies or executing consumer-defined
+descriptors. Native Python slots can carry that metadata.
+Unreadable closures and non-Python callables do not cause checks or requests to
+fail. Classification is cached per callback; replace the callback when changing
+its boundary metadata. Forwarding through an arbitrary object attribute, a dict
+or a helper's body can hide a DRF target: it then receives the Django identity
+(including an applicable superuser bypass) before the DRF permission hook, and
+W018 cannot warn. Such wrappers must expose their target metadata.
+Before view resolution, inner middleware remains anonymous. Once installed,
+identity persists through lazy rendering, response middleware and cache writes
+until middleware exit;
+streaming after that needs an explicit actor. Custom view methods and streaming
+responses are supported; async resolvers work too. The default resolver uses DRF's
+user; a custom resolver reading session/cookie state can re-open the session
+identity vulnerability. Explicit queryset actors remain scoped even for superusers.
+A POST that saves no gated model needs application authorization.
+See [the DRF contract](ARCHITECTURE.md#drf).
+
+DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 
 ```python
 from rebac.drf import RebacPermission, RebacFilterBackend
@@ -1131,7 +1214,8 @@ This makes REBAC available for any resource boundary your project has, not just 
 
 ### Multi-tenant scoping (soft tenants)
 
-For projects where one Django DB serves multiple tenants, set `REBAC_TYPE_PREFIX` per request:
+Set `REBAC_TYPE_PREFIX` once in process configuration; one process uses one prefix.
+For multiple tenants within a process, model the tenant and its membership relations:
 
 ```python
 REBAC_TYPE_PREFIX = "tenant_acme/"
@@ -1189,11 +1273,26 @@ automated check currently enforces this rule.
 relation viewer: auth/user:* | auth/group#member
 ```
 
-Wildcard membership propagates through subject sets in `LocalBackend`.
-Every permission that reaches this relation can therefore become public
-to concrete actors of the wildcard's type. Keep such relations restricted to
-read-shaped permissions, including their transitive dependents. A wildcard
-does not match a subject-set actor.
+Including `auth/group#member` is refused if `member` permits `auth/user:*`,
+directly or through another subject set. This is SpiceDB's rule; references
+between relations of the same type are exempt. Use `relation group: auth/group` and
+`permission read = group->member` instead. The `group` relation itself cannot
+permit `auth/group:*`: wildcard relations cannot be used on the left side of
+arrows. A wildcard grant excludes subject-set actors, narrowing SpiceDB Check
+and matching its Lookups. Inside the required right intersection operand or excluded
+expressions it covers qualified actors of its type, as SpiceDB Check does.
+For example, `viewer - banned` denies `group:1#member` when `banned` contains
+`group:*`. The left intersection operand remains the granting path:
+`viewer & public` can admit a qualified viewer while `public & viewer` cannot,
+matching SpiceDB LookupResources (Check admits both). A required operand uses
+Check semantics throughout nested expressions. LookupSubjects additionally
+omits qualified identities supplied only by a wildcard constraint, as SpiceDB
+LookupSubjects does, and always removes identities Check denies.
+
+Every allowed subject type must have a definition in the effective schema.
+It may be supplied by another installed app, but `rebac sync`, `rebac check`
+and `rebac build-zed` refuse it if no app declares it. Django's `rebac.E029`
+system check reports source validation failures too.
 
 ### 3. Don't write circular `parent` relations in your data
 

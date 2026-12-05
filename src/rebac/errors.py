@@ -92,7 +92,7 @@ class CaveatUnsupportedError(RebacError):
 
 
 class PermissionDepthExceeded(RebacError):
-    """Recursive permission walk hit `REBAC_DEPTH_LIMIT`."""
+    """A permission exceeded its recursive depth or residual evaluation budget."""
 
 
 class SchemaError(RebacError):

@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E028`, `rebac.W001` … `rebac.W017` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W018` (with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -134,7 +134,8 @@ The one exception is a deployment that enforces nothing:
 `docs/ARCHITECTURE.md § Unenforced deployments`). It is a state of the whole
 process, read from settings and reported by `rebac.W011`; it is not a bypass,
 and nothing in a request can switch it. Every surface that decides must honour
-it, and a new surface is tested with it in `tests/test_enforcement_off.py`.
+it, and a new surface is tested against the `ENF.disabled-*` contracts in
+`spec/contracts.toml`.
 
 - `REBAC_STRICT_MODE = True` is the production default.
 - Bypass requires explicit `.sudo(reason="...")` or `with sudo(reason="..."):`.
@@ -253,36 +254,33 @@ evaluation does not exclude them: the compiler reads model rows through
 
 ### 5d. Backed edge writes follow the declaring resource
 
-Changing a column or through row watched by a field-backed relation requires
-`write` on every affected resource row of the relation's declaring type when
-that type declares a `write` permission. Reverse FK and M2M accessors, queryset
-writes through an auto-created through model, tracked backing sources and
-`RebacTrackedMixin` deletes, and symmetrical M2M mirror edges follow the same
-rule. Deny before mutation and audit the declaring resource after the rejected
-owner's transaction unwinds. The gates inspect the ORM call, not the SQL, so
-an expression whose SQL meaning differs from the Python reading (a crafted
-`Case`, literal SQL behind a `Q` or an annotation, a multi-table child's
-related-manager call, a through model's `_base_manager`, a base-manager
-`update` of a watched scalar column) is pinned for proposal 0013, which gates
-from the statement's own `Query`; do not add further Python emulation of
-Django query semantics to close such a case.
-Any declaring type without a permission literally named `write` has no actor
-gate on its backed edges, including resource types that use `edit` or `update`;
-consumers protect those backing columns with Django permissions. Nothing is
-maintained after a write: the gate decides, then the write changes the
-application's columns and nothing else, and the next read sees it. A queryset
-write to a column the policy reads selects the statement's primary keys, gates
-those rows from their stored values (read under a row lock) and writes exactly
-those rows by key. Pinned as
-expected failures for proposal 0011: `RebacMixin` deletes, which lift another
-type's backed edges with no `write` check; the collector's CASCADE and
-SET_NULL rows, which are gated under the ambient actor rather than the actor
-pinned on the deleted row; the moved row's own `write` and the pinned actor on
-reverse-FK `add(bulk=True)`; instance-level through-model writes
-(`create`, `save`, `get_or_create`, `delete`), which are not gated; and
-Django 6.1's database-level `on_delete` options (`DB_CASCADE`, `DB_SET_NULL`,
-`DB_SET_DEFAULT`), whose rows the collector skips, so a watched column changes
-inside the database with no gate.
+Changing a column, path row or through row read by a field-backed relation
+requires `write` on every affected resource row of the declaring type, for both
+the stored and the proposed edge. A declaring type with permissions but none
+literally named `write` refuses the write; `edit` or `update` is not a substitute.
+Types with no permissions have no backed-edge gate. Third-party queryset writes
+and raw SQL are outside the owning ORM paths and remain the consumer's duty.
+
+The closed gates in proposals 0011 and 0013 cover collection-owned deletes
+(including CASCADE, watched SET updates, and database-level delete options),
+reverse FK moves, M2M and auto-created through-model writes from both managers
+and instances, base-manager updates, and multi-table parent fields. Check the
+moved resource's own `write` as well as declaring rows. A delete's collection
+uses its pinned actor, else the ambient actor; related managers use their
+instance's pin. Unsupported database-side changes are refused while affected
+dependants exist. See `docs/ARCHITECTURE.md § Writes` for each owner, its actor
+and the exact refusal boundaries; do not replace these gates with signals where
+an ORM owner exists.
+
+A queryset write selects its keys, reads their stored values under a row lock,
+and gates the affected declaring rows. Assigned expressions are evaluated by
+the database from the statement's own query; the gate checks those computed
+values and writes exactly them to those keys. Do not emulate Django expression
+semantics in Python. Literal SQL in gated write expressions is refused. Deny
+before mutation and audit after the rejected owner's transaction unwinds.
+Nothing is maintained after a write: the columns change and the next read sees
+them. The gates do not serialize concurrent changes to every permission fact;
+applications needing that guarantee own the stronger transaction protocol.
 
 ### 6. Determinism is load-bearing
 
@@ -388,25 +386,31 @@ package, not here"**.
 
 ### Fix-loop test discipline
 
-Long agent sessions burn most of their time re-running whole test modules.
-In a fix loop:
+The public specification in `spec/` is the correctness gate. Read
+`spec/README.md` and `docs/ARCHITECTURE.md § Testing` before changing its setup.
 
-- run only the tests you touched or that just failed, by node id or via
-  `make test-fast` (`-n auto --dist worksteal --lf --ff -x`);
-- never run a whole module that takes over 30 s inside the loop; the
-  reference sweep module (`tests/test_reference_model.py`) is reached by node
-  id only;
-- when the loop is green, run tier 1 once (`make check`), and tier 2
-  (`make test-pg`; `make pg-up` prints the `REBAC_TEST_POSTGRES_URL` for a
-  disposable local PostgreSQL, `make pg-down` removes it) only if the change
-  touches SQL generation, transactions, locking or migrations;
-- never run tier 3 (`make test-release`: slow, full PostgreSQL suite,
-  reference sweep, vendor contracts, random order) as part of a change. It
-  runs nightly in `.github/workflows/release.yml`, and locally before a
-  release when the user asks for it. See `docs/ARCHITECTURE.md § Test tiers`;
-- a new test over 2 s is marked `slow`, with a small representative case left
-  unmarked. The default per-test timeout is 10 s; to run a `slow` test by node
-  id, pass `-m slow --timeout=300`.
+- Start the pinned oracle with `make spicedb-up`, or export the existing
+  `REBAC_TEST_SPICEDB_ENDPOINT`. An unavailable oracle fails, never skips.
+- Implement once, then verify once. In a fix loop rerun only touched or failed
+  node IDs (`make spec ARGS='spec/test_file.py::test_name'`) or use
+  `make test-fast` (`--lf --ff -x`). Do not rerun a whole expensive module.
+- Use the `dev` Hypothesis profile, and `SPEC_WORKERS=1..4` (default 3).
+  Generation budgets/timeouts live only in `spec/conftest.py`: dev 8/900s,
+  pr 64/1800s, nightly 512/14400s. There is no slow-test exclusion from the gate.
+- When the loop is green, run `make check` once (quality plus the full SQLite
+  dev specification). Also run `make test-pg` if SQL generation, transactions,
+  locking or migrations changed; it runs the full specification on PostgreSQL.
+  `make pg-up` prints the URL; `make pg-down` removes that disposable server.
+- Reproduce a CI shard with `make spec-ci SPEC_CONFIG=postgres-server
+  SPEC_SHARD=1 SPEC_PROFILE=pr`. Keep the committed durations file fixed across
+  all shards; record fresh timings with `--spec-durations-output=PATH`.
+- Do not run `make test-release` in a change loop. It is the nightly profile
+  matrix plus the retained scale, benchmark, vendor and typing checks; run it
+  locally only when asked. Scale runs alone (`make test-pg-scale`). State when
+  this nightly verification was not run.
+- Every specification test names existing catalogue IDs. Missing/unknown IDs
+  fail collection; missing P1 coverage is informational for 0.42.0. A semantic
+  mismatch remains a failing test, never an expected failure or a weaker oracle.
 
 ### Tooling
 
@@ -632,22 +636,20 @@ When implementing or modifying the plugin:
    emitter is two PRs.
 3. **Update specs first if the change is structural.** A new public API
    needs a spec entry before code lands.
-4. **Run the verification chain** before reporting complete. It is tier 1,
-   plus tier 2 when the change can behave differently on PostgreSQL; see
+4. **Run the verification chain** before reporting complete; see
    `docs/ARCHITECTURE.md § Test tiers`:
-   - `make check` — ruff lint and format, `mypy --strict`, pyright, and the
-     fast SQLite suite in parallel. Under a minute.
-   - `make test-pg` (`REBAC_TEST_POSTGRES_URL` required) — only for changes to
-     SQL generation, transactions, locking or migrations.
-   - `python manage.py rebac sync --check` (in the integration test
-     project) when the schema or sync command changed.
+   - `make check` — Ruff, formatting, strict mypy, Pyright and manager typing,
+     then the full public specification on SQLite with the dev profile.
+   - `make test-pg` (`REBAC_TEST_POSTGRES_URL` required) — the full dev
+     specification when SQL generation, transactions, locking or migrations change.
+   - `python manage.py rebac sync --check` (in the integration project) when
+     the schema or sync command changes.
 
-   Tier 3 is **not** part of this chain: the reference sweep
-   (`make test-reference`), the full PostgreSQL suite,
-   `make test-schema-vendors` and, once it lands, `pytest -m spicedb`
-   run nightly and before a release (`make test-release`), with the scale
-   matrix (`make test-pg-scale`) alone. Say in the report
-   that tier 3 was not run; don't run it to be safe.
+   Both suite commands require the pinned SpiceDB endpoint. The PR's `tier 1`
+   check aggregates quality and all four sharded pr-profile configurations.
+   The nightly (`make test-release`) is not part of an ordinary change's local
+   chain, but publishing requires its latest run on the tagged commit to pass.
+   Say when the nightly matrix was not run; do not run it merely to be safe.
 5. **Determinism test on every emitter touch.** See
    [§ Don't ship a non-deterministic build](#dont-ship-a-non-deterministic-build).
 6. **No backwards-compat shims during 0.x.** Lockstep breaking changes are
@@ -661,16 +663,12 @@ When implementing or modifying the plugin:
 The spec calls out several open questions; don't re-decide them ad hoc:
 
 - **Integration at the ORM's SQL compilers** (1.0): read scope for every
-  alias including `select_related`, one write gate from the statement's
-  `Query`, single storage. The plan and its
-  order of work are in `docs/ROADMAP.md § 1.0`; the design is proposal 0013,
-  narrowed by proposal 0015 § 10 (nothing is maintained after a write, and no
-  model column is converted, so a stored identity column is unnecessary).
-  Until it lands, do not add Python emulation of Django query semantics to
-  close a gating gap; pin it under proposal 0013 instead.
-- **The write gates** (proposal 0015 § 13): keep invariant 5d and finish
-  proposal 0011 on the compiled predicate, or narrow the rule to the row that
-  holds the changed column. A policy change; the owner's decision.
+  alias including `select_related`, and single storage. The plan and its order
+  of work are in `docs/ROADMAP.md § 1.0`; see proposal 0013, narrowed by proposal
+  0015 § 10 (nothing is maintained after a write, and no model column is converted).
+  The write-gate decision is settled: invariant 5d follows the declaring
+  resource, proposals 0011 and 0013's write gates are implemented, and assigned
+  expressions are decided from the statement's database-computed values.
 - **Query plans at scale**: compiled statements on PostgreSQL tables of tens
   of millions of rows are under trial; claim nothing about them.
 - **PostgreSQL RLS defense-in-depth track** (post-1.0).

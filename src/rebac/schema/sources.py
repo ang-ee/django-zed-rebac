@@ -9,7 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 from ..compile.program import program_errors
 from .ast import Relation, Schema
-from .parser import parse_zed, subject_relation_errors, validate_schema
+from .parser import parse_zed, validate_schema
 
 
 def resolve_schema_path(app_config: Any) -> Path | None:
@@ -52,8 +52,8 @@ class SourceRefusal:
       ``caveat 'recent'``), which ``previous`` declares already: an earlier
       app, or the same source a second time.
     - ``"effective"``: the sources together have ``errors``
-      (``subject_relation_errors``): a subject relation that names a
-      permission, or no relation, of a type another source declares.
+      after all apps contribute their definitions, including undefined
+      subject types and cross-app wildcard restrictions.
     """
 
     kind: Literal["unparsable", "invalid", "duplicate", "effective"]
@@ -78,7 +78,7 @@ class InstalledSources:
     once ``refusals()`` is exhausted.
 
     ``validate=False`` leaves the two validations out and keeps the parse
-    errors and the duplicates, which is what ``rebac build-zed`` refuses.
+    errors and the duplicates, for consumers that only discover declarations.
     """
 
     def __init__(self, app_configs: Iterable[Any] | None = None, *, validate: bool = True) -> None:
@@ -104,7 +104,7 @@ class InstalledSources:
                 yield SourceRefusal("unparsable", package, cause=exc)
                 continue
             self.sources.append(SchemaSource(app_config, path, schema))
-            if self._validate and (errors := validate_schema(schema)):
+            if self._validate and (errors := validate_schema(schema, allow_undefined_types=True)):
                 reported.update(errors)
                 yield SourceRefusal("invalid", package, errors=tuple(errors))
             for name in (
@@ -126,9 +126,7 @@ class InstalledSources:
                 caveats=[caveat for source in self.sources for caveat in source.schema.caveats],
             )
             # A source's own errors are its own refusal; together they are not reported again.
-            errors = [
-                error for error in subject_relation_errors(effective) if error not in reported
-            ]
+            errors = [error for error in validate_schema(effective) if error not in reported]
             if not errors:
                 # What the compiler refuses (rebac.E016), which sync refuses when it writes.
                 errors = [str(issue.msg) for issue in program_errors(effective)]

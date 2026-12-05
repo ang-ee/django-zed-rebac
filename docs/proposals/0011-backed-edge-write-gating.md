@@ -1,10 +1,30 @@
 # Proposal 0011: write gating for backed edges
 
-**Status:** open, narrowed by
-[proposal 0015](./0015-permissions-compiled-to-queries.md) § 10 and § 13.
-Writes are no longer maintained, so every statement below about maintenance
-or drift is moot; the gate questions stay open and the expected failures in
-`tests/test_security_proposal_0011.py` stay pinned.
+**Status:** implemented in 0.42.0, on the compiled predicate. Invariant 5d
+stays (proposal 0015 § 13 is decided). These writes check `write` on every
+affected declaring row, under the actor the Rule names: deletes an owner
+collects (a `RebacMixin` or `RebacTrackedMixin` instance, queryset or base
+manager), with every collector and database `on_delete` update; deletes
+started at a third-party tracked row (User, Group, `REBAC_TRACKED_MODELS`) or
+at any model a foreign key with a value-writing `on_delete` points at, once
+per collection under the ambient actor, refused while `SET()` of a callable,
+`SET_DEFAULT` of a callable default, a custom handler or `DB_SET_DEFAULT`
+would change a watched column or `DB_CASCADE` would remove rows a gate reads;
+reverse FK, GenericRelation and M2M related managers; through-model instances
+and both through managers; base-manager `update()` and `bulk_create()`. A
+moved resource row checks its own `write`. Not gated, as documented: types
+with no permissions, the queryset `update()`, `bulk_create()` and
+`bulk_update()` of third-party models, raw SQL, and the `DB_CASCADE` and M2M
+rows of a delete that starts at a model with no delete receiver and collects
+no row with one. The current contract is ARCHITECTURE.md
+§ Writes (backed-edge gates); `spec/test_write_gates.py` observes the corrected
+write contracts through the public API. Not implemented: the
+`// rebac:write_permission` directive and `rebac.E020` (Rule, Design 4). A
+type that has permissions but none named `write` refuses its backed-edge
+writes meanwhile (`PermissionDenied` naming the missing permission, or
+`MissingActorError` without an actor). Design 1 and 2, one change function
+shared with maintenance, are moot: nothing is maintained after a write
+(proposal 0015 § 10).
 
 ## Problem
 
@@ -13,8 +33,8 @@ permission edge. Changing that column changes who can read what, so the change
 needs an authorization decision. Invariant 5d (added with 0.24.0) states the
 rule for the common paths, and the code gates M2M writes, reverse-FK accessors,
 tracked saves and symmetrical mirror edges. Three groups of paths are still
-ungated or gated against the wrong actor. Each is pinned by a strict expected
-failure in `tests/test_security_proposal_0011.py` naming this proposal.
+ungated or gated against the wrong actor in the original proposal. The corrected
+contracts are now observed in `spec/test_write_gates.py`.
 
 1. **Deletes and collector side effects.** `RebacMixin.delete()` and queryset
    `delete()` lift backed edges on another type without checking that type's

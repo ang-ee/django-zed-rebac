@@ -54,6 +54,7 @@ class ResolveRelation(Protocol):
         resource_id: str,
         relation: str,
         depth: int,
+        constraint: bool,
     ) -> bool | None: ...
 
 
@@ -68,6 +69,7 @@ class ResolveArrow(Protocol):
         via: str,
         target: str,
         depth: int,
+        constraint: bool,
     ) -> bool | None: ...
 
 
@@ -109,6 +111,7 @@ def eval_expr(
     depth: int,
     ctx: WalkContext,
     seen: frozenset[tuple[str, str]] = frozenset(),
+    constraint: bool = False,
 ) -> bool | None:
     """Tri-state evaluation of ``expr`` on ``(definition, resource_id)``.
 
@@ -134,7 +137,7 @@ def eval_expr(
         if expr.name in BUILTIN_ACTOR_TYPES:
             return builtin_actor_matches(expr.name, ctx.subject)
         if find_relation(definition, expr.name) is not None:
-            return ctx.resolve_relation(ctx, definition, resource_id, expr.name, depth)
+            return ctx.resolve_relation(ctx, definition, resource_id, expr.name, depth, constraint)
         # Sub-permission reference on the same definition. Guard against
         # mutually-recursive permission refs (`permission a = b; permission b = a`).
         key = (definition.resource_type, expr.name)
@@ -150,11 +153,14 @@ def eval_expr(
             depth=depth,
             ctx=ctx,
             seen=seen | {key},
+            constraint=constraint,
         )
     if isinstance(expr, PermArrow):
         if find_relation(definition, expr.via) is None:
             return False
-        return ctx.resolve_arrow(ctx, definition, resource_id, expr.via, expr.target, depth)
+        return ctx.resolve_arrow(
+            ctx, definition, resource_id, expr.via, expr.target, depth, constraint
+        )
     if isinstance(expr, PermBinOp):
         try:
             left = eval_expr(
@@ -164,6 +170,7 @@ def eval_expr(
                 depth=depth,
                 ctx=ctx,
                 seen=seen,
+                constraint=constraint,
             )
         except _UnknownRelation:
             if expr.op != "+":
@@ -178,6 +185,7 @@ def eval_expr(
                 depth=depth,
                 ctx=ctx,
                 seen=seen,
+                constraint=constraint,
             )
             if right is True:
                 return True
@@ -192,6 +200,7 @@ def eval_expr(
                 depth=depth,
                 ctx=ctx,
                 seen=seen,
+                constraint=constraint,
             )
             return tri_or(left, right)
         if expr.op == "&":
@@ -204,6 +213,7 @@ def eval_expr(
                 depth=depth,
                 ctx=ctx,
                 seen=seen,
+                constraint=True,
             )
             return tri_and(left, right)
         if expr.op == "-":
@@ -216,6 +226,7 @@ def eval_expr(
                 depth=depth,
                 ctx=ctx,
                 seen=seen,
+                constraint=True,
             )
             return tri_minus(left, right)
         raise ValueError(f"unknown operator: {expr.op}")

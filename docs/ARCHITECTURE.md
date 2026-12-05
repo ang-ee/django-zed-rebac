@@ -70,6 +70,11 @@ REBAC_BACKEND = "local"
 // @rebac_package_version: 0.1.0
 // @rebac_schema_revision: 1
 
+definition auth/user {}
+definition auth/group {
+    relation member: auth/user
+}
+
 definition blog/post {
     relation owner:  auth/user
     relation viewer: auth/user | auth/group#member | auth/user:*
@@ -236,33 +241,29 @@ subject sets, wildcards, specific ids, caveats, or expiration. `rebac.E009`
 validates every Django path, lookup, and target model. The compiler and the
 write gates share these resolved backings.
 
-An edge change requires `write` on every affected resource row whose declared
-backing watches the changed column or through table, provided that resource
-type declares a `write` permission. This includes reverse FK and M2M accessors,
-`RebacTrackedMixin` deletes, queryset writes through an auto-created through
-model, scalar predicate columns, nested field paths whose source is another
-model, and both mirror rows of a symmetrical self-M2M. `RebacMixin` deletes
-are not gated; the collector's CASCADE and SET_NULL rows are gated under the
-ambient actor, not the actor pinned on the deleted row; instance-level
-through-model writes are not gated (all three: proposal 0011). Reads see
-all of these writes when they commit; what is open is their authorization.
-The gate finds source rows through the unchanged
-prefix of each affected path, before mutation and under the carrying or ambient
-actor. Queryset owners read the stored watched columns per model, resolve
-changed FK targets and reverse sources once per watched field, and check the
-union of affected IDs per declaring resource type.
-A through-table gate takes the source FK values of the changed
-rows, then queries only declaring rows at the path prefix before the M2M hop.
-Using the full path would compare target PKs to source PKs and miss edges when
-the two sequences differ.
-Instance sudo does not carry through a related manager. A denied
-declaring resource is audited after the failed owner transaction unwinds.
-Tracked models can be backing sources even when their own saves have no
-resource write gate. A backing type without a permission literally named
-`write`, including resource types that name it `edit` or `update`, has no
-actor gate on its backing columns; consumers protect those columns with
-Django permissions (proposal 0011). Attribute-backed changes check both the old and proposed
-virtual container IDs when the container key changes.
+A write never widens what anyone can do (invariant 5d). Changing a column,
+path row or through row that a backing reads requires `write` on every
+affected row of the relation's declaring type, for the edge as stored and the
+edge as written; a resource row whose watched column changes is a resource
+whose edges change, and needs its own `write` too. A declaring type that has
+permissions but none named `write` (one that names it `edit` or `update`)
+refuses such a write: `MissingActorError` without an actor, `PermissionDenied`
+naming the missing permission with one, and only `sudo()` writes it. A
+definition with no permissions at all, such as `auth/user`, puts no gate on
+its backing columns. Each write path that applies the rule is listed under
+[Writes](#writes).
+
+The gate finds the old and the proposed source rows through the unchanged
+prefix of each affected path, unions their ids per declaring type and checks
+them with the compiled permission predicate on the write alias, in one batch
+per type. A through-table gate takes the changed `(source, target)` pairs in
+the through table's own field order, so the owner is the row the source
+column names, the declaring parent of a multi-table child included, and only
+declaring rows at the path prefix before the M2M hop are queried. Using the
+full path would compare target PKs to source PKs and miss edges when the two
+sequences differ. Attribute-backed changes check the old and the proposed
+container ids. A denial happens before the write and is audited after the
+owning transaction unwinds.
 
 Dynamic attribute containers are named by the canonical Python spelling of the
 column value (`ResolvedAttributeBacking.container_id_of`); a non-canonical id
@@ -440,9 +441,9 @@ Your Django project
 | Surface | Hook | What it does |
 |---|---|---|
 | Django ORM | `RebacMixin` metaclass | Replaces `objects` with `RebacManager`; installs save/delete owners and explicit-sender cascade receivers; stamps actors during queryset materialisation. |
-| DRF | `RebacPermission` (BasePermission) + `RebacFilterBackend` (BaseFilterBackend) | Per-action permission check on viewsets; queryset filter on list endpoints. |
+| DRF | `RebacIdentity` / `RebacPermission` (BasePermission) + `RebacFilterBackend` (BaseFilterBackend) | Authenticated actor installation; per-action permission checks; queryset scoping. |
 | Celery | Explicit `actor_context()` / `.with_actor()` in the task | Carry a trusted actor reference from the producer. Automatic signal propagation is planned. |
-| MCP (FastMCP) | `rebac.mcp.rebac_mcp_tool` decorator | Resolves the actor from trusted request context through `REBAC_MCP_ACTOR_RESOLVER`, then falls back to ambient `current_actor()` when no identity field is present. Checks the target permission before running the body inside `actor_context`. See [proposal 0004](./proposals/0004-mcp-tool-integration.md). |
+| MCP (FastMCP) | `rebac.mcp.rebac_mcp_tool` decorator | Uses the ambient transport actor first; without one the configured resolver may supply an actor. The default resolver declines. Checks the target permission before running the body inside `actor_context`. See [proposal 0004](./proposals/0004-mcp-tool-integration.md). |
 | GraphQL (strawberry) | `rebac.graphql.strawberry.RebacExtension` + `RebacChannelsConsumerMixin` | Opens evaluator/Zookie scopes per operation and per subscription emission. Use `require_permission` or actor-scoped querysets inside resolvers. |
 | GraphQL (Strawberry-Django) | `rebac.graphql.strawberry_django.RebacDjangoOptimizerExtension` | Wraps Strawberry-Django's optimizer with REBAC-safe relation loading: guarded `select_related` for to-one paths and actor-scoped protected prefetches. |
 | Plain Python | `@rebac_resource(type=..., id_attr=...)` | Registers the class as a known resource type for explicit `check_access()` calls. |
@@ -465,7 +466,7 @@ from rebac import (
     # Backend interface
     LocalBackend,
     CheckResult, Consistency, Zookie,
-    ObjectRef, SubjectRef, RelationshipTuple,
+    ObjectRef, SubjectRef, WildcardSubject, RelationshipTuple,
     CheckItem,                          # one item of check_bulk_permissions()
 
     # Errors
@@ -539,12 +540,12 @@ from rebac import (
     app_settings,
 )
 
-from rebac.field_visibility import redacted_fields        # fields redacted on a loaded instance
+from rebac.field_visibility import omitted_fields, redacted_fields        # fields redacted on a loaded instance
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
-from rebac.drf    import RebacPermission, RebacFilterBackend
-from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver
+from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
+from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import parse_zed, validate_schema   # for tooling
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
@@ -566,10 +567,11 @@ bases:
 | `NoActorResolvedError` | `to_subject_ref()` for a value that is not a subject, and `check_permission()` / `@require_permission` with no actor in scope | `RebacError` |
 | `rebac.errors.NoActorDenied` | `rebac_mcp_tool`, for a tool call with no actor | `PermissionDenied` (Django's too), `RebacError` |
 
-The surfaces that answer "no actor" without raising are unchanged: the DRF
-classes refuse the request or return no rows, and the middleware and the
-Channels mixin install no actor, so that in strict mode the first scoped read
-raises `MissingActorError`.
+`ActorMiddleware` starts requests with the anonymous actor and no sudo. DRF
+identity hooks also install the anonymous actor when their resolver declines;
+protected reads then apply the anonymous policy, in strict and non-strict mode.
+A declined ordinary Django resolver and the Channels mixin can install no actor;
+the first scoped read then raises `MissingActorError` in strict mode.
 
 `rebac.testing.install_schema(schema, *, backend=None, using=None)` is the
 supported way for a dependent project's tests to run against a schema of
@@ -605,13 +607,13 @@ once, at the exit of the outermost block, and an exception rolls the writes
 back. Blocks nest: an inner one joins the outer one. It applies to the stored
 schema of `LocalBackend`.
 
-`rebac.memberships` owns direct `member`-tuple creation, exact (caveat-aware)
+`rebac.memberships` owns direct `member`-tuple creation, exact identity
 revocation and enumeration for any container type. `rebac.roles` composes it
 and adds role-spec parsing and role hierarchy; both are first-class, semver-stable
 public APIs.
 
 Role `grant` forwards optional `caveat_name` and `caveat_context` to memberships;
-role `revoke` forwards `caveat_name` for exact revocation.
+role `revoke` removes the relationship identity regardless of caveat metadata. Its returned count, `memberships.revoke`, `roles.unimply` and CLI `revoke --strict` all use that identity. The retained `caveat_name` revoke argument and CLI `--caveat` option are deprecated and ignored, with a `DeprecationWarning` or CLI warning when non-empty; remove them from revoke calls.
 `rebac.roles.is_role_type(resource_type)` recognises the role convention using
 `ROLE_TYPE_SUFFIX`; SQL convention filters use the same constant.
 
@@ -651,6 +653,19 @@ definition knowledge/page {
     permission read = anonymous + authenticated
 }
 ```
+
+`lookup_subjects()` lists `anonymous` as the canonical singleton `SubjectRef`,
+and `authenticated` as a `WildcardSubject` for the requested type unless it is
+`REBAC_ANONYMOUS_TYPE`. An ordinary stored wildcard is also a `WildcardSubject`.
+`WildcardSubject(subject_type, excluded=frozenset())` validates a nonempty type
+and a frozenset of nonempty concrete identities of that type (no `*` or suffix).
+`covers(SubjectRef)` tests concrete membership and returns false for qualified,
+wildcard or empty identities. `str(value)` is `T:*`, or `T:* - {T:a, T:b}` with
+sorted exclusions. The class returned for `authenticated` also covers concrete
+identities only; its point check additionally admits qualified actors, which
+cannot be exhaustively enumerated from a type alone.
+Each wildcard carries the identities excluded by the complete permission;
+subject sets retain their relation suffix and are separate from that class.
 
 The bare keyword `anonymous` matches only the canonical anonymous SubjectRef;
 `auth/anonymous:*` as a relationship wildcard also matches other concrete IDs
@@ -828,7 +843,6 @@ class Relationship(models.Model):
                 fields=[
                     "resource_type", "resource_id", "relation",
                     "subject_type", "subject_id", "optional_subject_relation",
-                    "caveat_name",
                 ],
                 name="rebac_relationship_uniq",
             ),
@@ -836,6 +850,8 @@ class Relationship(models.Model):
 ```
 
 **Frozen contract.** The shape mirrors `authzed.api.v1.Relationship` exactly. Renames are breaking. Indexes are critical (every permission statement that reads tuples uses them) and ship in the initial migration — never as a documentation step.
+
+**Identity and TOUCH.** A relationship is identified by resource type/id, relation, subject type/id and optional subject relation. Caveat name, context and expiration are metadata. `write_relationships` replaces all three on an existing identity (SpiceDB TOUCH); a repeated identity in one batch raises `ValueError`. `delete_relationship` removes that identity regardless of caveat. The migration collapses old duplicates to the highest `written_at_xid` (highest primary key breaks ties) before dropping the old unique constraint and logs retained/deleted row IDs at WARNING. Full removed records, including caveat, context and expiration, are available only at DEBUG; store those logs securely. The retained row can narrow access; back up the database, stop relationship writers and schedule a maintenance window for the constraint locks. Writes refuse non-canonical model-backed resource and subject IDs under every setting, exempting wildcard subjects. Validation uses the relationship write alias for native integer bounds and bounds model discovery by distinct types in a batch.
 
 **`caveat_key`.** A library-owned digest of the caveat name and the pinned context, empty for a tuple without a caveat. It is not part of the wire shape. Every supported write path writes it with the tuple, and statements select caveated tuples by it (see [Caveats](#caveats)).
 
@@ -894,6 +910,8 @@ returns denormalized wire-shaped dicts (`resource_type`, `resource_id`,
 `resource_fk` / `subject_fk` internally. `rebac.relationships.resolve_subjects`
 is the inverse model lookup for `SubjectRef`s whose object type maps to a
 registered Django model; unknown types and missing rows are omitted.
+`@rebac_subject` model registration also supplies model/identity mapping for
+permission read compilation and canonical subject-ID validation.
 
 **Why registry shape exists.**
 
@@ -973,7 +991,7 @@ class SchemaCaveat(models.Model):
 ]
 ```
 
-These rows are **read-only** to application code. They're populated by `manage.py rebac sync` and (for Tier 2 deltas) by `SchemaOverride` rows that mutate them indirectly.
+These rows are writable through their model instances and managers, including bulk writes. Their write owners serialize and validate policy changes and publish the policy revision. `schema_changes()` groups writes into one transaction. `manage.py rebac sync` populates the baseline; `SchemaOverride` rows supply Tier 2 deltas without changing baseline rows. Django admin presents baseline rows as read-only.
 
 ### `PackageManagedRecord` — Tier 1 provenance, the `noupdate` mechanism
 
@@ -1138,12 +1156,17 @@ class PermissionAuditEvent(models.Model):
     KIND_RELATIONSHIP_REVOKE = "rel.revoke"
     KIND_OVERRIDE_CREATE     = "override.create"
     KIND_OVERRIDE_DELETE     = "override.delete"
+    KIND_OVERRIDE_UPDATE     = "override.update"
     KIND_SCHEMA_SYNC         = "schema.sync"
     KIND_SUDO_BYPASS         = "sudo.bypass"
 
     kind               = models.CharField(max_length=32, choices=...)
     actor_subject_type = models.CharField(max_length=64)
     actor_subject_id   = models.CharField(max_length=64)
+    actor_subject_relation = models.CharField(max_length=64, blank=True)
+    origin_subject_type = models.CharField(max_length=64, blank=True)
+    origin_subject_id = models.CharField(max_length=64, blank=True)
+    origin_subject_relation = models.CharField(max_length=64, blank=True)
     target_repr        = models.CharField(max_length=512)
     before             = models.JSONField(null=True)
     after              = models.JSONField(null=True)
@@ -1151,7 +1174,22 @@ class PermissionAuditEvent(models.Model):
     occurred_at        = models.DateTimeField(auto_now_add=True, db_index=True)
 ```
 
-Written by every Tier 2 / Tier 3 mutation and every effective public bypass.
+Every row records the actor the action was decided for and the ambient origin,
+including subject relations. An absent actor or origin is stored as empty strings;
+older rows have empty origin fields because their origin cannot be recovered.
+Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
+Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
+
+Audited entry points are the top-level relationship write/delete helpers,
+identity cleanup after model deletion, `sync --prune-stale` tuple retirement,
+SchemaOverride create/update/delete (including queryset update and bulk_update),
+and effective public bypasses. Override events contain stored before/after values.
+Policy model managers emit one `schema.sync` event per changed outer write-owner
+transaction, including a `schema_changes()` block. `rebac sync` emits one such row
+when it changes policy, none for `--check` or an unchanged sync. These events are
+written inside the policy transaction and roll back with it. Backend relationship
+methods and direct relationship model writes are low-level, unaudited entry points;
+use the top-level helpers for an audit trail. Top-level relationship helpers write audit rows inside the relationship transaction, so an audit failure rolls back the mutation. TOUCH records the stored before/after caveat name, context and expiration; revoke records the removed metadata. Cleanup captures both identities in one query and inserts audit events in bounded batches.
 Queryset bypasses are audited at the first evaluation or write of any
 queryset derived from the `sudo()` or `system_context()` call, once per actor
 and evaluator scope; instance bypasses at the first validation, check or write
@@ -1248,9 +1286,9 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_ALLOW_SUDO` | `True` | `bool` | Globally disable the request-path `sudo()` bypass. Strict tenants set `False`. **Does NOT gate `system_context()`** — framework-owned jobs (migrations, fixture seeders, asset loaders) must still be able to bypass even on strict tenants; the two surfaces are deliberately split. Every block-scoped `system_context()` entry still emits a `KIND_SUDO_BYPASS` audit row, same as block-scoped `sudo()`. |
 | `REBAC_AUTHENTICATION_MIDDLEWARE` | `"django.contrib.auth.middleware.AuthenticationMiddleware"` | `str` | Middleware path that populates `request.user`. `rebac.middleware.ActorMiddleware` must appear after this path. Frameworks that replace Django's stock auth middleware set this to their canonical middleware. |
 | `REBAC_ACTOR_RESOLVER` | `"rebac.actors.default_resolver"` | `str` | Dotted-path callable that resolves `request → SubjectRef`. Override for custom identity layers (e.g., agent grants). |
-| `REBAC_MCP_ACTOR_RESOLVER` | `"rebac.mcp.default_actor_resolver"` | `str` | Dotted-path callable resolving an MCP request `Context → SubjectRef`, consulted before ambient `current_actor()`. The default reads a canonical `SubjectRef` string from trusted server-populated `ctx.request_context.meta["actor_subject"]`. Invalid explicit identity fails closed. |
+| `REBAC_MCP_ACTOR_RESOLVER` | `"rebac.mcp.default_actor_resolver"` | `str` | Dotted-path callable `Context → SubjectRef | None`, consulted only without an ambient transport actor. The default declines. `rebac.mcp.metadata_actor_resolver` is an explicit opt-in for server-authenticated metadata. |
 | `REBAC_TYPE_PREFIX` | `""` | `str` \| `None` | Optional prefix for all generated resource types (multi-tenant SaaS). |
-| `REBAC_SUPERUSER_BYPASS` | `True` | `bool` | If `True`, active superusers short-circuit `has_perm`; `ActorMiddleware` opens `sudo("superuser-bypass")` only when the resolver returns that user's own subject. Each elevated request emits a `KIND_SUDO_BYPASS` audit row. Suppressed when `REBAC_ALLOW_SUDO = False`. Strict tenants set this to `False`. |
+| `REBAC_SUPERUSER_BYPASS` | `True` | `bool` | If `True`, active superusers short-circuit `has_perm`; `ActorMiddleware` opens `sudo("superuser-bypass")` only when the resolver returns that user's own subject. Each elevated request emits a `KIND_SUDO_BYPASS` audit row. The middleware bypass is suppressed when `REBAC_ALLOW_SUDO = False`; the `has_perm` superuser short-circuit is not. `system_context()` is also unaffected. Strict tenants set this to `False`. |
 | `REBAC_USER_TYPE` | `"auth/user"` | `str` | Subject type of the installed user model when that model declares no `rebac_resource_type` of its own; `user_subject_type()` applies `REBAC_TYPE_PREFIX`. |
 | `REBAC_GROUP_TYPE` | `"auth/group"` | `str` | Subject type of `django.contrib.auth.models.Group` instances passed as actors. |
 | `REBAC_ANONYMOUS_TYPE` | `"auth/anonymous"` | `str` | Subject type of the anonymous actor (`anonymous_actor()`, the `anonymous` schema keyword, the `auth/anonymous:*` wildcard). |
@@ -1269,7 +1307,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
 | `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising. `True`: always, without the check. |
-| `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored id of an integer identity is converted to its key by the cast alone. A relationship row whose id is not canonical then makes PostgreSQL raise on the statement. |
+| `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
 | `REBAC_ZOOKIE_TRANSPORT` | `"none"` | `"none"` \| `"header"` \| `"session"` | Optional cross-request transport for the current Zookie. |
 | `REBAC_ZOOKIE_HEADER_NAME` | `"X-Rebac-Zookie"` | `str` | Header name used when `REBAC_ZOOKIE_TRANSPORT = "header"`. |
 | `REBAC_ZOOKIE_SESSION_KEY` | `"_rebac_zookie"` | `str` | Session key used when `REBAC_ZOOKIE_TRANSPORT = "session"`. |
@@ -1388,6 +1426,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
+| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals produce one error with an upgrade hint. `rebac sync` validates sources and defers the stored-schema check to repair the baseline without `--skip-checks`; other errors still block it. |
+| `rebac.E030` | Error | Transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -1401,6 +1441,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
+| `rebac.W018` | Warning | An identified DRF URL lacks identity on an admitted permission branch. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. Dynamically hidden targets cannot be reported. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -1414,6 +1455,10 @@ Users silence individual checks via Django's `SILENCED_SYSTEM_CHECKS = ["rebac.W
 ---
 
 ## Authorization backend
+
+Inactive Django users still resolve as actors. `RebacBackend.has_perm` denies
+inactive users; direct checks and actor-scoped querysets use their subject
+identity. Keeping inactive users out of requests is the authentication layer’s responsibility.
 
 `RebacBackend` does not authenticate; it routes Django permission checks into
 REBAC. Inactive users deny. For a concrete object, `has_perm(user, perm, obj)`
@@ -1465,7 +1510,7 @@ No permission statement is issued on any of these paths, and no bypass audit row
 **Superuser bypass.** Preserved by default for operational ergonomics. When `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
 
 1. `RebacBackend.has_perm(user, perm[, obj])` returns `True` immediately (this section's existing behaviour). Used by Django admin's "can the user see this row / use this app" probes.
-2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so `Model.objects.with_actor(superuser).filter(...)` returns every row instead of being narrowed by `accessible()`. This matches the legacy contrib.auth contract that admin sees everything *at the QuerySet layer*, not just at the `has_perm` layer — without it, admin changelist queries would silently filter to "rows the superuser has an explicit relationship to", which is almost never what's wanted.
+2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so ambient querysets such as `Model.objects.all()` bypass row scoping. An explicit `Model.objects.with_actor(superuser)` remains scoped to that actor, as does `RebacFilterBackend`; an explicit actor takes priority over ambient sudo.
 
 The middleware path routes through the public `sudo()` API, so each elevated request emits a `KIND_SUDO_BYPASS` audit row (consistent with the strict-mode invariant that bypasses are auditable) and obeys `REBAC_ALLOW_SUDO` — when sudo is globally disabled, the middleware short-circuit is suppressed too (fail-closed: a tenant that turned sudo off shouldn't get an implicit superuser elevation). Strict tenants disable both surfaces by setting `REBAC_SUPERUSER_BYPASS = False`.
 
@@ -1538,7 +1583,7 @@ class LocalBackend:
         context:      dict | None = None,
         consistency:  Consistency | None = None,
         at_zookie:    Zookie | None = None,
-    ) -> Iterable[SubjectRef]:
+    ) -> Iterable[SubjectRef | WildcardSubject]:
         """Reverse: who has `action` on this resource?
            Powers share-with-user search and audit views."""
 
@@ -1552,12 +1597,12 @@ class LocalBackend:
         semantics — an empty value means "don't filter on this column"."""
 
     def delete_relationship(self, tuple_: RelationshipTuple) -> Zookie:
-        """Atomically delete one tuple shape (exact-match on every field).
+        """Atomically delete one relationship identity, ignoring caveat metadata.
 
         Diverges from authzed.api.v1 by intent: SpiceDB expresses
         tuple-shaped deletes via ``WriteRelationships`` with
         ``OPERATION_DELETE``. Adding a dedicated verb keeps the local
-        ergonomics — empty ``optional_subject_relation`` / ``caveat_name``
+        ergonomics — empty ``optional_subject_relation``
         as exact values rather than wildcards — without forcing every
         caller to construct an updates-with-operation list."""
 
@@ -1578,11 +1623,28 @@ path. A depth-uncertain candidate counts as not held rather than raising as
 uses `queryset_filter()` and its compiled predicate.
 
 `CheckResult` carries the three-state result, missing caveat parameters and an
-optional `reason`. Unknown resource types and actions preserve their diagnostic
-reason. Callers may retry conditional results with additional context.
+optional `reason`. Unknown resource types and actions, and denials for unknown
+subject types, preserve their diagnostic reason. Callers may retry conditional results with additional context.
+The built-in anonymous actor is not an unknown type. An undeclared subject type
+on a cyclic row receives the diagnostic denial instead of a depth error.
 For caveats, a declared parameter with a `None` value is missing even when
-its key exists. A CEL lookup or function failure after all declared parameters
-are supplied raises `CaveatUnsupportedError`; it is not a missing parameter.
+its key exists. Missing parameters are explicitly bound as unknown, even when
+their names also denote CEL types or functions (`type`, `int`, `size`, etc.).
+CEL reserved words and parameters that cel-python cannot bind, such as the
+package prefix `google`, are refused at schema load with an error naming the
+parameter. `any`, map and list parameters, including nested values, are
+converted from JSON to CEL values. Declared collection element types are
+checked recursively. Booleans and strings require their JSON types; numbers
+accept numeric values and decimal strings, with integral values required for
+`int` and `uint`. Bytes require base64 strings, timestamps require RFC 3339
+strings, and durations require Go duration strings (hours through nanoseconds).
+Invalid values raise `CaveatUnsupportedError`, even in an unused branch.
+Creating a CEL environment preserves the application's recursion limit.
+With all inputs supplied, a CEL lookup or function failure raises
+`CaveatUnsupportedError` unless a decided Boolean branch discards it; it is not
+a missing parameter. Full and partial
+contexts use the same evaluator: a decided `&&`/`||` branch discards errors in
+the other branch, including errors inside macros.
 Schema validation compiles CEL with cel-python and walks its syntax tree to
 reject free identifier roots absent from the caveat's declared parameter list,
 leading-dot identifiers, non-bare macro binders, and unsupported `reduce`.
@@ -1622,14 +1684,16 @@ overlay::
 
 Arrow hops walk into the (real) target via the active backend's
 ``check_access`` (answered by the compiled predicate), so all post-hop evaluation reuses the canonical
-semantics — caveat-conditional outcomes propagate as
+semantics. The right operand of an intersection and the whole excluded
+expression carry constraint mode across virtual relations, subject sets and
+arrows: their wildcards cover qualified actors of the same type. A granting
+wildcard still excludes qualified actors. Caveat-conditional outcomes propagate as
 ``CONDITIONAL_PERMISSION`` with the union of missing caveat
 parameters. The dispatch (operator precedence, sub-permission cycle
 detection, ``anonymous`` / ``authenticated`` built-ins, tri-state
 combinators, ``REBAC_DEPTH_LIMIT``) uses ``rebac.schema.walker``. Persisted
-checks, including caveated checks, use the compiler; a frozen copy of an
-earlier scalar walker (`tests/reference_oracle.py`) serves only as a test
-oracle.
+checks, including caveated checks, use the compiler. The public preflight
+observations in `spec/test_preflight_semantics.py` compare with SpiceDB.
 
 Unfiltered const-backed relations are injected into the virtual overlay from the
 schema. If a new `blog/post` declares `relation admin: platform/role //
@@ -2003,14 +2067,23 @@ alternative. Its subject admits the actor when the subject is:
 
 - the actor itself, for an actor without a relation suffix;
 - the wildcard of the actor's type, when the relation declares it and the
-  actor has no relation suffix;
-- a subject set `T:s#rel`, when the actor holds `rel` on `T:s` or is that
-  subject set itself.
+  actor has no relation suffix, except in the required right intersection operand or excluded
+  expressions, where it also covers qualified actors of the same type;
+- a subject set `T:s#rel`, when the actor holds `rel` on `T:s`.
+
+A subject-set actor `T:s#rel` holds the declared relation or permission `rel` on `T:s`,
+without a stored tuple. This base case applies on every path: direct checks,
+computed permissions, arrows and exclusions. It does not grant a different
+relation or an object of another type or id.
 
 The third case is the arrow mechanism applied to a relation. Where the set
 is a stored relation, membership is compiled as a tuple-table predicate
 inside the same statement; nested sets are a recursive CTE followed to a fixed
-point.
+point. Residual caveat provenance uses an iterative worklist over reached
+(object, relation) nodes, memoizing each node and propagating changes to its
+predecessors. Chain length does not grow the Python stack. A profile prunes a
+component only if it has no key for it and all external seeds are decidable
+from stored membership.
 
 The compiler reads model rows through `_base_manager` and applies no
 application filter, so soft-deleted rows are read like any other.
@@ -2075,8 +2148,8 @@ with two deliberate exceptions, in both of which the SQL is Django's own:
    about ten times and depends only on the identity field, the direction and
    the connection. Django compiles that guard once around a placeholder; each
    use compiles its own expression once and takes the placeholder's
-   positions. `tests/test_codec_cache.py` pins the cached SQL and parameters
-   equal to the uncached ones for integer, text and UUID identities.
+   positions. Public canonical-identity behavior is covered by
+   `spec/test_security_relationships.py`; the old SQL-cache unit pins are retired.
 
 #### Inline permission scopes
 
@@ -2196,12 +2269,9 @@ module that uses django-cte's private API. It owns JIT mixin construction,
 from `generate_cte_sql` (including `QJoin`/empty-left-join handling). Frozen
 Django-produced bodies still go through public `CTE`/`with_cte` for prefix
 rendering. django-cte is constrained to `>=5.0.1,<5.1`, tested on 5.0.1.
-`tests/test_cte_adapter.py` pins token-normalised source for `jitmixin`, `query`,
-`join` and `cte`, and the final compiler MRO (audit before statement before CTE);
-`tests/test_compile_ctes.py` covers application CTEs, UNION column
-names, empty left joins, EXPLAIN, parameters, mutation state and pickle
-round-trips. These pins protect this repository's tested lockfile; consumers can
-resolve another 5.0.x patch without running them. On each assembled-SQL cache
+The source-snapshot and compiler-MRO unit pins were retired with the legacy
+suite; public read behavior is observed in `spec/test_read_surfaces.py` and
+`spec/test_databases.py`. On each assembled-SQL cache
 miss, a runtime guard verifies definition order, parameter order and the
 unchanged body suffix, raising `SchemaError` if django-cte changes that contract.
 The minimal upstream seam needed is a public, per-query compilation
@@ -2825,7 +2895,7 @@ Only that ordinary path answers NO, CONDITIONAL or a depth error. A stale choice
 work but cannot be the reason an executed concrete single check denies.
 
 The soundness contract is the existing tested implication from a model-row LOWER to a point LOWER
-at that row's canonical id (`tests/reference_harness.py::assert_scope_matches`). `held`, `held_many`
+at that row's canonical id (`spec/test_read_surfaces.py`). `held`, `held_many`
 and queryset writes already authorize this way. The known nullable `_flat_self_fk` discrepancy makes
 the scope narrower; this check recovers on its miss. No point compiler receives new facts, and no
 point statement key or decision cache changes. An unsupported identity raises `rebac.E014` on an
@@ -2865,6 +2935,19 @@ policy deadlines. Model-backed enumeration without caveat context uses the
 parametric scope path instead. Neither path refreshes an already bound predicate
 just because time passes.
 
+#### Schema admission
+
+Every allowed subject type must be declared in the effective schema. App
+fragments may refer to definitions in other apps; after assembly, `rebac sync`,
+`rebac check` and `rebac build-zed` refuse unresolved types. Public
+`validate_schema(schema)` validates an effective schema; fragment consumers
+can pass `allow_undefined_types=True` and validate again after assembly.
+Validation also
+refuses wildcard-bearing relations included through another subject set, with
+SpiceDB's exemption for references between relations of the same type, and arrows whose left-hand relation
+admits a wildcard. Use an arrow to a wildcard-bearing relation instead of a
+subject-set inclusion. The source system check reports these as `rebac.E029`.
+
 #### Recursion
 
 A node is recursive when it lies on a cycle of the policy's dependency graph
@@ -2885,7 +2968,7 @@ from the schema as its least fixed point and consumes no depth.
 
 | Recursive shape | Statement | Upper bound adds |
 |---|---|---|
-| A relation whose subject set is itself (nested groups) | A recursive CTE follows the sets that hold the actor directly and every set that contains them, to a fixed point. The closure starts from the actor, so it is the actor's own. | Nothing: the closure is exact, data cycles included. |
+| A component made only of stored subject-set relations (nested groups, including several types) | One recursive CTE carries type, id and relation, starts from direct membership and membership in subject sets outside the component, and follows containment to a fixed point. Multiple internal edges are allowed. | Nothing: the component's closure is exact, data cycles included, independently of `REBAC_DEPTH_LIMIT`. |
 | `p = base + parent->p` over a self foreign key | The row inherits when it, or one of its nearest `REBAC_DEPTH_LIMIT` ancestors, holds `base`: a chain of joins on the parent column, with `base` tested once against all of them. Arrows of `base` to a like-named permission of another type (`drive->read`) are not recursive arms. | The row has more than `REBAC_DEPTH_LIMIT` ancestors. |
 | `p = base + parent->p` over another backed path to the same model (reverse, many-to-many, filtered) | The rows that hold `base`, then the rows whose path reaches the level below. | One more hop reaches a row outside the closure. |
 | `p = base + parent->p` over a stored relation | The resources of the edges whose subject holds `base`, then the resources of the edges above them. | One more hop reaches an object outside the closure. |
@@ -2914,7 +2997,7 @@ The contract:
   `folder#view = viewer + project->access` with `project#access = member +
   folder->view` is the nested shape. Over a data cycle a check that is not
   granted within the bound raises instead of answering `NO`
-  (`tests/test_compile_regressions.py` pins it as an expected failure).
+  (`spec/test_divergences.py::test_d2_data_cycles` observes this refusal).
 
 A recursive component is refused in two cases:
 
@@ -2958,9 +3041,13 @@ A backed relation carries no caveat, so conditions exist only on tuples. A
 statement cannot evaluate CEL. When a caveated relation is in reach of the
 permission being evaluated, through references, arrows and subject sets, the
 operation reads the distinct caveat instances of those relations in one
-query: name, pinned context and `caveat_key`. It decides each instance in
+query: name, pinned context and `caveat_key`. For a fixed actor, a compiled
+upper bound first excludes direct rows for other actors and subject-set or
+arrow targets that cannot contain that actor. A correlated actor column needs
+all candidate instances. It decides each remaining instance in
 Python against the pinned and the supplied context, and binds the decided
-keys into the statement:
+keys into the statement. Large key sets use one delimited text value and
+Django's string-position expression, avoiding a SQL parameter per key:
 
 - a tuple is in a **lower** bound when it has no caveat or its key was
   decided true;
@@ -2990,7 +3077,7 @@ needs one is not in its lower bound.
 | `check_bulk_permissions()` | The answers of `check_access()`, with the work shared: see [Bulk checks](#bulk-checks). |
 | Queryset scope (`queryset_filter()`) | `Model.filter(holds(key, At(type, identity column, identity field, row=True), LOWER))`, with every arrow and subject set inline. |
 | `accessible()` | The lower bound over each part of the type's universe: the model's rows, the ids that tuples name at either end, constant targets, attribute containers, and field-backed targets whose model stores no rows. Wildcard and empty ids are excluded and the result is deduplicated. |
-| `lookup_subjects()` | Candidates are the subjects that tuples, backed columns and constants name on a path from the one resource; each is tested by its own point check, so the cost grows with the number of candidates. To ask about subjects already in hand, use `check_bulk_permissions()`. |
+| `lookup_subjects()` | Concrete subjects and subject sets are `SubjectRef` values. Wildcard classes are `WildcardSubject(subject_type=T, excluded=frozenset(...))`; the exclusions are concrete `SubjectRef` identities, and the class covers no subject-set actor. Candidate identities include both operands of exclusions and intersections; compiled lower-bound checks decide their membership. For qualified identities, the additional subject-lookup bound in the divergence list also applies. A fresh, unnamed concrete identity decides the rest of a wildcard class, never a check of `T:*` as an actor. Conditional members are omitted or excluded. Cost grows with the identities named on paths from this resource; to ask about subjects already in hand, use `check_bulk_permissions()`. |
 | Model-level check (empty resource id) | A row-independent grant, or any accessible identity of the type. |
 | `grants_all()` | The lower bound at the empty id: only a row-independent arm can hold there. False for a permission with an exclusion on the row (in its expression or one it names on the same type): a row-specific fact can take it from one row. |
 | Backed-edge write gate | `write` on the affected declaring rows. More than four ids that are rows of the type's model are tested by one scoped statement per 500 ids; the others by the lower bound, one by one. |
@@ -3009,6 +3096,40 @@ set does not depend on the order of arms, rows or tuples. When nothing is
 left undecided the answer is `NO`: a change observed between the statements
 cannot become an allow.
 
+Each residual has a hard budget of 100,000 nonterminal Boolean diagram nodes
+and 200,000 distinct uncached Boolean reductions. Only new nodes and new
+reductions consume these limits; row reads, graph visits, terminal operations
+and cached reductions do not. Rows for other actors and unreachable subject-set
+or arrow targets consume no diagram nodes. Compiled upper bounds remove those
+targets together, without a statement per target. Each exact stored membership
+component reads its actor-relevant edges in one compiled query and reuses those
+rows throughout the residual, rather than rebuilding the closure at each group.
+Conditions are reduced only
+after their target contributes a nonzero residual. Membership, arrow targets
+and subject enumeration have distinct row caches; enumeration remains unfiltered.
+Exhaustion raises
+`PermissionDepthExceeded`, in point checks, bulk checks and preflight hops
+alike; it never becomes an allow or a guessed denial. This bound also applies
+to intermediate diagrams in exact stored subject-set components with many
+independent caveats. Data other users write on a reached path can enlarge those
+diagrams and trigger the refusal; this is not a schema-only limit. It is
+independent of `REBAC_DEPTH_LIMIT` and the read mechanism settings. Enumeration
+still returns its compiled definite lower bound without running a residual.
+The Boolean row helper used by Django auth and DRF catches this refusal and
+returns `False`. `RebacPermission.has_object_permission` therefore denies;
+an authenticated DRF detail request checked this way receives HTTP 403, not a
+server error. A resource omitted earlier by queryset scoping receives HTTP 404.
+
+Partial CEL contexts are evaluated before classifying a caveat as conditional.
+For example, `a && b` with `a=false` denies, and `a || b` with `a=true` allows
+without `b`. Missing names come only from the remaining undecided expression:
+`(a && b) || c` with `a=false` needs `c`, not `b`. Pinned context still wins,
+and a pinned or supplied `None` still means missing.
+The evaluator uses cel-python's `Evaluator`, activation and macro internals;
+the caveats extra requires `cel-python>=0.5,<0.6`. Version 0.4 can incorrectly
+grant when a macro operand errors. The upper bound excludes
+the next unverified minor release after 0.5.
+
 A type whose model is unmanaged has no table the library reads without being
 asked to: its objects are the ones that tuples, constants and backings name,
 as for a type with no model. A backing that names a column of an unmanaged
@@ -3017,7 +3138,7 @@ model still reads it.
 ##### Bulk checks
 
 `check_bulk_permissions()` shares one policy and the caveat verdicts
-of items with the same permission and context. Up to 50 lower-bound checks
+of items with the same actor, permission and context. Up to 50 lower-bound checks
 are columns of one SQL statement over the generation row. The items that
 remain undecided receive upper-bound and depth probes. A batch is split
 when its SQL text exceeds about 64 KB; each predicate retains its actor
@@ -3060,15 +3181,6 @@ related-manager wrappers and the explicit-sender receivers.
   a column the policy reads) and write exactly those rows by key, 5,000 keys
   per statement. A row that starts matching the caller's filter in between
   is neither gated nor written. A denied row denies the whole statement.
-- **Database-level deletes.** Django 6.1's `DB_CASCADE`, `DB_SET_NULL` and
-  `DB_SET_DEFAULT` run inside the database: the collector skips the dependent
-  rows, which therefore send no `pre_delete` / `post_delete` and pass no gate.
-  A resource or tracked row that `DB_CASCADE` removes gets no identity
-  cleanup; a column that `DB_SET_NULL` or `DB_SET_DEFAULT` changes is written
-  without the `write` check of invariant 5d, even when a backing reads it.
-  Pinned as an expected failure for proposal 0011
-  (`tests/test_security_proposal_0011.py`); relations the policy reads use the
-  Python-level `on_delete` options until the gate moves to the compilers.
 - **Tuple writes.** `write_relationships()` validates every tuple against
   the effective schema and saves the rows in one transaction; model save
   signals run for each row. `delete_relationships()` and queryset deletes on
@@ -3083,14 +3195,89 @@ related-manager wrappers and the explicit-sender receivers.
   either end, so a reused identity does not inherit a grant.
 - **Third-party models** listed in `REBAC_TRACKED_MODELS`, and the configured
   User and Group models, are gated on instance saves by an explicit-sender
-  `pre_save` receiver. Their queryset `update()`, `bulk_create()` and
-  `bulk_update()` are not gated, and neither is the delete of the row itself,
-  by instance or by queryset: the edges its own columns back go with it
-  unchecked. A delete is still refused for what it reaches: each resource row
-  the collector deletes with it is checked for `delete`, and each row whose
-  watched foreign key the collector sets to NULL is gated as a write of that
-  column, both under the ambient actor. The library opens no transaction
+  `pre_save` receiver, and on instance and queryset deletes by an
+  explicit-sender `pre_delete` receiver (below). No owner collects such a
+  delete, so the receiver gates it at the first row Django signals, inside
+  Django's delete transaction and before any write: it collects the delete
+  again from its origin and gates that collection as one batch, under the
+  ambient actor, for what it changes and reaches. Each resource row the
+  collector deletes with it is checked for `delete`, one check per model.
+  The second collection applies only `CASCADE` and `DB_CASCADE`: a `SET()`
+  callable or a callable default runs once, in Django's own collection.
+  Their queryset `update()`, `bulk_create()` and `bulk_update()` are not
+  gated: Django's own querysets write them. The library opens no transaction
   around their saves; the gate locks the row only when the caller is in one.
+- **Models a value-writing `on_delete` points at.** Django applies
+  `SET_NULL`, `SET_DEFAULT`, `SET()` and a custom handler to the dependants
+  as an update, and the database applies `DB_SET_NULL` and `DB_SET_DEFAULT`,
+  with no signal for the dependant rows. When the app registry is ready, the
+  `pre_delete` receiver above is connected to every model that a foreign key
+  with one of these `on_delete` points at, and to its proxies, whether or not
+  the model is User, Group or in `REBAC_TRACKED_MODELS`: a `@rebac_subject`
+  model no setting tracks included. No setting is needed. The models are read
+  from the registry's foreign keys; the policy in force when the delete runs
+  decides which columns are watched. Their deletes are gated as a
+  third-party row's; their saves are not, unless the model is tracked.
+
+**Backed-edge gates.** Every path below applies invariant 5d before the write,
+under the actor named, and refuses the whole statement when one affected row
+is denied. "Declaring rows" are the rows of every type whose backing reads
+the changed column or through row, for the old and the new edge.
+
+| Write | Owner | Actor | Checked before the write |
+|---|---|---|---|
+| `delete()` of a `RebacMixin` or `RebacTrackedMixin` instance or queryset, and a tracked base manager's `delete()` | `mixins.delete_collected`: Django's collector, collection forced for the rows a gate reads (`signals._GateCollector`, below), then `signals._gate_collection`, before `pre_delete` | the delete's: the instance's or queryset's pin, else ambient | declaring rows of every collected row (root, CASCADE rows, `DB_CASCADE` rows a gate reads, MTI parents, through rows), each for the columns of its own table, except resources the same delete removes; `delete` on collected resource rows as before, which a `RebacMixin` model's base manager skips |
+| `SET_NULL`, `SET_DEFAULT` and `SET(...)` of a watched column, in a delete an owner collects | `_gate_collection`: the rows the update selects are read now and the update is frozen to them, so Django writes exactly those rows by key | the delete's | declaring rows, for the value the collector computed; an expression value is refused |
+| `DB_SET_NULL` of a watched column | `_gate_collection` makes it a collector `SET_NULL`, written by the ORM before the parent row goes | the delete's | as `SET_NULL` |
+| `DB_SET_DEFAULT` of a watched column | `_gate_collection` | — | refused while dependant rows exist: the database computes the value |
+| `delete()` of a third-party row (User, Group, `REBAC_TRACKED_MODELS`) or of a model a value-writing `on_delete` points at (`signals._connect_value_targets`), and rows a collection no owner started reaches | explicit-sender `pre_delete`: at the first row Django signals, the delete is collected again from its origin, applying only `CASCADE` and `DB_CASCADE`, and gated as one batch (`signals._gate_unowned_row`); a row the batch does not hold is gated on its own | ambient | declaring rows of every collected row, except resources the same delete removes; `delete` on collected resource rows, one check per model; `SET_NULL`, `SET(value)`, `SET_DEFAULT` of a constant default and `DB_SET_NULL` of a watched column as that update; refused while `SET()` of a callable, `SET_DEFAULT` of a callable default, another handler or `DB_SET_DEFAULT` would change a watched column, or `DB_CASCADE` would remove a resource row, a watched row, or a row with such dependants |
+| reverse FK and GenericRelation `add()`, `remove()`, `set()`, `clear()`, both `bulk` modes | the related manager, run with its instance's pin as the ambient actor and no ambient `sudo()`; the base manager's `update()` | the instance's pin, else ambient; never an instance's `sudo()` | the moved rows' own `write` and the declaring rows; a GenericForeignKey edge is not moved under an actor |
+| base-manager `update()` of a watched column, foreign key or scalar | `TrackedQuerySet.update` | ambient | the rows' own `write` (resource models) and the declaring rows |
+| base-manager `bulk_create()`, a `RebacMixin` model's included | `TrackedQuerySet.bulk_create` | ambient (a `RebacMixin` row's own pin) | declaring rows of each inserted row; an upsert whose `update_fields` name a watched column is refused unless bypassed; no `create` check |
+| queryset `update()` assigning an expression to a watched column (a `Case`, `F()`, an annotation, a subquery) | `signals._gate_backed_update` | the statement's | the value the database computes for each row, read in a `SELECT` of the statement after its rows are locked; the `UPDATE` writes exactly those values (below) |
+| M2M related manager `add()`, `remove()`, `set()`, `clear()`, from either side, a multi-table child or a symmetrical self-M2M (both mirror rows) | the related-manager wrapper, and `m2m_changed` for rows a consumer handler writes; the call runs with the instance's pin as the ambient actor and no ambient `sudo()` | the instance's pin, else ambient | `write` on the owner row and the declaring rows, by through pair |
+| `bulk_create()`, `update()`, `delete()` through an auto-created through model's `objects` or `_base_manager` | `TrackedQuerySet` | ambient | as the related manager |
+| `create()`, `save()`, `get_or_create()` and instance `delete()` of an auto-created through model | `save_base` and `delete` installed on the through model, which Django sends no signals for | ambient | as the related manager |
+| tracked source instance `save()`, `bulk_create()`, `bulk_update()` | `RebacTrackedMixin.save_base`, `TrackedQuerySet` | ambient (a `RebacMixin` instance's own pin) | declaring rows |
+
+An expression assigned to a watched column is decided on the database's
+answer, not on a reading of the expression in Python. The owner reads the
+statement's keyed rows under a row lock, selects each row's value with the
+statement's own query (its filters, annotations and aliases), checks the
+declaring rows for that value, and writes it as `Case(When(pk=…,
+then=Value(…)))`, the shape of Django's `bulk_update()`, with the stored value
+for any other row. Arm order, negation, `F("pk")`, a pk given as a string or
+a `Value`, and type coercion therefore follow the database, and the `UPDATE`
+evaluates nothing the gate did not decide on. A literal value is checked on
+every keyed row without that `SELECT`. Django's refusal of joined references
+in an update applies first.
+
+The gates add statements to a write, and only to a write that changes what a
+backing reads: the selection of the statement's keys, the stored values read
+under a lock, one `SELECT` per 5,000 rows for an expression assigned to a
+watched column, the declaring rows found by backing path, and one compiled
+permission check per declaring type. A delete gates its collection as one
+batch, whatever the number of rows. It collects the rows Django could
+otherwise fast-delete or leave to a `DB_CASCADE` only where a gate or the
+removal of a deleted subject's tuples reads them (`signals._GateCollector`):
+rows of resource, subject and watched models, the through rows of an M2M
+whose owner type has permissions when they are reached from the other side
+(the owner row stays), and rows whose dependants' database `on_delete` a
+gate reads. Django loads those rows and deletes them by key, 100 to a
+statement. Any other row keeps Django's fast delete or `DB_CASCADE`. A delete
+no owner collects is collected a second time, once, at its first row.
+
+The collector's own writes and the consumer's `pre_delete` and
+`post_delete` receivers of a delete an owner collects run as the delete's
+actor, with no ambient `sudo()` in effect: a write such a receiver makes is
+gated as that actor's.
+
+A write to a proxy or a multi-table child is gated for the watched columns of
+every table its rows span: a child that changes a column of its parent's
+table changes the parent's edges. A delete removes the columns of each
+collected row's own table: a child's `delete(keep_parents=True)` is gated for
+the child's table, and a parent row a delete removes is collected and gated
+as a row of its own.
 
 **Policy writes.** The five policy models (definitions, relations,
 permissions, caveats and overrides), `rebac sync` and
@@ -3118,7 +3305,12 @@ transaction as well. A full `save()` writes the policy's columns back and so
 passes the locking gate. No gate locks the tuples or the other rows its
 decision reads, and writers of different rows share no lock. A grant revoked
 concurrently is not serialized with a write that was authorized before the
-revocation committed.
+revocation committed. A delete no owner collects is gated on the rows it
+collects again inside Django's delete transaction; Django collects an
+instance delete before it opens that transaction, and writes the dependants
+of a `SET_DEFAULT`, a `SET()` of a callable or another handler by the keys it
+collected then, so a dependant that stopped referring to the deleted row in
+between is written without a gate.
 
 A rule that must hold against concurrent writers, such as "a published row
 never changes", is the model's to enforce: lock the row before the check
@@ -3301,9 +3493,22 @@ a stronger order uses a stronger transaction protocol of its own.
 - Query plans on PostgreSQL tables of tens of millions of rows have not been
   verified. A trial at that scale is in progress, and this document makes no
   claim about its result.
-- Third-party tracked models are gated on instance saves only.
-- The gates inspect the ORM call, not the SQL (invariant 5d); the cases
-  pinned for proposals 0011 and 0013 remain open.
+- Third-party tracked models are gated on instance saves and deletes; their
+  queryset `update()`, `bulk_create()` and `bulk_update()` are not. An
+  untracked model that a value-writing `on_delete` points at is gated on
+  deletes only. A multi-table child's `delete(keep_parents=True)` that no
+  owner collects is gated as a delete that removes its parent rows too: the
+  receiver that gates it does not see `keep_parents`.
+- A delete that no owner collects is not seen at all when it starts at a
+  model with no `pre_delete` receiver (no write owner, not tracked, and no
+  foreign key with a value-writing `on_delete` points at it) and its
+  collection holds no row that has one: the rows its `DB_CASCADE` removes,
+  and its M2M rows, pass no gate, and the rows `DB_CASCADE` removes get no
+  identity cleanup. When a `CASCADE` collects a row that has a receiver
+  (owned, tracked, or of such a model), that receiver gates the whole
+  collection as a third-party delete is gated.
+- A type that names its write permission anything but `write` refuses its
+  backed-edge writes; there is no directive to name it.
 
 ### Schema introspection
 
@@ -3345,7 +3550,7 @@ The headline feature. By inclusion, every model operation is gated against the e
 ### What gets installed
 
 1. `objects = RebacManager.from_queryset(RebacQuerySet)()` replaces the default manager. A concrete model may override `objects` with a `RebacManager` subclass (`RebacManager.from_queryset(...)` keeps a custom queryset's methods, and under mypy's Django plugin its type; pyright sees the verbs `RebacManager` declares, typed on the model); any other default manager leaves the model's reads unscoped and `rebac.E024` reports it.
-2. `_default_manager` points at it; the base manager is an **owning, unscoped** manager. When the model declares none, the metaclass injects `_rebac_base = TrackedManager()` and names it in `base_manager_name`, even when consumers declare their own `Meta`. A model that declares `Meta.base_manager_name` keeps its manager, and so does a model whose parent model declares one: every parent model is read in base order, not only the first as in Django's own fallback, so listing `RebacMixin` first does not discard a base manager declared by an abstract parent. `base_manager_name = "_rebac_base"` on the model opts back into the injected one. A declared base manager must be built over a `TrackedQuerySet` subclass (`models.Manager.from_queryset(...)`); class creation raises `ImproperlyConfigured` otherwise, the scoped `RebacManager` included. It may add methods and refuse writes (an append-only queryset), but it must return every row: permission statements read a model's rows, and the write gates read their stored values, through `_base_manager`, so a base manager that filters rows would hide those rows from both. `rebac.E023` reports a declared base manager whose `get_queryset()` returns another queryset class or carries a filter. The base manager never applies actor scope to reads. Its writes that change a backed FK edge (reverse-FK `add(bulk=True)`, `update` of a watched FK) run the backed-edge gate of invariant 5d; an `update` of a watched scalar column through the base manager is not gated (proposal 0013), and collector `SET_NULL` rows are gated under the ambient actor only (proposal 0011).
+2. `_default_manager` points at it; the base manager is an **owning, unscoped** manager. When the model declares none, the metaclass injects `_rebac_base = TrackedManager()` and names it in `base_manager_name`, even when consumers declare their own `Meta`. A model that declares `Meta.base_manager_name` keeps its manager, and so does a model whose parent model declares one: every parent model is read in base order, not only the first as in Django's own fallback, so listing `RebacMixin` first does not discard a base manager declared by an abstract parent. `base_manager_name = "_rebac_base"` on the model opts back into the injected one. A declared base manager must be built over a `TrackedQuerySet` subclass (`models.Manager.from_queryset(...)`); class creation raises `ImproperlyConfigured` otherwise, the scoped `RebacManager` included. It may add methods and refuse writes (an append-only queryset), but it must return every row: permission statements read a model's rows, and the write gates read their stored values, through `_base_manager`, so a base manager that filters rows would hide those rows from both. `rebac.E023` reports a declared base manager whose `get_queryset()` returns another queryset class or carries a filter. The base manager never applies actor scope to reads. Its `update()` of a watched column, foreign key or scalar, and its `delete()` run invariant 5d's backed-edge gate under the ambient actor; its `delete()` does not check `delete`. A reverse FK `add(bulk=True)` writes through it under the related manager's pin, and a collector `SET_NULL` under the actor of the delete that started it.
    Inheriting `_rebac_base` through `class Meta(Parent.Meta)` does not opt back into the fallback: parent models are still searched for a declared manager. Only a `base_manager_name = "_rebac_base"` written on the model's own `Meta` selects that opt-in.
 3. `save_base` owner — create/write and field gates before consumer `pre_save` receivers.
 4. `delete` owner — root gate and a deletion ContextVar carrying the root actor/bypass for collector children; explicit-sender `pre_delete` gates those children only. Owners batch identity tuple cleanup.
@@ -3668,9 +3873,9 @@ tracked model's callable attribute named `actor` does not become an actor scope.
 | `instance.save()` (new instance) | `create` on the proposed row's forward relations | `save_base` projects the constructed candidate into `check_new`. |
 | `instance.check_access("create")` / `has_access("create")` (new instance) | `create` on the proposed row's forward relations | The same projection into `check_new`, on the instance as it is now: without a caveat context it is the decision the save gate makes on the same alias, so a caller can check before validating or saving. What `save()` prepares later (an override, Django's refresh of a related object saved after it was assigned) is not seen. A context the caller supplies is used, though `save()` supplies none; a `consistency` the backend refuses is refused, and the candidate's reads take none. It can answer `CONDITIONAL_PERMISSION`, and raises what the projection raises (an invalid field value, an unavailable related row, `SchemaError` or another error from `proposed_relationships()`), as the save gate would. Any other action on a new instance asks the model-level sentinel; a loaded instance is checked as the row it is. |
 | `instance.check_save(*, using=None, update_fields=None)` | What the instance's first save through `save()` with the same arguments meets at the gates | Runs `save()` itself (the model's override; Django's preparation: a deferred instance's loaded fields, the key of a related object saved after it was assigned, the checks on `update_fields`; the redacted rewrite; the gates: the create candidate, or `write`, `write__<field>` on changed fields, a moving edge, expression reads, redacted writes, and the backed-edge gate) inside a transaction on the write alias that it rolls back, and stops where Django would send `pre_save` and write. `HAS_PERMISSION` when that save passes the gates or writes nothing, `NO_PERMISSION` with the denial's reason otherwise, even when an override swallows the denial. Nothing is audited inside: the instance's own bypass is taken, and audited, before; another bypass is left for the real save; no denial is audited. Other model instances the override saves get back their primary key and state. Not covered: a second save of the instance in the same override, `pre_save`/`post_save` receivers, effects outside that transaction (another alias, a durable block, anything outside the database). A caller that runs validation with more access than the actor (unique checks under `system_context`) asks it first, so validation never answers for a save the gates would refuse. The verdict covers the fields the save writes: without `update_fields`, `save()` leaves the fields redacted at load out of the write, even when assigned, and the check passes without them. Such a caller excludes the fields the actor may not read from the validation (`instance.validate_unique(exclude=redacted_fields(instance))`), or it answers for values the actor can neither read nor write. |
-| `instance.delete()` | `delete` on the row | `RebacMixin.delete`; explicit-sender `pre_delete` checks collector children. |
-| `Model.objects.update(**kwargs)` | `write` on each affected row and every resource row whose backed FK edge changes | Under an actor the statement acts on the rows the queryset's scope admits (its action, `read` by default), the rows `count()` counts: a row outside the scope is not part of it, is neither checked nor written, and never causes a refusal. The primary keys of the rows in scope are selected; every one must be in the actor's `write` scope, and in `write__<field>` for a gated field it sets, or the update raises; exactly those rows are written, by key (see [Writes](#writes)). A backed FK update checks old and proposed source rows before SQL; expressions whose proposed FK cannot be resolved are refused. When the update touches a column the policy reads, the selected rows are gated from their stored values. Under an actor, `.distinct(*fields).update()` raises `TypeError`, as Django's `delete()` does: the rows `DISTINCT ON` selects are not the rows the UPDATE writes. |
-| `Model.objects.delete()` | `delete` on each row | The same rows: under an actor, those the queryset's scope admits, selected by primary key. Every one must be in the actor's `delete` scope, or the delete raises; exactly those rows are deleted, by key. Django's collector gathers the cascade first; every resource model it reaches outside those rows is checked for `delete` as one batch for the same actor before any row is removed. |
+| `instance.delete()` | `delete` on the row, and `write` on the declaring rows of every backed edge the collection changes | `RebacMixin.delete` and the collection owner, before any row is removed; explicit-sender `pre_delete` checks rows a collection no owner started reaches. |
+| `Model.objects.update(**kwargs)` | `write` on each affected row and every resource row whose backed FK edge changes | Under an actor the statement acts on the rows the queryset's scope admits (its action, `read` by default), the rows `count()` counts: a row outside the scope is not part of it, is neither checked nor written, and never causes a refusal. The primary keys of the rows in scope are selected; every one must be in the actor's `write` scope, and in `write__<field>` for a gated field it sets, or the update raises; exactly those rows are written, by key (see [Writes](#writes)). When the update touches a column the policy reads, the selected rows are gated from their stored values against the value each is assigned; an expression is decided on the value the database computes for each row, and that value is what the `UPDATE` writes (see [Writes](#writes)). A watched column of a multi-table parent assigned an expression through the child is refused. Under an actor, `.distinct(*fields).update()` raises `TypeError`, as Django's `delete()` does: the rows `DISTINCT ON` selects are not the rows the UPDATE writes. |
+| `Model.objects.delete()` | `delete` on each row, and `write` on the declaring rows of every backed edge the collection changes | The same rows: under an actor, those the queryset's scope admits, selected by primary key. Every one must be in the actor's `delete` scope, or the delete raises; exactly those rows are deleted, by key. Django's collector gathers the cascade first; every resource model it reaches outside those rows is checked for `delete` as one batch for the same actor before any row is removed. |
 
 For an automatically created M2M through table, a `RebacMixin` owner needs
 `write` on its row even if the table backs no relation. When the table is
@@ -3685,13 +3890,16 @@ the auto-created through model's `objects` manager (`bulk_create`, `update`,
 queryset `delete`) are gated; the related-manager wrapper exempts
 only the exact pairs it already gated, as inserts or deletes, so rows a
 consumer `m2m_changed` handler writes during the call are gated on their own.
-Instance-level through writes are not gated (proposal
-0011); writes through the through model's `_base_manager`, and a
-related-manager call from a multi-table child of the declaring model, are
-not gated (proposal 0013). Through gates use the changed FK pairs and
+Instance-level through `create`, `save`, `get_or_create` and `delete`, the
+through model's `_base_manager`, and related-manager calls from multi-table
+children apply the same gate. Auto-created through models skip Django signals,
+so the installed `save_base`/`delete` owners run before SQL. Through gates use the changed FK pairs and
 their source rows rather than the whole through table.
-The carrying actor wins over ambient context; instance sudo does not propagate
-to the related manager. Related-manager querysets read through the source
+The carrying actor wins over ambient context, an ambient `sudo()` included:
+the call runs as that actor with no ambient bypass in effect, so a write a
+consumer `m2m_changed` handler makes during it is gated as the carrying
+actor's. Instance sudo does not propagate to the related manager.
+Related-manager querysets read through the source
 instance's actor pin, including the current-member read in M2M
 `set(clear=False)`. The related manager transfers that pin only while building
 its own fresh queryset; Django's shared database-router `instance` hint never
@@ -3717,41 +3925,40 @@ actors on caller-supplied `Prefetch` querysets remain authoritative. Protected
 `rebac_select_related()` reads and projections with no actor and no sudo fail
 closed even when `REBAC_STRICT_MODE=False`: instance loading raises
 `MissingActorError`, and a related-field projection raises `PermissionDenied`.
-Without an actor, strict mode raises `MissingActorError`
-only if an affected resource type declares `write`. An unwatched through table
-without a REBAC owner needs no backed-edge gate. Signal-free `bulk_create`, `update`,
-`bulk_update`, and tracked deletes apply the same backed-column gate.
-`bulk_update`'s per-row literal `Case`/`When` values are resolved and checked;
-arbitrary ORM expressions for a proposed watched value are refused unless
-explicitly bypassed.
-Tracked-model `bulk_create(update_conflicts=True)` refuses updates to watched
-backing columns because the insert candidate cannot identify the old edge of a conflicting
-row; checked saves or explicit sudo are required.
-`RebacMixin._base_manager` remains an unscoped infrastructure write path.
-A reverse FK `add(bulk=True)` passes a related model value
-through that manager and is gated on the declaring resource before SQL, under
-the ambient actor: the actor pinned on the related manager's instance, the
-moved row's own `write`, and a block `sudo` over a pinned actor are not yet
-honoured there (proposal 0011).
+Without an actor, strict mode raises `MissingActorError` for a write that an
+affected type with permissions gates; an unwatched through table without a
+REBAC owner needs no gate. The backed-edge gate of every other write path,
+and the actor each one decides for, is listed under [Writes](#writes).
+Tracked-model and base-manager `bulk_create(update_conflicts=True)` refuses
+updates to watched backing columns, because the insert candidate cannot
+identify the old edge of a conflicting row; checked saves or explicit sudo are
+required.
 
-A `bulk_update` of a watched column is gated per statement. The owner selects
-the primary keys of the rows a statement writes, before its SQL, writes
-exactly those rows, and resolves each row's value from the `Case` in Python: every arm
-must be `When(pk=<literal>, then=Value(...))` with no default, the shape
-Django emits, so an arm with another condition, an expression result or a
-default is refused. An authorized update of more rows than `batch_size` is
-therefore not refused for rows written by an earlier batch. The resolution is
-an emulation of SQL and can be fooled: an arm whose condition is a negated
-`Q`, an `F("pk")`, or a pk spelled as a string or `Value` passes the shape
-check while SQL evaluates it first. Those cases are pinned as expected
-failures for proposal 0013, which gates from the statement's own `Query`;
-until then, `update()` with a hand-built `Case` on a watched column is an
-unsupported write on a model whose declaring type grants `write`.
+`RebacMixin._base_manager` reads every row, unscoped. Its writes to a watched
+column, foreign key or scalar, check the rows' own `write` and the declaring
+rows under the ambient actor; its `delete()` skips the `delete` check, as
+Django's infrastructure does, and keeps the backed-edge gate. Its
+`bulk_create()` checks no `create` and gates the watched columns of each row
+it inserts, under the ambient actor (a row's own pin); an upsert
+(`update_conflicts=True`) whose `update_fields` name a watched column is
+refused unless bypassed, as a tracked model's is. A reverse FK or
+GenericRelation `add(bulk=True)` writes through it under the related
+manager's pin, which outranks an ambient `sudo()`; the ambient state is
+restored when the call returns or raises.
 
-Write-expression read gates inspect the unresolved expression tree. A `Q`
-inside a `When`, and an `F()` over a destination annotation or alias, are not
-traversed, so literal SQL placed there reaches the write; also pinned for
-proposal 0013.
+A `bulk_update()` of a watched column, and an `update()` assigning any
+expression to one, are decided on the values the database computes for each
+row, as [Writes](#writes) describes: there is no reading of a `Case` in
+Python, so any arm shape is accepted and decided on its result. All of a
+`bulk_update()`'s batches run in one transaction, which a denied batch rolls
+back.
+
+Write-expression read guards inspect the expression as Django resolved it:
+a `Q` inside a `When` is a tree of lookups, and an `F()` over an annotation or
+an alias is that annotation. In a write to a model with gated fields,
+`RawSQL`, `extra()`, a caller-supplied SQL template and a subquery over gated
+fields are refused wherever they appear in that tree, by queryset `update()`
+and by instance `save()`.
 
 `QuerySet.explain()` applies the same actor scope as the query it describes.
 `RebacQuerySet.raw()` (also exposed on its manager by Django) cannot attach a REBAC scope to arbitrary SQL and therefore
@@ -3851,6 +4058,9 @@ Consumers inspect a loaded model's redaction state through
 models return an empty set; the accessor does not re-evaluate permissions or
 query the database. The `_rebac_redacted_fields` marker the table above names
 is what the accessor reads; read it through the accessor, not by name.
+`rebac.field_visibility.omitted_fields(instance) -> frozenset[str]` similarly
+returns fields a serializer should omit in `omit` mode, and an empty set for
+unmarked instances. Neither accessor runs queries.
 
 With field redaction enabled, annotations, aliases, and aggregates that read a
 protected column raise `PermissionDenied`: scalar SQL results cannot carry
@@ -4075,9 +4285,9 @@ write permission; save/delete owner checks and collector child gates still run.
 ```python
 class ActorMiddleware:
     """
-    Reads request.user (and optionally an X-Actor-Subject header) and
-    populates a ContextVar consulted by RebacManager when no explicit
-    .with_actor()/.sudo() is set on the queryset.
+    Starts anonymous with no sudo; resolves ordinary Django views at process_view.
+    DRF's permission hook resolves its authenticated request. RebacManager uses
+    the resulting ContextVar when no explicit .with_actor()/.sudo() is set.
     """
 ```
 
@@ -4093,7 +4303,22 @@ MIDDLEWARE = [
 ]
 ```
 
-The contextvar is exposed as `current_actor()` — works in async views, sync views, ASGI consumers, and DRF viewsets identically.
+The context variable is exposed as `current_actor()` in sync and async Django
+views. Actor resolution waits until `process_view`, when Django has resolved the
+URL. Ordinary Django views then use the configured resolver and own-subject
+superuser rule. DRF views start anonymous, without consulting session identity or
+entering session sudo; their permission hook installs the authenticated DRF
+identity (see [DRF](#drf)). Once installed, the identity persists through
+rendering, response middleware and exception handling; the middleware resets
+the actor and sudo when its response path finishes. From middleware entry until `process_view`, the actor is anonymous
+and sudo is cleared, including inherited ambient authority. Inner middleware and
+`handler404`/`handler500` before view resolution use anonymous policy in both
+strict and non-strict mode. Middleware outside `ActorMiddleware` must provide
+its own actor when reading protected rows.
+
+When `REBAC_ENABLED=False`, the middleware passes through without actor resolution,
+actor/sudo changes, evaluator or Zookie scopes. The DRF permission and filter
+hooks likewise pass through without resolving or installing an identity.
 
 The superuser request bypass applies only when the configured actor resolver
 returns that active superuser's own subject. A resolver returning an agent,
@@ -4305,13 +4530,99 @@ Outside Strawberry-Django, use `rebac_select_related()` and
 
 ### DRF
 
+Install `ActorMiddleware` after authentication middleware and put either
+`RebacPermission` or `RebacIdentity` in the view's permission classes.
+`RebacPermission` installs the actor and performs action/object checks;
+`RebacIdentity` always allows admission and only installs identity, for applications
+whose permissions are implemented elsewhere. A global default also covers views
+without explicit permission classes:
+
 ```python
+REST_FRAMEWORK = {
+    "DEFAULT_PERMISSION_CLASSES": ["rebac.drf.RebacIdentity"],
+}
+
 class PostViewSet(viewsets.ModelViewSet):
     queryset           = Post.objects.all()
     serializer_class   = PostSerializer
     permission_classes = [RebacPermission]
     filter_backends    = [RebacFilterBackend]
 ```
+
+Requests start anonymous with no sudo at middleware entry. At `process_view`,
+the middleware recognizes DRF callbacks by `cls` or `view_class` (`APIView`,
+viewsets and `@api_view`), following `__wrapped__` chains, bound methods
+(`__func__`), partials (`func`) and directly referenced DRF callbacks or classes.
+It installs the anonymous actor with no sudo for those callbacks. This covers custom `dispatch` code before `super()`, authentication and
+other pre-permission work, even with `REBAC_STRICT_MODE=False`. It never enters
+sudo for an unrelated session superuser and emits no such bypass audit. A view
+whose permission classes include neither integration remains anonymous even if
+DRF authenticated a user. Startup warning `rebac.W018` lists those URLs; it does
+not refuse any view. The warning inspects declared classes and `as_view` kwargs;
+applications choosing permissions dynamically must ensure their identity hook
+runs. Put the identity class first if later permission classes read protected
+rows. `RebacFilterBackend` scopes to the installed DRF identity; it does not install
+one. Composed permissions are checked on every admitted branch: an AND can
+contain either identity class; an OR must include identity on both branches.
+DRF's unmodified `APIRootView` needs no identity warning, and format-suffix
+aliases of the same callback produce only one warning.
+
+Ordinary Django views, including stock admin pages, bound methods, partials,
+callable objects and functions declaring `*args`/`**kwargs`, retain the configured
+resolver's identity and own-subject superuser bypass at `process_view`. A
+callable's signature alone does not identify it as DRF. Classification follows
+wrapper metadata and the view's own direct closure/global references, including
+callbacks named directly on an imported module. It does not inspect the bodies
+of referenced helpers: a helper merely naming an `APIView` class does not turn
+an ordinary view into DRF. Unreadable closure cells, builtins and C functions
+are ignored; classification never executes the view or consumer-defined metadata
+descriptors. Native Python slots can carry wrapper metadata.
+Checks and middleware share a cache keyed by callback identity, weakly held
+where possible (callbacks that cannot be weakly referenced are held for the
+process lifetime).
+Repeated requests do not traverse the callback again. Treat callback metadata
+as fixed once inspected; replace the callback when changing its boundary.
+
+Preserve callback metadata with `functools.wraps`, or expose the DRF target's
+`cls` or `view_class`. Static detection cannot see every forwarding pattern:
+a view calling a DRF callback through an arbitrary object's attribute or a dict,
+through a helper's body, or selecting its target dynamically may appear to be
+ordinary Django. In that case its pre-permission work runs with the resolved
+Django identity, including
+an applicable session superuser bypass, and W018 cannot warn about the hidden
+target. Such applications must expose their DRF target's metadata and install
+an identity permission; the middleware cannot infer future control flow.
+
+After authentication, the permission hook calls the configured
+`REBAC_ACTOR_RESOLVER` with the **DRF request**, once per request. A declined
+resolver installs the anonymous actor. Async resolvers are supported through
+`async_to_sync` in DRF's synchronous thread, including under ASGI. API keys,
+agent grants and `chain_resolvers` retain their declared scope. Only a resolver
+returning the authenticated active superuser's own subject may enter the
+middleware's audited superuser bypass; explicit queryset actors remain scoped.
+
+**Custom resolver warning:** DRF views can be CSRF-exempt. A resolver that reads
+session or cookie state instead of DRF's authenticated `request.user` can re-open
+the session identity vulnerability. The default resolver reads the DRF identity.
+
+The actor remains installed until `ActorMiddleware` returns, including lazy
+`Response.data` access in template-response middleware, rendering, cache writes,
+inner response middleware and `handler500`. Django/asgiref context propagation
+preserves it when a synchronous DRF view runs under ASGI. The middleware restores
+the enclosing actor and sudo even on exceptions. Nothing is attached to response
+objects or patched onto DRF classes. `cache_page`, site cache, overridden view
+methods, `FileResponse` and `StreamingHttpResponse` remain supported by their
+native Django/DRF behavior. Applications must configure cache keys appropriately
+for their authentication and authorization policy.
+
+Streaming consumption **after the middleware returns** has no request actor.
+Use explicitly scoped querysets (`.with_actor(actor).iterator()`), or an explicit
+`actor_context` inside the iterator for protected work at that time. Arbitrary
+late generators do not inherit request sudo. Directly calling `as_view()` without
+`ActorMiddleware` does not establish a request lifetime: supply `actor_context`
+yourself for ambient ORM work. Explicit permission decisions still resolve the
+DRF request. No library check refuses custom or asynchronous views; the installed
+DRF version determines which handlers it supports.
 
 Default action map: `list/retrieve/metadata→read`, `create→create`,
 `update/partial_update→write`, `destroy→delete`. A view's `rebac_action_map`
@@ -4320,6 +4631,8 @@ be mapped explicitly; an unmapped action is denied. For API views without a
 viewset action, HTTP methods map as `GET/HEAD/OPTIONS→read`, `POST→create`,
 `PUT/PATCH→write`, `DELETE→delete`. Unknown methods are denied unless the
 action map explicitly maps the lowercase method name.
+
+Create admission requires a resolved actor and defers candidate authorization to the model save gate (`check_new`); a save denial is an HTTP 403. A user who owns only an empty authorized parent can create its first child. A POST on a non-viewset `APIView` that saves no gated model has no library create gate; the application must authorize that operation explicitly.
 
 Read admission requires a resolved actor, but does not require any accessible
 row at the model level. `RebacFilterBackend` applies row scoping and
@@ -4362,24 +4675,19 @@ async def edit_post(post_id: str, body: str, ctx: Context = CurrentContext()) ->
     ...
 ```
 
-`rebac_mcp_tool` resolves the actor through the `REBAC_MCP_ACTOR_RESOLVER`
-callable first — by default
-`ctx.request_context.meta["actor_subject"]`, a canonical `SubjectRef` string —
-then falls back to ambient `current_actor()` only when no explicit identity
-field is present. An invalid explicit identity denies even if the ambient actor
-has permission. The decorator checks the permission, then runs the body inside
-`actor_context`. Streaming tools scope each iterator advancement and cleanup,
-restoring the consumer's actor before yielding each chunk. No
-actor resolved → `PermissionDenied` (fail closed): the `NoActorDenied`
-subclass, which is also a `NoActorError`. `action="create"` routes
-through `check_new` for not-yet-persisted resources. The MCP server remains
-responsible for minting and validating identity — the decorator only resolves
-and authorises an actor an upstream boundary already established. The default
-metadata field must be set by trusted server authentication code: never trust
-client-provided `_meta.actor_subject` unchanged. The server must overwrite it
-with the verified identity, or configure a resolver that reads trusted
-server-side authentication state. Implemented
-per [proposal 0004](./proposals/0004-mcp-tool-integration.md).
+`rebac_mcp_tool` uses the authenticated transport's ambient `current_actor()`
+first. The default `REBAC_MCP_ACTOR_RESOLVER` declines (`None`): client `_meta`
+never supplies an identity. With no authenticated ambient actor (including anonymous ambient context), a configured resolver may supply
+one. Deployers that overwrite metadata with a verified identity server-side may
+explicitly set `REBAC_MCP_ACTOR_RESOLVER = "rebac.mcp.metadata_actor_resolver"`;
+it reads `ctx.request_context.meta["actor_subject"]` and declines missing or
+malformed values. Even that opt-in cannot override an authenticated ambient transport actor.
+When the resolver declines, an anonymous ambient actor is retained, allowing
+tools whose policy admits anonymous callers. No ambient or resolved actor raises `NoActorDenied` (both `PermissionDenied` and `NoActorError`).
+The permission is checked before the body runs inside `actor_context`. Streaming
+tools scope every advancement and cleanup and restore the consumer's actor before
+yielding. `action="create"` uses `check_new`. Authentication remains the transport's
+responsibility.
 
 Caller-supplied empty resource IDs and relationship target IDs are denied;
 the backend's empty ID has a separate, internal model-level meaning. For a
@@ -4454,7 +4762,7 @@ python manage.py rebac check                      # doctor: refuses the sources 
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON
-python manage.py rebac revoke storage/role:viewer auth/user:42 # print deleted count; --caveat NAME; --strict fails on 0
+python manage.py rebac revoke storage/role:viewer auth/user:42 # print identity deletion count; --strict fails on 0 (--caveat is deprecated)
 python manage.py rebac relationships --resource storage/role:viewer # tuple listing; --subject TYPE:ID[#rel] --relation NAME --limit N
 python manage.py rebac unset-ids                  # rows and principals whose id is unset; --check fails if any
 ```
@@ -4477,6 +4785,8 @@ empty subject relation), omitted filters match all rows. An omitted limit lists
 all rows; zero lists none and negative limits are errors. Reference parse errors
 fail with a command error. Grant/revoke reject types absent from the loaded schema;
 listing accepts them so orphaned tuples remain inspectable after schema changes.
+
+`unset-ids --noncanonical` additionally scans stored relationship resource and subject IDs against the mapped model identity codec, using the relationship write alias. It skips wildcard subjects and unknown non-model types, reports unsupported mapped identity fields as not examined, and uses the same `--check` exit codes. It does not rewrite IDs: inspect the reported exact tuples and restore intended grants explicitly.
 
 `unset-ids` lists, read only, what an unset id leaves behind: each relationship
 row whose resource or subject id is `""` or the text `"None"`, with which id it
@@ -4688,7 +4998,7 @@ Odoo 19's `ir.rule` / `ir.model.access` / `env.su` / `with_user` system covers m
 
 **Our behaviour:** the only ambient lever is `current_actor()`, populated by `ActorMiddleware` for HTTP and explicit `actor_context()` blocks for tasks. It is read-only at the call site (mutate via `set_current_actor()` only at framework boundaries — middleware, Celery handlers). Per-queryset `.with_actor(actor)` always wins; there is no path by which an ambient context override can mutate an explicit local scope.
 
-**Why:** "where does the scope come from?" is a question with one answer. For tenant scoping in a single-DB SaaS, use `REBAC_TYPE_PREFIX` (configuration-time, set at request entry) or model the tenant as a resource type with its own `member` relations. Don't add a magic context key.
+**Why:** "where does the scope come from?" is a question with one answer. For tenant scoping in a single-DB SaaS, use `REBAC_TYPE_PREFIX` (process configuration: one process, one prefix) or model the tenant as a resource type with its own `member` relations. Don't add a magic context key.
 
 ### 4. Soft-deleted rows participate in permission checks
 
@@ -4706,228 +5016,239 @@ These four are highest-impact. The full Odoo 19 research note (with file/line ci
 
 ## Testing
 
-Three layers of tests define the project target:
+The executable specification in `spec/` is the library's correctness gate.
+It observes only documented public APIs. Its generator writes Zed and facts
+without importing library parsers, renderers or evaluators; the same world goes
+to `LocalBackend` and a pinned SpiceDB. Field and constant backings are projected
+from the generated rows into oracle tuples. Django integration contracts are
+asserted through their documented consumer surfaces. The retired walker,
+compiler-unit and in-process reference suites are not correctness oracles.
 
-1. **Unit tests** (`pytest`): pure-Python, no database. Schema parsing, expression compilation, codename mapping, build determinism.
-2. **Integration tests** (`pytest-django`, `@pytest.mark.django_db`): SQLite and PostgreSQL. `RebacMixin` end-to-end, manager scoping, compiled-permission semantics, write gates, signal handlers.
-3. **SpiceDB conformance tests** (`-m spicedb`, planned): generated schemas and data evaluated by a real SpiceDB and by `LocalBackend`, answers compared. See [SpiceDB conformance suite](#spicedb-conformance-suite-planned). They do not need `SpiceDBBackend`. They drive SpiceDB directly and become the cross-backend contract tests once that backend lands.
+Every test names existing IDs from `spec/contracts.toml` with
+`@pytest.mark.contract(...)`. Missing or unknown IDs fail collection, including
+before shard, `-k` and failed-only selection. At the end, the controller reports
+how many entries of each priority are named by collected tests and lists unnamed
+P1 entries. This is coverage of named contracts, not a count of passing tests;
+a partial module selection reports its own collection. **For 0.42.0, missing P1
+coverage reports but does not fail.** The remaining coverage follows in 0.42.x;
+existing test failures always fail. See [proposal 0029](proposals/0029-specification-suite.md),
+which supersedes proposal 0010.
 
-The supported matrix is declared once, in `pyproject.toml` (`requires-python`,
-the Django pin) and `.github/workflows/ci.yml`; at the time of writing that is
-Python 3.14 × Django 6.1, with SQLite and PostgreSQL 16 for the `local`
-backend.
+The supported runtime remains Python 3.14 × Django 6.1 (`pyproject.toml`).
+`spec/settings.py` reads dimensions once per process:
 
-On PostgreSQL the library's statements are valid under both of Django's
-parameter bindings: the default, where psycopg interpolates parameters into the
-statement, and server-side binding (`OPTIONS = {"server_side_binding": True}`),
-where PostgreSQL must type every parameter from its context, with statements
-prepared at any `prepare_threshold`. The suite runs under the default and under
-server-side binding with every statement prepared (`"prepare_threshold": 0`):
-`REBAC_TEST_POSTGRES_BINDING=server` selects the second for `make test-pg` and
-`make test-postgres`. What that second run tests is that every statement is
-valid and returns the same rows and decisions. Plans are tested under the
-default binding only: `make test-pg-scale` runs under it whatever the variable
-says, because its frozen plan fingerprints are that binding's plans (a
-parameter bound on the server shows its type in a plan's filter, `'1'::smallint`
-for `1`). PostgreSQL may also move a statement psycopg has prepared to a generic
-plan after its fifth execution (`plan_cache_mode = auto`); no test covers the
-plans of prepared statements. The `schema_vendors` contracts keep each driver's
-default binding. One limit is Django's own. Its PostgreSQL schema
-editor sends some schema changes as one statement of two commands: adding a
-foreign-key column to an existing table, dropping a foreign key, filling a
-default when a column becomes `NOT NULL`. PostgreSQL refuses to prepare a
-statement of two commands, and at threshold 0 psycopg prepares every statement
-on its first execution, so a migration that makes such a change fails. At a
-threshold of 1 or more psycopg prepares a statement only from its second
-execution, and never one that returned two results, so schema statements run
-unprepared and migrations succeed. The suite, at threshold 0, runs those
-statements unprepared (`tests/conftest.py`).
+| Dimension | Values |
+|---|---|
+| Vendor | SQLite, PostgreSQL 16 |
+| PostgreSQL binding | client; server with `prepare_threshold=0` |
+| Relationship layout | denormalized, registry |
+| Read mechanisms | library defaults; all on; all off; each of the seven switches alone |
+| Evaluator scope | none, request |
+| Second database | none, same vendor, other vendor |
 
-Test databases and temporary files must be worker-local, and fixtures
-must restore process-local state between tests, so any test can run on any
-worker in any order. Random ordering is opt-in with
-`-p randomly --randomly-seed=137` (`make test-random`).
+Tests parametrize a dimension only when it is the subject of that test.
+Each worker and matrix shard owns its test databases, including local runs
+against one shared PostgreSQL server. Scenarios commit before observation and flush
+afterwards; every oracle example and shrink has an isolated bearer token.
+PostgreSQL JIT is disabled in the specification connection options. Real
+server-side binding tests parameter inference; no test-side SQL pattern scanner
+stands in for that run. The scale suite measures client-binding plans only.
 
-### The policy benchmark
+Hypothesis profiles and their per-test timeouts have one definition in
+`spec/conftest.py`: `dev` uses 8 examples / 900 seconds, `pr` 64 / 1,800 seconds,
+and `nightly` 512 / 14,400 seconds. PR generation is derandomized; dev and nightly
+retain examples under `spec/.hypothesis`. Generation, targeting and shrinking
+remain enabled. Pytest order is randomized with a printed seed (`SPEC_SEED`,
+137 locally and the workflow run ID in CI); it does not reseed each test.
+An unavailable oracle is an error, never a skipped pass.
+The 16-level caveat diamond compares with SpiceDB in every profile. The 22-level
+oracle comparison runs only in `nightly`: that RPC took about 33 seconds alone
+and exceeded its 120-second deadline under load. Both library-side budget
+assertions remain in every profile, including `pr`.
 
-Outside the tiers. `tests/bench` runs a project's real policy over generated data of any size, with none of the
-project's code or data ([tests/bench/README.md](../tests/bench/README.md)):
+### The policy benchmark and retained checks
 
-- `rebac.skeleton.export(directory)`, run inside a project with its policy published, writes `policy.zed` and
-  `skeleton.json`: for every model the policy touches, its table and key, its relations to the other such models
-  and the columns a backing's filters read. No row is read.
-- `tests.benchapp` rebuilds one stand-in model per entry; `tests.bench.data` generates rows and relationship
-  rows in SQL, with a fixed cast of users; a policy's `profile.py` holds the reads an application makes.
-- `python -m tests.bench.run build|read|census` under `DJANGO_SETTINGS_MODULE=tests.settings_bench`.
-  `make bench-smoke` builds the tiny size in SQLite and fails if a mechanism changes what a read returns.
+Only checks without a replacement remain under `tests/`:
 
-The export checked in under `tests/bench/policies/` is a composed application of 147 definitions over 142
-models; its origin is recorded in its `skeleton.json`. Nothing in the benchmark is collected by pytest or run in
-CI.
+- `test_scope_plans.py`, `test_scope_scale_limits.py`, `scope_scale_limits.py`
+  and the frozen limitation manifest retain cost and plan measurements.
+- `bench/`, `benchapp/`, `benchmark_scope.py` and `settings_bench.py` retain
+  exported policies and generated data. `make bench-smoke` checks the tiny
+  policy against each mechanism, and `make bench-scope` measures the small
+  scope benchmark. [The benchmark guide](../tests/bench/README.md) describes
+  larger `build`, `read` and `census` runs.
+- `test_schema_generation_vendors.py` keeps PostgreSQL 16 / MySQL 8.4 schema,
+  upgrade and identity contracts; `schema_vendor_support.py` contains only
+  their extracted helpers. Historical trigger fixtures are upgrade data only.
+- `typing/` and `test_manager_typing.py` keep positive and negative typing
+  contracts. Strict mypy and Pyright continue to use `tests/typing/`.
+
+Their settings, test app, migrations and isolation fixtures remain because
+these checks need them. There is no dependency from `spec/` on this old project.
+The old behavioural suite, reference sweep and walker oracle are deleted.
+These retained checks run nightly; typing also runs in quality. Scale runs
+alone, without other workers competing for its planning and memory budgets.
 
 ### Test tiers
 
-Every test belongs to exactly one of three tiers. The tiers differ in when
-they run, not in how much they are trusted: a tier 3 failure is a release
-blocker like any other.
-
-| Tier | Runs | Contents | Budget |
-|---|---|---|---|
-| **1. Fast** — `make check` | Every change, every push and pull request. The only gate for merging and for publishing a tag. | Ruff lint and format, strict mypy, Pyright, then the SQLite suite without `slow`, in parallel with work stealing, stopping at the first failure. | 1 minute on a developer machine, 5 minutes in CI. |
-| **2. PostgreSQL delta** — `make test-pg` | Every push and pull request, as a job beside tier 1, once per parameter binding. Locally when a change touches SQL generation, transactions, locking or migrations. | Only the tests marked `postgresql` or `pg_delta`, on PostgreSQL 16, with the default binding and with server-side binding and prepared statements. | 3 minutes. |
-| **3. Release** — `make test-release` | Nightly on `main` and on demand before a release. Never inside a fix loop. | `slow` on SQLite; the whole suite including `slow` on PostgreSQL, under each binding in CI; the full `reference_exhaustive` sweep; the `schema_vendors` PostgreSQL/MySQL contracts; a randomized parallel run with seed 137; the `scale` matrix on PostgreSQL, alone (`make test-pg-scale`); the SpiceDB conformance suite once it lands. | No measured budget at the moment; independent parallel jobs in CI, where the sweep is the longest. |
-
-Rules that keep the tiers honest:
-
-- **Tier 1 has a per-test budget.** A test that takes more than 2 seconds on
-  a developer machine is marked `slow`. A 10-second per-test timeout in tier
-  1 turns a test that outgrew the budget into a failure, not a slower loop.
-  The targets that select `slow`, `reference_exhaustive` or
-  `schema_vendors` raise the timeout to 300 seconds.
-- **A `slow` matrix leaves a representative behind.** When a parametrized
-  test is heavy because of depth, corpus size or the number of combinations,
-  one small parameter set stays in tier 1 and the full matrix is `slow`. Moving
-  a test to `slow` never reduces its universe or weakens its assertions.
-- **`postgresql` means "requires PostgreSQL"; `pg_delta` means "runs
-  everywhere, and PostgreSQL may disagree".** `pg_delta` holds tests that
-  branch on the vendor, at least one test for each area that emits SQL
-  (recursive scopes, compiled reads, write gates, schema write owners,
-  migrations), and every test that has ever failed on PostgreSQL while passing
-  on SQLite, under either binding. A PostgreSQL-only failure found in tier 3
-  adds that test to `pg_delta` in the same change that fixes it.
-- **Tier 1 checks one shape of untypable parameter; tier 2 is the general
-  guard.** SQLite types no parameter, and tier 2 runs only the marked tests,
-  so `tests/conftest.py` reads each statement every test sends, on any
-  vendor, and fails the test during which one tests a parameter for NULL: the
-  parameter, alone or in parentheses, then comments, then `IS [NOT] NULL`,
-  `ISNULL`, `NOTNULL` or `IS [NOT] DISTINCT FROM NULL`, in any case.
-  psycopg's server-side binding sends a string or `None` untyped, and nothing
-  there gives PostgreSQL a type. The shape is refused whatever value the test
-  binds, an int included, because the same statement is bound to a string for
-  another identity type. Every other untypable shape (a unary operator on a
-  parameter, a parameter of a function that takes any type) is left to the
-  tier 2 run under server-side binding (`tests/test_untyped_parameter_check.py`
-  lists both).
-- **A vendor-specific test skips, it does not return.** A test that cannot run
-  on the current vendor calls `pytest.skip`; an early `return` reports a pass
-  for something that did not run.
-- **Parallel scheduling is by test, not by file** (`--dist worksteal`). No
-  test may rely on sharing a worker with its module.
-- **The scale suite runs alone.** `make test-pg-scale` (marker `scale`) holds
-  row-equality, plan-shape and planning-memory checks on tables of hundreds of
-  thousands of rows. It runs alone, never beside parallel workers, because they
-  distort such budgets; the whole-suite selection excludes it.
-- **Publishing does not wait for tier 3.** A tag publishes once tier 1 is
-  green on it. Tier 3 is consulted before tagging; its nightly result on
-  `main` is the release evidence.
-
-Default `pytest` deselects `slow`, `reference_exhaustive` and
-`schema_vendors`. `make test` runs the tier 1 selection serially, for
-debugging only.
-
-Tiers 1 and 2 are parallel jobs of `.github/workflows/ci.yml`, on
-every push to `main`, every version tag and every pull request:
-`tier 1` runs `make check` and `postgres-delta` runs `make test-pg`
-against a PostgreSQL 16 service container, twice: with the default binding
-and with `REBAC_TEST_POSTGRES_BINDING=server`, reported as the checks
-`postgres-delta (client binding)` and `postgres-delta (server binding)`. These
-run on CPython 3.14.9, whose SQLite is 3.53; a further job, `tier 1, SQLite
-3.54`, runs `make check` on CPython 3.14.10, whose SQLite counts the copies of
-a CTE (see [Known limits](#known-limits)). Publish to PyPI reads the result of
-the `tier 1` job of the CI run of the pull request merged as the tagged commit,
-not of the whole run, so a tag publishes on tier 1 alone. CI runs once per
-change, in its pull request; pushes to `main` and tags run none. Tier 3 is
-`.github/workflows/release.yml`, nightly on `main` and on
-demand, with one job per part, the whole PostgreSQL suite once per binding;
-the reference sweep is split across six jobs by
-expression shape. `make test-release` runs the same parts locally in sequence,
-continues past a failing part and reports each one. `make pg-up` starts a
-disposable PostgreSQL 16 container for tier 2 and the PostgreSQL parts of tier
-3 and prints the `REBAC_TEST_POSTGRES_URL` to export; `make pg-down` removes
-it. The commands are listed in
-[CONTRIBUTING.md § Commands](../CONTRIBUTING.md#commands).
-
-### Reference and semantics suites
-
-The coverage matrix is the completion criterion; merely having a generator
-does not cover it.
-
-The full reference sweep uses `reference_exhaustive`, and its schedulable
-cases also carry `reference_shard`. `make test-reference` overrides the
-marker filter and runs every reference shard, distributed by test rather
-than by file. `make test-postgres` runs the whole suite, `slow` included, on
-PostgreSQL. `make test-schema-vendors` opts into disposable PostgreSQL/MySQL
-contracts; MySQL 8.4 is covered only there. All of these are tier 3, and
-`make test-pg-scale` runs the `scale` matrix alone. Drivers, environment and release gates are in
-[CONTRIBUTING.md](../CONTRIBUTING.md).
-
-| Suite | Modules | Required cases and assertions |
+| Gate | Command / profile | Contents and budget |
 |---|---|---|
-| Pure reference gate | `tests/test_reference_model.py`, over `tests/reference_model.py` | The opt-in `reference_exhaustive` sweep exhausts every expression through four leaves over two relations, an arrow, builtins and a constant; up to three users, two nested groups including a wildcard member, two resources, three instants, and no/partial/full caveat context. Expression cases use 32 shards per shape/universe/instant/context; direct-tuple powersets use 16. The default gate retains all named counterexamples, all one/two-leaf expressions and deterministic samples of larger trees. The reference computes each actor's set membership directly; it uses no compiler code, no ORM and no walker. |
-| Differential semantics | `tests/test_compile_semantics.py`, `tests/test_read_contract.py`, with `tests/reference_harness.py` and `tests/reference_oracle.py` | Compare the compiled reads with the source facts, the frozen walker and the pure reference. Recursive schemas within and past `REBAC_DEPTH_LIMIT`, and data cycles; nested and wildcard groups; intersection and subtraction; constants with concrete bans; field paths (multi-hop, reverse, M2M, MTI, filtered), dynamic and fixed attributes; expiring tuples, override deadlines and recaveats; caveats in every operator position with all three check states; missing sets equal the reference's canonical residual set and are a subset of the walker's; subject-set actors, anonymous and empty ids; both relationship storage modes. |
-| Compiler | `tests/test_compile_*.py` | The dependency graph and what it refuses (`rebac.E016`); tuple-only objects under grants and exclusions; bounds under caveats and depth on both sides of `-` and `&`; a point check past the bound raises; a scope built before a policy change closes after it; a kept statement sees a caveat instance written after it was compiled; `caveat_key` on every tuple write path and in migration `0008`. |
-| Enumeration and embedding | `tests/test_read_contract.py` | Scope rows equal definite per-row results; `Subquery`, `Exists`, `__in`, `Prefetch`, field gates and bulk guards remain scoped. `lookup_subjects` agrees with the reference. Public context arguments, model-level and model-less reads keep their meaning. |
-| Write effects | `tests/test_write_effects.py`, `tests/test_write_propagation*.py` | After every owner and signal path the next read reports the written state: mixin and plain re-parenting, subtree deletion, watched-field update, `bulk_update` in many batches, M2M add/remove/clear/set, collector SET_NULL/CASCADE, override create/delete/deadline, schema updates, tuple write owners. Writes outside the owners are read as stored, with no command run. A rolled-back write leaves reads as they were. Writes before the first sync, and while the library's tables are not migrated, proceed, and reads stay closed. |
-| Watch map and identities | `tests/test_watch.py`, `tests/test_codec.py`, `tests/test_codec_cache.py` | The watched columns of every backing kind, resolved from metadata without reading rows; canonical identity conversion for integer, text and UUID fields, with an invalid wire id matching nothing; the cached conversion guard equal to the uncached one. |
-| Policy checks | `tests/test_policy_checks.py` | System checks for settings, schemas and models, and what the library refuses as a policy. |
-| Transactions and concurrency | `tests/test_write_effects.py`, `tests/test_compile_read.py` | Deterministic PostgreSQL tests: concurrent revoke and link insertion, concurrent tuple writes. Outer and savepoint rollback. A policy revision that changes while a lazy scope is compiled cannot replace the policy the scope was built for. |
-| Structural | `tests/test_scope_depth.py` and others | The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data. Fresh SQLite/PostgreSQL migrations install no REBAC trigger or function, and end with no table that holds a row per application row. No library raw SQL, triggers or database functions exist outside migration `0005`'s legacy uninstall routine; the two documented exceptions embed SQL that Django compiled. |
-| Vendors | `schema_vendors` | SQLite and PostgreSQL CI; an opt-in MySQL 8.4 suite must pass before release, including the schema write owners, the upgrade path, identity codec bounds for unsigned integers and the additive scope graph (arrows, subject sets, unions, exclusions and closures) on both vendors. |
-| Security pins | `tests/test_security_*.py` | The gates' rules, unchanged. The strict expected failures for proposals 0011 and 0013 stay pinned. |
+| Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
+| Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
+| Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
+| Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
-Data cycles that exceed the frozen walker's dispatch limit use the pure
-reference's finite-path least fixpoint; ordinary acyclic cases must agree with
-the walker.
+Pull-request configurations, also reused by the nightly:
 
-Statement counts and compile time per scope, and statement size as a function
-of `REBAC_DEPTH_LIMIT`, are results to collect, not assumed bounds.
+| Configuration | Shards | Layout | Mechanisms | Scope | Second database |
+|---|---|---|---|---|---|
+| Python 3.14.9 SQLite | 4 | denormalized | default | request | same |
+| PostgreSQL 16, server binding | 4 | denormalized | on | request | other (SQLite) |
+| PostgreSQL 16, client binding | 4 | registry | default | none | same (PostgreSQL) |
+| Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
 
-### SpiceDB conformance suite (planned)
+The SQLite 3.54 semantic modules are explicitly listed in
+`.github/workflows/run-spec.py`: `test_semantics.py`, `test_semantics_fixes.py`,
+`test_semantics_review.py`, `test_builtins.py`, `test_divergences.py`,
+`test_liveness.py`, `test_language_liveness.py`, `test_read_surfaces.py`,
+`test_preflight_semantics.py`, `test_partial_caveat_macros.py`,
+`test_partial_caveat_surfaces.py`, `test_caveat_short_circuit.py`,
+`test_caveat_values.py`, `test_residual_budget.py`, `test_schema_refusals.py`
+and `test_schema_review.py`. The full configurations run every family.
+The runner refuses a mismatched SQLite version.
 
-The differential oracle compares the compiled reads with the library's own
-frozen walker and reference model, so it proves that they agree with the
-library's reading of the semantics, not that this reading is SpiceDB's.
-Invariant 1 makes SpiceDB the contract, so the next step tests against
-SpiceDB itself. **Planned; not part of the current build.**
+The matrix runner is shared by CI and local release verification. For example,
+`make spec-ci SPEC_CONFIG=postgres-server SPEC_SHARD=2 SPEC_PROFILE=pr`
+reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
+`.github/workflows/spec-durations.json`; it partitions by node ID independently
+of random ordering. The weights are the maximum completed per-node PR timings
+from GitHub run 47472625062, with the PR-only caps below scaled by new/old counts.
+The committed input must stay unchanged for a whole matrix.
+Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
+and prints each shard's actual wall time and seed in the job summary. Refresh
+split weights deliberately between runs, normally after a complete green PR run.
+Download all `spec-pr-*` artifacts and validate the complete artifact set using
+the source run's recorded shard counts. An exit-124 shard can contribute only
+tests confirmed `PASSED` in its job log: discard setup-only/incomplete timings.
+Merge completed per-test timings by taking the maximum for each node across
+configurations, and ensure every collected node has a weight. Write sorted JSON
+with a trailing newline, review the diff, and verify the next PR run's wall times.
+The initial seed needed one-time scaling because it predates the caps; subsequent
+measurements already reflect those caps and must not be scaled again.
+[CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-timing-weights) gives the commands and
+checks for a complete artifact set. Do not use nightly or failed-test timings.
 
-- **Server.** A pinned `authzed/spicedb:<exact tag>` image started with
-  `serve-testing`, an in-memory server where each distinct bearer token gets an
-  isolated datastore. Each test uses a fresh token, so tests never share state
-  and the suite parallelises under xdist. The dispatch depth limit is started
-  above the deepest generated chain. The tag is pinned in one place, read by
-  both the fixture and CI.
-- **Dev.** `pytest -m spicedb`. A session fixture starts the container through
-  Docker with a Docker-assigned port, or uses `REBAC_TEST_SPICEDB_ENDPOINT` when
-  set. Selecting the marker without Docker or an endpoint is an error, not a
-  skip. The default `pytest` run deselects the marker. The `authzed` client
-  joins the `dev` extra when the conformance suite is implemented.
-- **CI.** A job starts the pinned image in a step (`docker run … serve-testing`;
-  GitHub service containers cannot pass that command), exports
-  `REBAC_TEST_SPICEDB_ENDPOINT`, and runs `-m spicedb` in parallel. The job gates
-  merges like the SQLite suite does.
-- **Translation.** The generated schema is written with
-  `render_zed(include_backing=False)`, plus `use expiration` when relations
-  expire. Field, attribute and constant backings are projected into ordinary
-  tuples by a test-side projector that reads the same rows the compiler
-  reads; it is the prototype of a roadmap SpiceDB projector.
-  `anonymous` and `authenticated` become synthetic wildcard relations over the
-  generated subject types, with one tuple per resource, which is exact for
-  generated data. Expirations are generated well in the past or future so both
-  sides see the same `now`.
-- **Compared.** Every call uses full consistency.
-  - `CheckPermission`: permissionship, and `missing_required_context` for
-    conditional results, with no, partial and full caveat context.
-  - `LookupResources` and `LookupSubjects`: the definite results against
-    `accessible()` and `lookup_subjects()`. Conditional results must be absent
-    on our side, per the unconditional-enumeration contract.
-  - Shapes: recursion, nesting, `&`, `-`, wildcards, caveats and expiration,
-    at depths within both the server's limit and `REBAC_DEPTH_LIMIT`.
+The first GitHub run measured 467 distinct tests; ten completed cases took
+150–486 seconds each. Five shards exceeded 660 seconds with tests still pending,
+so their terminal summaries do not establish complete passes. Eight generated
+cases now use `spec/conftest.py::pr_budget`, targeting 90 seconds from the rounded-up
+slowest measurement at 64 examples. Under `pr`, the two `test_all_read_surfaces`
+aliases use 11 examples each; `test_plain_actors` uses 33 for algebra, 37 for tuple
+arrows, 29 for field arrows and 19 for mixed; mixed subject-set actors use 38;
+caveat permission-language cases use 29. Other properties retain 64. Independent
+construct and language liveness samples retain 64-example budgets and their
+30% thresholds; finite strategies may exhaust earlier.
+
+PR volume cases use 10,000 plain readers/nested members and irrelevant caveated
+targets instead of 30,000, and 10,000 decided caveat instances instead of 33,000.
+For the latter, SQLite's actual bind limit is lowered below the row count during
+the checks and restored afterwards, so a placeholder per instance still fails.
+All assertions and comparisons remain. Dev keeps 8 generated examples and full
+volumes; nightly keeps 512 examples and full volumes, including the existing
+22-level oracle comparison.
+
+With the refreshed weights and four shards per configuration, the maximum
+predicted wall time is 265.00 seconds for a full-suite shard and 244.36 seconds
+for a SQLite 3.54 semantic shard: sum of weights / three workers + 60 seconds
+for setup, below the 480-second planning target. This leaves room for indivisible
+tests and worker imbalance within the unchanged 660-second command budget.
+The prediction uses completed measurements; interrupted cases still need fresh
+timings. **Qualify the passing budget with the next green GitHub run**, including
+setup. Allow minutes for local `make check`; it runs the complete dev suite.
+
+`.github/workflows/ci.yml` runs on pull requests and manual dispatch. Its
+`tier 1` aggregate runs even after a dependency fails or is skipped, and requires
+quality and every configuration/shard to succeed. Branch protection retains
+its current check name. `.github/workflows/release.yml` runs nightly on the
+default branch and on dispatch. A failure opens or updates one "Nightly failure"
+issue with the run and failing jobs; a successful run closes it. The issue job
+runs only when the workflow is not cancelled, leaving the issue unchanged on
+cancellation. Nightly example databases are cached and failure artifacts
+include shrunk counterexamples.
+
+Publishing, including a manual publish, requires both the merged PR's successful
+`tier 1` aggregate and the latest scheduled or dispatched Release run on the
+exact tagged commit to have completed successfully. An older successful nightly
+cannot hide a newer failed or pending run. For the first release after the merge,
+dispatch `gh workflow run release.yml --ref main` immediately and confirm that
+the run's `headSha` is the merge commit intended for the tag. Dispatch accepts a
+branch or tag, not a SHA. Wait for the whole run, including scale and both schema
+vendors, to pass before tagging that commit; the publish job reads that result.
+If the tag already exists, dispatch `release.yml --ref <tag>`, wait for success
+and rerun the failed publish workflow. A run on a later `main` commit cannot
+qualify an earlier tag, and manual publishing uses the same gates.
+
+For local work, `make spec ARGS='path/to/test.py::test_name'` or
+`make test-fast` (`--lf --ff -x`) is the fix loop, with at most four workers.
+Run `make check` once after it is green, plus `make test-pg` when SQL,
+transactions, locking or migrations changed. Run the nightly matrix only on
+request. `make pg-up` prints a PostgreSQL URL; `make pg-down` removes that
+container. `make spicedb-up` starts the pinned `serve-testing` image and prints
+`export REBAC_TEST_SPICEDB_ENDPOINT=127.0.0.1:50051`. Local release runs need both
+servers, vendor drivers/Docker, and an installed Python 3.14.10 for SQLite 3.54
+(or `SPEC_SQLITE354_PYTHON`). They never install dependencies automatically.
+
+<a id="spicedb-conformance-suite-planned"></a>
+
+### SpiceDB conformance suite
+
+SpiceDB v1.57.1 is pinned by digest in `spec/surfaces/spicedb.py`; the fixture,
+`make spicedb-up` and CI read that same value. Every PR quality/suite job starts
+it with `serve-testing` in a step (service containers cannot pass the command)
+and exports the endpoint. The fixture only connects; it never replaces an
+unavailable server with a library oracle.
+
+The generator and oracle import no library code. Ordinary scenarios supply
+identical schemas and facts to each engine. Built-ins use a test-owned
+translation: `authenticated` becomes a wildcard relation for every declared
+non-anonymous type; `anonymous` becomes one concrete singleton whose oracle ID
+maps back to `*`. That translation covers plain actors and the canonical
+anonymous actor; qualified actors have their own direct comparison family.
+Every oracle read requests full consistency. Checks compare all three states
+and missing context; resource and subject lookups compare definite results.
+Caveats, expiration, arrows, wildcard constraints, recursion and residual bounds
+have explicit families. Tests also compare public read surfaces against each
+other. A mismatch shrinks to a counterexample and remains a failure.
+
 - **Deliberate divergences** are listed here and nowhere else, and each has a
   test pinning our side:
   - the depth bound: a recursive permission other than stored subject-set
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises
-    `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit);
+    `PermissionDepthExceeded` (SpiceDB fails at its own dispatch limit). The same
+    refusal applies when an uncertain residual exceeds 100,000 nonterminal
+    Boolean nodes or 200,000 distinct uncached reductions, including intermediate
+    diagrams in caveated stored subject-set components;
+  - CEL package-prefix parameter names that cel-python cannot bind (currently
+    `google`) are refused at schema load, although SpiceDB accepts them;
+  - JSON numbers in `any`, `map<any>` and `list<any>` become CEL doubles.
+    cel-python 0.5 cannot compare those doubles with CEL integers: expressions
+    such as `attrs.n == 1`, `1 in attrs`, `attrs[0] == 1` and
+    `attrs == [1, 2]` raise `CaveatUnsupportedError` where SpiceDB answers.
+    This fails closed. Use double literals (`attrs.n == 1.0`, `1.0 in attrs`,
+    `attrs[0] == 1.0`, `attrs == [1.0, 2.0]`) for dynamic numeric values;
+  - caveat conversion refuses integers outside the signed 64-bit range (also
+    the upper limit for `uint` context), fractional numeric strings that
+    SpiceDB rounds to integers (`"1.000000000000000000001"`), and numeric strings
+    yielding non-finite doubles. SpiceDB saturates out-of-range integers and
+    accepts infinity; local checks raise `CaveatUnsupportedError` instead;
+  - timestamps and durations with nonzero sub-microsecond precision, and
+    timestamps outside Python's datetime range (year zero or an offset of
+    24 hours), raise `CaveatUnsupportedError`. SpiceDB accepts these inputs;
+  - a known CEL operand that errors beside an unknown operand can remain
+    `CONDITIONAL_PERMISSION` locally where SpiceDB reports an evaluation error.
+    For example, `(1 / n) > m` with only `n=0` needs `m` locally. This
+    conservative result never grants; supplying `m` raises the runtime error;
   - data cycles: a closure over tuples, a backed path or nested sets that
     converges within the bound answers exactly, where SpiceDB fails at its
     dispatch limit; a row on a cycle of a self foreign key is too deep in an
@@ -4937,6 +5258,23 @@ SpiceDB itself. **Planned; not part of the current build.**
     `-`, or in which one expression uses permissions of the component more
     than once. Intersection with, and exclusion of, something outside the
     component is accepted. Tests pin the refusal;
+  - a wildcard grant excludes qualified actors (`T:s#r`), matching SpiceDB
+    LookupResources and narrowing Check. An intersection grants from its left
+    operand and constrains with its right, matching LookupResources' traversal.
+    Inside the right intersection operand or an excluded expression (right of `-`), wildcards cover qualified actors of their type as
+    SpiceDB Check does. This constraint mode propagates through the operand,
+    including nested exclusions. For a qualified actor and a wildcard `public`,
+    `viewer & public` can grant while `public & viewer` cannot, although SpiceDB
+    Check grants both. LookupResources follows this decision.
+    LookupSubjects additionally intersects the decision with a compiled bound
+    where wildcards never supply qualified identities, even in intersections,
+    matching SpiceDB LookupSubjects. Thus a qualified `viewer & public` can
+    pass Check and LookupResources but be absent from LookupSubjects. A qualified
+    `viewer - public` is absent locally even when SpiceDB LookupSubjects lists
+    it: no local subject result exceeds either Check or LookupSubjects;
+  - permission names as stored subject-set suffixes (`viewer: group#view`) are
+    refused even though SpiceDB accepts them. Use a concrete relation and an arrow
+    to the permission. Reflexive permission-qualified checks are supported;
   - expiring schema overrides (compared as two effective schemas, before and
     after the deadline);
   - `check_new` (no SpiceDB equivalent);
@@ -4944,16 +5282,13 @@ SpiceDB itself. **Planned; not part of the current build.**
     definition, relation or caveat in the same transaction as the schema
     write, where SpiceDB's `WriteSchema` refuses the write while such
     relationships exist (pinned by
-    `tests/test_sync_command.py::test_prune_stale_retires_owned_policy_and_tuples_without_overwriting_live_edits`).
+    `spec/test_divergences.py::test_d6_prune_stale`).
 
   Any other difference is a `LocalBackend` bug.
-- **After it lands.** The in-process oracle stops copying the walker. It
-  shrinks to a small reference model written from this specification, covering
-  only the deliberate divergences and fast property tests for the SQLite suite.
 
-The package ships `py.typed` (PEP 561). `make check` runs the same formatting,
-lint, type-checking, and runtime checks locally. Integration tests exercise
-schema sync drift checks and deterministic builds against the test project.
+The package ships `py.typed` (PEP 561). Schema sync and determinism promises
+are catalogue contracts observed through the public API; naming a contract does
+not establish that every scenario has been covered.
 
 ---
 
@@ -4969,7 +5304,8 @@ Django and its development stubs to the audited 6.1 line; support for newer
 Django feature releases requires verification of the ORM hooks this package uses
 (the private queryset, manager, validation and admin hooks it touches are
 listed in the 0.30.0 changelog entry), and of the query resolution an embedded
-queryset decided again relies on, pinned by `tests/test_django_query_resolution.py`:
+queryset decided again relies on (public nested-query observations are in
+`spec/test_databases.py`):
 a resolved `Query` resolved again into its statement gives the same statement
 (its outer references are already columns of that statement, and `bump_prefix`
 returns early when the prefixes differ); `WhereNode.resolve_expression` clones the
@@ -5059,7 +5395,7 @@ transaction or permission join.
 
 10. **Recursion deeper than the bound.** Stored subject-set membership is followed to a fixed point. Every other recursive path is bounded by `REBAC_DEPTH_LIMIT`: a deployment with deeper chains raises it. Its finite CTEs carry the depth as a column, so a deeper bound adds no SQL there; the nested fallback pays one level of SQL per unit. A closure table for one recursive relation would remove the bound (proposal 0015 § 8); it is not planned.
 
-11. **The write gates.** With nothing to maintain after a write, the gates are the only reason to intercept writes. Two positions are open (proposal 0015 § 13): keep invariant 5d and finish proposal 0011 on top of the compiled predicate, or narrow the rule to the row that holds the changed column, which would let the tracked mixin, `REBAC_TRACKED_MODELS` and the Python emulation of ORM expressions go. The second is a policy change and the owner's decision, with `tests/test_security_*.py` as the bar.
+11. **The write gates.** Decided: invariant 5d stays, and the owners apply it on the compiled predicate (proposal 0011, implemented in 0.42.0). Open: whether a type may name its write permission (`// rebac:write_permission=`, with `rebac.E020` for a type that has none), which proposal 0011 proposed and 0.42.0 does not ship; such a type refuses its backed-edge writes meanwhile.
 
 12. **Ordering of grant changes and gated writes.** The gate on a column the policy reads locks the rows it compares; no gate locks the tuples or parent rows its decision reads, and a write that changes no such column takes no lock at all. Whether the library should offer a stronger ordering than the database's isolation level gives is open; lean: no, document the contract.
 
@@ -5076,3 +5412,4 @@ transaction or permission join.
 - **Not a GraphQL admin layer.** A future `django-zed-rebac-admin` package may add one; v1 ships a Django admin form for `SchemaOverride` and a CLI for `Relationship` introspection. Higher-level frameworks may layer their own admin surfaces on top.
 - **Not an audit-log system.** A future `django-zed-rebac-audit` package may add one; v1 ships `PermissionAuditEvent` and emits structured logs.
 - **Not a policy DSL** like Polar or Cedar. The schema language is SpiceDB's `.zed`, REBAC-first. ABAC fragments are expressed via caveats.
+

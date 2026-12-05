@@ -52,6 +52,7 @@ from ..types import (
     RelationshipFilter,
     RelationshipTuple,
     SubjectRef,
+    WildcardSubject,
     Zookie,
 )
 
@@ -96,14 +97,23 @@ class _LoadedSchema(tuple[Schema, datetime | None]):
 
 def _enforced_schema_errors(schema: Schema) -> list[str]:
     """Return contracts the local runtime must reject before evaluation."""
-    from ..schema.parser import subject_relation_errors, validate_schema
+    from ..schema.parser import (
+        _caveat_identifier_errors,
+        backing_errors,
+        subject_relation_errors,
+        wildcard_arrow_errors,
+    )
 
-    backing_errors = [
-        error
-        for error in validate_schema(schema)
-        if "backed relation" in error or "backing" in error
-    ]
-    return backing_errors + subject_relation_errors(schema)
+    errors = (
+        backing_errors(schema) + subject_relation_errors(schema) + wildcard_arrow_errors(schema)
+    )
+    for caveat in schema.caveats:
+        errors.extend(
+            _caveat_identifier_errors(
+                caveat.name, caveat.expression, {p.name for p in caveat.params}
+            )
+        )
+    return errors
 
 
 _UNENFORCED = "permissions are not enforced"
@@ -691,6 +701,7 @@ class LocalBackend:
         context: dict[str, Any] | None = None,
         consistency: Consistency | None = None,
         at_zookie: Zookie | None = None,
+        constraint: bool = False,
     ) -> CheckResult:
         if not _enforcing():
             return CheckResult.has(reason=_UNENFORCED)
@@ -705,6 +716,7 @@ class LocalBackend:
             context=context,
             using=using,
             fresh=consistency is not None or at_zookie is not None,
+            constraint=constraint,
         )
 
     def check_bulk_permissions(
@@ -935,7 +947,7 @@ class LocalBackend:
         context: dict[str, Any] | None = None,
         consistency: Consistency | None = None,
         at_zookie: Zookie | None = None,
-    ) -> Iterable[SubjectRef]:
+    ) -> Iterable[SubjectRef | WildcardSubject]:
         from ..compile.read import lookup_subjects
         from ..models import active_relationship_model
 
@@ -964,8 +976,14 @@ class LocalBackend:
         max_xid = 0
         with transaction.atomic(using=using):
             schema = self._write_schema(using)
+            identities = set()
+            codecs: dict[tuple[str, str], Any] = {}
             for tup in rows:
-                self._validate_relationship_tuple(tup, schema=schema)
+                self._validate_relationship_tuple(tup, schema=schema, using=using, codecs=codecs)
+                identity = (tup.resource, tup.relation, tup.subject)
+                if identity in identities:
+                    raise ValueError(f"Duplicate relationship identity in batch: {identity}")
+                identities.add(identity)
             ids: dict[tuple[str, str], int] = {}
             if RelationshipModel is RelationshipRegistry:
                 ids = RebacResource.upsert_refs_bulk(
@@ -987,7 +1005,6 @@ class LocalBackend:
                         "relation": tup.relation,
                         "subject_fk_id": ids[(tup.subject.subject_type, tup.subject.subject_id)],
                         "optional_subject_relation": tup.subject.optional_relation,
-                        "caveat_name": tup.caveat_name,
                     }
                 else:
                     key = {
@@ -997,10 +1014,10 @@ class LocalBackend:
                         "subject_type": tup.subject.subject_type,
                         "subject_id": tup.subject.subject_id,
                         "optional_subject_relation": tup.subject.optional_relation,
-                        "caveat_name": tup.caveat_name,
                     }
-                existing = manager.filter(**key).first()
+                existing = manager.select_for_update().filter(**key).first()
                 row = existing if existing is not None else RelationshipModel(**key)
+                row.caveat_name = tup.caveat_name
                 row.caveat_context = tup.caveat_context or None
                 row.expires_at = tup.expires_at
                 row.written_at_xid = xid
@@ -1011,7 +1028,7 @@ class LocalBackend:
                     using=using,
                     force_insert=existing is None,
                     update_fields=(
-                        ["caveat_context", "expires_at", "written_at_xid"]
+                        ["caveat_name", "caveat_context", "expires_at", "written_at_xid"]
                         if existing is not None
                         else None
                     ),
@@ -1047,13 +1064,8 @@ class LocalBackend:
 
     @_schema_operation
     def delete_relationship(self, tuple_: RelationshipTuple) -> Zookie:
-        # Local-only convenience verb: exact-match delete for one tuple shape
-        # (treats empty optional_subject_relation / caveat_name as exact
-        # values, where ``delete_relationships`` treats them as wildcards).
-        # Has no direct SpiceDB equivalent; SpiceDB expresses the same intent
-        # via ``WriteRelationships`` with ``OPERATION_DELETE``. Planned to
-        # lower through that path in 0.4 once the ABC takes operation-shaped
-        # updates — see ARCHITECTURE.md.
+        # Exact identity delete, equivalent to SpiceDB OPERATION_DELETE.
+        # Caveat metadata does not participate in identity.
         from django.db import router, transaction
 
         from ..models import active_relationship_model
@@ -1076,7 +1088,6 @@ class LocalBackend:
                 subject_type=tuple_.subject.subject_type,
                 subject_id=tuple_.subject.subject_id,
                 optional_subject_relation=tuple_.subject.optional_relation,
-                caveat_name=tuple_.caveat_name,
             ).delete()
         mark_relationships_changed()
         return self._zookie()
@@ -1096,19 +1107,45 @@ class LocalBackend:
         del using
         return self._schema_snapshot().schema
 
-    def _validate_relationship_tuple(self, tup: RelationshipTuple, *, schema: Schema) -> None:
+    def _validate_relationship_tuple(
+        self,
+        tup: RelationshipTuple,
+        *,
+        schema: Schema,
+        using: str,
+        codecs: dict[tuple[str, str], Any],
+    ) -> None:
         from django.conf import settings
         from django.utils import timezone
 
         from ..clock import time_max, time_min
+        from ..codec import identity_codec
+        from ..resources import model_for_resource_type, model_for_subject_type
 
         if not tup.resource.resource_id:
             raise ValueError("Resource IDs cannot be empty.")
         if tup.resource.resource_id == "*":
             raise ValueError("'*' is reserved for wildcard subjects, not resource IDs.")
         if not tup.subject.subject_id:
-            # A wildcard subject is ``*``; an empty id names no subject.
             raise ValueError("Subject IDs cannot be empty.")
+        # Resolve model mappings once per distinct type in the batch, not per tuple.
+        for side, type_, id_ in (
+            ("resource", tup.resource.resource_type, tup.resource.resource_id),
+            ("subject", tup.subject.subject_type, tup.subject.subject_id),
+        ):
+            if side == "subject" and id_ == "*":
+                continue
+            key = (side, type_)
+            if key not in codecs:
+                if side == "resource":
+                    model = model_for_resource_type(type_)
+                    codecs[key] = identity_codec(model) if model is not None else None
+                else:
+                    mapping = model_for_subject_type(type_)
+                    codecs[key] = identity_codec(*mapping) if mapping is not None else None
+            codec = codecs[key]
+            if codec is not None and not codec.is_canonical(id_, using=using):
+                raise ValueError(f"Non-canonical {side} ID: {id_!r}")
         expires_at = tup.expires_at
         if expires_at is not None:
             if (

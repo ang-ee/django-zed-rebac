@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from django.core import checks
@@ -23,7 +24,7 @@ from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
 from .schema.ast import Definition
-from .schema.sources import declared_relations
+from .schema.sources import InstalledSources, declared_relations
 
 if TYPE_CHECKING:
     from .schema.ast import Schema
@@ -32,6 +33,8 @@ type _Check = Callable[..., list[checks.CheckMessage]]
 
 # The ids each registered check reports, by function name.
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
+# Only sync may defer the stored-policy error; source validation still runs.
+_repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
 
 
 def _register(*tags: str, ids: tuple[str, ...]) -> Callable[[_Check], _Check]:
@@ -79,6 +82,33 @@ def _type_hint(entry: _WronglyTyped) -> str:
     else:
         convert = "a setting is a Python value, never parsed from text by the library."
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
+
+
+@_register(ids=("rebac.E029",))
+def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """E029: installed schema sources do not form a valid effective schema.
+
+    Resolve every installed app even when Django limits checks to one app:
+    a fragment may depend on definitions owned by a different app.
+    Stored policy is checked once here; dependent checks defer a refused schema.
+    """
+    issues: list[checks.CheckMessage] = []
+    try:
+        for refusal in InstalledSources().refusals():
+            messages = refusal.errors or (
+                str(refusal.cause)
+                if refusal.cause is not None
+                else f"Duplicate {refusal.name} in {refusal.previous} and {refusal.package}",
+            )
+            issues.extend(
+                checks.Error(f"{refusal.package or 'effective schema'}: {message}", id="rebac.E029")
+                for message in messages
+            )
+    except OSError as error:
+        issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
+    if not _repairing_schema.get():
+        _schema_for_checks(issues)
+    return issues
 
 
 @_register(ids=("rebac.E028",))
@@ -136,11 +166,12 @@ def check_unknown_settings(app_configs: Any = None, **kwargs: Any) -> list[check
     return issues
 
 
-def _schema_for_checks() -> Schema | None:
+def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schema | None:
     """Load current schema, allowing Django to migrate an older stored format.
 
-    Runtime permission evaluation remains strict. Only schema-dependent system
-    checks defer unreadable data while the owning app has pending migrations.
+    Runtime permission evaluation remains strict. Dependent checks defer a
+    refused schema; the E029 owner passes its issue list for one diagnostic.
+    Pending migrations still defer that diagnostic.
     """
     from django.db import DEFAULT_DB_ALIAS, connections
     from django.db.migrations.executor import MigrationExecutor
@@ -152,11 +183,19 @@ def _schema_for_checks() -> Schema | None:
     try:
         try:
             return backend().schema()
-        except SchemaError:
+        except SchemaError as error:
             executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
             targets = executor.loader.graph.leaf_nodes("rebac")
             if not executor.migration_plan(targets):
-                raise
+                if issues is not None:
+                    issues.append(
+                        checks.Error(
+                            f"Stored REBAC schema is refused: {error}",
+                            hint="Correct the schema sources and run manage.py rebac sync, then manage.py check.",
+                            id="rebac.E029",
+                        )
+                    )
+                return None
             logging.getLogger("rebac.checks").debug(
                 "Schema checks deferred until pending REBAC migrations are applied"
             )
@@ -242,9 +281,6 @@ def check_caveat_dependency(app_configs: Any = None, **kwargs: Any) -> list[chec
 
 def _schema_on_alias(using: str) -> Schema | None:
     """Alias-specific loading, deferring checks until the schema is readable."""
-    from django.db import connections
-    from django.db.migrations.executor import MigrationExecutor
-
     from .backends import backend
 
     try:
@@ -259,13 +295,8 @@ def _schema_on_alias(using: str) -> Schema | None:
             schema, _deadline = active._load_schema_from_db(using)
             return schema
         except SchemaError:
-            executor = MigrationExecutor(connections[using])
-            targets = executor.loader.graph.leaf_nodes("rebac")
-            if not executor.migration_plan(targets):
-                raise
-            logging.getLogger("rebac.checks").debug(
-                "Schema checks deferred on %s until REBAC migrations are applied", using
-            )
+            # E029 owns the diagnostic; dependent checks cannot inspect this policy.
+            return None
     except (DatabaseError, RuntimeError) as exc:
         logging.getLogger("rebac.checks").debug(
             "Schema checks skipped on %s: schema unavailable (%s)", using, exc
@@ -1043,3 +1074,103 @@ def check_stale_override_references(
         )
         for row in stale
     ]
+
+
+@_register(checks.Tags.urls, ids=("rebac.W018",))
+def check_drf_actor_boundaries(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """List DRF URLs whose declared permissions leave their actor anonymous."""
+    from importlib.util import find_spec
+
+    from django.conf import settings
+    from django.urls import URLResolver, get_resolver
+
+    if (
+        not app_settings.REBAC_ENABLED
+        or find_spec("rest_framework") is None
+        or not getattr(settings, "ROOT_URLCONF", None)
+    ):
+        return []
+    from rest_framework.permissions import AND, OR, OperandHolder
+    from rest_framework.routers import APIRootView
+
+    from ._view_boundary import drf_view_class, view_boundary
+    from .drf import RebacIdentity
+
+    issues: list[checks.CheckMessage] = []
+    seen: set[int] = set()
+
+    def installs_identity(permission: Any) -> bool:
+        if isinstance(permission, type):
+            return issubclass(permission, RebacIdentity)
+        if isinstance(permission, OperandHolder):
+            left = installs_identity(permission.op1_class)
+            right = installs_identity(permission.op2_class)
+            if permission.operator_class is AND:
+                return left or right
+            if permission.operator_class is OR:
+                return left and right
+        return False
+
+    def visit(patterns: Any, prefix: str = "") -> None:
+        for pattern in patterns:
+            route = prefix + str(pattern.pattern)
+            if isinstance(pattern, URLResolver):
+                visit(pattern.url_patterns, route)
+                continue
+            if id(pattern.callback) in seen:
+                continue
+            seen.add(id(pattern.callback))
+            callback = view_boundary(pattern.callback)
+            cls = drf_view_class(callback)
+            if cls is None or cls is APIRootView:
+                continue
+            view: Any = cls
+            permissions: Any = getattr(callback, "initkwargs", {}).get(
+                "permission_classes", view.permission_classes
+            )
+            if not any(installs_identity(p) for p in permissions):
+                issues.append(
+                    checks.Warning(
+                        f"DRF URL {route!r} ({cls.__name__}) has no REBAC identity permission; "
+                        "its actor remains anonymous.",
+                        obj=pattern,
+                        hint="Add RebacIdentity or RebacPermission to permission_classes "
+                        "or REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES.",
+                        id="rebac.W018",
+                    )
+                )
+
+    visit(get_resolver().url_patterns)
+    return issues
+
+
+@_register(ids=("rebac.E030",))
+def check_audit_routing(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Transactional audits must follow their router on the owner's connection."""
+    from django.db import router
+
+    from .models import (
+        PermissionAuditEvent,
+        SchemaDefinition,
+        SchemaOverride,
+        active_relationship_model,
+    )
+
+    alias = router.db_for_write(PermissionAuditEvent)
+    owners = (active_relationship_model(), SchemaDefinition, SchemaOverride)
+    issues: list[checks.CheckMessage] = []
+    for model in owners:
+        owner_alias = router.db_for_write(model)
+        if owner_alias != alias or not router.allow_migrate_model(
+            owner_alias, PermissionAuditEvent
+        ):
+            issues.append(
+                checks.Error(
+                    f"{model._meta.label} writes to {owner_alias!r}, but PermissionAuditEvent "
+                    f"must route and migrate there (its write alias is {alias!r}).",
+                    hint="Co-locate transactional audit writes with their owners.",
+                    obj=model,
+                    id="rebac.E030",
+                )
+            )
+    return issues

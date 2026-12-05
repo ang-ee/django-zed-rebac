@@ -8,6 +8,7 @@ from typing import Any, cast
 
 from ._id import resource_id_attr, subject_id_attr, type_with_prefix
 from .conf import app_settings
+from .errors import PermissionDepthExceeded
 from .types import CheckResult, ObjectRef, SubjectRef
 
 
@@ -76,7 +77,8 @@ def model_for_subject_type(subject_type: str) -> tuple[Any, str] | None:
     ``Meta.rebac_resource_type`` wins (its object identity is its subject
     identity); the configured ``REBAC_USER_TYPE`` / ``REBAC_GROUP_TYPE`` then
     map onto Django's user model and contrib ``Group`` with the actor-side id
-    attribute. ``None`` when nothing maps.
+    attribute; then Django models registered with ``@rebac_subject`` and their
+    declared identity attribute. ``None`` when nothing maps.
     """
     model = model_for_resource_type(subject_type)
     if model is not None:
@@ -90,6 +92,13 @@ def model_for_subject_type(subject_type: str) -> tuple[Any, str] | None:
         from django.contrib.auth.models import Group
 
         return Group, subject_id_attr(Group)
+    from django.db import models
+
+    from .actors import _subject_registry
+
+    for cls, (type_, attr) in _subject_registry.items():
+        if type_with_prefix(type_) == subject_type and issubclass(cls, models.Model):
+            return cls, attr
     return None
 
 
@@ -193,12 +202,15 @@ def check_row(
 def has_row(
     active: Any, obj: Any, *, subject: SubjectRef, action: str, resource: ObjectRef
 ) -> bool:
-    """``check_row`` as a Boolean, through the backend's ``has_access``."""
+    """A Boolean row gate; an undecidable depth/residual budget denies."""
     alias = row_alias(obj, action)
     decide_on = getattr(active, "_has_on", None)
-    if alias is None or decide_on is None:
-        return bool(active.has_access(subject=subject, action=action, resource=resource))
-    return bool(decide_on(alias, subject=subject, action=action, resource=resource))
+    try:
+        if alias is None or decide_on is None:
+            return bool(active.has_access(subject=subject, action=action, resource=resource))
+        return bool(decide_on(alias, subject=subject, action=action, resource=resource))
+    except PermissionDepthExceeded:
+        return False
 
 
 def to_object_ref(obj: Any) -> ObjectRef:

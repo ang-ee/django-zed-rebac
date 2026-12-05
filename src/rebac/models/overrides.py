@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
@@ -12,6 +14,10 @@ from .schema_write import SchemaRow
 
 class SchemaOverride(SchemaRow):
     _audit_target: str | None = None
+
+    if TYPE_CHECKING:
+        target_ct_id: int
+        created_by_id: int | None
 
     KIND_TIGHTEN = "tighten"
     KIND_LOOSEN = "loosen"
@@ -58,26 +64,47 @@ class SchemaOverride(SchemaRow):
         except ContentType.DoesNotExist:
             return f"{self.kind}:?/{self.target_pk}"
 
-    def _audit_change(self, *, created: bool) -> None:
+    def _audit_payload(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "expression": self.expression,
+            "reason": self.reason,
+            "target_ct_id": self.target_ct_id,
+            "target_pk": self.target_pk,
+            "created_by_id": self.created_by_id,
+            "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
+        }
+
+    def _audit_change(
+        self,
+        *,
+        created: bool = False,
+        updated: bool = False,
+        before: dict[str, Any] | None = None,
+        using: str | None = None,
+    ) -> None:
         from ..actors import current_actor
         from ..audit import emit
         from ..backends import reset_backend
         from .audit import PermissionAuditEvent
 
         reset_backend()
-        payload = {"kind": self.kind, "expression": self.expression, "reason": self.reason}
+        payload = self._audit_payload()
         actor = current_actor()
         emit(
             PermissionAuditEvent.KIND_OVERRIDE_CREATE
             if created
+            else PermissionAuditEvent.KIND_OVERRIDE_UPDATE
+            if updated
             else PermissionAuditEvent.KIND_OVERRIDE_DELETE,
             actor=actor,
             origin=actor,
             target_repr=self._audit_target_repr(),
-            before=None if created else payload,
-            after=payload if created else None,
+            before=before if updated else None if created else payload,
+            after=payload if created or updated else None,
             reason=self.reason or "",
-            defer_to_commit=True,
+            defer_to_commit=False,
+            using=using or self._state.db,
         )
 
     def _write_effects(self, *, created: bool = False, deleted: bool = False) -> None:
