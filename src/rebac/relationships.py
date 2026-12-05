@@ -34,7 +34,7 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
     }
 
 
-def _capture(rows: QuerySet[Any]) -> list[Any]:
+def _capture(rows: QuerySet[Any], *, metadata: bool = True) -> list[Any]:
     from .models.relationship import _REGISTRY_WIRE_FIELD_MAP, RelationshipRegistry
 
     # Batch boundaries and row locks must share one order. A locale collation
@@ -50,11 +50,12 @@ def _capture(rows: QuerySet[Any]) -> list[Any]:
         else _IDENTITY_FIELDS
     )
     # RelationshipRegistry's manager already joins both identity foreign keys.
-    return list(
-        rows.order_by(*(Collate(field, collation) for field in fields)).select_for_update(
-            of=("self",)
-        )
+    locked = rows.order_by(*(Collate(field, collation) for field in fields)).select_for_update(
+        of=("self",)
     )
+    # TOUCH and deletes take these locks in the same order in either audit mode.
+    # A primary-key projection avoids fetching metadata and registry objects.
+    return list(locked if metadata else locked.values_list("pk", flat=True))
 
 
 def _identity_order(tuple_: RelationshipTuple) -> tuple[bytes, ...]:
@@ -70,7 +71,7 @@ def _metadata(row: Any) -> dict[str, Any]:
 
 
 def _snapshots(
-    manager: QuerySet[Any], tuples: list[RelationshipTuple]
+    manager: QuerySet[Any], tuples: list[RelationshipTuple], *, metadata: bool = True
 ) -> dict[tuple[str, ...], Any]:
     """Bound OR expressions and parameters; capture each batch in one statement."""
     stored = {}
@@ -88,8 +89,9 @@ def _snapshots(
         match = Q()
         for group, subjects in sorted(groups.items()):
             match |= Q(**dict(zip(fields, group, strict=True)), subject_id__in=subjects)
-        for row in _capture(manager.filter(match)):
-            stored[tuple(getattr(row, field) for field in _IDENTITY_FIELDS)] = row
+        for row in _capture(manager.filter(match), metadata=metadata):
+            if metadata:
+                stored[tuple(getattr(row, field) for field in _IDENTITY_FIELDS)] = row
     return stored
 
 
@@ -99,11 +101,14 @@ def _audit_rows(
     *,
     using: str,
     actor: SubjectRef | None = None,
+    auditing: bool | None = None,
 ) -> None:
     from .actors import current_actor
-    from .audit import _row_kwargs
+    from .audit import _row_kwargs, audit_enabled
     from .models import PermissionAuditEvent
 
+    if not audit_enabled(auditing):
+        return
     actor = actor if actor is not None else current_actor()
     PermissionAuditEvent.objects.using(using).bulk_create(
         [
@@ -125,10 +130,10 @@ def _audit_rows(
 
 
 def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
-    """Atomically TOUCH relationships and their stored before/after audit records."""
+    """Atomically TOUCH relationships, recording stored before/after when audit is on."""
     from django.db import transaction
 
-    from .audit import _audit_alias
+    from .audit import _audit_alias, audit_enabled
     from .backends import backend
     from .consistency import record_zookie
     from .models import PermissionAuditEvent, active_relationship_model
@@ -137,62 +142,50 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     rows = sorted(writes, key=_identity_order)
     model = active_relationship_model()
     using = router.db_for_write(model)
-    alias = _audit_alias(using)
+    auditing = audit_enabled()
+    alias = _audit_alias(using) if auditing else using
     with transaction.atomic(using=using):
         manager = model.objects.using(using)
-        before = _snapshots(manager, rows)
+        before = _snapshots(manager, rows, metadata=auditing)
         zookie = backend().write_relationships(rows)
-        after = _snapshots(manager, rows)
-        _audit_rows(
-            PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
-            (
-                (stored, _metadata(before[key]) if key in before else None, _metadata(stored))
-                for key, stored in after.items()
-            ),
-            using=alias,
-        )
-    record_zookie(zookie)
-    return zookie
-
-
-def _delete_relationships(lookups: dict[str, Any], delete: Any) -> Zookie:
-    from django.db import transaction
-
-    from .audit import _audit_alias
-    from .consistency import record_zookie
-    from .models import PermissionAuditEvent, active_relationship_model
-
-    model = active_relationship_model()
-    using = router.db_for_write(model)
-    alias = _audit_alias(using)
-    with transaction.atomic(using=using):
-        captured = _capture(model.objects.using(using).filter(**lookups))
-        zookie: Zookie = delete()
-        _audit_rows(
-            PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-            ((row, _metadata(row), None) for row in captured),
-            using=alias,
-        )
+        if auditing:
+            after = _snapshots(manager, rows)
+            _audit_rows(
+                PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
+                (
+                    (stored, _metadata(before[key]) if key in before else None, _metadata(stored))
+                    for key, stored in after.items()
+                ),
+                using=alias,
+                auditing=auditing,
+            )
     record_zookie(zookie)
     return zookie
 
 
 def delete_relationships(filter_: RelationshipFilter) -> Zookie:
-    """Atomically delete and audit rows selected by a relationship filter."""
+    """Delete captured filter matches atomically; record revokes when audit is on."""
     from .backends import backend
+    from .consistency import record_zookie
 
-    return _delete_relationships(filter_.lookups(), lambda: backend().delete_relationships(filter_))
+    zookie = backend()._delete_relationships(filter_, _delete_audited)
+    record_zookie(zookie)
+    return zookie
 
 
 def delete_relationship(tuple_: RelationshipTuple) -> Zookie:
-    """Delete and audit exactly one identity, including the exact subject relation.
+    """Delete exactly one identity, recording its revoke when audit is on.
 
-    Caveat and expiry metadata are ignored. This is SpiceDB WriteRelationships
-    with OPERATION_DELETE, exposed as a single-identity convenience method.
+    The subject relation matches exactly. Caveat and expiry metadata are ignored.
+    This is SpiceDB WriteRelationships with OPERATION_DELETE, exposed as a
+    single-identity convenience method.
     """
     from .backends import backend
+    from .consistency import record_zookie
 
-    return _delete_relationships(_identity(tuple_), lambda: backend().delete_relationship(tuple_))
+    zookie = backend()._delete_relationship(tuple_, _delete_audited)
+    record_zookie(zookie)
+    return zookie
 
 
 def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, models.Model]:
@@ -230,27 +223,31 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
 
 
 def _delete_audited(
-    rows: QuerySet[Any], *, actor: SubjectRef | None = None
+    rows: QuerySet[Any], *, actor: SubjectRef | None = None, auditing: bool | None = None
 ) -> tuple[int, dict[str, int]]:
-    """Capture identities together, delete and bulk-audit in their transaction."""
+    """Lock identities in order, delete bounded key batches, and optionally audit.
+
+    ``auditing`` carries the owning operation's decision when one delete spans
+    several calls; ``None`` decides here.
+    """
     from django.db import transaction
 
-    from .audit import _audit_alias
+    from .audit import _audit_alias, audit_enabled
     from .models import PermissionAuditEvent
 
-    alias = _audit_alias(rows.db)
+    auditing = audit_enabled(auditing)
+    alias = _audit_alias(rows.db) if auditing else rows.db
     with transaction.atomic(using=rows.db):
-        captured = _capture(rows)
+        captured = _capture(rows, metadata=auditing)
+        keys = [row.pk for row in captured] if auditing else captured
         # Delete exactly the captured keys, without repeating the caller's
         # predicates (and their parameters) in every bounded statement.
-        size = min(1000, connections[rows.db].ops.bulk_batch_size([rows.model._meta.pk], captured))
+        size = min(1000, connections[rows.db].ops.bulk_batch_size([rows.model._meta.pk], keys))
         total = 0
         counts: dict[str, int] = {}
-        for batch in batched(captured, max(1, size), strict=False):
+        for batch in batched(keys, max(1, size), strict=False):
             deleted, labels = (
-                rows.model._default_manager.using(rows.db)
-                .filter(pk__in=[row.pk for row in batch])
-                .delete()
+                rows.model._default_manager.using(rows.db).filter(pk__in=batch).delete()
             )
             total += deleted
             for label, count in labels.items():
@@ -260,5 +257,6 @@ def _delete_audited(
             ((row, _metadata(row), None) for row in captured),
             using=alias,
             actor=actor,
+            auditing=auditing,
         )
         return total, counts

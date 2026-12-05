@@ -16,7 +16,9 @@ def test_sync_retirement_cleanup_preserves_next_world_identities(tmp_path, monke
     # retains its full volume. Exercise that fixture's actual cleanup owner.
     with monkeypatch.context() as patch:
         patch.setattr(write_scale, "COUNT", 1)
-        write_scale.test_seventy_thousand_relationships_sync_retirement(tmp_path, patch)
+        write_scale.test_seventy_thousand_relationships_sync_retirement(
+            tmp_path, patch, audit_enabled=True
+        )
 
     # Match TransactionTestCase teardown between the two formerly failing
     # tests: it removes rows but deliberately preserves generated sequences.

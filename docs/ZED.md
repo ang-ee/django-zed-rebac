@@ -1078,11 +1078,19 @@ async def edit_post(post_id: str, body: str, ctx: Context = CurrentContext()) ->
 `with_actor` does NOT mutate `current_actor()` — the originating actor (typically the request user) is preserved for audit. See [ARCHITECTURE.md § `with_actor` vs `sudo`](./ARCHITECTURE.md#with_actor-vs-sudo--distinct-verbs).
 
 Bypasses retain their originating actor, but library-generated `sudo.bypass`
-rows are off by default. Set `REBAC_AUDIT_BYPASSES = True` to record `sudo()` and
+rows are off by default. With the master audit switch enabled, set `REBAC_AUDIT_BYPASSES = True` to record `sudo()` and
 `system_context()` blocks (sync and async), queryset/instance bypasses, embedded
 or captured bypasses, and superuser elevation. Reasons and `REBAC_ALLOW_SUDO`
 still apply when auditing is off. The switch is read when a row would be
 emitted; existing rows and other audit kinds are unchanged.
+
+`REBAC_AUDIT_ENABLED = False` turns off the entire library audit trail, including
+explicit `emit_audit_event` / `aemit_audit_event` calls. It overrides both bypass
+and denial audit switches; `rebac.W019` reports an enabled specific switch that
+has no effect. No audit statement or audit-only cleanup/TOUCH capture runs.
+Permission decisions, write gates, ordered relationship locks and existing rows
+are unchanged. Each operation carries one audit decision from preparation through
+emission; a deferred callback checks again at commit. The default is `True`.
 
 ### Celery tasks acting on behalf of users
 

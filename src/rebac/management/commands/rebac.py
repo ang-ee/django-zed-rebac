@@ -1347,10 +1347,13 @@ class Command(BaseCommand):
         """
         queries = cls._stale_relationship_queries(external_ids, using=using)
         counts: dict[str, int] = {}
+        from ...models.schema_write import schema_audit_decision
         from ...relationships import _delete_audited
 
+        # Retirement belongs to the sync owner's operation and shares its decision.
+        auditing = schema_audit_decision(using)
         for fragment, query in queries.items():
-            deleted, _ = _delete_audited(query)
+            deleted, _ = _delete_audited(query, auditing=auditing)
             counts[fragment] = deleted
         retired_types = sorted(
             external_id.partition(":")[2]

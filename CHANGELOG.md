@@ -3,6 +3,39 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.1]
+
+### Added
+
+- `REBAC_AUDIT_ENABLED = True` is the master switch for the complete audit trail.
+  Setting it to `False` suppresses every event, including explicit public
+  emissions, bypasses and denials, and skips audit-only metadata capture.
+  Permissions, write gates, relationship lock order and save signals are unchanged.
+  Existing rows are untouched. The switch is read once per owning operation,
+  and again for deferred commit callbacks. `rebac.E030` is inapplicable while off; `rebac.W019` names
+  enabled bypass/denial audit switches that therefore have no effect. Malformed
+  values read as `True` and report `rebac.E028`.
+
+Local statement counts (PostgreSQL 16 registry/client and SQLite denormalized).
+Counts include transaction statements, with fixture setup and teardown excluded.
+The measurement script is maintained separately from the specification suite.
+
+| Operation | 0.42.0 audit on | 0.42.1 audit on | 0.42.1 audit off |
+| --- | --- | --- | --- |
+| PostgreSQL: cleanup of 10,000 tuples | 52 | 52 | 42 |
+| PostgreSQL: TOUCH of 1,000 tuples | 2,035 | 2,035 | 2,024 |
+| SQLite: cleanup of 10,000 tuples | 50 | 50 | 40 |
+| SQLite: TOUCH of 1,000 tuples | 2,024 | 2,024 | 2,013 |
+
+With audit off, both operations issue **zero audit statements**. Cleanup and
+relationship deletes retain the ordered lock read and bounded deletion of the
+captured keys, avoiding deadlocks against concurrent TOUCH. Only the audit
+metadata and inserts are skipped. TOUCH keeps its ordered lock reads and per-row
+mutation/save signals, while dropping the after-snapshot reads and audit insert.
+Audit-on statement counts match 0.42.0. The earlier 0.41.4 cleanup reference below
+was about 7 statements; audit-off cleanup retains the correctness and write-gate
+changes since that release. Shared-server timings are not comparable here.
+
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
