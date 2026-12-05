@@ -216,7 +216,8 @@ def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_pr
 @pytest.mark.parametrize("count", [128, pytest.param(30_000, marks=pytest.mark.slow)])
 def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property, kind, count):
     if count == 30_000 and settings.SPEC_PROFILE == "pr":
-        count = 10_000
+        # The statement bound holds at any size; scenario setup dominates in PRs.
+        count = 2_000
     record_property("spec.volume_rows", count)
     owner = "spec/group:root#member" if kind == "sets" else "spec/doc:1#grp"
     qualifier = "#member" if kind == "sets" else ""
@@ -279,7 +280,9 @@ def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property
 def test_many_decided_caveat_instances_fit_one_check(oracle_channel, record_property):
     # Every instance is relevant to this actor somewhere. A SQL placeholder per
     # decided key overflows SQLite even when the point question names one row.
-    count = 10_000 if settings.SPEC_PROFILE == "pr" else 33_000
+    # Only more than 32,766 keys overflow SQLite's placeholders: the nightly's 33,000
+    # is the guard; PRs run a smoke test.
+    count = 2_000 if settings.SPEC_PROFILE == "pr" else 33_000
     record_property("spec.volume_rows", count)
     scenario = world(
         """
