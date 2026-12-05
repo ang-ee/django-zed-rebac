@@ -13,9 +13,10 @@ from pathlib import Path
 
 SUITE = Path(os.environ.get("SPEC_ROOT", "spec/"))
 DURATIONS = Path(__file__).with_name("spec-durations.json")
-# Full PostgreSQL pr runs measured 21-24 minutes on four local workers.
-# Keep more headroom there while awaiting green CI pr timing weights.
-SHARDS = {"sqlite": 4, "postgresql": 8}
+# Run 47472625062's maximum completed PR timings, scaled for the PR-only caps:
+# four shards predict <=265s each (sum / three workers + 60s setup), below 480s.
+# Nightly keeps its full example/volume counts and six-hour shard ceiling.
+SHARDS = {"sqlite": 4, "postgresql": 4}
 # Explicit semantic selection for the second SQLite interpreter. Security/adapter
 # families run in each full configuration, not in the SQLite 3.54 job.
 SEMANTIC_MODULES = (

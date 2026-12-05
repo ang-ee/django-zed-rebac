@@ -9,6 +9,7 @@ from hypothesis import given, note
 
 from rebac import CheckItem, ObjectRef, PermissionDepthExceeded, SubjectRef, backend, check_new
 from spec.app.models import Doc
+from spec.conftest import pr_budget
 from spec.scenarios.data import Row, Subject
 from spec.scenarios.library import materialize
 from spec.scenarios.review import edge, world
@@ -68,6 +69,7 @@ def initialized_caveats():
 @pytest.mark.parametrize(
     "using", ["default", "second"] if settings.SPEC_SECOND_DATABASE != "none" else ["default"]
 )
+@pr_budget(486)
 @given(read_worlds())
 def test_all_read_surfaces(oracle_channel, initialized_caveats, using, read_world):
     note(read_world.describe())

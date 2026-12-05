@@ -62,7 +62,7 @@ make test-typing
 `make check` runs Ruff lint/format checks, strict mypy, Pyright and manager typing
 checks before the complete SQLite specification. Allow minutes, not a sub-minute
 budget: the original cutover measured about three minutes with fewer cases; the
-current suite collects about 410. `make test-pg` runs the entire specification,
+current suite collects 467. `make test-pg` runs the entire specification,
 including slow tests, rather than a hand-picked vendor selection. The old
 reference sweep, compiler-unit and behavioural suites are retired.
 
@@ -77,7 +77,7 @@ Hypothesis profiles and per-test timeouts are defined in `spec/conftest.py`:
 | Profile | Examples | Per-test timeout | Examples retained |
 |---|---:|---:|---|
 | `dev` | 8 | 900 seconds | yes |
-| `pr` | 64 | 1,800 seconds | no; derandomized |
+| `pr` | 64 by default; heavy-property caps below | 1,800 seconds | no; derandomized |
 | `nightly` | 512 | 14,400 seconds | yes |
 
 Slow tests remain selected. The 16-level caveat diamond compares with SpiceDB in
@@ -144,20 +144,59 @@ Every quality/specification job starts the pinned SpiceDB image by digest.
 | PR configuration | Shards | Selection |
 |---|---:|---|
 | Python 3.14.9, SQLite | 4 | full suite; denormalized, defaults, request scope, same-vendor second store |
-| PostgreSQL 16, server binding | 8 | full suite; denormalized, mechanisms on, request scope, SQLite second store |
-| PostgreSQL 16, client binding | 8 | full suite; registry, defaults, no evaluator scope, PostgreSQL second store |
+| PostgreSQL 16, server binding | 4 | full suite; denormalized, mechanisms on, request scope, SQLite second store |
+| PostgreSQL 16, client binding | 4 | full suite; registry, defaults, no evaluator scope, PostgreSQL second store |
 | Python 3.14.10, SQLite 3.54 | 4 | semantic modules explicitly listed in `run-spec.py` |
 
-Each shard has three workers, an 11-minute command budget and a 12-minute job
-limit. PostgreSQL full `pr` runs measured 21–24 minutes on four local workers;
-eight shards provide more headroom than four. A single test cannot be split.
-The passing 12-minute budget still needs green GitHub measurements, including
-setup time; an enforced timeout alone does not establish that budget.
+Each shard has three workers, a 660-second command budget and a 12-minute job
+limit. GitHub run **47472625062** measured ten completed tests above 120 seconds
+(150–486 seconds): eight generated cases and two volume cases. Five shards hit
+the command budget. Their logs show interruption with tests still pending, not
+complete passes; setup-only timings from interrupted tests are not measurements.
 
-The split input remains `.github/workflows/spec-durations.json`, seeded from an
-earlier SQLite/dev run. Never change it during a matrix. CI uploads separate
+`spec/conftest.py::pr_budget` caps heavy properties only under `pr`, using
+`floor(64 * 90 / ceil(slowest measured seconds))`, with a minimum of one example.
+The 90-second target leaves headroom below 120 seconds for timing variation.
+The measured maxima and resulting caps are:
+
+| Generated case | Measured maximum | PR examples |
+|---|---:|---:|
+| `test_all_read_surfaces[default]` / `[second]` | 485.75 / 482.40 s | 11 each (both use 486 s) |
+| `test_plain_actors[algebra]` | 170.58 s | 33 |
+| `test_plain_actors[tuple_arrows]` | 152.79 s | 37 |
+| `test_plain_actors[field_arrows]` | 197.06 s | 29 |
+| `test_plain_actors[mixed]` | 292.40 s | 19 |
+| `test_subject_set_actors[mixed]` | 150.03 s | 38 |
+| `test_permission_language[caveats]` | 196.95 s | 29 |
+
+The plain-reader/nested-member and irrelevant-caveated-target volume cases use
+10,000 rows under `pr` instead of 30,000; decided caveat instances use 10,000
+instead of 33,000. The latter lowers SQLite's actual bind limit below the row
+count during observations and restores it afterwards, preserving its overflow
+regression. Assertions, oracle comparisons and batching limits remain intact.
+Dev retains 8 generated examples and full volumes; nightly retains 512 examples
+and full volumes. The two independent liveness samplers keep their 64-example
+PR budgets and 30% thresholds; finite strategies may exhaust earlier.
+
+Using the maximum completed duration across configurations and scaling only
+these cases by new/old example counts or volumes, four shards per configuration
+predict **265.00 s** each for the full suite and **244.36 s** for SQLite 3.54's
+semantic selection at worst. The estimate is each shard's weight sum divided by
+three workers, plus a conservative 60 seconds for setup, below the 480-second
+planning target. It is not a measured wall-time guarantee: tests cannot be split,
+worker tails and unmeasured interrupted cases still require checking the next CI run.
+
+The split input is `.github/workflows/spec-durations.json`, refreshed from that
+run's 467 completed-node maxima with the one-time scaling above. Never change it
+during a matrix. CI uploads separate
 per-test timings and `*-wall.json` summaries as `spec-pr-<configuration>-<shard>`
-artifacts. Refresh the committed weights after a **complete green PR CI run**:
+artifacts. Normally refresh after a **complete green PR CI run**. An exit-124
+shard may contribute completed tests only when its job log confirms `PASSED`;
+put that log at `timings_dir/logs/<configuration>-<shard>.log` (download with
+`gh run view <run-id> --job <job-id> --log`). Discard incomplete entries and
+ensure the merged weights cover every collected node. Never use failed-test or
+nightly timings. Validate the artifact set against the shard counts recorded
+by the source run, since the next run's counts may differ:
 
 ```bash
 gh run view <run-id> --json conclusion,headSha   # confirm success and the tested commit
@@ -165,6 +204,7 @@ timings_dir=$(mktemp -d)
 gh run download <run-id> --pattern 'spec-pr-*' --dir "$timings_dir"
 uv run --no-sync python - "$timings_dir" <<'PY'
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -172,17 +212,30 @@ from pathlib import Path
 matrix = json.loads(subprocess.check_output([
     sys.executable, '.github/workflows/run-spec.py', 'matrix', '--profile', 'pr',
 ], text=True))['include']
-expected = {(row['configuration'], row['shard']) for row in matrix}
-seen, durations = set(), {}
+configurations = {row['configuration'] for row in matrix}
+seen, durations, shard_counts = set(), {}, {}
 for wall in sorted(Path(sys.argv[1]).rglob('*-wall.json')):
     result = json.loads(wall.read_text())
-    assert result['profile'] == 'pr' and result['exit_code'] == 0, wall
+    assert result['profile'] == 'pr' and result['exit_code'] in (0, 124), wall
     key = (result['configuration'], result['shard'])
+    count = result['shards']
+    assert shard_counts.setdefault(key[0], count) == count, wall
     assert key not in seen, key
     seen.add(key)
     timings = wall.with_name(wall.name.removesuffix('-wall.json') + '.json')
-    for nodeid, seconds in json.loads(timings.read_text()).items():
+    measured = json.loads(timings.read_text())
+    if result['exit_code'] == 124:
+        log = Path(sys.argv[1], 'logs', f'{key[0]}-{key[1]}.log').read_text()
+        passed = {node.strip() for node in re.findall(
+            r'PASSED spec/(.*?)(?: pr shard exceeded[^\n]*)?$', log, re.M,
+        )}
+        assert passed and passed <= measured.keys(), wall
+        measured = {node: measured[node] for node in sorted(passed)}
+    for nodeid, seconds in measured.items():
         durations[nodeid] = max(durations.get(nodeid, 0), seconds)
+assert set(shard_counts) == configurations, shard_counts
+expected = {(name, shard) for name, count in shard_counts.items()
+            for shard in range(1, count + 1)}
 assert seen == expected, (seen, expected)
 assert durations, 'No per-test timings'
 Path('.github/workflows/spec-durations.json').write_text(
@@ -191,8 +244,10 @@ Path('.github/workflows/spec-durations.json').write_text(
 PY
 ```
 
-The shared weight for each node is its maximum measured duration across the
-configurations. Review the diff, then rerun PR CI with those weights; accept them
+The shared weight for each node is its maximum completed duration across the
+configurations. The initial run above predates the caps, so its affected maxima
+were multiplied by new/old counts once; do not scale measurements from subsequent
+runs again. Review the diff, then rerun PR CI with those weights; qualify them
 only after checking every shard's wall time. The runner uses pytest-split's
 `least_duration` algorithm independently of random test ordering. Local timing
 capture uses `make spec ARGS='--spec-durations-output=/tmp/spec-timings.json'`.

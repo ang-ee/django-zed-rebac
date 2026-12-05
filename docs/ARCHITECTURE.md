@@ -5095,7 +5095,7 @@ alone, without other workers competing for its planning and memory budgets.
 |---|---|---|
 | Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
 | Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
-| Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below: four pytest-split shards per SQLite configuration, eight per PostgreSQL configuration, three workers per shard. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands have an 11-minute budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
+| Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
 | Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
 Pull-request configurations, also reused by the nightly:
@@ -5103,8 +5103,8 @@ Pull-request configurations, also reused by the nightly:
 | Configuration | Shards | Layout | Mechanisms | Scope | Second database |
 |---|---|---|---|---|---|
 | Python 3.14.9 SQLite | 4 | denormalized | default | request | same |
-| PostgreSQL 16, server binding | 8 | denormalized | on | request | other (SQLite) |
-| PostgreSQL 16, client binding | 8 | registry | default | none | same (PostgreSQL) |
+| PostgreSQL 16, server binding | 4 | denormalized | on | request | other (SQLite) |
+| PostgreSQL 16, client binding | 4 | registry | default | none | same (PostgreSQL) |
 | Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
 
 The SQLite 3.54 semantic modules are explicitly listed in
@@ -5121,27 +5121,50 @@ The matrix runner is shared by CI and local release verification. For example,
 `make spec-ci SPEC_CONFIG=postgres-server SPEC_SHARD=2 SPEC_PROFILE=pr`
 reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
 `.github/workflows/spec-durations.json`; it partitions by node ID independently
-of random ordering. The weights remain seeded by an earlier SQLite/dev run;
-they balance work, not absolute PR-runtime estimates. The committed input must
-stay unchanged for a whole matrix.
+of random ordering. The weights are the maximum completed per-node PR timings
+from GitHub run 47472625062, with the PR-only caps below scaled by new/old counts.
+The committed input must stay unchanged for a whole matrix.
 Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
 and prints each shard's actual wall time and seed in the job summary. Refresh
-split weights deliberately between runs, never while shards are running. After
-the first complete green PR CI run, download all `spec-pr-*` artifacts, verify
-every wall summary is a successful `pr` shard, and merge per-test timings by
-taking the maximum for each node across configurations. Write sorted JSON with a
-trailing newline, review the diff, and verify the next PR run's shard wall times.
+split weights deliberately between runs, normally after a complete green PR run.
+Download all `spec-pr-*` artifacts and validate the complete artifact set using
+the source run's recorded shard counts. An exit-124 shard can contribute only
+tests confirmed `PASSED` in its job log: discard setup-only/incomplete timings.
+Merge completed per-test timings by taking the maximum for each node across
+configurations, and ensure every collected node has a weight. Write sorted JSON
+with a trailing newline, review the diff, and verify the next PR run's wall times.
+The initial seed needed one-time scaling because it predates the caps; subsequent
+measurements already reflect those caps and must not be scaled again.
 [CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-timing-weights) gives the commands and
-checks for a complete artifact set. Do not use nightly or failed-run timings.
+checks for a complete artifact set. Do not use nightly or failed-test timings.
 
-The suite now collects about 410 tests. The original cutover's smaller
-SQLite/dev suite plus quality took 175.10 seconds; allow minutes for `make check`.
-Later full PostgreSQL `pr` measurements took 21–24 minutes on four local workers.
-PostgreSQL therefore uses eight shards rather than SQLite's four; an individual
-test still cannot be split. Earlier four-shard runs hit the 660-second command
-budget, and the local PostgreSQL was 18.6 rather than CI's pinned 16.
-**The 12-minute passing budget is not yet qualified**: check the actual green
-GitHub timings, including setup, after refreshing the weights.
+The first GitHub run measured 467 distinct tests; ten completed cases took
+150–486 seconds each. Five shards exceeded 660 seconds with tests still pending,
+so their terminal summaries do not establish complete passes. Eight generated
+cases now use `spec/conftest.py::pr_budget`, targeting 90 seconds from the rounded-up
+slowest measurement at 64 examples. Under `pr`, the two `test_all_read_surfaces`
+aliases use 11 examples each; `test_plain_actors` uses 33 for algebra, 37 for tuple
+arrows, 29 for field arrows and 19 for mixed; mixed subject-set actors use 38;
+caveat permission-language cases use 29. Other properties retain 64. Independent
+construct and language liveness samples retain 64-example budgets and their
+30% thresholds; finite strategies may exhaust earlier.
+
+PR volume cases use 10,000 plain readers/nested members and irrelevant caveated
+targets instead of 30,000, and 10,000 decided caveat instances instead of 33,000.
+For the latter, SQLite's actual bind limit is lowered below the row count during
+the checks and restored afterwards, so a placeholder per instance still fails.
+All assertions and comparisons remain. Dev keeps 8 generated examples and full
+volumes; nightly keeps 512 examples and full volumes, including the existing
+22-level oracle comparison.
+
+With the refreshed weights and four shards per configuration, the maximum
+predicted wall time is 265.00 seconds for a full-suite shard and 244.36 seconds
+for a SQLite 3.54 semantic shard: sum of weights / three workers + 60 seconds
+for setup, below the 480-second planning target. This leaves room for indivisible
+tests and worker imbalance within the unchanged 660-second command budget.
+The prediction uses completed measurements; interrupted cases still need fresh
+timings. **Qualify the passing budget with the next green GitHub run**, including
+setup. Allow minutes for local `make check`; it runs the complete dev suite.
 
 `.github/workflows/ci.yml` runs on pull requests and manual dispatch. Its
 `tier 1` aggregate runs even after a dependency fails or is skipped, and requires

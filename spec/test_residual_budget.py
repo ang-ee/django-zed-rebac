@@ -1,6 +1,8 @@
 """A bounded refusal for exponentially large caveat residuals, via public APIs."""
 
+import sqlite3
 import tracemalloc
+from contextlib import ExitStack
 from time import monotonic
 
 import pytest
@@ -161,8 +163,10 @@ def test_small_independent_diamond(oracle_channel):
 @pytest.mark.slow
 @pytest.mark.parametrize("nested", [False, True], ids=["readers", "nested-members"])
 def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_property, nested):
+    count = 10_000 if settings.SPEC_PROFILE == "pr" else 30_000
+    record_property("spec.volume_rows", count)
     owner = "spec/group:child#member" if nested else "spec/doc:1#reader"
-    facts = [edge(f"{owner}@auth/user:{index}") for index in range(100, 30_100)]
+    facts = [edge(f"{owner}@auth/user:{index}") for index in range(100, 100 + count)]
     facts.append(edge(f"{owner}@auth/user:1", caveat="flag"))
     if nested:
         facts.extend(
@@ -208,6 +212,9 @@ def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_pr
 @pytest.mark.parametrize("kind", ["sets", "arrows"])
 @pytest.mark.parametrize("count", [128, pytest.param(30_000, marks=pytest.mark.slow)])
 def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property, kind, count):
+    if count == 30_000 and settings.SPEC_PROFILE == "pr":
+        count = 10_000
+    record_property("spec.volume_rows", count)
     owner = "spec/group:root#member" if kind == "sets" else "spec/doc:1#grp"
     qualifier = "#member" if kind == "sets" else ""
     facts = [
@@ -265,6 +272,8 @@ def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property
 def test_many_decided_caveat_instances_fit_one_check(oracle_channel, record_property):
     # Every instance is relevant to this actor somewhere. A SQL placeholder per
     # decided key overflows SQLite even when the point question names one row.
+    count = 10_000 if settings.SPEC_PROFILE == "pr" else 33_000
+    record_property("spec.volume_rows", count)
     scenario = world(
         """
         caveat flag(on bool, n int) { on && n >= 0 }
@@ -276,13 +285,20 @@ def test_many_decided_caveat_instances_fit_one_check(oracle_channel, record_prop
         """,
         [
             edge(f"spec/item:{index}#reader@auth/user:1", caveat="flag", context=(("n", index),))
-            for index in range(33_000)
+            for index in range(count)
         ],
     )
     actor = subject("auth/user:1")
     oracle = SpiceDB(oracle_channel)
     oracle.materialize(scenario)
-    with materialize(scenario), library.observation_scope():
+    with materialize(scenario), library.observation_scope(), ExitStack() as stack:
+        if settings.SPEC_PROFILE == "pr" and connection.vendor == "sqlite":
+            # Still exceed SQLite's real bind limit at the smaller PR volume.
+            # Change it only for the observations, after loading the facts, and
+            # restore it before materialize() flushes or the next test runs.
+            limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+            previous = connection.connection.setlimit(limit, count - 1)
+            stack.callback(connection.connection.setlimit, limit, previous)
         started = monotonic()
         for on in (True, False):
             context = {"on": on}

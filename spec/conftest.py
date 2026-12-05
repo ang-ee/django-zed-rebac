@@ -24,6 +24,19 @@ NAMED = pytest.StashKey[set[str]]()
 DURATIONS = pytest.StashKey[dict[str, float]]()
 
 
+def pr_budget(measured_seconds=0):
+    """Scale a heavy property's 64-example CI timing to 90s, only in PRs.
+
+    Callers round up the slowest completed measurement from run 47472625062.
+    Leave headroom below 120s for generation variance and worker contention.
+    Dev/nightly retain their profile counts; independent liveness samples do too.
+    """
+    examples = PROFILES[settings.SPEC_PROFILE][0]
+    if settings.SPEC_PROFILE == "pr" and measured_seconds:
+        examples = min(examples, max(1, int(examples * 90 / measured_seconds)))
+    return hypothesis_settings(max_examples=examples)
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--spec-durations-output",

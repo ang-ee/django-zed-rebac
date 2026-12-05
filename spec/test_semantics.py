@@ -4,6 +4,7 @@ import pytest
 from hypothesis import Phase, example, given, settings
 from hypothesis import strategies as st
 
+from spec.conftest import pr_budget
 from spec.scenarios.examples import (
     REFLEXIVE,
     TUPLE_ARROW,
@@ -117,18 +118,30 @@ def assert_world(scenario, channel, *, subject_sets=False):
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-@given(data=st.data())
-def test_plain_actors(shape, oracle_channel, data):
-    assert_world(data.draw(scenarios(GRAMMARS[shape]), label="scenario"), oracle_channel)
+def test_plain_actors(shape, oracle_channel):
+    @pr_budget(
+        {"algebra": 171, "tuple_arrows": 153, "field_arrows": 198, "mixed": 293}.get(shape, 0)
+    )
+    @given(data=st.data())
+    def sample(data):
+        assert_world(data.draw(scenarios(GRAMMARS[shape]), label="scenario"), oracle_channel)
+
+    sample()
 
 
 @pytest.mark.contract("SEM.subject-set-actor-self", "SEM.wildcard-not-subject-set-actor")
 @pytest.mark.parametrize("shape", SHAPES)
-@given(data=st.data())
-def test_subject_set_actors(shape, oracle_channel, data):
-    assert_world(
-        data.draw(scenarios(GRAMMARS[shape]), label="scenario"), oracle_channel, subject_sets=True
-    )
+def test_subject_set_actors(shape, oracle_channel):
+    @pr_budget(151 if shape == "mixed" else 0)
+    @given(data=st.data())
+    def sample(data):
+        assert_world(
+            data.draw(scenarios(GRAMMARS[shape]), label="scenario"),
+            oracle_channel,
+            subject_sets=True,
+        )
+
+    sample()
 
 
 @pytest.mark.contract("SEM.subject-set-actor-self", "SEM.arrow-stored")
@@ -210,33 +223,38 @@ LANGUAGE_SHAPES = [
 
 
 @pytest.mark.parametrize("shape", LANGUAGE_SHAPES)
-@given(data=st.data())
-def test_permission_language(shape, oracle_channel, language_runtime, data):
+def test_permission_language(shape, oracle_channel, language_runtime):
     from hypothesis import note
 
     from rebac import app_settings
     from spec.scenarios.language import language_cases
     from spec.surfaces.compare import capture, compare
 
-    case = data.draw(
-        language_cases(shape, depth_bound=min(app_settings.REBAC_DEPTH_LIMIT, 3)), label="language"
-    )
-    note(case.describe())
-    oracle = SpiceDB(oracle_channel)
-    oracle.materialize(case.remote)
-    differences = []
-    with materialize(case.local), library.observation_scope():
-        for cell in case.cells:
-            label = repr(cell)
-            actual = capture(differences, "local " + label, library.decision, *cell.arguments())
-            expected = capture(
-                differences, "SpiceDB " + label, oracle.decision, *cell.arguments(remote=True)
-            )
-            # SpiceDB may repeat a missing name once per CEL occurrence.
-            # Missing context is a set of parameter names, not a multiset.
-            if isinstance(actual, tuple):
-                actual = actual[0], tuple(sorted(set(actual[1])))
-            if isinstance(expected, tuple):
-                expected = expected[0], tuple(sorted(set(expected[1])))
-            compare(differences, label, actual, expected)
-    assert not differences, case.describe() + "\n" + "\n".join(differences)
+    @pr_budget(197 if shape == "caveats" else 0)
+    @given(data=st.data())
+    def sample(data):
+        case = data.draw(
+            language_cases(shape, depth_bound=min(app_settings.REBAC_DEPTH_LIMIT, 3)),
+            label="language",
+        )
+        note(case.describe())
+        oracle = SpiceDB(oracle_channel)
+        oracle.materialize(case.remote)
+        differences = []
+        with materialize(case.local), library.observation_scope():
+            for cell in case.cells:
+                label = repr(cell)
+                actual = capture(differences, "local " + label, library.decision, *cell.arguments())
+                expected = capture(
+                    differences, "SpiceDB " + label, oracle.decision, *cell.arguments(remote=True)
+                )
+                # SpiceDB may repeat a missing name once per CEL occurrence.
+                # Missing context is a set of parameter names, not a multiset.
+                if isinstance(actual, tuple):
+                    actual = actual[0], tuple(sorted(set(actual[1])))
+                if isinstance(expected, tuple):
+                    expected = expected[0], tuple(sorted(set(expected[1])))
+                compare(differences, label, actual, expected)
+        assert not differences, case.describe() + "\n" + "\n".join(differences)
+
+    sample()
