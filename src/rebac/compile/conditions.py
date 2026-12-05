@@ -9,11 +9,11 @@ bound, which is required for sound subtraction.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-from django.db.models import F, Q, Value
+from django.db.models import F, Q, QuerySet, Value
 from django.db.models.functions import Concat, StrIndex
 from django.db.models.lookups import GreaterThan
 
@@ -30,6 +30,7 @@ from rebac.schema.ast import (
 )
 from rebac.types import SubjectRef
 
+from .ctes import isolated, statement_now
 from .predicate import At, Bound, Compiler
 from .program import CompileProgram
 
@@ -208,75 +209,93 @@ class CaveatVerdicts:
         context: Mapping[str, Any] | None,
         using: str,
         caveated: frozenset[Key] | None = None,
-        actor: SubjectRef | None = None,
+        actors: Iterable[SubjectRef] | None = None,
         program: CompileProgram | None = None,
     ) -> CaveatVerdicts:
         """Decide the caveat instances ``key`` reaches.
 
         ``caveated`` is ``caveated_relations(schema, key)`` when the caller
-        keeps it for the policy.
+        keeps it for the policy. ``actors`` scopes preparation to their union;
+        ``None`` is the correlated-actor case, which needs every candidate.
         """
         if caveated is None:
             caveated = caveated_relations(schema, key)
         if not caveated:
             return cls(frozenset(), frozenset(), {})
 
-        compiler = (
-            Compiler(
-                schema,
-                actor,
-                using,
-                program=program,
-                constraint=True,
-                tagged=program.tagged if program is not None else None,
-            )
-            if actor is not None
-            else None
+        base = (
+            cast(Any, active_relationship_model().objects.using(using)).wire_projection().order_by()
         )
-        uses = _relation_uses(schema, key) if compiler is not None else {}
-        selected = Q(pk__in=[])
-        for type_, relation in sorted(caveated):
-            rows_for_relation = Q(resource_type=type_, relation=relation)
-            if compiler is not None:
-                definition = schema.get_definition(type_)
-                assert definition is not None
-                declaration = next(r for r in definition.relations if r.name == relation)
-                possible = Q(pk__in=[])
-                for target in sorted(uses.get((type_, relation), ())):
-                    possible |= possible_row(compiler, declaration, target, constraint=True)
-                rows_for_relation &= possible
-            selected |= rows_for_relation
+        uses = _relation_uses(schema, key) if actors is not None else {}
+        subjects = tuple(sorted(set(actors), key=str)) if actors is not None else (None,)
+        now = Value(statement_now())
+        scoped: list[QuerySet[Any]] = []
+        for actor in subjects:
+            compiler = (
+                Compiler(
+                    schema,
+                    actor,
+                    using,
+                    program=program,
+                    constraint=True,
+                    now=now,
+                    tagged=program.tagged if program is not None else None,
+                )
+                if actor is not None
+                else None
+            )
+            selected = Q(pk__in=[])
+            for type_, relation in sorted(caveated):
+                rows_for_relation = Q(resource_type=type_, relation=relation)
+                if compiler is not None:
+                    definition = schema.get_definition(type_)
+                    assert definition is not None
+                    declaration = next(r for r in definition.relations if r.name == relation)
+                    possible = Q(pk__in=[])
+                    for target in sorted(uses.get((type_, relation), ())):
+                        possible |= possible_row(compiler, declaration, target, constraint=True)
+                    rows_for_relation &= possible
+                selected |= rows_for_relation
+            candidates = base.filter(selected)
+            scoped.append(compiler.statement(candidates) if compiler is not None else candidates)
+        if not scoped:
+            return cls(frozenset(), frozenset(), {})
+        if len(scoped) == 1:
+            rows = scoped[0]
+        else:
+            # Each actor owns its subquery's CTE bindings. Combining their
+            # predicates under one compiler would mix distinct actor bindings.
+            selected = Q(pk__in=[])
+            for candidates in scoped:
+                selected |= Q(pk__in=candidates.values("pk"))
+            rows = base.filter(selected)
         rows = (
-            cast(Any, active_relationship_model().objects.using(using))
-            .wire_projection()
-            .filter(selected)
-            .exclude(caveat_name="")
-            .order_by()
+            rows.exclude(caveat_name="")
             .values_list("caveat_name", "caveat_context", "caveat_key")
             .distinct()
         )
-        if compiler is not None:
-            rows = compiler.statement(rows)
         seen: set[str] = set()
         true_keys: set[str] = set()
         false_keys: set[str] = set()
         unknown: dict[str, frozenset[str]] = {}
-        for name, pinned, stored_key in rows.iterator(chunk_size=1000):
-            formula = conditions.leaf(name, pinned)
-            # PostgreSQL JSONB may render a stored JSON number differently
-            # from the caller's original serialization.  The write owner
-            # keeps the opaque key paired with its context atomically, so it
-            # remains the stable identity of this exact condition instance.
-            if not stored_key or stored_key in seen:
-                continue
-            seen.add(stored_key)
-            verdict, missing = conditions.evaluate(formula, schema, context)
-            if verdict is True:
-                true_keys.add(stored_key)
-            elif verdict is False:
-                false_keys.add(stored_key)
-            else:
-                unknown[stored_key] = missing
+        # This read can run during another statement's compilation. The plain
+        # outer SELECT leaves each actor's nested WITH independent of the others.
+        with isolated():
+            for name, pinned, stored_key in rows.iterator(chunk_size=1000):
+                formula = conditions.leaf(name, pinned)
+                # PostgreSQL JSONB may render a stored JSON number differently
+                # from the caller's original serialization. The write owner
+                # keeps the opaque key paired with its context atomically.
+                if not stored_key or stored_key in seen:
+                    continue
+                seen.add(stored_key)
+                verdict, missing = conditions.evaluate(formula, schema, context)
+                if verdict is True:
+                    true_keys.add(stored_key)
+                elif verdict is False:
+                    false_keys.add(stored_key)
+                else:
+                    unknown[stored_key] = missing
         return cls(frozenset(true_keys), frozenset(false_keys), unknown)
 
     @property

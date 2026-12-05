@@ -2282,7 +2282,7 @@ priority = "P1"
 notes = "LIMIT: the queryset paths are documented non-guarantees (Django's own querysets write them). v2 also listed row deletes as ungated; B4 gates them."
 
 [ENF.tracked-model-delete-reach]
-statement = "Deleting a third-party row (User, Group, REBAC_TRACKED_MODELS) is checked under the ambient actor for what it changes and reaches: `write` on the declaring rows of the removed row's edges, `delete` on each resource row the collector deletes with it, DB_SET_NULL dependants as a SET_NULL (ENF.third-party-db-set-null), and a refusal while DB_SET_DEFAULT would change a watched column or DB_CASCADE would remove a resource or watched row (ENF.third-party-db-cascade-refused)."
+statement = "Deleting a third-party row (User, Group, REBAC_TRACKED_MODELS, or any model a foreign key with a value-writing on_delete — SET_NULL, SET_DEFAULT, SET(...), a custom handler, DB_SET_NULL, DB_SET_DEFAULT — points at, with no configuration) is checked once per collection under the ambient actor for what it changes and reaches: `write` on the declaring rows of the removed row's edges, `delete` on each resource row the collector deletes with it, DB_SET_NULL dependants as a SET_NULL (ENF.third-party-db-set-null), and a refusal, unless under sudo(), while SET() of a callable, SET_DEFAULT of a callable default, a custom handler or DB_SET_DEFAULT would change a watched column or DB_CASCADE would remove a resource or watched row (ENF.third-party-db-cascade-refused); on_delete callables run once."
 source = "docs/ARCHITECTURE.md § Writes (Third-party models); ledger 2026-12-04 (B4 finished)"
 surfaces = ["write_gate"]
 oracle = "documented"
@@ -2340,13 +2340,13 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.limit-db-cascade]
-statement = "A delete that no owner collects and that starts at a model with no write owner (no mixin, not tracked) is not seen: rows its DB_CASCADE, DB_SET_NULL or DB_SET_DEFAULT changes pass no gate and get no identity cleanup; rows its Python-level on_delete reaches are gated by their own receivers."
+statement = "A delete that starts at a model with no delete receiver (no mixin, not tracked, and no foreign key with a value-writing on_delete points at it) and collects no row with a receiver is not seen: the rows its DB_CASCADE removes and the M2M rows it removes pass no gate and get no identity cleanup."
 source = "docs/ARCHITECTURE.md § Writes, § Known limits; reconciliation Q48 c; ledger 2026-12-04 (B4 finished)"
 surfaces = ["write_gate", "relationship_api"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P2"
-notes = "LIMIT, narrowed by B4: owner-collected and third-party deletes now gate DB_SET_NULL (ENF.db-set-null-gated, ENF.third-party-db-set-null), refuse a watched DB_SET_DEFAULT (ENF.db-set-default-refused) and a third-party DB_CASCADE into resources (ENF.third-party-db-cascade-refused). This resolves v2's conflict between OD-1's sixteen cases and Q48 c: the DB_SET_NULL case is gated."
+notes = "LIMIT, narrowed by B4: owner-collected and third-party deletes now gate DB_SET_NULL (ENF.db-set-null-gated, ENF.third-party-db-set-null), refuse a watched DB_SET_DEFAULT (ENF.db-set-default-refused) and a third-party DB_CASCADE into resources (ENF.third-party-db-cascade-refused). This resolves v2's conflict between OD-1's sixteen cases and Q48 c: the DB_SET_NULL case is gated. Narrowed again by G3: models a value-writing foreign key points at get a delete receiver without configuration."
 
 # --- relation loading ----------------------------------------------------------------
 

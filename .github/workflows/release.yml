@@ -74,7 +74,7 @@ jobs:
 
   nightly-issue:
     name: Track nightly result
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [specification, retained]
     runs-on: ubuntu-latest
     timeout-minutes: 5

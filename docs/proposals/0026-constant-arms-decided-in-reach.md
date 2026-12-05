@@ -321,8 +321,8 @@ inherited witness signatures can be shared when their questions match; their kee
 
 ## Verification
 
-The implemented no and yes paths are covered by `tests/test_constant_arm_reach.py`, with module-level
-`django_db(transaction=True)` and `pg_delta`, in both `denormalized` and `registry` storage. The tests
+The original no and yes verification used the now-retired reach suite, with module-level
+`django_db(transaction=True)` and `pg_delta`, in both `denormalized` and `registry` storage. Those tests
 exercise the real preparation batch and the map pinned on `_Scope`; no test-only preparation wrapper
 remains. `application_shaped` and `subtracting_constants` supply fast seeds, with the remaining seeds
 marked `slow`. Reads, bounded reads and counts must remain subsets for true, all-no, all-yes, single-flip
@@ -511,30 +511,29 @@ and G5 ruling refine preparation and yes selection respectively.
 The original staged order was:
 
 1. **Specification and switch.** Amend this proposal and `docs/ARCHITECTURE.md`; add the inert default and
-   type in `src/rebac/conf.py`, with `tests/test_setting_types.py`, `tests/test_removed_settings.py` and
-   `tests/test_unknown_settings.py`. The catalog row lands with the setting because a test requires exact
+   type in `src/rebac/conf.py`, with the original typed, removed and unknown-setting tests (now retired). The catalog row lands with the setting because a test requires exact
    agreement. No read changes.
 2. **Questions and probes.** `src/rebac/compile/program.py` owns question discovery per root;
    `src/rebac/compile/predicate.py` owns the fixed-target builder beside `constant()`;
    `src/rebac/compile/read.py` and `src/rebac/evaluator.py` own preparation, the shared keeping helper and
-   per-consumer answer reuse. Add direct batch/discovery tests in `tests/test_constant_arm_reach.py` and
-   `tests/test_compile_program.py`, retaining existing witness/profile tests. Do not pin surface counts yet.
+   per-consumer answer reuse. Add direct batch/discovery tests in the original reach and program suites (now retired),
+   retaining existing witness/profile tests. Do not pin surface counts yet.
 3. **Pinning and key, without lowering.** `src/rebac/compile/read.py` prepares answers on model-row
    surfaces, pins the new `_Scope` field and keys `_scope_statement` on the map. Pass the map to the
    compiler in `src/rebac/compile/predicate.py` without applying it. Test in
-   `tests/test_constant_arm_reach.py` and `tests/test_enforcement_off.py`; retire the switch-pass inertness
-   pin in `tests/test_removed_settings.py`. With the switch on permission SQL remains byte-identical;
+   the original reach and unenforced-deployment suites; retire the switch-pass inertness
+   pin. Those implementation suites are now retired. With the switch on permission SQL remains byte-identical;
    only preparation and the nonempty-map cache partition are new.
 4. **Negative-answer lowering and the bound.** `src/rebac/compile/predicate.py` applies no in `_const_relation`.
-   `tests/test_constant_arm_reach.py` and the new generator in `tests/mechanism_policies.py` establish
-   forced-answer containment, excluded-side grants and placement; `tests/test_actor_profiles.py` retains
-   the existing bound contract. Add PostgreSQL cases with profiles on/off and both parameter bindings,
+   The original reach suite and mechanism generator establish
+   forced-answer containment, excluded-side grants and placement; the actor-profile suite retains
+   the existing bound contract. These implementation suites are now retired. Add PostgreSQL cases with profiles on/off and both parameter bindings,
    the benchmark entry in `tests/bench/run.py`, and report mutation evidence and measurements here.
 5. **Yes lowering, conditional.** `src/rebac/compile/predicate.py` owns the guarded union selection;
    `src/rebac/compile/read.py` owns policy/shape memoization of the ordinary TRUE proof as needed.
-   `tests/test_constant_arm_reach.py` covers aliases, revocation with live siblings on both sides of an
+   The original reach suite covers aliases, revocation with live siblings on both sides of an
    exclusion, recursion-context guards, tags and dangling foreign keys; retain
-   `tests/test_constant_arm_discovery.py` and `tests/test_inherited_witness_review.py`'s existing contracts.
+   the original discovery and inherited-witness contracts (those implementation suites are now retired).
    G5 resolves the expired-source-tag conflict with the fence condition above. Correct current answers
    still require equality; a case without that proof retains its union.
 6. **Measured results.** Update this proposal and `docs/ARCHITECTURE.md` to identify exactly what is

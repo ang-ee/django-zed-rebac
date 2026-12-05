@@ -4,6 +4,7 @@ import tracemalloc
 from time import monotonic
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -76,16 +77,17 @@ def independent_diamond(levels):
 @pytest.mark.parametrize("levels", [16, 22])
 def test_independent_caveat_diamond_budget(oracle_channel, record_property, levels):
     scenario = independent_diamond(levels)
-    oracle = SpiceDB(oracle_channel)
-    # The oracle itself takes tens of seconds at 22 levels; its RPC is outside
-    # the local budget. This test owns that one larger RPC deadline.
-    oracle.rpc["timeout"] = 120
-    oracle.materialize(scenario)
     actor = subject("auth/user:1")
-    assert oracle.decision(actor, "read", "spec/doc", "1") == (
-        "CONDITIONAL_PERMISSION",
-        ("on",),
-    )
+    # The 22-level oracle takes ~33 seconds alone and exceeded 120 under load.
+    # Keep the 16-level comparison and both local budget assertions in PRs.
+    if levels == 16 or settings.SPEC_PROFILE == "nightly":
+        oracle = SpiceDB(oracle_channel)
+        oracle.rpc["timeout"] = 120
+        oracle.materialize(scenario)
+        assert oracle.decision(actor, "read", "spec/doc", "1") == (
+            "CONDITIONAL_PERMISSION",
+            ("on",),
+        )
     with materialize(scenario), library.observation_scope():
         question = dict(
             subject=SubjectRef.of("auth/user", "1"),

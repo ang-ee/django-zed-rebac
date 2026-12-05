@@ -27,7 +27,7 @@ has three copies; one of them checks `read` where the other two check
 What already works: a field backing may traverse a `GenericRelation` from the
 target's side (`rebac:field=bindings__reader`), and the content-type and
 object-id columns it reads are watched by the write gates
-(`tests/test_generic_path_backing.py`).
+(catalogue contracts `SEM.field-path`, `ENF.gfk-no-move` and `ENF.backed-edge-gate`).
 
 ## Rule
 

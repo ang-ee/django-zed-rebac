@@ -134,7 +134,8 @@ The one exception is a deployment that enforces nothing:
 `docs/ARCHITECTURE.md § Unenforced deployments`). It is a state of the whole
 process, read from settings and reported by `rebac.W011`; it is not a bypass,
 and nothing in a request can switch it. Every surface that decides must honour
-it, and a new surface is tested with it in `tests/test_enforcement_off.py`.
+it, and a new surface is tested against the `ENF.disabled-*` contracts in
+`spec/contracts.toml`.
 
 - `REBAC_STRICT_MODE = True` is the production default.
 - Bypass requires explicit `.sudo(reason="...")` or `with sudo(reason="..."):`.

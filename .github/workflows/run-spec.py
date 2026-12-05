@@ -13,7 +13,9 @@ from pathlib import Path
 
 SUITE = Path(os.environ.get("SPEC_ROOT", "spec/"))
 DURATIONS = Path(__file__).with_name("spec-durations.json")
-SHARDS = 4
+# Full PostgreSQL pr runs measured 21-24 minutes on four local workers.
+# Keep more headroom there while awaiting green CI pr timing weights.
+SHARDS = {"sqlite": 4, "postgresql": 8}
 # Explicit semantic selection for the second SQLite interpreter. Security/adapter
 # families run in each full configuration, not in the SQLite 3.54 job.
 SEMANTIC_MODULES = (
@@ -97,6 +99,9 @@ def configurations(profile):
 
 def run(name, shard, profile, seed, extra=()):
     vendor, binding, layout, mechanisms, scope, second, python, selection = CONFIGURATIONS[name]
+    shards = SHARDS[vendor]
+    if not 1 <= shard <= shards:
+        raise SystemExit(f"{name} requires --shard 1..{shards}")
     env = {
         **os.environ,
         "REBAC_SPEC_VENDOR": vendor,
@@ -154,7 +159,7 @@ def run(name, shard, profile, seed, extra=()):
         "--dist",
         "worksteal",
         "--splits",
-        str(SHARDS),
+        str(shards),
         "--group",
         str(shard),
         "--splitting-algorithm",
@@ -172,7 +177,7 @@ def run(name, shard, profile, seed, extra=()):
         Path(output).mkdir(parents=True, exist_ok=True)
         command += [f"--spec-durations-output={output}/{name}-{shard}.json"]
     print(
-        f"{name} shard {shard}/{SHARDS}; profile={profile}; seed={seed}; SQLite={sqlite_version}",
+        f"{name} shard {shard}/{shards}; profile={profile}; seed={seed}; SQLite={sqlite_version}",
         flush=True,
     )
     print(shlex.join(command), flush=True)
@@ -204,6 +209,7 @@ def run(name, shard, profile, seed, extra=()):
     summary = {
         "configuration": name,
         "shard": shard,
+        "shards": shards,
         "profile": profile,
         "seed": seed,
         "seconds": seconds,
@@ -223,7 +229,7 @@ def run(name, shard, profile, seed, extra=()):
                     "| Configuration | Shard | Wall time | Seed | Result |\n|---|---|---|---|---|\n"
                 )
             stream.write(
-                f"| {name} | {shard}/{SHARDS} | {seconds}s | seed {seed} | exit {returncode} |\n"
+                f"| {name} | {shard}/{shards} | {seconds}s | seed {seed} | exit {returncode} |\n"
             )
     return returncode
 
@@ -233,7 +239,7 @@ def main():
     parser.add_argument("command", choices=("matrix", "run", "release"))
     parser.add_argument("--profile", choices=("dev", "pr", "nightly"), default="pr")
     parser.add_argument("--config", choices=CONFIGURATIONS, default="sqlite")
-    parser.add_argument("--shard", type=int, choices=range(1, SHARDS + 1), default=1)
+    parser.add_argument("--shard", type=int, default=1)
     parser.add_argument("--seed", type=int, default=int(os.environ.get("SPEC_SEED", "137")))
     args, extra = parser.parse_known_args()
     if args.command == "matrix":
@@ -243,7 +249,7 @@ def main():
                     "include": [
                         {"configuration": name, "shard": shard, "python": CONFIGURATIONS[name][6]}
                         for name in configurations(args.profile)
-                        for shard in range(1, SHARDS + 1)
+                        for shard in range(1, SHARDS[CONFIGURATIONS[name][0]] + 1)
                     ]
                 }
             )
@@ -253,7 +259,7 @@ def main():
         return run(args.config, args.shard, args.profile, args.seed, extra)
     results = []
     for name in configurations("nightly"):
-        for shard in range(1, SHARDS + 1):
+        for shard in range(1, SHARDS[CONFIGURATIONS[name][0]] + 1):
             results.append((f"{name}/{shard}", run(name, shard, "nightly", args.seed, extra)))
     # Run the scale measurements without other workers contending for PostgreSQL.
     for target in (

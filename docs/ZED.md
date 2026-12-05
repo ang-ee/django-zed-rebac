@@ -783,6 +783,11 @@ another CEL built-in. CEL reserved words (`true`, `in`, `for`, etc.) and
 unbindable package-prefix names such as `google` are refused when loading the
 schema. `any`, map and list context is converted recursively
 to CEL values: `!has(attrs.blocked)` with `attrs={"blocked": true}` denies.
+Numbers inside `any`, `map<any>` and `list<any>` are CEL doubles. Compare them
+with double literals: use `attrs.n == 1.0`, `1.0 in attrs`, `attrs[0] == 1.0`
+and `attrs == [1.0, 2.0]`. cel-python 0.5 raises for the corresponding integer
+literals where SpiceDB answers; see the
+[deliberate divergences](./ARCHITECTURE.md#spicedb-conformance-suite).
 Collection element types are checked recursively; strings and booleans require
 their JSON types. Numeric parameters accept numbers and decimal strings, with
 no fractional part for integers. Bytes are base64 strings, timestamps are
@@ -1129,8 +1134,14 @@ to install the configured resolver's answer after DRF authentication. Views with
 either stay anonymous and receive startup warning `rebac.W018`. Preserve wrapper
 metadata with `functools.wraps`, or expose its DRF `cls` / `view_class`. Ordinary
 Django views, including admin, methods, partials and variadic functions, receive
-the configured identity at `process_view`. Forwarding through an arbitrary object
-attribute or a dict can hide a DRF target: it then receives the Django identity
+the configured identity at `process_view`. Detection follows wrapper metadata
+and the view's direct closure/global references (including a directly named
+module callback), without inspecting helper bodies or executing consumer-defined
+descriptors. Native Python slots can carry that metadata.
+Unreadable closures and non-Python callables do not cause checks or requests to
+fail. Classification is cached per callback; replace the callback when changing
+its boundary metadata. Forwarding through an arbitrary object attribute, a dict
+or a helper's body can hide a DRF target: it then receives the Django identity
 (including an applicable superuser bypass) before the DRF permission hook, and
 W018 cannot warn. Such wrappers must expose their target metadata.
 Before view resolution, inner middleware remains anonymous. Once installed,

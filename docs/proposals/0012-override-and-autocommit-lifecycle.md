@@ -8,7 +8,8 @@ behind. The override half (a stale narrowing override) stays open.
 ## Problem
 
 Two lifecycle gaps let the effective permission widen without any write that
-says so. Each is pinned by a strict expected failure naming this proposal.
+says so. The original expected-failure suite is retired; `WRITE.override-stale`
+in `spec/contracts.toml` records the remaining override behavior.
 
 1. **A stale narrowing override is dropped whole.** A `disable` or `tighten`
    override of `auditor + is_active` narrows `read`. When a later schema sync
@@ -16,7 +17,7 @@ says so. Each is pinned by a strict expected failure naming this proposal.
    the schema, so 0.24.0 ignores it and raises `rebac.W010`. `read` reverts to
    the full baseline and the users `is_active` excluded regain access. The
    only signal is a warning on the next `manage.py check`
-   (`tests/test_overrides.py`, narrowing case).
+   (catalogue contract `WRITE.override-stale`).
 2. **Autocommit writes on tracked third-party models lose their old state.**
    An autocommit `user.save()` that changes an attribute-backed `last_name`
    while a consumer `pre_save` handler writes a tuple now emits D2's warning,
@@ -24,7 +25,7 @@ says so. Each is pinned by a strict expected failure naming this proposal.
    read on `test/bucket:a` after moving to `b`. The consumer's owner reaps the
    old-state work rows that the autocommit pass never registered
    (`maintain.py`, `defer_signal_pass`), and a concurrent process can do the
-   same (`tests/test_security_proposal_0012.py`).
+   same (the maintenance half is now superseded, as the status above records).
 
 ## Rule
 
