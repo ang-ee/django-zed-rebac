@@ -265,7 +265,11 @@ def test_irrelevant_caveated_targets_are_batched(oracle_channel, record_property
         record_property("spec.irrelevant_seconds", round(elapsed, 3))
         record_property("spec.irrelevant_statements", len(queries))
         assert len(queries) <= 24, len(queries)
-        assert elapsed < 5, elapsed
+        # Wall time varies with the runner and the storage layout (the registry layout
+        # with client binding is far slower on CI); the PR profile asserts answers and
+        # statements, and the nightly holds the time bound.
+        if settings.SPEC_PROFILE == "nightly":
+            assert elapsed < 5, elapsed
 
 
 @pytest.mark.slow

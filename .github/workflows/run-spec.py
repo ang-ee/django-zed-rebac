@@ -13,10 +13,10 @@ from pathlib import Path
 
 SUITE = Path(os.environ.get("SPEC_ROOT", "spec/"))
 DURATIONS = Path(__file__).with_name("spec-durations.json")
-# Run 47472625062's maximum completed PR timings, scaled for the PR-only caps:
-# four shards predict <=265s each (sum / three workers + 60s setup), below 480s.
+# Shards per configuration, from GitHub PR timings: the registry layout with client
+# binding runs two to three times longer than the others, so it gets twice the shards.
 # Nightly keeps its full example/volume counts and six-hour shard ceiling.
-SHARDS = {"sqlite": 4, "postgresql": 4}
+SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 8, "sqlite-3-54": 4}
 # Explicit semantic selection for the second SQLite interpreter. Security/adapter
 # families run in each full configuration, not in the SQLite 3.54 job.
 SEMANTIC_MODULES = (
@@ -100,7 +100,7 @@ def configurations(profile):
 
 def run(name, shard, profile, seed, extra=()):
     vendor, binding, layout, mechanisms, scope, second, python, selection = CONFIGURATIONS[name]
-    shards = SHARDS[vendor]
+    shards = SHARDS[name]
     if not 1 <= shard <= shards:
         raise SystemExit(f"{name} requires --shard 1..{shards}")
     env = {
@@ -250,7 +250,7 @@ def main():
                     "include": [
                         {"configuration": name, "shard": shard, "python": CONFIGURATIONS[name][6]}
                         for name in configurations(args.profile)
-                        for shard in range(1, SHARDS[CONFIGURATIONS[name][0]] + 1)
+                        for shard in range(1, SHARDS[name] + 1)
                     ]
                 }
             )
@@ -260,7 +260,7 @@ def main():
         return run(args.config, args.shard, args.profile, args.seed, extra)
     results = []
     for name in configurations("nightly"):
-        for shard in range(1, SHARDS[CONFIGURATIONS[name][0]] + 1):
+        for shard in range(1, SHARDS[name] + 1):
             results.append((f"{name}/{shard}", run(name, shard, "nightly", args.seed, extra)))
     # Run the scale measurements without other workers contending for PostgreSQL.
     for target in (
