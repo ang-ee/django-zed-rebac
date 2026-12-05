@@ -1,4 +1,4 @@
-"""One explicit test per reconciliation divergence D1-D14.
+"""One explicit test per documented divergence from SpiceDB, D1-D14.
 
 These intentionally compare different contracts. Generated SEM cases never
 route through these exceptions. Every oracle error is checked, never skipped.

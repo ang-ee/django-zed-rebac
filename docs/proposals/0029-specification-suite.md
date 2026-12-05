@@ -35,7 +35,7 @@ workers, random pytest order with a printed seed, and a 12-minute job limit.
 Full pr runs previously measured 7–17 minutes locally on three workers.
 Committed timing weights keep partitioning reproducible; output timings never
 change a running matrix's input. GitHub wall times are release evidence and
-must be checked by the coordinator. The required check remains `tier 1`, now
+are checked before a release. The required check remains `tier 1`, now
 an aggregate requiring quality and every shard to pass.
 
 Cutover qualification remains incomplete: the full local dev check passed in
@@ -64,8 +64,8 @@ specification on PostgreSQL/dev. `make spec-ci` reproduces one CI shard.
 and continues after a failing part. Scale runs alone. `make spicedb-up` prints
 the endpoint export, like `make pg-up` does for PostgreSQL.
 
-The suite stays at `spec/` in this pass. The coordinator owns its later rename;
-Make and the workflow matrix keep the root path explicit. No library behavior,
+The suite stays at `spec/` while the retained legacy parts live in `tests/`;
+Make and the workflow matrix keep the root path explicit, so a later rename is one change. No library behavior,
 release version or contract catalogue changes are part of this decision.
 
 The normative commands and budgets are in

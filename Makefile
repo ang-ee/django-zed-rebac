@@ -3,7 +3,7 @@
 	test-schema-vendors test-typing spicedb-up pg-up pg-down \
 	require-postgres require-docker require-vendor-drivers
 
-# The specification root is kept here for the coordinator's later rename.
+# The specification suite's root, in one place.
 SPEC_ROOT ?= spec/
 export SPEC_ROOT
 SPEC_WORKERS ?= 3

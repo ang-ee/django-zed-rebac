@@ -1,4 +1,4 @@
-"""Writes during a request/emission: library invalidation and the OD-2 bound."""
+"""Writes during a request/emission: library invalidation and the staleness bound."""
 
 import pytest
 from django.apps import apps
@@ -170,7 +170,7 @@ def test_out_of_band_write_is_stale_at_most_one_scope(oracle_channel, boundary, 
             assert oracle.decision(actor, "read__label", "spec/doc", "1")[0] == (
                 "HAS_PERMISSION" if after else "NO_PERMISSION"
             )
-            # OD-2 allows a cached result from this emission, or an already
+            # The staleness bound allows a cached result from this emission, or an already
             # refreshed result. It does not require caching as an optimization.
             observed = final_answers()
             request.node.user_properties.append(

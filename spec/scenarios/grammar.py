@@ -141,7 +141,8 @@ PRODUCTIONS = {
 @dataclass(frozen=True)
 class Grammar:
     constructs: tuple[str, ...]
-    # B2 can admit back edges here. B1 keeps zero, and only targets earlier vertices.
+    # Bounded recursion admits back edges here; zero keeps the graph acyclic, targeting
+    # only earlier vertices.
     recursion_bound: int = 0
 
     def references(

@@ -1,7 +1,7 @@
 """Small generated worlds for observing all consumer reads together.
 
-This is deliberately separate from the semantic grammar: B2a can grow that
-grammar without changing the agreement rules or database probes here.
+This is deliberately separate from the semantic grammar: that grammar can grow
+without changing the agreement rules or database probes here.
 """
 
 from dataclasses import dataclass

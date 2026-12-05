@@ -5140,8 +5140,8 @@ Later full PostgreSQL `pr` measurements took 21–24 minutes on four local worke
 PostgreSQL therefore uses eight shards rather than SQLite's four; an individual
 test still cannot be split. Earlier four-shard runs hit the 660-second command
 budget, and the local PostgreSQL was 18.6 rather than CI's pinned 16.
-**The 12-minute passing budget is not yet qualified**: the coordinator must
-check actual green GitHub timings, including setup, after refreshing the weights.
+**The 12-minute passing budget is not yet qualified**: check the actual green
+GitHub timings, including setup, after refreshing the weights.
 
 `.github/workflows/ci.yml` runs on pull requests and manual dispatch. Its
 `tier 1` aggregate runs even after a dependency fails or is skipped, and requires

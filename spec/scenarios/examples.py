@@ -229,7 +229,7 @@ TRANSITIVE_WILDCARD = world(
 
 # Constant advice is required by the documented check-row-scope eligibility
 # contract. This one diagnostic fixture exercises that path; constants remain
-# absent from the generated B1 grammar. Its projection is still independent.
+# absent from the core generated grammar. Its projection is still independent.
 READ_PATHS = world(
     (
         Definition("spec/group", (Relation("member", ("auth/user",)),), (("read", "member"),)),

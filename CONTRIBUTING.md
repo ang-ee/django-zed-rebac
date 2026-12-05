@@ -92,8 +92,8 @@ Any disposable PostgreSQL server works if its role may create test databases.
 For example, to use an existing local server:
 
 ```bash
-export REBAC_TEST_POSTGRES_URL=postgres://alexis@127.0.0.1:5432/rebac_test_ci
-export REBAC_SPEC_SECOND_POSTGRES_NAME=rebac_test_ci_two
+export REBAC_TEST_POSTGRES_URL=postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test
+export REBAC_SPEC_SECOND_POSTGRES_NAME=rebac_test_two
 REBAC_SPEC_LAYOUT=registry REBAC_SPEC_SCOPE=none make test-pg
 ```
 

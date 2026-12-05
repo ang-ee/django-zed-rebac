@@ -64,7 +64,7 @@ wildcards and permission references, plus generated nested expression trees.
 All generated edges are acyclic. The graph's back-edge policy has a central
 recursion switch for future bounded-recursion work; it is zero in every grammar.
 This semantic grammar has no caveats, expiration or constants; the separate
-B2b surface worlds below generate caveats too.
+surface worlds below generate caveats too.
 
 SpiceDB checks the actual witness verdicts before a construct is labelled live.
 `hypothesis.event` records liveness and `target` steers expression size and live
@@ -97,7 +97,7 @@ with a `priority` (P1, P2, P3) and, where the library does not meet an intended
 rule yet, `status = "known-defect"`. Collection requires every test to name an
 existing catalogue ID; it does not yet require a test for every P1 entry.
 
-L1 adds explicit cases for subject-set exclusion, wildcard set algebra,
+Explicit cases cover subject-set exclusion, wildcard set algebra,
 source validation, and stored membership beyond `REBAC_DEPTH_LIMIT`, including
 components spanning types and multiple internal edges. Both observers preserve
 wildcard exclusions. An anonymous singleton whose id is `*` is distinct from a
@@ -113,7 +113,7 @@ SpiceDB Check admits them through wildcards, but Lookups do not; the documented
 anonymous type are also outside this translation.
 The existing generated grammar still observes qualified actors directly.
 
-The L1.1 examples compare conditional checks (including missing parameter names),
+Explicit examples compare conditional checks (including missing parameter names),
 expiration, backed and reflexive paths, and nested stored components. A 44-group
 diamond has a five-second point-check budget. A 3000-group chain pins the local
 exact answer and the oracle's documented dispatch-depth refusal. Schema wildcard
@@ -146,9 +146,9 @@ and omitted-field inspection. Their generated worlds commit before observations.
 The migration case seeds duplicate identities through the documented low-level
 managers at the old migration state, upgrades through Django's command, and checks
 both physical relationship tables and the collapse log. Corrected expectations
-reuse catalogue IDs; their statement changes are listed in the L2 pass report.
+reuse catalogue IDs.
 
-The L2.1 security regressions also cover unintegrated and function DRF views,
+The security regressions also cover unintegrated and function DRF views,
 non-strict anonymous scoping, configured resolver delegation, deferred rendering,
 async resolvers, native middleware lifetimes, caveated revoke counts, stored ID scanning,
 transactional TOUCH audit snapshots, cleanup batching, audit routing and anonymous
@@ -168,7 +168,7 @@ as the PostgreSQL URL. Without a URL that configuration is an error.
 probes use the real second store. Single-store schema checks explicitly name
 `default`; the command startup/repair probe requests every configured database.
 
-B2b's `test_read_surfaces.py` observes each generated caveated world through
+`test_read_surfaces.py` observes each generated caveated world through
 point and evaluator checks, Boolean checks, ordered bulk checks, `held` and
 `held_many`, resource and subject lookup, model-level checks, querysets, loaded
 instances, field visibility in all four modes, `readable`, lazy permission
@@ -193,7 +193,7 @@ The test router moves the whole authorization store together, respecting E015.
 `test_read_consistency.py` observes the same surfaces before and after library
 revokes, grants and caveat TOUCH writes, with the same writes sent to SpiceDB.
 Within a scope, read sets may narrow after a library write but may not widen;
-point decisions and the next scope must agree exactly. OD-2 permits cached
+point decisions and the next scope must agree exactly. The staleness bound permits cached
 out-of-band answers only until explicit invalidation or the end of one request
 or subscription emission. Historical Django models simulate migration-style
 writes without runtime hooks or raw SQL; both grants and revokes must be seen
@@ -210,7 +210,7 @@ write fails. The statements each denied and each authorized call issued are
 printed as `spec.denied_statements` and `spec.allowed_statements`.
 
 
-L2.2 replaces automatic DRF wrapping with middleware and permission-hook identity.
+DRF identity comes from the middleware and the permission hook, with no automatic wrapping.
 The HTTP regressions exercise ASGI/WSGI, inner/template middleware and error
 handlers, caches with enforcement on/off, native method overrides, streaming and
 FileResponse, anonymous pre-dispatch reads and missing-permission warnings.
@@ -222,7 +222,7 @@ and reports that distinction. No skip or expected-failure hides either outcome.
 The registered model subject fixture is fixed at app import, not registered by an
 individual test. Migration logs include readable registry resource/subject IDs.
 
-L3b probes delete 70,000 relationship rows through both object cleanup and schema
+Probes delete 70,000 relationship rows through both object cleanup and schema
 retirement, checking one complete revoke audit per identity. Overlapping
 200-tuple TOUCH batches arrive in opposite order and rendezvous at their first
 lock batch on PostgreSQL, in either layout; SQLite records serial execution.

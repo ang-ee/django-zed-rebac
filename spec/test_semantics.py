@@ -85,7 +85,7 @@ def assert_world(scenario, channel, *, subject_sets=False):
     with materialize(scenario), library.observation_scope():
         differences = observe(scenario, oracle, subject_sets=subject_sets)
         if scenario.probes:
-            # B1's graph is acyclic; no subject has the candidate's identity.
+            # The core graph is acyclic; no subject has the candidate's identity.
             # Its top-level tuples are uncaveated. Overlaying our own facts
             # therefore asks the same question about a not-yet-persisted row.
             from rebac import SubjectRef, check_new
