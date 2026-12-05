@@ -163,7 +163,10 @@ def test_small_independent_diamond(oracle_channel):
 @pytest.mark.slow
 @pytest.mark.parametrize("nested", [False, True], ids=["readers", "nested-members"])
 def test_plain_volume_does_not_consume_residual_budget(oracle_channel, record_property, nested):
-    count = 10_000 if settings.SPEC_PROFILE == "pr" else 30_000
+    # The budget once counted rows and ran out near 25,000; only the nightly's 30,000
+    # rows reach that. In PRs this is a smoke test: writing and cleaning up the
+    # scenario dominates its time, most of all with the registry layout.
+    count = 2_000 if settings.SPEC_PROFILE == "pr" else 30_000
     record_property("spec.volume_rows", count)
     owner = "spec/group:child#member" if nested else "spec/doc:1#reader"
     facts = [edge(f"{owner}@auth/user:{index}") for index in range(100, 100 + count)]
