@@ -1077,6 +1077,13 @@ async def edit_post(post_id: str, body: str, ctx: Context = CurrentContext()) ->
 
 `with_actor` does NOT mutate `current_actor()` — the originating actor (typically the request user) is preserved for audit. See [ARCHITECTURE.md § `with_actor` vs `sudo`](./ARCHITECTURE.md#with_actor-vs-sudo--distinct-verbs).
 
+Bypasses retain their originating actor, but library-generated `sudo.bypass`
+rows are off by default. Set `REBAC_AUDIT_BYPASSES = True` to record `sudo()` and
+`system_context()` blocks (sync and async), queryset/instance bypasses, embedded
+or captured bypasses, and superuser elevation. Reasons and `REBAC_ALLOW_SUDO`
+still apply when auditing is off. The switch is read when a row would be
+emitted; existing rows and other audit kinds are unchanged.
+
 ### Celery tasks acting on behalf of users
 
 Tasks must restore an actor explicitly with `actor_context()` or `.with_actor()`; automatic propagation is not shipped (see [ARCHITECTURE.md § Celery](./ARCHITECTURE.md#celery)). The schema authoring is the same as for HTTP — you don't declare separate "task" resource types unless tasks themselves are gated.

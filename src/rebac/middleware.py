@@ -85,7 +85,7 @@ def _install_actor(request: Any, actor: SubjectRef | None) -> None:
     if ActorMiddleware._should_sudo(request, actor):
         # Audit through public sudo. Enter and exit on this thread: retaining a
         # context-manager token across an ASGI thread boundary cannot be reset.
-        # Only its already-audited state lives until the middleware's reset.
+        # Only its already-entered state lives until the middleware's reset.
         with sudo(reason="superuser-bypass"):
             bypass = _sudo_state.get()
         _sudo_state.set(bypass)
@@ -162,8 +162,8 @@ class ActorMiddleware:
     ``Model.objects.with_actor(superuser)`` remains scoped to that actor.
 
     Routing through the public ``sudo()`` context manager means each
-    superuser request emits a ``KIND_SUDO_BYPASS`` audit row — that's
-    the auditability cost of the elevated scope. Tenants that want to
+    superuser request emits a ``KIND_SUDO_BYPASS`` audit row when
+    ``REBAC_AUDIT_BYPASSES`` is enabled (off by default). Tenants that want to
     suppress the bypass (and therefore the audit volume) flip
     ``REBAC_SUPERUSER_BYPASS = False``; tenants that disable sudo
     globally (``REBAC_ALLOW_SUDO = False``) get neither bypass nor
