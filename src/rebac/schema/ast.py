@@ -102,11 +102,55 @@ class ConstBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class LineageEncoding:
+    """The opt-in, portable fixed-width decimal path contract."""
+
+    kind: str
+    width: int
+    separator: str
+
+    def validate(self) -> None:
+        if self.kind != "fixed_width_decimal":
+            raise ValueError("unsupported lineage encoding kind")
+        if type(self.width) is not int or self.width < 1:
+            raise ValueError("lineage encoding width must be a positive integer")
+        if self.separator != "/":
+            raise ValueError("lineage encoding separator must be '/'")
+
+    def matches(self, path: str) -> bool:
+        return not path or re.fullmatch(rf"/?(?:[0-9]{{{self.width}}}/)+", path) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class LineageBinding:
+    """A row and its ancestors, read from a maintained materialized path.
+
+    Declared with ``// rebac:lineage={"path":...,"parent":...,"scope":[...]}``
+    on a relation that names its own type. On a row the relation holds the
+    row itself and every row whose non-empty ``path`` is a string prefix of
+    the row's and which shares its ``scope`` values. ``parent`` names the
+    self foreign key that places an unsaved row (``check_new``); a stored
+    row's ancestors are read from the path alone.
+    """
+
+    path: str
+    parent: str
+    scope: tuple[str, ...] = ()
+    encoding: LineageEncoding | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scope", tuple(sorted(set(self.scope))))
+
+
+Backing = FieldBinding | ConstBinding | AttributeBinding | LineageBinding
+
+
+@dataclass(frozen=True, slots=True)
 class Relation:
     name: str
     allowed_subjects: tuple[AllowedSubject, ...]
     with_expiration: bool = False
-    backing: FieldBinding | ConstBinding | AttributeBinding | None = None
+    backing: Backing | None = None
 
     def has_backing(self, resource_id: str | None = None) -> bool:
         """Whether the relation is live-backed for this resource scope.
@@ -152,9 +196,43 @@ def _binding_filters(value: Any) -> tuple[tuple[str, Any], ...]:
     return tuple(sorted(value.items()))
 
 
+def _field_name(value: object) -> bool:
+    """A model field's own name: an identifier that traverses no relation."""
+    return isinstance(value, str) and value.isidentifier() and "__" not in value
+
+
+def _lineage_from_dict(value: dict[str, Any]) -> LineageBinding:
+    if set(value) - {"kind", "path", "parent", "scope", "encoding"}:
+        raise ValueError("unknown lineage backing fields")
+    names: dict[str, str] = {}
+    for key in ("path", "parent"):
+        name = value.get(key)
+        if not _field_name(name):
+            raise ValueError(f"lineage backing requires a {key} field name")
+        assert isinstance(name, str)
+        names[key] = name
+    scope = value.get("scope", [])
+    if not isinstance(scope, (list, tuple)) or not all(_field_name(name) for name in scope):
+        raise ValueError("lineage backing scope must be a list of field names")
+    if len(set(scope)) != len(scope):
+        raise ValueError("lineage backing scope names a field twice")
+    if {names["path"], names["parent"]} & set(scope) or names["path"] == names["parent"]:
+        raise ValueError("lineage backing path, parent and scope must name different fields")
+    encoding = None
+    if "encoding" in value:
+        declared = value["encoding"]
+        if not isinstance(declared, dict) or set(declared) != {"kind", "width", "separator"}:
+            raise ValueError("lineage encoding requires kind, width and separator")
+        encoding = LineageEncoding(**declared)
+        encoding.validate()
+    return LineageBinding(
+        path=names["path"], parent=names["parent"], scope=tuple(scope), encoding=encoding
+    )
+
+
 def backing_from_dict(
     value: dict[str, Any] | None,
-) -> FieldBinding | ConstBinding | AttributeBinding | None:
+) -> Backing | None:
     """Decode and validate the native persisted relation-backing contract."""
 
     if value is None:
@@ -162,6 +240,8 @@ def backing_from_dict(
     if not isinstance(value, dict):
         raise ValueError("relation backing must be a JSON object")
     kind = value.get("kind", "fk")
+    if kind == "lineage":
+        return _lineage_from_dict(value)
     if kind == "const":
         if set(value) - {"kind", "target_id", "filters"}:
             raise ValueError("unknown constant backing fields")
@@ -201,7 +281,7 @@ def backing_from_dict(
 
 
 def backing_to_dict(
-    backing: FieldBinding | ConstBinding | AttributeBinding | None,
+    backing: Backing | None,
 ) -> dict[str, Any] | None:
     """Encode one backing without losing filters, fixed IDs, or false/null values.
 
@@ -211,6 +291,21 @@ def backing_to_dict(
 
     if backing is None:
         return None
+    if isinstance(backing, LineageBinding):
+        lineage: dict[str, Any] = {
+            "kind": "lineage",
+            "path": backing.path,
+            "parent": backing.parent,
+        }
+        if backing.scope:
+            lineage["scope"] = list(backing.scope)
+        if backing.encoding is not None:
+            lineage["encoding"] = {
+                "kind": backing.encoding.kind,
+                "width": backing.encoding.width,
+                "separator": backing.encoding.separator,
+            }
+        return lineage
     if isinstance(backing, ConstBinding):
         result: dict[str, Any] = {"kind": "const", "target_id": backing.target_id}
     elif isinstance(backing, FieldBinding):

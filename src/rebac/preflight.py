@@ -46,9 +46,9 @@ from typing import TYPE_CHECKING, Any
 
 from .conf import app_settings
 from .errors import PermissionDepthExceeded, SchemaError
-from .schema.ast import ConstBinding, FieldBinding
+from .schema.ast import ConstBinding, FieldBinding, LineageBinding, PermRef
 from .schema.cache import schema_operation
-from .schema.introspection import relation_dependencies
+from .schema.introspection import permission_sources, relation_dependencies
 from .schema.walker import (
     WalkContext,
     _UnknownRelation,
@@ -90,7 +90,7 @@ def _check_new_model(
     definition = schema.get_definition(resource_type)
     relationships: dict[str, tuple[SubjectRef, ...] | None] = {}
     if definition is not None:
-        required_relations = relation_dependencies(schema, resource_type, "create")
+        required_relations = _candidate_relations(schema, resource_type, "create")
         relationships = proposed_forward_relationships(
             instance,
             definition,
@@ -105,8 +105,14 @@ def _check_new_model(
                     f"{resource_type}#{name} is not a declared relation; "
                     "proposed_relationships() must name schema relations"
                 )
-            if isinstance(relation.backing, (FieldBinding, ConstBinding)):
-                backing_kind = "field" if isinstance(relation.backing, FieldBinding) else "const"
+            if isinstance(relation.backing, (FieldBinding, ConstBinding, LineageBinding)):
+                backing_kind = (
+                    "field"
+                    if isinstance(relation.backing, FieldBinding)
+                    else "lineage"
+                    if isinstance(relation.backing, LineageBinding)
+                    else "const"
+                )
                 raise SchemaError(
                     f"{resource_type}#{name} is {backing_kind}-backed; "
                     "proposed_relationships() must not supply library-owned relations"
@@ -235,7 +241,7 @@ def check_new(
                 return CheckResult.no(reason="non-canonical candidate subject identity")
 
     rels = _merge_const_backed_relationships(definition, rels)
-    required_relations = relation_dependencies(schema, resource_type, action)
+    required_relations = _candidate_relations(schema, resource_type, action)
 
     missing: set[str] = set()
     ctx = _build_ctx(
@@ -269,6 +275,34 @@ def check_new(
     if verdict is None:
         return CheckResult.conditional(missing=tuple(sorted(missing)))
     return CheckResult.no()
+
+
+def _candidate_relations(schema: Schema, resource_type: str, action: str) -> frozenset[str]:
+    """The candidate's own relations ``action`` reads, through lineage arrows too.
+
+    An arrow over a lineage relation evaluates its target on the candidate
+    itself (the row is in its own lineage), so the relations that target reads
+    are the candidate's as well.
+    """
+    definition = schema.get_definition(resource_type)
+    lineages = (
+        {r.name for r in definition.relations if isinstance(r.backing, LineageBinding)}
+        if definition is not None
+        else set()
+    )
+    found: set[str] = set()
+    pending = [action]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        found |= relation_dependencies(schema, resource_type, name)
+        for via, target in permission_sources(schema, resource_type, name).arrows:
+            if via in lineages:
+                pending.append(target)
+    return frozenset(found)
 
 
 def _merge_const_backed_relationships(
@@ -376,7 +410,8 @@ def _build_ctx(
         if proposed is None:
             raise _UnknownRelation(via)
         candidates = list(proposed)
-        if not candidates:
+        lineage = isinstance(via_relation.backing, LineageBinding)
+        if not candidates and not lineage:
             return False
         # Each arrow hop is a dispatch into another (real) resource, so
         # increments the proposed-object walk depth before its persisted lookup.
@@ -398,6 +433,20 @@ def _build_ctx(
                 return True
             if result.result is PermissionResult.CONDITIONAL_PERMISSION:
                 ctx.missing.update(result.conditional_on)
+                saw_conditional = True
+        if lineage:
+            # The candidate is in its own lineage: its target is read from the
+            # candidate's relations, as the stored rows' through the backend.
+            own = eval_expr(
+                PermRef(target),
+                definition=definition,
+                resource_id=_VIRTUAL_RESOURCE_ID,
+                depth=new_depth,
+                ctx=ctx,
+            )
+            if own is True:
+                return True
+            if own is None:
                 saw_conditional = True
         if saw_conditional:
             return None

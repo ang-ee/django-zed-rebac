@@ -26,6 +26,7 @@ from .field_backing import (
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from .resources import model_for_resource_type, model_for_subject_type
 from .schema.ast import AttributeBinding, FieldBinding, Schema
@@ -158,7 +159,31 @@ def watched_for(schema: Schema) -> Mapping[str, WatchSpec]:
                 watches.identity(const.source_model, resource_id_attr(const.source_model), type_)
                 for lookup in sorted(const.filters):
                     watches.path(const.source_model, lookup, type_)
+            lineage = resolve_lineage_backing(definition, relation)
+            if lineage is not None:
+                # A row's lineage is read from its path and scope; the parent
+                # column places only an unsaved row (check_new).
+                watches.identity(lineage.model, lineage.identity, type_)
+                # A multi-table child or a proxy writes the same columns through
+                # its own saves and querysets: it is watched for them too.
+                for owner in (lineage.model, *_descendants(lineage.model)):
+                    for column in lineage.columns():
+                        watches.field(owner, column, type_)
     return watches.freeze()
+
+
+def _descendants(model: type[models.Model]) -> list[type[models.Model]]:
+    """The installed proxies and multi-table children of ``model``, at any depth."""
+    from django.apps import apps
+
+    return sorted(
+        (
+            candidate
+            for candidate in apps.get_models()
+            if candidate is not model and issubclass(candidate, model)
+        ),
+        key=lambda candidate: candidate._meta.label_lower,
+    )
 
 
 def generic_columns(schema: Schema) -> Mapping[str, frozenset[str]]:
@@ -188,6 +213,21 @@ def edge_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozen
         name
         for owner in model_lineage(model)
         for name in policy.edges.get(owner._meta.label_lower, frozenset())
+    )
+
+
+def lineage_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozenset[str]:
+    """Path and scope names/attnames written by this model, its proxies or children."""
+    if policy is None:
+        return frozenset()
+    return frozenset(
+        name
+        for definition in policy.schema.definitions
+        for relation in definition.relations
+        if (lineage := resolve_lineage_backing(definition, relation)) is not None
+        and issubclass(model, lineage.model)
+        for column in lineage.columns()
+        for name in (column.name, column.attname)
     )
 
 

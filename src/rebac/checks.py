@@ -450,6 +450,9 @@ def check_field_backed_relations(
         const_backing_model_errors,
         const_target_definition_errors,
         field_backing_model_errors,
+        lineage_arrow_errors,
+        lineage_backing_model_errors,
+        lineage_collation_errors,
     )
     from .resources import model_resource_type
 
@@ -462,6 +465,7 @@ def check_field_backed_relations(
             *field_backing_model_errors(definition, relation),
             *attribute_backing_model_errors(definition, relation),
             *const_backing_model_errors(definition, relation),
+            *lineage_backing_model_errors(definition, relation),
         ]
 
     issues: list[checks.CheckMessage] = []
@@ -488,6 +492,10 @@ def check_field_backed_relations(
     # restriction unchanged for compatibility and bounded proposed-object
     # preflight, even though positive data cycles terminate in stored reads.
     for error in const_target_definition_errors(schema):
+        issues.append(checks.Error(error, id="rebac.E009"))
+    for error in lineage_arrow_errors(schema):
+        issues.append(checks.Error(error, id="rebac.E009"))
+    for error in lineage_collation_errors(schema, kwargs.get("databases")):
         issues.append(checks.Error(error, id="rebac.E009"))
     for error in const_arrow_cycle_errors(schema):
         issues.append(checks.Error(error, id="rebac.E010"))

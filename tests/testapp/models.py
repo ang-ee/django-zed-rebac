@@ -678,3 +678,70 @@ class PublishedDoc(RebacMixin):
 
     class Meta:
         rebac_resource_type = "blog/publisheddoc"
+
+
+class TreeSpace(models.Model):
+    """The scope a subtree never leaves: the drive or vault of a lineage tree."""
+
+    name = models.CharField(max_length=100, default="")
+
+    class Meta:
+        app_label = "testapp"
+
+
+class TreeNode(RebacMixin):
+    """A tree with a maintained materialized path, for lineage-backed relations.
+
+    ``path`` holds delimiter-terminated, zero-padded primary keys from the root
+    to the row (``/000012/000045/``); the tests maintain it as a hierarchy does.
+    """
+
+    name = models.CharField(max_length=100, default="")
+    space = models.ForeignKey(
+        TreeSpace, null=True, blank=True, on_delete=models.PROTECT, related_name="nodes"
+    )
+    parent = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.CASCADE, related_name="children"
+    )
+    path = models.CharField(max_length=255, default="", blank=True)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="owned_tree_nodes",
+    )
+
+    class Meta:
+        app_label = "testapp"
+        rebac_resource_type = "tree/node"
+        indexes = (models.Index(fields=["space", "path"], name="tree_scope_path"),)
+
+
+class TreeLeaf(RebacMixin):
+    """A row of another type that reads its node's permission through an arrow."""
+
+    title = models.CharField(max_length=100, default="")
+    node = models.ForeignKey(TreeNode, on_delete=models.CASCADE, related_name="leaves")
+
+    class Meta:
+        app_label = "testapp"
+        rebac_resource_type = "tree/leaf"
+
+
+class TreeChild(TreeNode):
+    """A multi-table child of a lineage model, with a resource type of its own."""
+
+    body = models.TextField(blank=True, default="")
+
+    class Meta:
+        app_label = "testapp"
+        rebac_resource_type = "tree/child"
+
+
+class TreeProxy(TreeNode):
+    """A proxy of a lineage model: its rows are the node's own."""
+
+    class Meta:
+        app_label = "testapp"
+        proxy = True

@@ -640,6 +640,95 @@ recursive permission (ARCHITECTURE.md § Recursion). The preflight walker in
 `check_new` has the same bound. Re-parenting a subtree is one row write:
 nothing is stored per descendant.
 
+#### Lineage: inheriting from every ancestor without recursion
+
+When the tree keeps a materialized path column (a `parent_path` such as
+`/000000000012/000000000045/`, maintained on create and on reparent), declare
+a **lineage** relation instead of recursing through `parent`. Its targets on
+a row are the row itself and every ancestor, read from the path, so an arrow
+over it reaches a non-recursive permission and the statement needs no
+recursion and no depth limit:
+
+```zed
+definition storage/folder {
+    relation drive:   storage/drive  // rebac:field=drive
+    relation owner:   auth/user      // rebac:field=owner
+    relation admin:   platform/role  // rebac:const=admin
+    relation lineage: storage/folder // rebac:lineage={"path":"path","parent":"parent","scope":["drive"]}
+
+    // What a folder grants its subtree: no arrow, no recursion.
+    permission tree_owner = owner
+
+    // was: drive->read + parent->read + owner + admin->member
+    permission read  = drive->read + lineage->tree_owner + admin->member
+    // was: drive->write + parent->write + owner + admin->member
+    permission write = drive->write + lineage->tree_owner + admin->member
+}
+
+definition knowledge/page {
+    relation vault:   knowledge/vault // rebac:field=vault
+    relation viewer:  auth/user | auth/group#member
+    relation lineage: knowledge/page  // rebac:lineage={"path":"path","parent":"parent","scope":["vault"]}
+
+    // was: viewer + parent->read_granted + vault->read
+    permission read_granted = lineage->viewer + vault->read
+}
+```
+
+- `path` names the path column, `parent` the self foreign key (used only to
+  preflight an unsaved row in `check_new`), and `scope` the columns a subtree
+  never leaves (the drive, the vault). A row's ancestors are the rows whose
+  path is a prefix of its own and that share its scope values.
+- The path must be delimiter-terminated, so that a path is a prefix of
+  another exactly when its row is an ancestor-or-self: `/12/` is not a prefix
+  of `/123/`.
+- The target of `lineage->...` must not be recursive (`rebac.E009`). Keep in
+  it what a row grants its subtree (its owners, viewers, direct grants), and
+  leave outside it what is the same at every level (`drive->read` when the
+  drive is a scope column).
+- **The path is yours to keep true.** A row's lineage is read from its path,
+  not its parent. A path left behind by a reparent keeps its former
+  ancestors' grants, for the row and everything below it. Rewrite the moved
+  row's path and every descendant's on every reparent, in the move's
+  transaction, including moves made by `bulk_update()`, a queryset
+  `update()` of the parent or raw SQL; and rewrite the subtree before any hook
+  that checks a permission runs. Run `manage.py rebac lineage-check --check` (or
+  `rebac lineage-check <type> --path=... --parent=... --scope=... --check` before the
+  type declares a lineage) and adopt the lineage once it lists no row.
+  Parent deletion must leave surviving descendants' paths consistent too.
+- A write that changes a row's path or scope needs `write` on the row and on
+  every row below it, through the model, its proxies and its multi-table
+  children alike, including base-manager updates and bulk inserts. Expressions
+  in either column are refused under an actor on instance saves and queryset
+  writes. A hierarchy rewrites the descendants' paths under `sudo()`
+  after the moved row's own save, and the next read sees the move. **This is
+  stricter than `parent->`**, which needs `write` on the moved row only: if
+  `write` withholds some rows below (trashed ones, say), a move that used to
+  pass is refused. Moving a type to lineage changes who can move rows and
+  needs the owner's sign-off.
+  If `parent` has a `write__parent` gate, protect the path and every scope
+  column with equivalent `write__<field>` permissions as well.
+- For a portable indexed range, declare an encoding, for example
+  `"encoding":{"kind":"fixed_width_decimal","width":6,"separator":"/"}`
+  in the backing object. Paths then look like `/000012/000045/` or `000012/000045/`:
+  exactly six ASCII digits per segment, each ending in `/`, with an optional leading `/`.
+  Use a bounded `CharField`; the engine refuses malformed or overlong paths
+  on ordinary saves and bulk writes, even under sudo. An empty path is allowed
+  while creating a row. Numeric collations are refused by `rebac.E009`.
+  A plain `models.Index(fields=["drive", "path"], name=...)` can serve the
+  range on all vendors. Budget MySQL's 3,072-byte InnoDB key limit across all
+  indexed columns (at most 768 utf8mb4 characters before other key columns).
+  Existing paths must pass `lineage-check --check`
+  before enabling this encoding. Without it, the engine uses `startswith`
+  with exact prefix-substring equality; case-sensitive letter paths require a
+  binary or deterministic, case-sensitive column collation and use no numeric
+  upper bound. See the architecture contract for expression
+  writes and validation of existing paths.
+
+The lineage form returns the same rows as the `parent->` form while the
+paths agree with the parent column. ARCHITECTURE.md § Lineage-backed
+relations has the full contract.
+
 **Multi-hop arrows are not supported.** You cannot write `parent->parent->read`. The pattern above works because `read` itself recurses through `parent->read` — that's how multi-hop traversal is expressed in SpiceDB.
 
 **Cycles in data.** SpiceDB doesn't reject `folder:A#parent @ folder:A`. Its dispatcher hits the depth limit. `LocalBackend` answers exactly for a cycle in stored `parent` tuples and grants what the cycle's members reach. For a field-backed `parent` (a self foreign key), a row on a cycle is granted when a grant lies within `REBAC_DEPTH_LIMIT` hops, and a check that finds none raises `PermissionDepthExceeded`. The two backends can disagree. Validate at the application layer:

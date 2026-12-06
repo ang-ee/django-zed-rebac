@@ -43,12 +43,14 @@ from ..field_backing import (
     ResolvedAttributeBacking,
     ResolvedConstBacking,
     ResolvedFieldBacking,
+    ResolvedLineageBacking,
     _content_type,
     _relation_path,
     _resolve_field_backing,
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from ..resources import model_for_resource_type, model_for_subject_type
 from ..schema.ast import (
@@ -57,6 +59,7 @@ from ..schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -1968,6 +1971,16 @@ class Compiler:
             return self._attribute_relation(
                 resolved_attr, relation, at, bound, visits, target, depth_possible
             )
+        if isinstance(relation.backing, LineageBinding):
+            resolved_lineage = resolve_lineage_backing(definition, relation)
+            if resolved_lineage is None:
+                raise SchemaError(
+                    f"Lineage backing {definition.resource_type}#{relation.name} does not resolve "
+                    "against the models (rebac.E009)."
+                )
+            return self._lineage_relation(
+                resolved_lineage, at, bound, visits, target, depth_possible
+            )
         return self._stored_relation(
             definition, relation, at, bound, visits, target, depth_possible
         )
@@ -2075,6 +2088,51 @@ class Compiler:
             return source_q
         rows = resolved.source_model._base_manager.using(self.using).filter(source_q)
         return self._model_membership(at, rows, resolved.source_model, resolved.source_id_attr)
+
+    def _lineage_relation(
+        self,
+        resolved: ResolvedLineageBacking,
+        at: At,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        target: str | None,
+        depth_possible: bool,
+    ) -> Q:
+        """A row and its ancestors-or-self, read from its path (ARCHITECTURE § Lineage).
+
+        The rows of the model that admit the actor (the holders) are one id
+        set.  The relation holds on the holders and on the rows below them, a
+        disjunction over the row and so one union of id sets: the rows below
+        are the model joined to the holders on the scope columns and a prefix
+        test, which PostgreSQL drives from the holders through an index
+        (``ResolvedLineageBacking.below``).  Nothing recurses and no depth is
+        consumed.
+        """
+        model, identity = resolved.model, resolved.identity
+        subjects = self._subject_rows(
+            resolved.resource_type, target, model, identity, bound, visits, depth_possible
+        )
+        if subjects is False:
+            return _FALSE
+        if subjects is _BOUND:
+            return self._bounded(at)
+        assert not isinstance(subjects, Q)
+        rows = model._base_manager.using(self.using)
+        if subjects is True:
+            # Every row admits the actor, and every row is in its own lineage.
+            return _TRUE if at.row else self._model_membership(at, rows.all(), model, identity)
+        holder_ids = self._ids(subjects.order_by().values(identity))
+        holders = rows.filter(**{f"{identity}__in": holder_ids})
+        below = resolved.below(holders, name=self._cte_name("rebac_holders"))
+        # The id sets hold identities already: their union is the relation's,
+        # with no second pass through the model's rows.
+        sets = [holder_ids, *(self._ids(each) for each in below)]
+        members = sets[0].union(*sets[1:])
+        if at.row:
+            return self._in(at.ref, members)
+        return self._model_membership(
+            at, rows.filter(**{f"{identity}__in": self._ids(members)}), model, identity
+        )
 
     def _const_relation(
         self,

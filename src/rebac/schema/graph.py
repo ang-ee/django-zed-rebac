@@ -16,6 +16,7 @@ from .ast import (
     AttributeBinding,
     ConstBinding,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -160,7 +161,7 @@ def dispatch_graph(
 
 def live_types(schema: Schema) -> frozenset[str]:
     """The types of the relations and permissions from which ``dispatch_graph``
-    reaches a field- or attribute-backed relation or a constant with filters
+    reaches a field-, attribute- or lineage-backed relation or a constant with filters
     (``rebac.schema.live_backed_resource_types``).
     """
     dependencies, via_dependencies = dispatch_graph(schema)
@@ -175,7 +176,7 @@ def live_types(schema: Schema) -> frozenset[str]:
         (definition.resource_type, relation.name)
         for definition in schema.definitions
         for relation in definition.relations
-        if isinstance(relation.backing, (FieldBinding, AttributeBinding))
+        if isinstance(relation.backing, (FieldBinding, AttributeBinding, LineageBinding))
         or (isinstance(relation.backing, ConstBinding) and relation.backing.filters)
     ]
     live = set(pending)

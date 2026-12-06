@@ -262,7 +262,7 @@ def _references_builtin_actor(expr: PermExpr) -> bool:
 def live_backed_resource_types(schema: Schema) -> frozenset[str]:
     """Resource types some permission decision of which reads a model column.
 
-    A field- or attribute-backed relation, or a constant with filters (tested
+    A field-, attribute- or lineage-backed relation, or a constant with filters (tested
     on the object's row), reads one. A type is live when one of its relations
     or permissions reaches such a relation along what the compiler evaluates:
     a subject set's relation, an arrow's relation and its target on each

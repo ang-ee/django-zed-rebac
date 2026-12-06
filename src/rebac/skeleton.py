@@ -27,9 +27,14 @@ from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 
 from ._id import resource_id_attr
-from .field_backing import resolve_attribute_backing, resolve_const_backing, resolve_field_backing
+from .field_backing import (
+    resolve_attribute_backing,
+    resolve_const_backing,
+    resolve_field_backing,
+    resolve_lineage_backing,
+)
 from .resources import model_for_resource_type, model_for_subject_type, model_resource_type
-from .schema.ast import AttributeBinding, ConstBinding, FieldBinding, Schema
+from .schema.ast import AttributeBinding, ConstBinding, FieldBinding, LineageBinding, Schema
 from .schema.rendering import render_zed
 
 # What a stand-in needs to know of a column: its family, not its exact class.
@@ -159,6 +164,13 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                     want(attribute.target_model, attribute.field.name)
                     for lookup in attribute.filters:
                         walk(attribute.target_model, lookup)
+                elif isinstance(backing, LineageBinding):
+                    lineage = resolve_lineage_backing(definition, relation)
+                    if lineage is None:
+                        notes.append(f"{where}: lineage backing unresolved")
+                        continue
+                    for watched in (*lineage.columns(), lineage.parent):
+                        want(lineage.model, watched.name)
             except Exception as error:
                 # Broad on purpose: the export describes what it can. A backing it
                 # cannot describe is noted with the error's type, and the other

@@ -28,6 +28,7 @@ from rebac.field_backing import (
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from rebac.models import active_relationship_model
 from rebac.schema.ast import (
@@ -35,6 +36,7 @@ from rebac.schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -367,6 +369,25 @@ class _Evaluator:
                             )
                         )
                     )
+        elif isinstance(backing, LineageBinding):
+            resolved_lineage = resolve_lineage_backing(definition, relation)
+            if resolved_lineage is not None:
+                codec = identity_codec(resolved_lineage.model, resolved_lineage.identity)
+                lineage = (
+                    resolved_lineage.lineage(resource.resource_id, using=self.using)
+                    .order_by()
+                    .values_list(resolved_lineage.identity, flat=True)
+                )
+                for value in lineage.iterator(chunk_size=1000):
+                    if value is not None:
+                        result.append(
+                            _Edge(
+                                SubjectRef.of(
+                                    resolved_lineage.resource_type,
+                                    codec.wire(value, using=self.using),
+                                )
+                            )
+                        )
         elif isinstance(backing, ConstBinding):
             resolved_const = resolve_const_backing(definition, relation)
             if resolved_const is not None and resolved_const.matches(

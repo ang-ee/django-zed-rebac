@@ -46,6 +46,34 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   guarantee holds on PostgreSQL only. Test writes on a staging database before
   upgrading a MySQL deployment.
 
+## [0.42.1+lineage] — 2026-12-05
+
+### Added
+
+- Lineage-backed relations read ancestors-or-self from an application-maintained
+  path, with scope columns and no recursive depth bound. An optional
+  `fixed_width_decimal` encoding enables a portable range; every path comparison
+  retains `startswith` plus exact `Left`/`Length` prefix equality. Undeclared
+  paths require a binary or deterministic, case-sensitive column collation.
+- Path and scope writes gate both affected subtrees through instance, queryset,
+  base-manager, proxy and multi-table-child writes. Actor writes refuse lineage
+  expressions. Declared encodings constrain saves and bulk writes even under
+  sudo or disabled enforcement; invalid system expression results roll back.
+- `rebac lineage-check --check` reports inconsistent or malformed paths and exits
+  nonzero. Applications own path maintenance on moves and parent deletion, and
+  must apply any parent field permission to the path and scope columns too.
+
+### Integration
+
+- Rebased the reviewed lineage patch onto 0.42.0 without changing its write gates,
+  schema admission, audit routing or dependency versions. Lineage declaration
+  errors use the shared source/runtime validator (`rebac.E029`); model and
+  explicitly requested database collation checks remain `rebac.E009`.
+- Built on v0.42.1, which includes the #113 stale-statistics fix and its
+  concurrent-overlap correction.
+- List-valued backing filters remain unsupported; the intermediate list-filter
+  extension is not included in this lineage build.
+
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
@@ -349,6 +377,34 @@ views remain anonymous until it runs. The database migrations require maintenanc
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
+
+## [0.41.5] — 2026-12-05
+
+### Added
+
+- **Lineage-backed relations.** `// rebac:lineage={"path":...,"parent":...,"scope":[...]}`
+  reads a row and its ancestors from an application-maintained path, without recursive SQL
+  or a depth bound. Candidate checks use the parent and any supplied path; path and scope
+  writes gate both affected subtrees, including base-manager updates and bulk inserts,
+  proxies and multi-table children. Instance and queryset expressions in path or scope
+  columns are refused under an actor.
+- **Portable path ranges.** An optional `encoding` declaration specifies fixed-width,
+  zero-padded ASCII decimal segments ending in `/`, with an optional leading `/`.
+  Encoded paths require a bounded `CharField`, are validated on writes,
+  and use a range plus a `startswith` residual with a
+  plain scope/path index. `rebac.E009` rejects invalid declarations and numeric collations.
+  Every prefix lookup also checks exact prefix-substring equality, including for unencoded paths.
+- **`rebac lineage-check --check`** reports stale or malformed paths and exits nonzero on
+  any disagreement, including when row output is limited.
+
+### Compatibility
+
+- Lineage is opt-in; policies without it retain 0.41.4 behavior. A synced lineage policy
+  cannot be loaded by older releases. Restore the previous policy before rolling back.
+- A stale path can retain former ancestors' grants. Applications own transactional path
+  maintenance and must check existing data before adopting lineage or declaring an encoding.
+- Moving a row of a type that adopts lineage needs `write` on every affected descendant,
+  where a parent foreign key needed it on the moved row only.
 
 ### Known issue
 

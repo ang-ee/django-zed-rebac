@@ -269,3 +269,89 @@ def test_mysql_unsigned_identity_ranges(vendor_connection, field_name, high):
         finally:
             with db.schema_editor() as editor:
                 editor.delete_model(UnsignedIdentity)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("encoding", [None, "default", "unicode"])
+def test_vendor_lineage_equals_parent_recursion(vendor_connection, encoding):
+    """A lineage arrow's prefix test (``LIKE`` over an escaped column) on each vendor."""
+    from django.core.management import call_command
+    from django.test import override_settings
+
+    from rebac.backends import backend, reset_backend
+    from rebac.schema import parse_zed
+    from rebac.testing import install_schema
+
+    from .test_lineage_backing import (
+        DEPTH,
+        SCHEMA,
+        assert_equal_forms,
+        assert_exact_unencoded_prefixes,
+        build_forest,
+    )
+    from .test_lineage_encoding import HIERARCHY_SCHEMA, assert_encoded_forest, path_collation
+
+    db = vendor_connection
+
+    class Router:
+        def db_for_read(self, model, **hints):
+            return db.alias
+
+        def db_for_write(self, model, **hints):
+            return db.alias
+
+    call_command("migrate", database=db.alias, verbosity=0)
+    with override_settings(DATABASE_ROUTERS=[Router()], REBAC_DEPTH_LIMIT=DEPTH):
+        reset_backend()
+        try:
+            active = backend()
+            install_schema(
+                parse_zed(HIERARCHY_SCHEMA if encoding else SCHEMA), backend=active, using=db.alias
+            )
+            if encoding:
+                collation = (
+                    ("utf8mb4_0900_ai_ci" if db.vendor == "mysql" else "und-x-icu")
+                    if encoding == "unicode"
+                    else ("utf8mb4_bin" if db.vendor == "mysql" else "C")
+                )
+                with path_collation(db, collation):
+                    assert_encoded_forest(active, depth=19, extra=24)
+            else:
+                forest = build_forest(active, seed=19, extra=24)
+                assert_equal_forms(active, forest, sample=10)
+                assert_exact_unencoded_prefixes(active)
+        finally:
+            reset_backend()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_vendor_lineage_encoding_boundaries(vendor_connection):
+    """The decimal range on PostgreSQL and MySQL's ordinary Unicode collation."""
+    from django.core.management import call_command
+    from django.test import override_settings
+
+    from rebac.backends import backend, reset_backend
+    from rebac.schema import parse_zed
+    from rebac.testing import install_schema
+
+    from .test_lineage_encoding import ENCODED_SCHEMA, assert_encoded_boundaries, path_collation
+
+    db = vendor_connection
+
+    class Router:
+        def db_for_read(self, model, **hints):
+            return db.alias
+
+        def db_for_write(self, model, **hints):
+            return db.alias
+
+    call_command("migrate", database=db.alias, verbosity=0)
+    collation = "utf8mb4_0900_ai_ci" if db.vendor == "mysql" else "und-x-icu"
+    with override_settings(DATABASE_ROUTERS=[Router()]), path_collation(db, collation):
+        reset_backend()
+        try:
+            active = backend()
+            install_schema(parse_zed(ENCODED_SCHEMA), backend=active, using=db.alias)
+            assert_encoded_boundaries(active)
+        finally:
+            reset_backend()
