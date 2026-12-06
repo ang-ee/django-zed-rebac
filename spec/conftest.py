@@ -193,6 +193,30 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
 
 
 @pytest.fixture(scope="session")
+def django_db_setup(django_db_setup, django_db_blocker):
+    """Keep autovacuum's timing out of the specification's results.
+
+    Autovacuum analyzes a table once enough rows changed. A table an earlier
+    test emptied can then carry an "empty" estimate into the next test's bulk
+    writes, so outcomes would depend on when it ran. Robustness to such
+    statistics is a separate, known defect with its own guards (issue #113).
+    """
+    from django.db import connections
+
+    with django_db_blocker.unblock():
+        for alias in settings.DATABASES:
+            connection = connections[alias]
+            if connection.vendor != "postgresql":
+                continue
+            with connection.cursor() as cursor:
+                for table in connection.introspection.table_names(cursor):
+                    cursor.execute(
+                        f"ALTER TABLE {connection.ops.quote_name(table)} "
+                        "SET (autovacuum_enabled = false)"
+                    )
+
+
+@pytest.fixture(scope="session")
 def oracle_channel():
     with grpc.insecure_channel(settings.SPEC_SPICEDB_ENDPOINT) as channel:
         # An unavailable oracle is a setup error, never a skipped success.
