@@ -391,7 +391,10 @@ and deferred saves overlay only columns Django writes on the stored row.
 After a queryset update or bulk update, one parent-joined SELECT per
 `KEY_CHUNK` keys validates the written rows and their children that the statement
 did not write. A partial subtree rewrite rolls back. Instance updates also
-check surviving children inside the write transaction. For early form/admin
+check surviving children inside the write transaction. A database constraint
+(such as PostgreSQL's bounded character column) may reject the statement
+before read-back with Django's database exception; it rolls back as well.
+For early form/admin
 shape validation, attach `LineageBinding(...).path_validator()` to the path
 field's `validators`; the owned write still validates identity, parent and scope.
 Raw fixtures, historical migration models, raw SQL and pre-adoption data remain
@@ -407,7 +410,11 @@ from django.db.models.functions import Concat, Substr
 
 Model.objects.filter(path__startswith=old, drive=d).update(
     path=Concat(Value(new), Substr("path", len(old) + 1)),
-    parent=Case(When(pk=moved.pk, then=Value(dest.pk)), default=F("parent")),
+    parent=Case(
+        When(pk=moved.pk, then=Value(dest.pk)),
+        default=F("parent"),
+        output_field=Model._meta.get_field("parent").target_field,
+    ),
 )
 ```
 
@@ -418,7 +425,9 @@ closed, including bypassed deletes. Remove or rewrite surviving children first.
 `rebac.W021` recommends a `UniqueConstraint` on scope and nonempty path (with
 NULL-equal scope semantics). With a unique identity segment, canonical nonempty
 paths cannot duplicate: equal paths imply equal final segments and therefore
-one row. An explicitly nonunique segment needs database uniqueness; the local
+one row. The warning accepts an unconditional constraint or the canonical
+`condition=~Q(path="")`; a narrower conditional constraint does not protect all
+nonempty paths. An explicitly nonunique segment needs database uniqueness; the local
 parent rule alone cannot distinguish two siblings with the same segment.
 Empty paths may repeat and hold only their own rows.
 

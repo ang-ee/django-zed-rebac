@@ -299,14 +299,14 @@ def test_vendor_lineage_equals_parent_recursion(vendor_connection, collation_kin
         editor.alter_field(TreeNode, original, changed)
     old_collation = original.db_collation
     original.db_collation = collation
-    zed = '''definition auth/user {}
+    zed = """definition auth/user {}
     definition tree/node {
      relation viewer: auth/user
      relation parent: tree/node // rebac:field=parent
      relation lineage: tree/node // rebac:lineage={"path":"path","parent":"parent","width":6}
      permission recursive = (viewer + parent->recursive)
      permission read = lineage->viewer
-    }'''
+    }"""
     try:
         with override_settings(DATABASE_ROUTERS=[VendorRouter(db.alias)], REBAC_DEPTH_LIMIT=25):
             reset_backend()
@@ -316,16 +316,27 @@ def test_vendor_lineage_equals_parent_recursion(vendor_connection, collation_kin
                 parent = root
                 nodes = [root]
                 for pk in range(2, 20):
-                    parent = TreeNode.objects.create(pk=pk, parent=parent, path=parent.path + f"{pk:06d}/")
+                    parent = TreeNode.objects.create(
+                        pk=pk, parent=parent, path=parent.path + f"{pk:06d}/"
+                    )
                     nodes.append(parent)
-                outside = [TreeNode.objects.create(pk=pk, path=f"/{pk:06d}/") for pk in (20, 100, 999999)]
+                outside = [
+                    TreeNode.objects.create(pk=pk, path=f"/{pk:06d}/") for pk in (20, 100, 999999)
+                ]
             actor = SubjectRef.of("auth/user", "101")
-            active.write_relationships([RelationshipTuple(ObjectRef("tree/node", "1"), "viewer", actor)])
+            active.write_relationships(
+                [RelationshipTuple(ObjectRef("tree/node", "1"), "viewer", actor)]
+            )
             expected = {str(row.pk) for row in nodes}
             for action in ("read", "recursive"):
-                assert set(active.accessible(subject=actor, action=action, resource_type="tree/node")) == expected
+                assert (
+                    set(active.accessible(subject=actor, action=action, resource_type="tree/node"))
+                    == expected
+                )
                 for row in [*nodes, *outside]:
-                    assert active.has_access(subject=actor, action=action, resource=ObjectRef("tree/node", str(row.pk))) == (str(row.pk) in expected)
+                    assert active.has_access(
+                        subject=actor, action=action, resource=ObjectRef("tree/node", str(row.pk))
+                    ) == (str(row.pk) in expected)
     finally:
         reset_backend()
         original.db_collation = old_collation

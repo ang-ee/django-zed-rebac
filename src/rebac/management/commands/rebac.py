@@ -424,7 +424,9 @@ class Command(BaseCommand):
             ),
         )
         p_lineage.add_argument("types", nargs="*", help="Resource types to check (default: all).")
-        p_lineage.add_argument("--binding", help="Lineage declaration JSON for one TYPE before adoption.")
+        p_lineage.add_argument(
+            "--binding", help="Lineage declaration JSON for one TYPE before adoption."
+        )
         p_lineage.add_argument("--batch-size", type=int, default=1000, help="Rows per statement.")
         p_lineage.add_argument("--limit", type=int, default=20, help="Rows listed per relation.")
         p_lineage.add_argument("--database", default=None, help="Database alias to read.")
@@ -587,7 +589,13 @@ class Command(BaseCommand):
     def _handle_lineage_check(self, options: dict[str, Any]) -> None:
         from ...backends import backend
         from ...field_backing import _resolve_lineage_backing
-        from ...schema.ast import AllowedSubject, Definition, LineageBinding, Relation, _lineage_from_dict
+        from ...schema.ast import (
+            AllowedSubject,
+            Definition,
+            LineageBinding,
+            Relation,
+            _lineage_from_dict,
+        )
 
         if options["batch_size"] < 1 or options["limit"] < 0:
             raise CommandError("--batch-size must be positive and --limit non-negative")
@@ -630,7 +638,9 @@ class Command(BaseCommand):
                     self.stdout.write(f"  {definition.resource_type}:{identity}: {reason}")
                     shown.add(identity)
                 found.add(identity)
-            self.stdout.write(f"{definition.resource_type}#{relation.name}: {len(found)} row(s) disagree")
+            self.stdout.write(
+                f"{definition.resource_type}#{relation.name}: {len(found)} row(s) disagree"
+            )
             total += len(found)
         if options["check"] and total:
             raise CommandError(f"{total} row(s) disagree with their parent chain")

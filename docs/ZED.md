@@ -675,8 +675,12 @@ and measure plans on your data; budget MySQL's 3,072-byte InnoDB key limit.
 Numeric collations are refused by `check --database=<alias>`.
 
 Every owned write validates the path, segment, parent and scope, including
-sudo, system context and disabled enforcement. A partial subtree rewrite rolls
-back. Move paths, scope when needed, and the moved root's parent in **one statement**:
+sudo, system context and disabled enforcement. Each statement must leave every
+row it writes, and every child of those rows, valid on its own. A partial subtree
+rewrite rolls back. When materializing many paths over several statements (bulk
+imports, batched `bulk_update`), write parents before their children: a child
+whose path is set while its parent's path is still empty is refused. Move paths,
+scope when needed, and the moved root's parent in **one statement**:
 
 ```python
 from django.db.models import Case, F, Value, When
@@ -684,7 +688,11 @@ from django.db.models.functions import Concat, Substr
 
 Model.objects.filter(path__startswith=old, drive=d).update(
     path=Concat(Value(new), Substr("path", len(old) + 1)),
-    parent=Case(When(pk=moved.pk, then=Value(dest.pk)), default=F("parent")),
+    parent=Case(
+        When(pk=moved.pk, then=Value(dest.pk)),
+        default=F("parent"),
+        output_field=Model._meta.get_field("parent").target_field,
+    ),
 )
 ```
 

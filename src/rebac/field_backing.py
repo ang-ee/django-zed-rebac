@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ValidationError
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, models, router, transaction
-from django.db.models import Exists, F, OuterRef, Q, QuerySet, Value
+from django.db.models import F, Q, QuerySet, Value
 from django.db.models.expressions import BaseExpression, Col, ColPairs, Combinable
 from django.db.models.functions import Coalesce, Collate, Concat, Left, Length, Repeat
 from django.db.models.lookups import (
@@ -720,11 +720,16 @@ class ResolvedLineageBacking:
     def _prefix(self, row: Any, prefix: Any) -> Q:
         """The indexed range and exact residual on every lineage read surface."""
         ceiling = Concat(
-            prefix, Repeat(Value("9"), Value(self.path.max_length) - Length(prefix)),
+            prefix,
+            Repeat(Value("9"), Value(self.path.max_length) - Length(prefix)),
             output_field=self.path,
         )
-        return (Q(StartsWith(row, prefix)) & Q(Exact(Left(row, Length(prefix)), prefix))
-                & Q(GreaterThanOrEqual(row, prefix)) & Q(LessThanOrEqual(row, ceiling)))
+        return (
+            Q(StartsWith(row, prefix))
+            & Q(Exact(Left(row, Length(prefix)), prefix))
+            & Q(GreaterThanOrEqual(row, prefix))
+            & Q(LessThanOrEqual(row, ceiling))
+        )
 
     def _scope_equal(self, values: Mapping[str, Any]) -> Q:
         """Rows equal to ``values`` (by attname) in every scope column, NULL equal to NULL.
@@ -800,11 +805,18 @@ class ResolvedLineageBacking:
 
     def _value_columns(self) -> tuple[str, ...]:
         parent = self.parent.name
-        return tuple(dict.fromkeys((
-            "pk", self.identity, *(field.attname for field in self.columns()),
-            f"{parent}__pk", f"{parent}__{self.path.attname}",
-            *(f"{parent}__{field.attname}" for field in self.scope),
-        )))
+        return tuple(
+            dict.fromkeys(
+                (
+                    "pk",
+                    self.identity,
+                    *(field.attname for field in self.columns()),
+                    f"{parent}__pk",
+                    f"{parent}__{self.path.attname}",
+                    *(f"{parent}__{field.attname}" for field in self.scope),
+                )
+            )
+        )
 
     def violations(self, row: Mapping[str, Any]) -> list[str]:
         """The single data predicate, shared by owned writes and adoption."""
@@ -817,16 +829,20 @@ class ResolvedLineageBacking:
             # An auto identity is not allocated until INSERT; only an empty path
             # can be validated without it. Explicit integer segments always fit.
             pending = segment is None and isinstance(self.segment, models.AutoField) and path == ""
-            if not pending and (type(segment) is not int or segment < 0 or len(str(segment)) > self.width):
+            if not pending and (
+                type(segment) is not int or segment < 0 or len(str(segment)) > self.width
+            ):
                 errors.append("segment: expected a nonnegative integer fitting width")
-        except (TypeError, ValueError, ValidationError):
+        except TypeError, ValueError, ValidationError:
             errors.append("segment: expected a nonnegative integer fitting width")
         has_parent = row[self.parent.attname] is not None
         above = row.get(f"{parent}__{self.path.attname}")
         if has_parent:
             if row.get(f"{parent}__pk") is None:
                 errors.append("parent: the referenced row is missing")
-            if any(row[field.attname] != row.get(f"{parent}__{field.attname}") for field in self.scope):
+            if any(
+                row[field.attname] != row.get(f"{parent}__{field.attname}") for field in self.scope
+            ):
                 errors.append("scope: values differ from the parent's")
         if not isinstance(path, str) or len(path) > cast(int, self.path.max_length):
             errors.append("path: expected a string within max_length")
@@ -838,14 +854,18 @@ class ResolvedLineageBacking:
             if has_parent and not above:
                 errors.append("parent: a nonempty child requires a nonempty parent path")
             if type(segment) is int and segment >= 0 and len(str(segment)) <= self.width:
-                expected = (above if has_parent else "/")
+                expected = above if has_parent else "/"
                 if not isinstance(expected, str) or path != expected + f"{segment:0{self.width}d}/":
                     errors.append("path: does not equal the parent's path plus this row's segment")
         return errors
 
     def validate_written(
-        self, keys: Sequence[Any] = (), *, using: str,
-        instances: Iterable[models.Model] = (), written: Iterable[str] | None = None,
+        self,
+        keys: Sequence[Any] = (),
+        *,
+        using: str,
+        instances: Iterable[models.Model] = (),
+        written: Iterable[str] | None = None,
     ) -> None:
         """Validate assigned instances or post-statement rows and their unwritten children.
 
@@ -862,36 +882,68 @@ class ResolvedLineageBacking:
         proposals: dict[Any, dict[str, Any]] = {}
         for instance in assigned:
             pk = getattr(instance, self.model._meta.pk.attname)
+            if pk is None:
+                # Django's _save_parents copies an assigned parent-link key
+                # before writing that table. Validate the same identity, even
+                # though this owner runs before _save_parents.
+                link = instance._meta.get_ancestor_link(self.model)
+                if link is not None:
+                    pk = getattr(instance, link.attname)
             stored = None
             if not instance._state.adding:
-                stored = rows.select_for_update().filter(pk=pk).values(
-                    "pk", *(field.attname for field in columns)
-                ).first()
+                stored = (
+                    rows.select_for_update()
+                    .filter(pk=pk)
+                    .values("pk", *(field.attname for field in columns))
+                    .first()
+                )
             values = dict(stored or {"pk": pk})
             for field in columns:
                 if stored is None or changes is None or {field.name, field.attname} & changes:
                     value = getattr(instance, field.attname)
+                    if field.primary_key and value is None:
+                        value = pk
                     if callable(getattr(value, "resolve_expression", None)):
-                        raise LineageValidationError("lineage: unresolved assigned value; use a queryset update")
+                        raise LineageValidationError(
+                            "lineage: unresolved assigned value; use a queryset update"
+                        )
                     values[field.attname] = field.get_prep_value(value)
             proposals[pk if pk is not None else id(instance)] = values
-        parents = {value[self.parent.attname] for value in proposals.values() if value[self.parent.attname] is not None}
-        locked = {
-            value[self.parent.target_field.attname]: value
-            for value in rows.select_for_update().filter(
-                **{f"{self.parent.target_field.attname}__in": parents}
-            ).values("pk", self.parent.target_field.attname, self.path.attname, *(field.attname for field in self.scope))
-        } if parents else {}
+        parents = {
+            value[self.parent.attname]
+            for value in proposals.values()
+            if value[self.parent.attname] is not None
+        }
+        locked = (
+            {
+                value[self.parent.target_field.attname]: value
+                for value in rows.select_for_update()
+                .filter(**{f"{self.parent.target_field.attname}__in": parents})
+                .values(
+                    "pk",
+                    self.parent.target_field.attname,
+                    self.path.attname,
+                    *(field.attname for field in self.scope),
+                )
+            }
+            if parents
+            else {}
+        )
         # Explicit-key parents inserted in the same bulk_create are proposed
         # rows too. Existing parents always use their locked, stored values.
-        pending = {value.get(self.parent.target_field.attname, value["pk"]): value for value in proposals.values()}
+        pending = {
+            value.get(self.parent.target_field.attname, value["pk"]): value
+            for value in proposals.values()
+        }
         for value in proposals.values():
-            above = locked.get(value[self.parent.attname], pending.get(value[self.parent.attname], {}))
+            above = locked.get(
+                value[self.parent.attname], pending.get(value[self.parent.attname], {})
+            )
             for name in ("pk", self.path.attname, *(field.attname for field in self.scope)):
                 value[f"{self.parent.name}__{name}"] = above.get(name)
             if errors := self.violations(value):
                 raise LineageValidationError({self.path.name: errors})
-        for part in batched(keys, KEY_CHUNK):
+        for part in batched(keys, KEY_CHUNK, strict=False):
             selected = rows.filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
             for value in selected.values(*self._value_columns()):
                 if errors := self.violations(value):
@@ -917,8 +969,14 @@ class ResolvedLineageBacking:
                     # Each prefix is an exact lookup, never a correlated LIKE
                     # scanning the scope partition. Inspect ancestor rows with
                     # the same predicate, so adoption also reports broken chains.
-                    prefixes = [path[:index + 1] for index, char in enumerate(path) if char == "/" and index > 0]
-                    ancestors = rows.filter(**{f"{self.path.attname}__in": prefixes}).filter(self._scope_equal(row))
+                    prefixes = [
+                        path[: index + 1]
+                        for index, char in enumerate(path)
+                        if char == "/" and index > 0
+                    ]
+                    ancestors = rows.filter(**{f"{self.path.attname}__in": prefixes}).filter(
+                        self._scope_equal(row)
+                    )
                     for ancestor in ancestors.values(*self._value_columns()):
                         if ancestor["pk"] != row["pk"] and self.violations(ancestor):
                             errors.append("ancestor: a path prefix violates its parent rule")
@@ -1037,16 +1095,26 @@ def _resolve_lineage_backing(definition: Definition, relation: Relation) -> Reso
     path = column(backing.path, "path")
     if type(backing.width) is not int or backing.width < 1:
         raise ValueError('lineage requires a positive width; add "width":12')
-    if not isinstance(path, models.CharField) or type(path.max_length) is not int or path.max_length < backing.width + 2:
-        raise ValueError(f"{model.__name__}.{backing.path}: lineage requires a bounded CharField long enough for one root segment")
+    if (
+        not isinstance(path, models.CharField)
+        or type(path.max_length) is not int
+        or path.max_length < backing.width + 2
+    ):
+        raise ValueError(
+            f"{model.__name__}.{backing.path}: lineage requires a bounded CharField long enough for one root segment"
+        )
     from .managers import RebacQuerySet, TrackedQuerySet
 
     for manager in (model._default_manager, model._base_manager):
         if not isinstance(manager.get_queryset(), (RebacQuerySet, TrackedQuerySet)):
-            raise ValueError(f"{model.__name__}: lineage requires managers built on TrackedQuerySet (or RebacQuerySet)")
+            raise ValueError(
+                f"{model.__name__}: lineage requires managers built on TrackedQuerySet (or RebacQuerySet)"
+            )
     segment = column(backing.segment or resource_id_attr(model), "segment")
     if not isinstance(segment, models.IntegerField) or segment.is_relation:
-        raise ValueError(f"{model.__name__}.{segment.name}: lineage segment requires an integer column")
+        raise ValueError(
+            f"{model.__name__}.{segment.name}: lineage segment requires an integer column"
+        )
     parent = column(backing.parent, "parent")
     concrete = model._meta.concrete_model
     if (
@@ -1058,7 +1126,17 @@ def _resolve_lineage_backing(definition: Definition, relation: Relation) -> Reso
             f"{model.__name__}.{backing.parent} must be a foreign key to {model.__name__}"
         )
     scope = tuple(column(name, "scope") for name in backing.scope)
-    return ResolvedLineageBacking(model, relation, allowed.type, path, parent, scope, segment, backing.width, backing.path_validator())
+    return ResolvedLineageBacking(
+        model,
+        relation,
+        allowed.type,
+        path,
+        parent,
+        scope,
+        segment,
+        backing.width,
+        backing.path_validator(),
+    )
 
 
 def resolve_lineage_backing(

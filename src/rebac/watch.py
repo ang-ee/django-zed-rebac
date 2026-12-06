@@ -203,7 +203,8 @@ def lineage_columns(policy: GatePolicy | None, model: type[models.Model]) -> fro
     if policy is None:
         return frozenset()
     return frozenset(
-        name for owner in model_tables(model)
+        name
+        for owner in model_tables(model)
         for name in policy.lineage_fields.get(owner._meta.label_lower, frozenset())
     )
 
@@ -275,7 +276,9 @@ def model_tables(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     )
 
 
-def _inherited_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> list[WatchSpec]:
+def _inherited_specs(
+    watched: Mapping[str, WatchSpec], model: type[models.Model]
+) -> list[WatchSpec]:
     return [
         watch
         for candidate in model_tables(model)
@@ -284,7 +287,9 @@ def _inherited_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]
     ]
 
 
-def inherited_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> WatchSpec | None:
+def inherited_watch(
+    watched: Mapping[str, WatchSpec], model: type[models.Model]
+) -> WatchSpec | None:
     """What a write to ``model``'s rows can change: its own watch, and those of
     the models whose tables its rows span (a proxy's concrete model, a
     multi-table child's ancestors)."""
@@ -328,15 +333,17 @@ class GatePolicy:
     lineage_fields: Mapping[str, frozenset[str]]
 
     def lineages_for(
-        self, model: type[models.Model], names: Iterable[str] | None = None,
+        self,
+        model: type[models.Model],
+        names: Iterable[str] | None = None,
     ) -> tuple[ResolvedLineageBacking, ...]:
         changed = None if names is None else set(names)
         return tuple(
-            lineage for owner in model_tables(model)
+            lineage
+            for owner in model_tables(model)
             for lineage in self.lineages.get(owner._meta.label_lower, ())
-            if changed is None or any(
-                {column.name, column.attname} & changed for column in lineage.columns()
-            )
+            if changed is None
+            or any({column.name, column.attname} & changed for column in lineage.columns())
         )
 
     def has_node(self, resource_type: str, name: str) -> bool:
@@ -450,12 +457,18 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
             if resolved is not None:
                 lineages.setdefault(resolved.model._meta.label_lower, []).append(resolved)
     lineage_fields = {
-        label: frozenset(name for lineage in values for column in lineage.columns()
-                         for name in (column.name, column.attname))
+        label: frozenset(
+            name
+            for lineage in values
+            for column in lineage.columns()
+            for name in (column.name, column.attname)
+        )
         for label, values in sorted(lineages.items())
     }
     policy = GatePolicy(
-        schema, watched_for(schema), generic_columns(schema),
+        schema,
+        watched_for(schema),
+        generic_columns(schema),
         MappingProxyType({label: tuple(values) for label, values in sorted(lineages.items())}),
         MappingProxyType(lineage_fields),
     )

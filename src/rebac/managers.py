@@ -2928,7 +2928,9 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                 unique_fields,
             )
             for lineage in lineages:
-                lineage.validate_written([row.pk for row in created if row.pk is not None], using=self.db)
+                lineage.validate_written(
+                    [row.pk for row in created if row.pk is not None], using=self.db
+                )
             return created
 
     def bulk_update(

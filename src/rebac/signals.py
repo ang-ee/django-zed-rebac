@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary, WeakSet
 
 from django.apps import apps
 from django.db import connections, models, router
-from django.db.models import Q, Model
+from django.db.models import Model, Q
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
 from django.db.models.functions import Cast
 from django.db.models.signals import (
@@ -25,12 +25,12 @@ from django.db.models.signals import (
 )
 from django.dispatch import receiver
 
-from .field_backing import ResolvedLineageBacking
-from .codec import identity_codec
 from .actors import current_actor, model_can_resolve_subject, model_identities
 from .audit import audit_denials
+from .codec import identity_codec
 from .conf import app_settings
 from .errors import LineageValidationError, PermissionDenied
+from .field_backing import ResolvedLineageBacking
 from .resources import model_resource_type, to_object_ref
 from .types import ObjectRef, SubjectRef
 
@@ -1001,17 +1001,21 @@ def _lineage_affected_ids(
     names = [lineage.path.attname, *(field.attname for field in lineage.scope)]
     stored_places = {row["pk"]: row for row in rows.filter(pk__in=pks).values("pk", *names)}
     places = {tuple(row[name] for name in names) for row in stored_places.values()}
-    assigned = None if written is None else {
-        field.attname for field in columns if {field.name, field.attname} & set(written)
-    }
+    assigned = (
+        None
+        if written is None
+        else {field.attname for field in columns if {field.name, field.attname} & set(written)}
+    )
     for row in proposed_rows:
         if not isinstance(row, concrete):
             continue
         pk = getattr(row, concrete._meta.pk.attname)
         stored = stored_places.get(pk)
         place = tuple(
-            getattr(row, name) if row._state.adding or stored is None or assigned is None or name in assigned
-            else stored[name] for name in names
+            getattr(row, name)
+            if row._state.adding or stored is None or assigned is None or name in assigned
+            else stored[name]
+            for name in names
         )
         if not any(callable(getattr(value, "resolve_expression", None)) for value in place):
             places.add(place)
@@ -1299,13 +1303,16 @@ def _gate_backed_update(
     query.add_update_values(values)
     computed = [
         field
-        for field, _, value in query.values
+        for update in (query, *query.get_related_updates())
+        for field, _, value in update.values
         if callable(getattr(value, "resolve_expression", None))
         and model_is_watched(program.watched, rows.model, (field.attname,))
     ]
     stored = _stored(rows.model, rows.db).filter(pk__in=keys)
     if not computed:
-        _gate_backed_rows(stored, using=rows.db, names=values, proposed=values, actor=actor, bypass=bypass)
+        _gate_backed_rows(
+            stored, using=rows.db, names=values, proposed=values, actor=actor, bypass=bypass
+        )
         return values
     names = {name for field in computed for name in (field.name, field.attname)}
     given = {name: value for name, value in values.items() if name not in names}
@@ -1377,21 +1384,29 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     # Django's collector can write UpdateQuery directly, bypassing managers.
     removed_keys: dict[type[Model], set[Any]] = {}
     for model, instances in collected:
-        removed_keys.setdefault(model._meta.concrete_model, set()).update(row.pk for row in instances)
+        concrete = model._meta.concrete_model
+        assert concrete is not None
+        removed_keys.setdefault(concrete, set()).update(row.pk for row in instances)
     for lineages in policy.lineages.values():
         for lineage in lineages:
-            keys = removed_keys.get(lineage.model._meta.concrete_model, set())
+            concrete = lineage.model._meta.concrete_model
+            assert concrete is not None
+            keys = removed_keys.get(concrete, set())
             if not keys:
                 continue
-            survivors = lineage.model._base_manager.using(using).filter(
-                **{f"{lineage.parent.name}__pk__in": keys}
-            ).exclude(pk__in=keys)
+            survivors = (
+                lineage.model._base_manager.using(using)
+                .filter(**{f"{lineage.parent.name}__pk__in": keys})
+                .exclude(pk__in=keys)
+            )
             operation = lineage.parent.remote_field.on_delete
             if operation is models.DB_SET_NULL:
                 native.add_field_update(lineage.parent, None, survivors)
             elif operation in (models.DO_NOTHING, models.DB_SET_DEFAULT, models.DB_CASCADE):
                 if survivors.exists():
-                    raise LineageValidationError({lineage.path.name: "parent: delete would leave an unvalidated lineage"})
+                    raise LineageValidationError(
+                        {lineage.path.name: "parent: delete would leave an unvalidated lineage"}
+                    )
     for (updated, value), batches in list(native.field_updates.items()):
         lineages = policy.lineages_for(updated.model, [updated.name])
         if not lineages:
@@ -1890,22 +1905,35 @@ def _gate_backed_field_change(
     program = gate_policy(using)
     if not deleting and program is not None and not instance._state.adding:
         columns = program.lineages_for(sender, update_fields)
-        written = set(update_fields) if update_fields is not None else {
-            field.attname for field in sender._meta.concrete_fields
-            if field.attname not in instance.get_deferred_fields() and not field.primary_key
-        }
+        written = (
+            set(update_fields)
+            if update_fields is not None
+            else {
+                field.attname
+                for field in sender._meta.concrete_fields
+                if field.attname not in instance.get_deferred_fields() and not field.primary_key
+            }
+        )
         if columns and any(
             {field.name, field.attname} & written
             and callable(getattr(getattr(instance, field.attname), "resolve_expression", None))
-            for lineage in columns for field in lineage.columns()
+            for lineage in columns
+            for field in lineage.columns()
         ):
-            values = {field.attname: getattr(instance, field.attname)
-                      for field in sender._meta.concrete_fields
-                      if {field.name, field.attname} & written and not field.primary_key}
+            values = {
+                field.attname: getattr(instance, field.attname)
+                for field in sender._meta.concrete_fields
+                if {field.name, field.attname} & written and not field.primary_key
+            }
             actor, bypass = _edge_actor(instance)
-            _gate_backed_update(sender._base_manager.using(using).filter(pk=instance.pk),
-                                values, keys=[instance.pk], actor=actor,
-                                instance=instance, bypass=bypass)
+            _gate_backed_update(
+                sender._base_manager.using(using).filter(pk=instance.pk),
+                values,
+                keys=[instance.pk],
+                actor=actor,
+                instance=instance,
+                bypass=bypass,
+            )
             return
     candidates = _backed_field_change_candidates(
         sender, instance, using, update_fields, deleting=deleting

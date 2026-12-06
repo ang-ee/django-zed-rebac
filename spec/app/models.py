@@ -23,7 +23,7 @@ class TreeNode(RebacMixin):
 
     class Meta:
         rebac_resource_type = "tree/node"
-        indexes = [models.Index(fields=["space", "zone", "path"], name="spec_tree_scope_path")]
+        indexes = (models.Index(fields=["space", "zone", "path"], name="spec_tree_scope_path"),)
 
 
 class TreeChild(TreeNode):

@@ -2121,8 +2121,11 @@ class Compiler:
         holders = rows.filter(**{f"{identity}__in": holder_ids})
         below = resolved.below(holders, name=self._cte_name("rebac_holders"))
         if _one_object(at.ref):
-            candidate = (identity_codec(model, identity).to_column(cast(Expression, at.ref))
-                         if at.key is None else at.ref)
+            candidate = (
+                identity_codec(model, identity).to_column(cast(Expression, at.ref))
+                if at.key is None
+                else at.ref
+            )
             below = [each.filter(**{identity: candidate}) for each in below]
             holder_ids = self._ids(holders.filter(**{identity: candidate}).values(identity))
         # The id sets hold identities already: their union is the relation's,

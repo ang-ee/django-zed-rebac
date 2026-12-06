@@ -18,10 +18,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard, cast
 
-BUILTIN_ACTOR_TYPES = frozenset({"anonymous", "authenticated"})
-
-
 from django.core.validators import RegexValidator
+
+BUILTIN_ACTOR_TYPES = frozenset({"anonymous", "authenticated"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,8 +208,11 @@ def _lineage_from_dict(value: dict[str, Any]) -> LineageBinding:
     if "segment" in value and not _field_name(segment):
         raise ValueError("lineage backing segment must name an integer field")
     return LineageBinding(
-        path=names["path"], parent=names["parent"], width=width,
-        scope=tuple(scope), segment=segment,
+        path=names["path"],
+        parent=names["parent"],
+        width=width,
+        scope=tuple(scope),
+        segment=segment,
     )
 
 

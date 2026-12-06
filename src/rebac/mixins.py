@@ -673,7 +673,9 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
 
                 _gate_backed_field_change(type(self), self, alias, update_fields)
                 policy = gate_policy(alias)
-                lineages = policy.lineages_for(type(self), update_fields) if policy is not None else ()
+                lineages = (
+                    policy.lineages_for(type(self), update_fields) if policy is not None else ()
+                )
                 for lineage in lineages:
                     lineage.validate_written(using=alias, instances=[self], written=update_fields)
                 if check is not None:
@@ -683,7 +685,9 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
                     check.saved.append((self, self.pk, self._state.adding, self._state.db))
                 super().save_base(raw, force_insert, force_update, alias, update_fields)
                 for lineage in lineages:
-                    lineage.validate_written([getattr(self, lineage.model._meta.pk.attname)], using=alias)
+                    lineage.validate_written(
+                        [getattr(self, lineage.model._meta.pk.attname)], using=alias
+                    )
         except PermissionDenied as exc:
             if check is not None and check.target is self:
                 check.denied = exc
