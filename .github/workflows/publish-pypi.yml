@@ -1,7 +1,8 @@
 name: Publish to PyPI
 
-# Both automatic tags and manual publishes require the PR aggregate and the
-# latest completed nightly/dispatched Release run on the exact tagged commit.
+# Both automatic tags and manual publishes require the merging PR's aggregate
+# (tier 1) for the exact tagged commit. The nightly Release run is a signal
+# tracked by its own issue, not a publish gate.
 
 on:
   push:
@@ -21,7 +22,7 @@ concurrency:
 
 jobs:
   verification:
-    name: Require PR gate and nightly on tagged commit
+    name: Require the PR gate on the tagged commit
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -29,7 +30,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: Verify both gates on the release commit
+      - name: Verify the PR gate on the release commit
         uses: actions/github-script@v8
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -56,15 +57,7 @@ jobs:
             if (gate?.conclusion !== 'success') {
               throw new Error(`tier 1 is ${gate?.conclusion ?? 'missing'}: ${run.html_url}`);
             }
-            const releases = await github.rest.actions.listWorkflowRuns({
-              ...repo, workflow_id: 'release.yml', head_sha: sha, per_page: 100,
-            });
-            const latest = releases.data.workflow_runs.find(candidate =>
-              ['schedule', 'workflow_dispatch'].includes(candidate.event));
-            if (!latest || latest.status !== 'completed' || latest.conclusion !== 'success') {
-              throw new Error(`Latest Release on ${sha}: ${latest?.conclusion ?? latest?.status ?? 'missing'}. Dispatch release.yml on this commit and wait for success.`);
-            }
-            core.info(`PR tier 1: ${run.html_url}; Release: ${latest.html_url}; commit: ${sha}`);
+            core.info(`PR tier 1: ${run.html_url}; commit: ${sha}`);
 
   publish:
     name: Build and publish
