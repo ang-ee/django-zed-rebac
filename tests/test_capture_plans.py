@@ -88,7 +88,7 @@ def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statis
     )
 
     def guard(execute, sql, params, many, context):
-        relevant = sql.lstrip("(").startswith("SELECT") and (
+        relevant = sql.lstrip("(").startswith(("SELECT", "WITH")) and (
             f'FROM "{model._meta.db_table}"' in sql or 'FROM "rebac_rebacresource"' in sql
         )
         key = f"{phase}\n{sql}"
@@ -205,7 +205,7 @@ def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statis
                 delete_relationships(RelationshipFilter(resource_type="cost/group"))
             assert model.objects.count() == 0
     assert any("FOR UPDATE" in sql for sql in plans), "must exercise ordered TOUCH locks"
-    assert any("UNION ALL" in sql and '"caveat_context"' in sql for sql in plans), (
+    assert any("UNION ALL" in sql and "caveat_context" in sql for sql in plans), (
         "must exercise batched stored after-images"
     )
 
@@ -309,3 +309,82 @@ def test_caveat_candidates_probe_registry_identities(settings, tmp_path, kind):
             )
         assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
     assert plans, "must preflight the caveat-instance selection"
+
+
+def test_nested_lower_bound_probes_registry_identities(settings, tmp_path):
+    """An empty estimate cannot turn seeds/point reads into metadata rescans."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL registry lower-bound plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    local = install_schema("""
+        caveat flag(on bool) { on }
+        definition auth/user {}
+        definition cost/group {
+            relation member: auth/user | auth/user with flag | cost/group#member
+        }
+        definition cost/doc {
+            relation reader: auth/user | auth/user with flag | cost/group#member
+            permission read = reader
+        }
+    """)
+    facts = [
+        RelationshipTuple(
+            ObjectRef("cost/group", "child"), "member", SubjectRef.of("auth/user", str(i))
+        )
+        for i in range(100, 2100)
+    ] + [
+        RelationshipTuple(
+            ObjectRef("cost/group", "child"),
+            "member",
+            SubjectRef.of("auth/user", "1"),
+            caveat_name="flag",
+        ),
+        RelationshipTuple(
+            ObjectRef("cost/group", "parent"),
+            "member",
+            SubjectRef.of("cost/group", "child", "member"),
+        ),
+        RelationshipTuple(
+            ObjectRef("cost/doc", "one"),
+            "reader",
+            SubjectRef.of("cost/group", "parent", "member"),
+        ),
+    ]
+    model = active_relationship_model()
+    plans = []
+
+    def guard(execute, sql, params, many, context):
+        if sql.startswith(("SELECT", "WITH")) and "rebac_relationshipregistry" in sql:
+            with connection.cursor() as cursor:
+                cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+                plan = cursor.fetchone()[0][0]
+            plans.append(plan)
+            (tmp_path / "nested-lower-bound.json").write_text(json.dumps(plans, indent=2))
+            # Check before execution: the regressed plan repeatedly walks the
+            # entire identity primary-key index for a seed or point read.
+            for node in _nodes(plan["Plan"]):
+                if node.get("Relation Name") == "rebac_rebacresource":
+                    condition = node.get("Index Cond", "")
+                    assert "id =" in condition or all(
+                        field in condition for field in ("resource_type", "resource_id")
+                    ), ("lower-bound metadata must probe a complete identity key", node)
+        return execute(sql, params, many, context)
+
+    with transaction.atomic():
+        local.write_relationships(facts)
+        model.objects.all().delete()
+        RebacResource.objects.all().delete()
+        with connection.cursor() as cursor:
+            for table in (model._meta.db_table, "rebac_rebacresource"):
+                cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+                cursor.execute("SELECT reltuples FROM pg_class WHERE relname = %s", [table])
+                assert cursor.fetchone()[0] == 0
+        local.write_relationships(facts)
+        with connection.execute_wrapper(guard):
+            answer = local.check_access(
+                subject=SubjectRef.of("auth/user", "1"),
+                action="read",
+                resource=ObjectRef("cost/doc", "one"),
+            )
+        assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
+    assert plans, "must preflight the lower-bound seed and point reads"

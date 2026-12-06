@@ -10,13 +10,19 @@ from typing import TYPE_CHECKING, Any, cast
 from django.db import models, router
 from django.db.models.base import ModelBase
 
+from ..audit import audit_enabled
 from ..errors import SchemaError
 from .generation import SchemaGeneration, schema_write_atomic
 
 if TYPE_CHECKING:
     from .overrides import SchemaOverride
 
-_owners: ContextVar[frozenset[str]] = ContextVar("rebac_schema_owners", default=frozenset())
+_owners: ContextVar[dict[str, bool] | None] = ContextVar("rebac_schema_owners", default=None)
+
+
+def schema_audit_decision(using: str) -> bool:
+    """Use the policy owner's decision when a collector prepares an override audit."""
+    return audit_enabled((_owners.get() or {}).get(using))
 
 
 def _stored_policy_errors(using: str) -> list[str] | None:
@@ -46,8 +52,8 @@ def _stored_policy_errors(using: str) -> list[str] | None:
 
 @contextmanager
 def schema_index_write(
-    using: str, *, audit_target: str = "policy", publish: bool = False
-) -> Iterator[None]:
+    using: str, *, audit_target: str = "policy", publish: bool = False, auditing: bool | None = None
+) -> Iterator[bool]:
     """One transaction that owns policy writes on ``using``.
 
     Policy writers serialize on the generation row.  When the outermost owner
@@ -56,17 +62,19 @@ def schema_index_write(
     already refused when the owner started is being repaired and is not
     validated again.
     """
-    if using in _owners.get():
+    owners = _owners.get() or {}
+    if using in owners:
         with schema_write_atomic(using):
-            yield
+            yield owners[using]
         return
+    auditing = audit_enabled(auditing)
     with schema_write_atomic(using):
         SchemaGeneration.objects.lock(using)
         before = SchemaGeneration.objects.revision(using)
         sound = _stored_policy_errors(using) == []
-        token = _owners.set(_owners.get() | {using})
+        token = _owners.set({**owners, using: auditing})
         try:
-            yield
+            yield auditing
         finally:
             _owners.reset(token)
         if sound and SchemaGeneration.objects.revision(using) != before:
@@ -79,11 +87,11 @@ def schema_index_write(
             elif errors:
                 raise SchemaError("; ".join(errors))
 
-        changed = SchemaGeneration.objects.revision(using) != before
+        changed = auditing and SchemaGeneration.objects.revision(using) != before
         if publish:
             SchemaGeneration.objects.advance(using=using)
-        after = SchemaGeneration.objects.revision(using)
         if changed:
+            after = SchemaGeneration.objects.revision(using)
             from ..actors import current_actor
             from ..audit import emit
             from .audit import PermissionAuditEvent
@@ -98,6 +106,7 @@ def schema_index_write(
                 after={"revision": after},
                 defer_to_commit=False,
                 using=using,
+                _auditing=auditing,
             )
 
 
@@ -129,7 +138,7 @@ def _validate_override_rows(using: str, rows: Iterable[SchemaOverride]) -> None:
 class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
     def update(self, **kwargs: Any) -> int:
         self._for_write = True
-        with schema_index_write(self.db):
+        with schema_index_write(self.db) as auditing:
             # Policy metadata is schema-sized. Pin PKs before UPDATE changes
             # the caller's predicate (e.g. renaming a definition).
             pks = tuple(self.order_by().values_list("pk", flat=True))
@@ -143,7 +152,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                         self.model._base_manager.using(self.db).filter(pk__in=pks),
                     )
                 }
-                if issubclass(self.model, SchemaOverride)
+                if auditing and issubclass(self.model, SchemaOverride)
                 else {}
             )
             count = super().update(**kwargs)
@@ -158,11 +167,17 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                     from ..backends import reset_backend
 
                     reset_backend()
-                    for row in cast(
-                        "Iterable[SchemaOverride]",
-                        self.model._base_manager.using(self.db).filter(pk__in=pks),
-                    ):
-                        row._audit_change(updated=True, before=previous[row.pk], using=self.db)
+                    if auditing:
+                        for row in cast(
+                            "Iterable[SchemaOverride]",
+                            self.model._base_manager.using(self.db).filter(pk__in=pks),
+                        ):
+                            row._audit_change(
+                                updated=True,
+                                before=previous[row.pk],
+                                using=self.db,
+                                auditing=auditing,
+                            )
                 SchemaGeneration.objects.advance(using=self.db)
             return count
 
@@ -178,7 +193,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
         if ignore_conflicts or update_conflicts:
             raise ValueError("Schema bulk_create does not support conflict handling.")
         self._for_write = True
-        with schema_index_write(self.db):
+        with schema_index_write(self.db) as auditing:
             rows = super().bulk_create(
                 objs, batch_size, ignore_conflicts, update_conflicts, update_fields, unique_fields
             )
@@ -188,7 +203,7 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                 if issubclass(self.model, SchemaOverride):
                     _validate_override_rows(self.db, cast("list[SchemaOverride]", rows))
                 for row in rows:
-                    cast("SchemaRow", row)._write_effects(created=True)
+                    cast("SchemaRow", row)._write_effects(created=True, auditing=auditing)
                 SchemaGeneration.objects.advance(using=self.db)
             return rows
 
@@ -202,11 +217,11 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
 
     def delete(self) -> tuple[int, dict[str, int]]:
         self._for_write = True
-        with schema_index_write(self.db):
+        with schema_index_write(self.db) as auditing:
             from .overrides import SchemaOverride
 
             audit_rows = []
-            if issubclass(self.model, SchemaOverride):
+            if auditing and issubclass(self.model, SchemaOverride):
                 for values in self.values(
                     "kind",
                     "expression",
@@ -225,8 +240,12 @@ class SchemaQuerySet[T: models.Model](models.QuerySet[T]):
                     audit_rows.append(row)
             result = super().delete()
             for row in audit_rows:
-                row._write_effects(deleted=True)
+                row._write_effects(deleted=True, auditing=auditing)
             if result[0]:
+                if not audit_rows and issubclass(self.model, SchemaOverride):
+                    from ..backends import reset_backend
+
+                    reset_backend()
                 SchemaGeneration.objects.advance(using=self.db)
             return result
 
@@ -238,7 +257,9 @@ class SchemaRow(models.Model):
         abstract = True
         base_manager_name = "objects"
 
-    def _write_effects(self, *, created: bool = False, deleted: bool = False) -> None:
+    def _write_effects(
+        self, *, created: bool = False, deleted: bool = False, auditing: bool
+    ) -> None:
         """Model-owned side effects; overrides add backend reset and audit."""
 
     def save_base(
@@ -250,11 +271,11 @@ class SchemaRow(models.Model):
         update_fields: Iterable[str] | None = None,
     ) -> None:
         alias = using or router.db_for_write(type(self), instance=self)
-        with schema_index_write(alias):
+        with schema_index_write(alias) as auditing:
             from .overrides import SchemaOverride
 
             previous = None
-            if isinstance(self, SchemaOverride) and self.pk is not None:
+            if auditing and isinstance(self, SchemaOverride) and self.pk is not None:
                 stored = type(self).objects.using(alias).filter(pk=self.pk).first()
                 if stored is not None:
                     previous = stored._audit_payload()
@@ -269,18 +290,19 @@ class SchemaRow(models.Model):
                         updated=previous is not None,
                         before=previous,
                         using=alias,
+                        auditing=auditing,
                     )
                 else:
-                    self._write_effects(created=adding)
+                    self._write_effects(created=adding, auditing=auditing)
             SchemaGeneration.objects.advance(using=alias)
 
     def delete(
         self, using: str | None = None, keep_parents: bool = False
     ) -> tuple[int, dict[str, int]]:
         alias = using or router.db_for_write(type(self), instance=self)
-        with schema_index_write(alias):
+        with schema_index_write(alias) as auditing:
             result = super().delete(using=alias, keep_parents=keep_parents)
             if result[0]:
-                self._write_effects(deleted=True)
+                self._write_effects(deleted=True, auditing=auditing)
                 SchemaGeneration.objects.advance(using=alias)
             return result

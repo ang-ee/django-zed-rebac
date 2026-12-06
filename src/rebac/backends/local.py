@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1000,11 +1000,13 @@ class LocalBackend:
                     using=using,
                 )
             manager = RelationshipModel.objects.get_queryset().using(using).select_related(None)
+            lock = manager._identity_lock(manager._identity_key(rows[0], ids)) if rows else None
             for tup in rows:
                 xid = self._next_xid()
                 max_xid = max(max_xid, xid)
                 key = manager._identity_key(tup, ids)
-                existing = manager._locked_identity(key)
+                assert lock is not None
+                existing = lock(key)
                 if _before is not None and existing is not None:
                     _before[tuple(_identity(tup).values())] = _metadata(existing)
                 row = existing if existing is not None else RelationshipModel(**key)
@@ -1033,8 +1035,13 @@ class LocalBackend:
         mark_relationships_changed()
         return Zookie(self.kind, str(max(max_xid, self._last_xid)))
 
-    @_schema_operation
     def delete_relationships(self, filter_: RelationshipFilter) -> Zookie:
+        return self._delete_relationships(filter_, lambda rows: rows.delete())
+
+    @_schema_operation
+    def _delete_relationships(
+        self, filter_: RelationshipFilter, delete: Callable[[models.QuerySet[Any]], Any]
+    ) -> Zookie:
         from django.db import router, transaction
 
         from ..models import active_relationship_model
@@ -1049,14 +1056,21 @@ class LocalBackend:
             if backed is not None:
                 resource_type, relation = backed
                 raise self._backed_write_error(resource_type, relation, schema=schema)
-            RelationshipModel.objects.get_queryset().using(using)._identity_filter(
-                filter_.lookups()
-            ).delete()
+            delete(
+                RelationshipModel.objects.get_queryset()
+                .using(using)
+                ._identity_filter(filter_.lookups())
+            )
         mark_relationships_changed()
         return self._zookie()
 
-    @_schema_operation
     def delete_relationship(self, tuple_: RelationshipTuple) -> Zookie:
+        return self._delete_relationship(tuple_, lambda rows: rows.delete())
+
+    @_schema_operation
+    def _delete_relationship(
+        self, tuple_: RelationshipTuple, delete: Callable[[models.QuerySet[Any]], Any]
+    ) -> Zookie:
         # Exact identity delete, equivalent to SpiceDB OPERATION_DELETE.
         # Caveat metadata does not participate in identity.
         from django.db import router, transaction
@@ -1074,9 +1088,9 @@ class LocalBackend:
                     raise self._backed_write_error(
                         tuple_.resource.resource_type, relation, schema=schema
                     )
-            RelationshipModel.objects.get_queryset().using(using)._matching_identities(
-                [tuple_]
-            ).delete()
+            delete(
+                RelationshipModel.objects.get_queryset().using(using)._matching_identities([tuple_])
+            )
         mark_relationships_changed()
         return self._zookie()
 

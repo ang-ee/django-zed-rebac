@@ -223,7 +223,9 @@ The registered model subject fixture is fixed at app import, not registered by a
 individual test. Migration logs include readable registry resource/subject IDs.
 
 Probes delete 70,000 relationship rows through both object cleanup and schema
-retirement, checking one complete revoke audit per identity. Overlapping
+retirement with audit on and off, checking complete revokes only when enabled.
+Cleanup and filter deletes also race a TOUCH paused between lock batches: both
+audit modes retain binary identity lock order and delete the captured keys. Overlapping
 200-tuple TOUCH batches arrive in opposite order and rendezvous at their first
 lock batch on PostgreSQL, in either layout; SQLite records serial execution.
 Request-entry probes cover strict/non-strict mode under WSGI and ASGI, inner

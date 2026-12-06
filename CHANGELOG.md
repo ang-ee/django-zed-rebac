@@ -3,6 +3,34 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.1]
+
+### Fixed
+
+- **#113 — stale PostgreSQL statistics.** Relationship captures and TOUCH
+  lookups probe the complete native identity even when the tables were analyzed
+  empty before a large transaction. Locks remain in binary wire-identity order.
+  Bounded stored after-image batches reuse their resolved Django probe structure;
+  model saves/signals, exact identity rechecks and atomic audit metadata remain
+  intact. Registry reference resolution shares complete type/id probes over
+  bounded constant input-key tables.
+- Registry lower-bound seeds and point reads use bounded identity metadata
+  probes. PostgreSQL recursion carries native registry keys for both bounds,
+  keeping subject, relation and qualifier predicates indexable. The layout owns
+  the internal `_wire_entering()` step and declares its frontier columns.
+- Revoke and cleanup retain ordered relationship-only locks, with native endpoint
+  filters and scalar metadata probes instead of repeated joined identity scans.
+  Audit-off operations still delete captured keys in bounded batches and make
+  one audit decision per operation. Zero-statistics EXPLAIN guards cover writes,
+  cleanup, caveat candidates and nested lower-bound reads.
+
+### Upgrading
+
+Migration **0013** adds a capture index to each relationship layout, retaining
+existing unique constraints and read/FK indexes. Budget index-build time and disk
+space. Ordinary index creation **blocks writers until the migration commits**;
+schedule it with that locking requirement in mind.
+
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
@@ -129,6 +157,8 @@ views remain anonymous until it runs. The database migrations require maintenanc
    rows are untouched and may be pruned under the deployment's retention policy,
    for example
    `PermissionAuditEvent.objects.filter(kind="sudo.bypass", occurred_at__lt=cutoff).delete()`.
+   Set `REBAC_AUDIT_ENABLED = False` to turn the library's audit trail off
+   entirely, including relationship, cleanup, policy, bypass and denial rows.
 8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
    collapses duplicate identities, retaining the highest write witness (highest
    primary key on ties), then replaces the unique constraints. This can narrow
@@ -136,10 +166,8 @@ views remain anonymous until it runs. The database migrations require maintenanc
    WARNING logs identify retained and removed row IDs; full removed records,
    including potentially sensitive caveat context, appear only at DEBUG. If
    needed, securely retain that debug log alongside the backup. Migration 0012
-   adds audit actor/origin fields and audit kinds. Migration 0013 adds the capture
-   indexes in both relationship tables. Budget index-build time and disk space;
-   its ordinary index creation locks writers until the migration commits. Allow
-   time for these migrations' table/constraint DDL; PostgreSQL takes locks until each migration
+   adds audit actor/origin fields and audit kinds. Allow time for both migrations'
+   table/constraint DDL; PostgreSQL takes exclusive locks until each migration
    commits. Reverse migration cannot restore collapsed data; restoration requires
    the backup.
 9. **Check before resuming service.** Run `manage.py check` and
@@ -172,27 +200,12 @@ views remain anonymous until it runs. The database migrations require maintenanc
   analyzed 3,000-group conditional chains, incoming grants with unrelated
   relations or qualifiers, and SQLite's frontier-driven index lookup in both
   layouts. The empty-registry guard fails within a local statement timeout.
-- Relationship audit snapshots and TOUCH lookups stay bounded when PostgreSQL
-  analyzed the tables empty before a large transaction. Each locked lookup uses
-  equal bounds on the complete native key, prefixed with `Length(relation)`,
-  without joining registry identities. Migration 0013 adds that full-key expression
-  index in each layout, preventing short-prefix scans while retaining the existing
-  unique constraints and read/FK indexes. The write owner captures before-values
-  in that locked read, in binary wire-identity order. Batched `UNION ALL` point reads reload stored after-values
-  after model saves and signals while tuple locks remain held. Registry references
-  use individual type/id probes, with wire-identity rechecks on stored snapshots.
-  Capture metadata, caveat preparation and residual candidates use scalar registry
-  identity lookups;
-  native endpoint predicates also avoid identity joins in revoke and cleanup
-  filters. PostgreSQL upper-bound frontier steps use primary-key probes for
-  resource metadata, avoiding the same repeated identity scan under empty
-  estimates. Frontier-dependent expiry checks keep cold chains from scanning
-  the expiry index's broad NULL range; subject/relation/qualifier predicates
-  remain native index conditions.
-  Stored TOUCH metadata, model save signals, exact identities and atomic
-  audits are preserved. Plan guards seed
-  zero statistics on populated pages and bound rows visited and index buffers in
-  both layouts, preflighting the old quadratic capture before execution.
+- Factored repeated identity fields in relationship audit snapshots. A batch
+  granting one resource to many subjects uses a bounded subject-id set for
+  each otherwise identical identity, retaining exact tuple matches, binary
+  lock order, stored TOUCH metadata, model save signals and transactional audits.
+  Registry identity resolution similarly groups requested ids by type, avoiding
+  a large disjunction without admitting unrequested type/id pairs.
 - Refreshed the eight PostgreSQL 16 timeout SQL and plan fingerprints for typed
   recursive joins. Parameters and indexes are unchanged. The registry recursive
   step replaces a hash join with a work-table-first nested loop; the enclosing
@@ -303,9 +316,38 @@ views remain anonymous until it runs. The database migrations require maintenanc
 
 ### Added
 
+- `REBAC_AUDIT_ENABLED = True` is the master switch for the complete audit trail.
+  Setting it to `False` suppresses every event, including explicit public
+  emissions, bypasses and denials, and skips audit-only metadata capture.
+  Permissions, write gates, relationship lock order and save signals are unchanged:
+  cleanup and relationship deletes keep the ordered lock read and bounded deletion
+  of the captured keys, so they cannot deadlock against a concurrent TOUCH.
+  Existing rows are untouched. The switch is read once per owning operation, and
+  again for deferred commit callbacks. `rebac.E030` is inapplicable while off;
+  `rebac.W019` names enabled bypass/denial audit switches that therefore have no
+  effect. Malformed values read as `True` and report `rebac.E028`. With audit off,
+  cleanup of 10,000 tuples issues 42 statements instead of 52 on PostgreSQL 16
+  registry with client binding (40 instead of 50 on SQLite denormalized), and
+  TOUCH of 1,000 tuples 2,024 instead of 2,035 (2,013 instead of 2,024), none of
+  them audit statements. These counts include transaction statements; the
+  approximate cleanup figure under "Breaking / Upgrading" does not.
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
+
+### Known issue
+
+- On PostgreSQL, a bulk relationship write in one transaction can become quadratic
+  when the planner's statistics say the relationship tables are empty
+  (`reltuples = 0` after an `ANALYZE` of the emptied tables), and some
+  lower-bound reads slow down under the same statistics. Answers are correct.
+  See issue #113; the fix targets 0.42.1. The case at risk is a large write in
+  one transaction into tables that were already analyzed while empty, for example
+  by autovacuum after a committed delete. Until the fix, `ANALYZE` the
+  relationship tables once the first few thousand relationships are written;
+  inside the same transaction is fine, as it counts that transaction's own rows.
+
+Fixed in **0.42.1**.
 
 ## [0.41.4] — 2026-12-03
 

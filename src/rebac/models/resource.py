@@ -23,8 +23,11 @@ from itertools import batched
 from typing import TYPE_CHECKING, Self
 
 from django.db import connections, models, router, transaction
+from django.db.models.functions import JSONArray
+from django_cte import with_cte
 
 from ..errors import SchemaError
+from ._constant_rows import constant_rows
 
 if TYPE_CHECKING:
     from django.contrib.contenttypes.models import ContentType
@@ -129,15 +132,29 @@ class RebacResource(models.Model):
         size = min(400, (connections[using].features.max_query_params or 800) // 2)
         result: dict[tuple[str, str], int] = {}
         for batch in batched(sorted(set(pairs)), size, strict=False):
-            probes = [
-                manager.filter(resource_type=type_, resource_id=id_).values_list(
-                    "resource_type", "resource_id", "pk"
-                )
-                for type_, id_ in batch
-            ]
-            result.update(
-                ((type_, id_), pk) for type_, id_, pk in probes[0].union(*probes[1:], all=True)
+            keys, selected = constant_rows(
+                cls,
+                ({"_type": type_, "_id": id_} for type_, id_ in batch),
+                using=using,
+                name="rebac_reference_keys",
             )
+            point = (
+                manager.filter(
+                    resource_type=models.OuterRef("_type"), resource_id=models.OuterRef("_id")
+                )
+                .annotate(_stored=JSONArray("resource_type", "resource_id", "pk"))
+                .values("_stored")[:1]
+            )
+            found = with_cte(
+                keys,
+                select=selected.annotate(_stored=models.Subquery(point)).values_list(
+                    "_stored", flat=True
+                ),
+            )
+            # Return the stored spelling, as the old direct projection did.
+            # A case-insensitive database match must not validate a different
+            # requested wire identity merely by echoing its input columns.
+            result.update(((row[0], row[1]), row[2]) for row in found if row is not None)
         return result
 
     @classmethod

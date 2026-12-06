@@ -18,15 +18,19 @@ returns the one selected by the setting. The wire shape (``RelationshipTuple``
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import copy
 from typing import Any, Self, cast
 
 from django.db import connections, models, router, transaction
 from django.db.models import F, Q
 from django.db.models.expressions import BaseExpression
-from django.db.models.fields.tuple_lookups import TupleGreaterThanOrEqual, TupleLessThanOrEqual
+from django.db.models.fields.tuple_lookups import (
+    TupleGreaterThanOrEqual,
+    TupleLessThanOrEqual,
+)
 from django.db.models.functions import JSONArray, Length
 from django.db.models.lookups import In
-from django_cte import CTE
+from django_cte import CTE, with_cte
 
 from ..caveats import instance_key
 from ..conf import app_settings
@@ -124,6 +128,39 @@ def _identity_query(identities: Iterable[ObjectRef], *, include_subjects: bool) 
 class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
     """One stored wire-identity predicate shared by both native storage shapes."""
 
+    def frontier_fields(self, *, upper_bound: bool) -> tuple[str, ...]:
+        return ("resource_type", "resource_id", "relation")
+
+    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
+        rows = cast(models.QuerySet[Any], cast(Any, self).wire_projection())
+        return rows.filter(condition) if condition is not None else rows
+
+    def _point_rows(
+        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
+    ) -> models.QuerySet[Any]:
+        return rows.filter(resource_id=resource_id)
+
+    def _wire_entering(
+        self,
+        frontier: CTE,
+        edges: Q,
+        *,
+        upper_bound: bool,
+        component: frozenset[tuple[str, str]],
+    ) -> models.QuerySet[Any]:
+        """Project stored sets entering a typed recursive frontier."""
+        return cast(
+            models.QuerySet[Any],
+            frontier.join(
+                cast(Any, self).wire_projection().filter(edges),
+                subject_type=frontier.col.resource_type,
+                subject_id=frontier.col.resource_id,
+                subject_relation=frontier.col.relation,
+            )
+            .order_by()
+            .values(*self.frontier_fields(upper_bound=upper_bound)),
+        )
+
     _identity_arity = 6
 
     def _snapshot_batch_size(self) -> int:
@@ -162,12 +199,39 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
             Q(TupleGreaterThanOrEqual(columns, values)) & Q(TupleLessThanOrEqual(columns, values))
         ).order_by(Length("relation"), *key)
 
-    def _locked_identity(self, key: Mapping[str, str | int]) -> T | None:
-        # Lock at most the exact tuple. Metadata stays on its owning row; joining
-        # registry identities here would offer the planner another driving table.
-        return next(
-            iter(self._identity_candidates(key).select_related(None).select_for_update()[:1]), None
-        )
+    def _identity_probe(
+        self, example: Mapping[str, str | int]
+    ) -> Callable[[Mapping[str, str | int]], _RelationshipReferencesQuerySet[T]]:
+        """Prepare an operation-local Django probe, binding fresh literal bounds.
+
+        Reuse only the resolved query structure, never results or compiled SQL.
+        Literal bounds keep the complete ordered index probe even when empty
+        estimates would turn correlated row bounds into a broad bitmap scan.
+        """
+        template = self._identity_candidates(example)[:1]
+        lower = cast(TupleGreaterThanOrEqual, template.query.where.children[-2])
+        upper = cast(TupleLessThanOrEqual, template.query.where.children[-1])
+        # The equal bounds already fix every native identity column. Ordering
+        # by the capture index's expression prefix is sufficient to retain an
+        # ordered probe; recompiling the fixed suffix adds work for every lock.
+        template.query.order_by = (lower.lhs.get_source_expressions()[0],)
+
+        def probe(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
+            bound = template.all()
+            values = (len(str(key["relation"])), *key.values())
+            bound_lower, bound_upper = copy(lower), copy(upper)
+            bound_lower.rhs = bound_upper.rhs = values
+            cast(Any, bound.query.where).children[-2:] = [bound_lower, bound_upper]
+            return bound
+
+        return probe
+
+    def _identity_lock(
+        self, example: Mapping[str, str | int]
+    ) -> Callable[[Mapping[str, str | int]], T | None]:
+        # Saves and hooks still run between individual, binary-ordered locks.
+        probe = self.select_related(None).select_for_update()._identity_probe(example)
+        return lambda key: next(iter(probe(key)), None)
 
     def _identity_recheck(self, tuple_: RelationshipTuple) -> Q:
         return Q(**_wire_identity(tuple_))
@@ -178,13 +242,44 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
     def _snapshot_wire(self, row: dict[str, Any]) -> dict[str, Any]:
         return row
 
-    def _matching_identities(
-        self, tuples: Iterable[RelationshipTuple], *, wire: bool = False
-    ) -> models.QuerySet[Any]:
+    def _snapshot_rows(self, tuples: Iterable[RelationshipTuple]) -> Iterable[dict[str, Any]]:
+        """Reload stored after-images with a shared, resolved point-query shape."""
+        tuples = tuple(tuples)
+        refs = self._identity_refs(tuples)
+        keys = []
+        for tuple_ in tuples:
+            try:
+                keys.append(self._identity_key(tuple_, refs))
+            except KeyError:
+                continue
+        if not keys:
+            return
+        native = self.values(*keys[0], "caveat_name", "caveat_context", "expires_at")
+        selected: list[models.QuerySet[Any]]
+        if connections[self.db].features.supports_slicing_ordering_in_compound:
+            probe = cast(_RelationshipReferencesQuerySet[Any], native)._identity_probe(keys[0])
+            selected = [probe(key) for key in keys]
+        else:
+            # SQLite forbids ordered UNION arms. Keep each complete ordered
+            # lookup inside a scalar primary-key subquery instead.
+            point = self._identity_probe(keys[0])
+            selected = [
+                native.filter(pk=models.Subquery(point(key).values("pk"))).order_by()
+                for key in keys
+            ]
+        rows = selected[0] if len(selected) == 1 else selected[0].union(*selected[1:], all=True)
+        captured = CTE(rows, name="rebac_snapshot_rows")
+        owner = cast(_RelationshipReferencesQuerySet[Any], captured.queryset()).using(self.db)
+        # Project metadata once outside the bounded native UNION. The point
+        # probes retain literal bounds; only reached rows read their endpoints.
+        projected = with_cte(captured, select=owner._snapshot_projection())
+        for row in projected:
+            yield self._snapshot_wire(row)
+
+    def _matching_identities(self, tuples: Iterable[RelationshipTuple]) -> models.QuerySet[Any]:
         """Select whole identities with bounded native probes before metadata joins."""
         tuples = tuple(tuples)
         refs = self._identity_refs(tuples)
-        projected = self._snapshot_projection() if wire else self
         probes: list[models.QuerySet[Any]] = []
         for tuple_ in tuples:
             try:
@@ -192,35 +287,21 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
             except KeyError:
                 # A missing registry endpoint cannot name an existing tuple.
                 continue
-            if wire and connections[self.db].features.supports_slicing_ordering_in_compound:
-                # Keep the complete-key order in each UNION arm where the
-                # vendor permits it. SQLite needs the ordered lookup inside
-                # a scalar subquery instead. Both shapes use the same bounds.
-                probes.append(
-                    cast(_RelationshipReferencesQuerySet[Any], projected)._identity_candidates(key)[
-                        :1
-                    ]
-                )
-                continue
             point = self._identity_candidates(key).values("pk")[:1]
-            probe = projected.filter(pk=models.Subquery(point)).order_by()
-            if wire:
-                probes.append(probe)
-            else:
-                # Atomic deletes recheck in SQL. Snapshots return the stored
-                # wire values and recheck the whole identity after the read.
-                probes.append(
-                    probe.filter(
-                        models.Case(
-                            models.When(self._identity_recheck(tuple_), then=True), default=False
-                        )
+            # Atomic deletes recheck the actual wire identity in SQL.
+            probes.append(
+                self.filter(pk=models.Subquery(point))
+                .order_by()
+                .filter(
+                    models.Case(
+                        models.When(self._identity_recheck(tuple_), then=True), default=False
                     )
                 )
+            )
         if not probes:
             return self.none()
         # Each arm is a complete point lookup. A surrounding PK IN-list can
-        # itself turn into a table scan at zero statistics, so return the rows
-        # directly. These after-images belong to tuples the writer already locks.
+        # itself turn into a table scan at zero statistics.
         return probes[0] if len(probes) == 1 else probes[0].union(*probes[1:], all=True)
 
     def _identity_filter(self, lookups: Mapping[str, str]) -> Self:
@@ -284,27 +365,6 @@ class RelationshipQuerySet(_RelationshipReferencesQuerySet["Relationship"]):
             self.annotate(subject_relation=F("optional_subject_relation")).values(
                 *WIRE_PROJECTION_FIELDS
             ),
-        )
-
-    def wire_entering(
-        self,
-        frontier: CTE,
-        edges: Q,
-        *,
-        upper_bound: bool,
-        component: frozenset[tuple[str, str]],
-    ) -> models.QuerySet[Any]:
-        """Project stored sets entering a typed recursive frontier."""
-        return cast(
-            models.QuerySet[Any],
-            frontier.join(
-                self.wire_projection().filter(edges),
-                subject_type=frontier.col.resource_type,
-                subject_id=frontier.col.resource_id,
-                subject_relation=frontier.col.relation,
-            )
-            .order_by()
-            .values("resource_type", "resource_id", "relation"),
         )
 
     def for_resource(self, resource_type: str, resource_id: str) -> RelationshipQuerySet:
@@ -661,6 +721,62 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
     returns this class so the rewrite is in scope for the whole chain.
     """
 
+    def frontier_fields(self, *, upper_bound: bool) -> tuple[str, ...]:
+        wire = super().frontier_fields(upper_bound=upper_bound)
+        if upper_bound or connections[self.db].vendor == "postgresql":
+            return (*wire, "resource_fk_id")
+        return wire
+
+    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
+        rows = self.wire_projection(identity_probes=connections[self.db].vendor == "postgresql")
+        if condition is not None:
+            return rows.filter(self._native_endpoints(condition))
+        return rows
+
+    def _native_endpoints(self, condition: Q) -> Q:
+        """Add complete typed endpoint probes to constant wire seed predicates.
+
+        The wire predicates remain as exact rechecks. Only conjunctive constant
+        type/id pairs are eligible; disjunctions and negation keep their scope.
+        """
+        from .resource import RebacResource
+
+        result = condition.copy()
+        result.children = [
+            self._native_endpoints(child) if isinstance(child, Q) else child
+            for child in condition.children
+        ]
+        if condition.negated or condition.connector != Q.AND:
+            return result
+        fields = {child[0]: child[1] for child in condition.children if isinstance(child, tuple)}
+        for prefix in ("resource", "subject"):
+            type_, id_ = fields.get(f"{prefix}_type"), fields.get(f"{prefix}_id")
+            constant_id = isinstance(id_, str) or (
+                isinstance(id_, BaseExpression)
+                and not id_.contains_column_references
+                and not id_.contains_subquery
+            )
+            if isinstance(type_, str) and constant_id:
+                point = (
+                    RebacResource.objects.using(self.db)
+                    .filter(resource_type=type_, resource_id=id_)
+                    .values("pk")[:1]
+                )
+                result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
+        return result
+
+    def _point_rows(
+        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
+    ) -> models.QuerySet[Any]:
+        from .resource import RebacResource
+
+        point = (
+            RebacResource.objects.using(self.db)
+            .filter(resource_type=resource_type, resource_id=resource_id)
+            .values("pk")[:1]
+        )
+        return rows.filter(resource_fk_id=models.Subquery(point), resource_id=resource_id)
+
     _identity_arity = 4
 
     def _snapshot_projection(self) -> models.QuerySet[Any]:
@@ -853,7 +969,7 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             hints=getattr(self, "_hints", None),
         )
 
-    def wire_entering(
+    def _wire_entering(
         self,
         frontier: CTE,
         edges: Q,
@@ -861,18 +977,10 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         upper_bound: bool,
         component: frozenset[tuple[str, str]],
     ) -> models.QuerySet[Any]:
-        """Project entering sets using the registry's native identity for upper bounds."""
-        if not upper_bound:
-            return cast(
-                models.QuerySet[Any],
-                frontier.join(
-                    self.wire_projection().filter(edges),
-                    subject_type=frontier.col.resource_type,
-                    subject_id=frontier.col.resource_id,
-                    subject_relation=frontier.col.relation,
-                )
-                .order_by()
-                .values("resource_type", "resource_id", "relation"),
+        """Project entering sets through the registry's native frontier identity."""
+        if not upper_bound and connections[self.db].vendor != "postgresql":
+            return super()._wire_entering(
+                frontier, edges, upper_bound=upper_bound, component=component
             )
         type_ = models.ExpressionWrapper(
             frontier.col.resource_type, output_field=models.CharField()
@@ -940,7 +1048,7 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             step = step.annotate(resource_type=resource_fields["resource_type"])
         return cast(
             models.QuerySet[Any],
-            step.order_by().values("resource_type", "resource_id", "relation", "resource_fk_id"),
+            step.order_by().values(*self.frontier_fields(upper_bound=upper_bound)),
         )
 
     def filter(self, *args: Any, **kwargs: Any) -> RelationshipRegistryQuerySet:
