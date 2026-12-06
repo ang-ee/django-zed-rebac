@@ -2384,18 +2384,20 @@ set; its recursive helper stays inside that definition. Correlated recursive
 helpers stay at their original boundary. Existing application CTEs follow the
 collected id sets in the outer prefix, with positional parameters in that order.
 
-**Id sets and fences written in place on SQLite 3.54 and later.** SQLite 3.54 copies a CTE
+**Id sets written in place on SQLite 3.54 and later.** SQLite 3.54 copies a CTE
 at every FROM item that names it, and refuses a statement (`VIEWs and/or
 subqueries nested too deep`) when the cursors it has allocated reach
 `SQLITE_LIMIT_EXPR_DEPTH` as it resolves a CTE's name: 1,000 on a standard
 build. A statement that names no CTE is not held to that count. On those
 versions `rebac.compile.ctes.assemble` counts from the text what a statement
-unfolds to: the FROM items of each text, and at each one that names an id set or
-fence, that definition's count again. For the text the library writes this is
-SQLite's own count. From 900 it writes every id set and fence where it is named,
-as a subquery under the alias the name had, and no `WITH` for them. Values are bound in the order
-of the text: a set written at three places binds its values three times.
-Application CTEs keep their names, with the id sets and fences they read written into
+unfolds to: the FROM items of each text, and at each one that names an id set,
+that definition's count again. For the text the library writes this is SQLite's
+own count. From 900 it writes every id set where it is named, as a subquery under
+the alias the name had, and no `WITH` for them. Values are bound in the order of
+the text: a set written at three places binds its values three times.
+Fences always read `SchemaGeneration` directly on these versions, at every size;
+`rebac.compile.ctes.counts_cte_copies` owns the version decision for both paths.
+Application CTEs keep their names, with the id sets they read written into
 them. The count is taken for each `WITH` the library would write: a
 statement's root, or alone the scope of a write and each scope under a root
 that does not share id sets. A second binding of sets the statement already
@@ -2867,16 +2869,19 @@ carries caveat verdicts is compiled at each use. A policy with an override
 deadline still ahead is prepared at each use; once its deadlines have passed it
 is kept again.
 
-Each distinct policy fence (database alias, manual/stored revision and deadline
-interval) is one shared CTE within an owned SELECT statement. Its references
+Except on SQLite 3.54 and later, each distinct policy fence (database alias,
+manual/stored revision and deadline interval) is one shared CTE within an owned
+SELECT statement. Its references
 stay inside the predicates they guard; a false annotation cannot disable an
 unrelated OR arm. Fences have no actor-dependent id sets, so they remain shared
 when different actors require separate nested id-set bindings. Different bound
 manual revisions retain separate definitions. Unowned roots keep local
 WITH definitions, and a kept predicate executed alone carries its own fence.
-When SQLite's in-place expansion applies, it copies fences at their references
-alongside id sets, so a later predicate does not resolve a CTE name after the
-statement has allocated 1,000 cursors. Other statements keep shared definitions.
+On SQLite 3.54 and later, every fence keeps the direct `SchemaGeneration` table
+read, whatever the statement's size or id-set expansion. This also covers plain
+roots, their aggregates and writes, whose scopes assemble separately: a small
+fence-only scope following a wide scope cannot introduce a late fence CTE name.
+The existing id-set expansion budget and refusal limits still apply.
 
 Every statement carries the policy fence: it selects from the
 `SchemaGeneration` row and requires the revision it was compiled for. A scope
@@ -3639,7 +3644,8 @@ a stronger order uses a stronger transaction protocol of its own.
     name after 1,000 cursors: the subqueries written in place count there;
   - several scopes embedded in a root that does not share id sets (a plain
     Django root without `share_id_sets()`, a write), which are each counted
-    alone and can pass the limit together;
+    alone and can pass the limit together when a later scope retains an id-set
+    CTE name. Fences read the generation table directly and add no CTE name;
   - one that reads a model backed by a database view at many places: the
     count sees the view as one table.
 

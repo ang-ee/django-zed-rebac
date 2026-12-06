@@ -1024,7 +1024,7 @@ def test_field_arrow_diamond_keeps_shared_predicate_definitions(levels):
     # Branching doubles the paths at each level, but not the emitted text.
     assert len(sql) < 3 * len(single)
     assert len(sql) < 3000 * (levels + 1)
-    if levels == 9 and ctes._counts_cte_copies(connection):
+    if levels == 9 and ctes.counts_cte_copies(connection):
         # Doubled nine times the statement is 2.9 MB in place, more than the library
         # writes out, and SQLite 3.54 and later refuse it as written (Known limits).
         with pytest.raises(OperationalError, match="nested too deep"):

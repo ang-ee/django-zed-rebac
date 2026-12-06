@@ -366,6 +366,11 @@ def _fence(
     for deadline, ahead in policy.fence:
         at = Value(deadline, output_field=models.DateTimeField())
         rows = rows.filter(LessThan(now, at) if ahead else GreaterThanOrEqual(now, at))
+    if ctes.counts_cte_copies(connections[using]):
+        # Plain roots and writes assemble each scope alone. Even a small fence
+        # can follow an expanded scope past SQLite's cursor limit, so use the
+        # table directly at every size, independently of id-set expansion.
+        return rows
     # The name identifies the policy fence, not its actor or permission. Its
     # body stays Django's and is compiled by the statement collector, so a
     # non-parametric deadline still samples the executing statement's clock.

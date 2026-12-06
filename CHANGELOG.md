@@ -13,8 +13,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - Embedded permission predicates share each distinct schema revision/deadline
   fence as one definition per statement. Kept predicates retain their own
   fail-closed fence when reused alone or alongside a different policy snapshot.
-  SQLite 3.54's in-place expansion writes fences alongside id sets, avoiding
-  late CTE references that SQLite refuses in wide statements with several scopes.
+  On SQLite 3.54 and later, fences always read the generation table directly,
+  including in plain roots, aggregates and writes, so they never introduce a
+  late fence CTE reference. Id-set expansion retains its existing limits.
 
 ### Upgrading
 

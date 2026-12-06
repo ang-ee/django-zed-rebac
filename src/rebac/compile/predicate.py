@@ -2254,11 +2254,6 @@ class Compiler:
         only: Sequence[AllowedSubject] | None = None,
     ) -> Q:
         condition = Q(resource_type=definition.resource_type, relation=relation.name)
-        if at.key is None and _one_object(at.ref):
-            # Supply the complete endpoint before the layout chooses its probe;
-            # no compiled wire recheck needs to be removed afterwards.
-            condition &= Q(resource_id=at.ref)
-        rows = self._tuples(condition)
         # Several allowed subjects can share one membership test: an arrow
         # looks only at the subject's type, a subject set at its type and
         # relation.  Each test is compiled once and joined with all its shapes,
@@ -2358,7 +2353,7 @@ class Compiler:
             return _FALSE
         if admitted is _BOUND:
             return self._bounded(at)
-        return self._tuple_membership(at, self._live(rows, relation, bound), admitted)
+        return self._tuple_membership(at, condition, admitted, live=self._live_q(relation, bound))
 
     def _decidable_set(self, key: Key, seen: frozenset[Key] = frozenset()) -> bool:
         """Whether membership of a subject set is read from relationship rows alone.
@@ -2397,11 +2392,26 @@ class Compiler:
 
     # ---------- Identity ----------
 
-    def _tuple_membership(self, at: At, rows: QuerySet[Any], last: Q | None = None) -> Q:
-        if at.key is None and _one_object(at.ref):
-            # _stored_relation supplied this point's complete endpoint to _tuples.
-            return Q(Exists(rows.filter(last) if last is not None else rows))
-        return self._in(at.ref, self._tuple_identity_rows(at, rows, last))
+    def _tuple_membership(
+        self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
+    ) -> Q:
+        point = at.key is None and _one_object(at.ref)
+        if point:
+            # A point must supply its positive type condition, not already
+            # compiled rows whose endpoint restriction we cannot establish.
+            assert isinstance(rows, Q), "Point membership requires an uncompiled condition"
+            assert (
+                not rows.negated
+                and rows.connector == Q.AND
+                and ("resource_type", at.resource_type) in rows.children
+            ), "Point membership requires its resource type as a positive conjunct"
+            rows &= Q(resource_id=at.ref)
+        selected: QuerySet[Any] = self._tuples(rows) if isinstance(rows, Q) else rows
+        if live is not None:
+            selected = selected.filter(live)
+        if point:
+            return Q(Exists(selected.filter(last) if last is not None else selected))
+        return self._in(at.ref, self._tuple_identity_rows(at, selected, last))
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None

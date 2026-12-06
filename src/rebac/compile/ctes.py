@@ -169,7 +169,7 @@ def assemble(
     """
     if not body[0]:
         return body
-    if definitions and _counts_cte_copies(connection):
+    if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
         budget = 0 if second else _CURSOR_BUDGET
@@ -215,7 +215,8 @@ type _Text = tuple[str | None, str, int]
 type _Piece = tuple[str, tuple[int, ...], tuple[str, int, str] | None]
 
 
-def _counts_cte_copies(connection: Any) -> bool:
+def counts_cte_copies(connection: Any) -> bool:
+    """Whether SQLite counts every CTE copy against its cursor limit."""
     # Asked of SQLite alone: its version is the linked library's, read without a connection.
     return connection.vendor == "sqlite" and bool(
         connection.get_database_version() >= _SQLITE_COUNTS_CTE_COPIES

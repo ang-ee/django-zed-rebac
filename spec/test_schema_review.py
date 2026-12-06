@@ -41,14 +41,19 @@ pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
 
 
 @pytest.mark.contract("CONS.policy-fence", "SURF.embedded-same-rows")
-def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property):
-    """R16's seven-level diamond reaches a second fence after 1,000 cursors."""
+@pytest.mark.parametrize("shape", ["owned", "plain-filter", "plain-count", "plain-update"])
+def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property, shape):
+    """R16/R16b: a seven-level diamond reaches a later fence past 1,000 cursors."""
     levels = 7
     lines = [
         "definition auth/user {}",
+        "definition spec/role {",
+        "relation member: auth/user",
+        "}",
         "definition spec/doc {",
         "relation parent: spec/doc // rebac:field=parent",
         "relation viewer: auth/user",
+        "relation admin: spec/role // rebac:const=admin",
     ]
     for level in range(levels):
         expression = f"(viewer + parent->p{level + 1:02d}) + parent->q{level + 1:02d}"
@@ -60,16 +65,23 @@ def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property
         f"permission p{levels:02d} = viewer",
         f"permission q{levels:02d} = viewer",
         "permission read = p00",
+        "permission staff = admin->member",
         "}",
     ]
     scenario = world(
         "\n".join(lines),
-        [edge(f"spec/doc:{levels + 1}#viewer@auth/user:1")],
+        [
+            edge(f"spec/doc:{levels + 1}#viewer@auth/user:1"),
+            edge("spec/role:admin#member@auth/user:1"),
+        ],
         [
             Row("spec/doc", str(n), parent=str(n + 1) if n <= levels else None)
             for n in reversed(range(1, levels + 2))
         ],
-        projected=[edge(f"spec/doc:{n}#parent@spec/doc:{n + 1}") for n in range(1, levels + 1)],
+        projected=[
+            *(edge(f"spec/doc:{n}#parent@spec/doc:{n + 1}") for n in range(1, levels + 1)),
+            *(edge(f"spec/doc:{n}#admin@spec/role:admin") for n in range(1, levels + 2)),
+        ],
     )
     oracle = SpiceDB(oracle_channel)
     oracle.materialize(scenario)
@@ -77,21 +89,45 @@ def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property
         "HAS_PERMISSION",
         (),
     )
+    expected = list(range(1, levels + 2))
+    assert oracle.resources(subject("auth/user:1"), "staff", "spec/doc") == set(map(str, expected))
     actor = SubjectRef.of("auth/user", "1")
     with materialize(scenario), library.observation_scope():
-        rows = (
-            Doc.objects.with_actor(actor)
-            .filter(label="doc-1")
-            .filter(Exists(Doc.objects.with_actor(actor).filter(pk=OuterRef("pk"))))
-            .scoped()
-        )
+        if shape == "owned":
+            rows = (
+                Doc.objects.with_actor(actor)
+                .filter(label="doc-1")
+                .filter(Exists(Doc.objects.with_actor(actor).filter(pk=OuterRef("pk"))))
+                .scoped()
+            )
+            expected = [1]
+        else:
+            local = backend()
+            wide = local.queryset_filter(model=Doc, subject=actor, action="read", using="default")
+            staff = local.queryset_filter(model=Doc, subject=actor, action="staff", using="default")
+            # Each predicate assembles separately. The small const-arrow scope
+            # has no id sets, but used to retain a late fence CTE on SQLite 3.54.
+            rows = Doc._base_manager.filter(wide).filter(staff)
         sql, _params = rows.query.sql_with_params()
         record_property("vendor", connection.vendor)
         record_property("database_version", str(connection.get_database_version()))
         record_property("from_items", len(re.findall(r"\b(?:FROM|JOIN)\b", sql)))
         record_property("fence_references", len(re.findall(r'FROM "_*rebac_fence_', sql)))
+        record_property("fence_definitions", len(re.findall(r'"_*rebac_fence_[0-9a-f]+" AS', sql)))
         record_property("id_set_definitions", len(re.findall(r'"_*rebac_ids_[0-9a-f]+" AS', sql)))
-        assert list(rows.values_list("pk", flat=True)) == [1]
+        if shape == "plain-count":
+            result = rows.count()
+            assert result == len(expected)
+        elif shape == "plain-update":
+            result = rows.update(label="updated")
+            assert result == len(expected)
+            assert list(Doc._base_manager.order_by("pk").values_list("pk", "label")) == [
+                (pk, "updated") for pk in expected
+            ]
+        else:
+            result = sorted(rows.values_list("pk", flat=True))
+            assert result == expected
+        record_property("result", str(result))
 
 
 @pytest.mark.contract("CONS.policy-fence", "SURF.share-id-sets-same-rows")
@@ -109,6 +145,7 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
         [Row("spec/doc", "1"), Row("spec/doc", "2")],
     )
     actor = SubjectRef.of("auth/user", "1")
+    plain_fences = connection.vendor == "sqlite" and connection.get_database_version() >= (3, 54)
     with materialize(scenario):
         first = backend()
         closed = first.queryset_filter(model=Doc, subject=actor, action="read", using="default")
@@ -122,12 +159,12 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
                 return Doc.objects.with_actor(actor).scoped()
             return Doc._base_manager.all()
 
-        # Identical manual policies first share a name AND binding. Guard the
-        # actual sharing path: the old per-predicate table fences cannot pass.
+        # Where fences share a definition, verify its name and binding before
+        # invalidating one backend. SQLite 3.54 keeps its direct table reads.
         sql, _params = base().filter(opened & closed).query.sql_with_params()
         names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
-        assert len(names) == (2 if root == "plain" else 1)
-        assert len(set(names)) == 1
+        assert len(names) == (0 if plain_fences else 2 if root == "plain" else 1)
+        assert len(set(names)) == (0 if plain_fences else 1)
         first.set_schema(parse_zed(scenario.zed + "\ndefinition spec/changed {}"))
 
         assert list(base().filter(closed).values_list("pk", flat=True)) == []
@@ -151,18 +188,11 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
             assert sorted(rows.values_list("pk", "closed", "opened")) == expected
             sql, _params = rows.query.sql_with_params()
             names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
-            # SQLite 3.54 writes the conflicting nested binding in place,
-            # even below 900 cursors, while the outer binding stays shared.
-            in_place = (
-                root != "plain"
-                and connection.vendor == "sqlite"
-                and connection.get_database_version() >= (3, 54)
-            )
             # If the closed annotation registers first, an actor root needs
             # passing definitions at both its annotation and WHERE boundaries.
             definitions = 2 + (root == "actor" and order[0][0] == "closed")
-            assert len(names) == (1 if in_place else definitions)
-            assert len(set(names)) == 1, "one fence name must retain both manual-revision bindings"
+            assert len(names) == (0 if plain_fences else definitions)
+            assert len(set(names)) == (0 if plain_fences else 1)
         assert list(base().exclude(closed).order_by("pk").values_list("pk", flat=True)) == (
             [1] if root == "actor" else [1, 2]
         )
