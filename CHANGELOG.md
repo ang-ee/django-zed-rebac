@@ -299,8 +299,10 @@ views remain anonymous until it runs. The database migrations require maintenanc
   `rebac.W019` names enabled bypass/denial audit switches that therefore have no
   effect. Malformed values read as `True` and report `rebac.E028`. With audit off,
   cleanup of 10,000 tuples issues 42 statements instead of 52 on PostgreSQL 16
-  registry (40 instead of 50 on SQLite), TOUCH of 1,000 tuples 2,024 instead of
-  2,035 (2,013 instead of 2,024), none of them audit statements.
+  registry with client binding (40 instead of 50 on SQLite denormalized), and
+  TOUCH of 1,000 tuples 2,024 instead of 2,035 (2,013 instead of 2,024), none of
+  them audit statements. These counts include transaction statements; the
+  approximate cleanup figure under "Breaking / Upgrading" does not.
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
@@ -311,10 +313,11 @@ views remain anonymous until it runs. The database migrations require maintenanc
   when the planner's statistics say the relationship tables are empty
   (`reltuples = 0` after an `ANALYZE` of the emptied tables), and some
   lower-bound reads slow down under the same statistics. Answers are correct.
-  See issue #113; the fix targets 0.42.1. Until then, a deployment that empties
-  and bulk-refills relationship tables in one transaction can `ANALYZE` them once
-  the first few thousand relationships are written (inside the same transaction
-  is fine).
+  See issue #113; the fix targets 0.42.1. The case at risk is a large write in
+  one transaction into tables that were already analyzed while empty, for example
+  by autovacuum after a committed delete. Until the fix, `ANALYZE` the
+  relationship tables once the first few thousand relationships are written;
+  inside the same transaction is fine, as it counts that transaction's own rows.
 
 ## [0.41.4] — 2026-12-03
 

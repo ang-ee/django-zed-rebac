@@ -5622,7 +5622,7 @@ statement = "On PostgreSQL, a relationship write's lock capture and existing-row
 source = "issue #113"
 surfaces = ["relationship_api"]
 oracle = "documented"
-dimensions = ["layout"]
+dimensions = ["vendor", "layout"]
 priority = "P2"
 status = "known-defect"
 notes = "KNOWN-DEFECT (#113): with pg_class.reltuples = 0 the registry capture plans an unconditioned foreign-key index scan per 100-identity batch (about 106 s per batch at 30,000 relationships), and some lower-bound reads slow down too. The specification suite disables autovacuum on its test databases so its other results do not depend on autovacuum timing. Fix and zero-statistics guards target 0.42.1 (branch fix/stale-statistics)."
