@@ -642,92 +642,80 @@ nothing is stored per descendant.
 
 #### Lineage: inheriting from every ancestor without recursion
 
-When the tree keeps a materialized path column (a `parent_path` such as
-`/000000000012/000000000045/`, maintained on create and on reparent), declare
-a **lineage** relation instead of recursing through `parent`. Its targets on
-a row are the row itself and every ancestor, read from the path, so an arrow
-over it reaches a non-recursive permission and the statement needs no
-recursion and no depth limit:
+Declare a lineage when the application maintains a materialized path:
 
 ```zed
 definition storage/folder {
-    relation drive:   storage/drive  // rebac:field=drive
-    relation owner:   auth/user      // rebac:field=owner
-    relation admin:   platform/role  // rebac:const=admin
-    relation lineage: storage/folder // rebac:lineage={"path":"path","parent":"parent","scope":["drive"]}
-
-    // What a folder grants its subtree: no arrow, no recursion.
-    permission tree_owner = owner
-
-    // was: drive->read + parent->read + owner + admin->member
-    permission read  = drive->read + lineage->tree_owner + admin->member
-    // was: drive->write + parent->write + owner + admin->member
-    permission write = drive->write + lineage->tree_owner + admin->member
-}
-
-definition knowledge/page {
-    relation vault:   knowledge/vault // rebac:field=vault
-    relation viewer:  auth/user | auth/group#member
-    relation lineage: knowledge/page  // rebac:lineage={"path":"path","parent":"parent","scope":["vault"]}
-
-    // was: viewer + parent->read_granted + vault->read
-    permission read_granted = lineage->viewer + vault->read
+    relation drive: storage/drive // rebac:field=drive
+    relation owner: auth/user // rebac:field=owner
+    relation lineage: storage/folder // rebac:lineage={"parent":"parent","path":"path","scope":["drive"],"width":12}
+    permission base = owner
+    permission read = (drive->read + lineage->base)
+    permission write = (drive->write + lineage->base)
 }
 ```
 
-- `path` names the path column, `parent` the self foreign key (used only to
-  preflight an unsaved row in `check_new`), and `scope` the columns a subtree
-  never leaves (the drive, the vault). A row's ancestors are the rows whose
-  path is a prefix of its own and that share its scope values.
-- The path must be delimiter-terminated, so that a path is a prefix of
-  another exactly when its row is an ancestor-or-self: `/12/` is not a prefix
-  of `/123/`.
-- The target of `lineage->...` must not be recursive (`rebac.E009`). Keep in
-  it what a row grants its subtree (its owners, viewers, direct grants), and
-  leave outside it what is the same at every level (`drive->read` when the
-  drive is a scope column).
-- **The path is yours to keep true.** A row's lineage is read from its path,
-  not its parent. A path left behind by a reparent keeps its former
-  ancestors' grants, for the row and everything below it. Rewrite the moved
-  row's path and every descendant's on every reparent, in the move's
-  transaction, including moves made by `bulk_update()`, a queryset
-  `update()` of the parent or raw SQL; and rewrite the subtree before any hook
-  that checks a permission runs. Run `manage.py rebac lineage-check --check` (or
-  `rebac lineage-check <type> --path=... --parent=... --scope=... --check` before the
-  type declares a lineage) and adopt the lineage once it lists no row.
-  Parent deletion must leave surviving descendants' paths consistent too.
-- A write that changes a row's path or scope needs `write` on the row and on
-  every row below it, through the model, its proxies and its multi-table
-  children alike, including base-manager updates and bulk inserts. Expressions
-  in either column are refused under an actor on instance saves and queryset
-  writes. A hierarchy rewrites the descendants' paths under `sudo()`
-  after the moved row's own save, and the next read sees the move. **This is
-  stricter than `parent->`**, which needs `write` on the moved row only: if
-  `write` withholds some rows below (trashed ones, say), a move that used to
-  pass is refused. Moving a type to lineage changes who can move rows and
-  needs the owner's sign-off.
-  If `parent` has a `write__parent` gate, protect the path and every scope
-  column with equivalent `write__<field>` permissions as well.
-- For a portable indexed range, declare an encoding, for example
-  `"encoding":{"kind":"fixed_width_decimal","width":6,"separator":"/"}`
-  in the backing object. Paths then look like `/000012/000045/` or `000012/000045/`:
-  exactly six ASCII digits per segment, each ending in `/`, with an optional leading `/`.
-  Use a bounded `CharField`; the engine refuses malformed or overlong paths
-  on ordinary saves and bulk writes, even under sudo. An empty path is allowed
-  while creating a row. Numeric collations are refused by `rebac.E009`.
-  A plain `models.Index(fields=["drive", "path"], name=...)` can serve the
-  range on all vendors. Budget MySQL's 3,072-byte InnoDB key limit across all
-  indexed columns (at most 768 utf8mb4 characters before other key columns).
-  Existing paths must pass `lineage-check --check`
-  before enabling this encoding. Without it, the engine uses `startswith`
-  with exact prefix-substring equality; case-sensitive letter paths require a
-  binary or deterministic, case-sensitive column collation and use no numeric
-  upper bound. See the architecture contract for expression
-  writes and validation of existing paths.
+`width` is mandatory. `path` is a bounded `CharField`; `parent` is the self
+foreign key used by validation and candidate checks, and `scope` lists columns
+that agree with the parent. Optional `segment` names an integer column and
+defaults to the row's identity. Each nonnegative segment fits exactly `width`
+zero-padded decimal digits followed by `/`. A root is `/` plus its segment;
+a child is its parent's path plus its own segment. A child with a nonempty
+path requires a nonempty parent path. An empty path is allowed on any write
+and holds only the row itself. With generated IDs, insert an empty path and
+then explicitly materialize it. The engine validates; it never derives a path.
 
-The lineage form returns the same rows as the `parent->` form while the
-paths agree with the parent column. ARCHITECTURE.md § Lineage-backed
-relations has the full contract.
+The relation holds the row and its ancestors in the same scope, with NULL
+matching NULL. An arrow target must be non-recursive (`rebac.E009`). Thus
+`read = (base + parent->read)` becomes `read = lineage->base`, while a scope-wide
+arm such as `drive->read` can stay outside the arrow. There is no self-referencing
+CTE or permission depth bound. Every comparison uses an indexed decimal range
+plus exact prefix residuals. Add `models.Index(fields=["drive", "path"], name=...)`
+and measure plans on your data; budget MySQL's 3,072-byte InnoDB key limit.
+Numeric collations are refused by `check --database=<alias>`.
+
+Every owned write validates the path, segment, parent and scope, including
+sudo, system context and disabled enforcement. A partial subtree rewrite rolls
+back. Move paths, scope when needed, and the moved root's parent in **one statement**:
+
+```python
+from django.db.models import Case, F, Value, When
+from django.db.models.functions import Concat, Substr
+
+Model.objects.filter(path__startswith=old, drive=d).update(
+    path=Concat(Value(new), Substr("path", len(old) + 1)),
+    parent=Case(When(pk=moved.pk, then=Value(dest.pk)), default=F("parent")),
+)
+```
+
+Actor writes use the existing database-computed gate for expressions and
+`bulk_update`: they require `write` on the moved row and every affected row
+in its old and new subtree. This is stricter than a parent FK alone. Base-manager,
+proxy and multi-table-child writes follow the same rule. A bypass skips the
+permission gate but retains validation. Give path and scope equivalent field
+permissions if parent has `write__parent`. For form/admin shape validation,
+attach `LineageBinding(path="path", parent="parent", width=12).path_validator()`
+from `rebac.schema` to the field's validators. Owned writes check the complete
+rule and raise `rebac.errors.LineageValidationError`, a Django `ValidationError`.
+
+A `SET_NULL` parent delete fails closed while it would leave stale child paths;
+`rebac.W020` warns about this and other unsafe delete handlers. `rebac.W021`
+recommends a uniqueness constraint on scope and nonempty path, with NULL-equal
+scopes. Unique identity segments already prevent duplicate canonical nonempty
+paths; a nonunique explicit segment needs the constraint. Empty paths may repeat.
+
+Before adopting, check existing data using the declaration itself:
+
+```bash
+python manage.py rebac lineage storage/folder --binding='{"parent":"parent","path":"path","scope":["drive"],"width":12}' --check
+python manage.py check --database=default
+```
+
+After adoption, `rebac lineage --check` checks all declared lineages. It uses
+the same predicate, reports violations by type and exits nonzero. It never
+repairs paths. Raw fixtures, historical migration models and raw SQL remain
+application-owned. See ARCHITECTURE.md § Lineage-backed relations for the
+complete write and preflight contract.
 
 **Multi-hop arrows are not supported.** You cannot write `parent->parent->read`. The pattern above works because `read` itself recurses through `parent->read` — that's how multi-hop traversal is expressed in SpiceDB.
 

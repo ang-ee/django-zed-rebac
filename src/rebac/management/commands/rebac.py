@@ -417,18 +417,14 @@ class Command(BaseCommand):
         p_rels.add_argument("--limit", type=int, help="Maximum rows (default: unlimited).")
 
         p_lineage = sub.add_parser(
-            "lineage-check",
+            "lineage",
             help=(
                 "List rows whose lineage path disagrees with their parent chain. Read only. "
-                "Checks every lineage relation of the policy, or one TYPE with --path/--parent."
+                "Checks every lineage relation of the policy, or one TYPE with --binding."
             ),
         )
         p_lineage.add_argument("types", nargs="*", help="Resource types to check (default: all).")
-        p_lineage.add_argument("--path", help="Path column of a TYPE that declares no lineage yet.")
-        p_lineage.add_argument("--parent", help="Parent foreign key, with --path.")
-        p_lineage.add_argument(
-            "--scope", action="append", default=[], help="Scope column, with --path; repeatable."
-        )
+        p_lineage.add_argument("--binding", help="Lineage declaration JSON for one TYPE before adoption.")
         p_lineage.add_argument("--batch-size", type=int, default=1000, help="Rows per statement.")
         p_lineage.add_argument("--limit", type=int, default=20, help="Rows listed per relation.")
         p_lineage.add_argument("--database", default=None, help="Database alias to read.")
@@ -487,7 +483,7 @@ class Command(BaseCommand):
             self._handle_migrate_storage(options)
         elif cmd == "unset-ids":
             self._handle_unset_ids(options)
-        elif cmd == "lineage-check":
+        elif cmd == "lineage":
             self._handle_lineage_check(options)
         elif cmd in {"grant", "revoke", "relationships"}:
             try:
@@ -591,17 +587,23 @@ class Command(BaseCommand):
     def _handle_lineage_check(self, options: dict[str, Any]) -> None:
         from ...backends import backend
         from ...field_backing import _resolve_lineage_backing
-        from ...schema.ast import AllowedSubject, Definition, LineageBinding, Relation
+        from ...schema.ast import AllowedSubject, Definition, LineageBinding, Relation, _lineage_from_dict
 
         if options["batch_size"] < 1 or options["limit"] < 0:
             raise CommandError("--batch-size must be positive and --limit non-negative")
         schema = backend().schema()
         types = list(options["types"])
         relations: list[tuple[Definition, Relation]] = []
-        if options["path"] is not None:
-            if len(types) != 1 or not options["parent"]:
-                raise CommandError("--path needs one TYPE and --parent")
-            binding = LineageBinding(options["path"], options["parent"], tuple(options["scope"]))
+        if options["binding"] is not None:
+            if len(types) != 1:
+                raise CommandError("--binding needs exactly one TYPE")
+            try:
+                value = json.loads(options["binding"])
+                if not isinstance(value, dict):
+                    raise ValueError("lineage binding must be a JSON object")
+                binding = _lineage_from_dict(value)
+            except (ValueError, TypeError) as exc:
+                raise CommandError(str(exc)) from exc
             relation = Relation("lineage", (AllowedSubject(types[0]),), backing=binding)
             relations.append((Definition(types[0], (relation,), ()), relation))
         else:
@@ -619,17 +621,17 @@ class Command(BaseCommand):
                 resolved = _resolve_lineage_backing(definition, relation)
             except ValueError as exc:
                 raise CommandError(f"{definition.resource_type}#{relation.name}: {exc}") from exc
-            found = 0
+            found: set[str] = set()
+            shown: set[str] = set()
             for identity, reason in resolved.disagreements(
                 using=options["database"], batch=options["batch_size"]
             ):
-                if found < options["limit"]:
+                if identity in shown or len(shown) < options["limit"]:
                     self.stdout.write(f"  {definition.resource_type}:{identity}: {reason}")
-                found += 1
-            self.stdout.write(
-                f"{definition.resource_type}#{relation.name}: {found} row(s) disagree"
-            )
-            total += found
+                    shown.add(identity)
+                found.add(identity)
+            self.stdout.write(f"{definition.resource_type}#{relation.name}: {len(found)} row(s) disagree")
+            total += len(found)
         if options["check"] and total:
             raise CommandError(f"{total} row(s) disagree with their parent chain")
 

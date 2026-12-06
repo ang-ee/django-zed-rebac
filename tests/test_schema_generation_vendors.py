@@ -272,86 +272,62 @@ def test_mysql_unsigned_identity_ranges(vendor_connection, field_name, high):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("encoding", [None, "default", "unicode"])
-def test_vendor_lineage_equals_parent_recursion(vendor_connection, encoding):
-    """A lineage arrow's prefix test (``LIKE`` over an escaped column) on each vendor."""
+@pytest.mark.parametrize("collation_kind", ["binary", "unicode"])
+def test_vendor_lineage_equals_parent_recursion(vendor_connection, collation_kind):
+    """Canonical decimal ranges retain exact answers under vendor collations."""
+    import copy
+
     from django.core.management import call_command
     from django.test import override_settings
 
-    from rebac.backends import backend, reset_backend
-    from rebac.schema import parse_zed
+    from rebac import ObjectRef, RelationshipTuple, SubjectRef, sudo
+    from rebac.backends import reset_backend
     from rebac.testing import install_schema
+    from tests.testapp.models import TreeNode
 
-    from .test_lineage_backing import (
-        DEPTH,
-        SCHEMA,
-        assert_equal_forms,
-        assert_exact_unencoded_prefixes,
-        build_forest,
+    db = vendor_connection
+    call_command("migrate", database=db.alias, verbosity=0)
+    collation = (
+        ("utf8mb4_bin" if db.vendor == "mysql" else "C")
+        if collation_kind == "binary"
+        else ("utf8mb4_0900_ai_ci" if db.vendor == "mysql" else "und-x-icu")
     )
-    from .test_lineage_encoding import HIERARCHY_SCHEMA, assert_encoded_forest, path_collation
-
-    db = vendor_connection
-
-    class Router:
-        def db_for_read(self, model, **hints):
-            return db.alias
-
-        def db_for_write(self, model, **hints):
-            return db.alias
-
-    call_command("migrate", database=db.alias, verbosity=0)
-    with override_settings(DATABASE_ROUTERS=[Router()], REBAC_DEPTH_LIMIT=DEPTH):
-        reset_backend()
-        try:
-            active = backend()
-            install_schema(
-                parse_zed(HIERARCHY_SCHEMA if encoding else SCHEMA), backend=active, using=db.alias
-            )
-            if encoding:
-                collation = (
-                    ("utf8mb4_0900_ai_ci" if db.vendor == "mysql" else "und-x-icu")
-                    if encoding == "unicode"
-                    else ("utf8mb4_bin" if db.vendor == "mysql" else "C")
-                )
-                with path_collation(db, collation):
-                    assert_encoded_forest(active, depth=19, extra=24)
-            else:
-                forest = build_forest(active, seed=19, extra=24)
-                assert_equal_forms(active, forest, sample=10)
-                assert_exact_unencoded_prefixes(active)
-        finally:
+    original = TreeNode._meta.get_field("path")
+    changed = copy.copy(original)
+    changed.db_collation = collation
+    with db.schema_editor() as editor:
+        editor.alter_field(TreeNode, original, changed)
+    old_collation = original.db_collation
+    original.db_collation = collation
+    zed = '''definition auth/user {}
+    definition tree/node {
+     relation viewer: auth/user
+     relation parent: tree/node // rebac:field=parent
+     relation lineage: tree/node // rebac:lineage={"path":"path","parent":"parent","width":6}
+     permission recursive = (viewer + parent->recursive)
+     permission read = lineage->viewer
+    }'''
+    try:
+        with override_settings(DATABASE_ROUTERS=[VendorRouter(db.alias)], REBAC_DEPTH_LIMIT=25):
             reset_backend()
-
-
-@pytest.mark.django_db(transaction=True)
-def test_vendor_lineage_encoding_boundaries(vendor_connection):
-    """The decimal range on PostgreSQL and MySQL's ordinary Unicode collation."""
-    from django.core.management import call_command
-    from django.test import override_settings
-
-    from rebac.backends import backend, reset_backend
-    from rebac.schema import parse_zed
-    from rebac.testing import install_schema
-
-    from .test_lineage_encoding import ENCODED_SCHEMA, assert_encoded_boundaries, path_collation
-
-    db = vendor_connection
-
-    class Router:
-        def db_for_read(self, model, **hints):
-            return db.alias
-
-        def db_for_write(self, model, **hints):
-            return db.alias
-
-    call_command("migrate", database=db.alias, verbosity=0)
-    collation = "utf8mb4_0900_ai_ci" if db.vendor == "mysql" else "und-x-icu"
-    with override_settings(DATABASE_ROUTERS=[Router()]), path_collation(db, collation):
+            active = install_schema(zed, using=db.alias)
+            with sudo(reason="vendor lineage"):
+                root = TreeNode.objects.create(pk=1, path="/000001/")
+                parent = root
+                nodes = [root]
+                for pk in range(2, 20):
+                    parent = TreeNode.objects.create(pk=pk, parent=parent, path=parent.path + f"{pk:06d}/")
+                    nodes.append(parent)
+                outside = [TreeNode.objects.create(pk=pk, path=f"/{pk:06d}/") for pk in (20, 100, 999999)]
+            actor = SubjectRef.of("auth/user", "101")
+            active.write_relationships([RelationshipTuple(ObjectRef("tree/node", "1"), "viewer", actor)])
+            expected = {str(row.pk) for row in nodes}
+            for action in ("read", "recursive"):
+                assert set(active.accessible(subject=actor, action=action, resource_type="tree/node")) == expected
+                for row in [*nodes, *outside]:
+                    assert active.has_access(subject=actor, action=action, resource=ObjectRef("tree/node", str(row.pk))) == (str(row.pk) in expected)
+    finally:
         reset_backend()
-        try:
-            active = backend()
-            install_schema(parse_zed(ENCODED_SCHEMA), backend=active, using=db.alias)
-            assert_encoded_boundaries(active)
-        finally:
-            reset_backend()
+        original.db_collation = old_collation
+        with db.schema_editor() as editor:
+            editor.alter_field(TreeNode, changed, original)

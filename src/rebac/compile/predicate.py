@@ -2098,15 +2098,11 @@ class Compiler:
         target: str | None,
         depth_possible: bool,
     ) -> Q:
-        """A row and its ancestors-or-self, read from its path (ARCHITECTURE § Lineage).
+        """A row and its ancestors-or-self, without a self-referencing CTE.
 
-        The rows of the model that admit the actor (the holders) are one id
-        set.  The relation holds on the holders and on the rows below them, a
-        disjunction over the row and so one union of id sets: the rows below
-        are the model joined to the holders on the scope columns and a prefix
-        test, which PostgreSQL drives from the holders through an index
-        (``ResolvedLineageBacking.below``).  Nothing recurses and no depth is
-        consumed.
+        Lists use holders and indexed subtrees. A literal point constrains
+        every union arm before id-set sharing, so the below arms cannot
+        enumerate the holders' whole subtrees.
         """
         model, identity = resolved.model, resolved.identity
         subjects = self._subject_rows(
@@ -2124,6 +2120,11 @@ class Compiler:
         holder_ids = self._ids(subjects.order_by().values(identity))
         holders = rows.filter(**{f"{identity}__in": holder_ids})
         below = resolved.below(holders, name=self._cte_name("rebac_holders"))
+        if _one_object(at.ref):
+            candidate = (identity_codec(model, identity).to_column(cast(Expression, at.ref))
+                         if at.key is None else at.ref)
+            below = [each.filter(**{identity: candidate}) for each in below]
+            holder_ids = self._ids(holders.filter(**{identity: candidate}).values(identity))
         # The id sets hold identities already: their union is the relation's,
         # with no second pass through the model's rows.
         sets = [holder_ids, *(self._ids(each) for each in below)]

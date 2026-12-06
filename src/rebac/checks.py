@@ -437,7 +437,7 @@ def check_field_read_mode_setting(
     return issues
 
 
-@_register(ids=("rebac.E009", "rebac.E010", "rebac.E011", "rebac.W009", "rebac.W016"))
+@_register(ids=("rebac.E009", "rebac.E010", "rebac.E011", "rebac.W009", "rebac.W016", "rebac.W020", "rebac.W021"))
 def check_field_backed_relations(
     app_configs: Any = None,
     **kwargs: Any,
@@ -453,6 +453,7 @@ def check_field_backed_relations(
         lineage_arrow_errors,
         lineage_backing_model_errors,
         lineage_collation_errors,
+        resolve_lineage_backing,
     )
     from .resources import model_resource_type
 
@@ -500,6 +501,33 @@ def check_field_backed_relations(
     for error in const_arrow_cycle_errors(schema):
         issues.append(checks.Error(error, id="rebac.E010"))
     issues.extend(_attribute_collation_warnings(schema))
+    from django.db import models
+
+    for definition in schema.definitions:
+        for relation in definition.relations:
+            lineage = resolve_lineage_backing(definition, relation)
+            if lineage is None:
+                continue
+            label = f"{definition.resource_type}#{relation.name}"
+            if lineage.parent.remote_field.on_delete not in (models.CASCADE, models.PROTECT, models.RESTRICT):
+                issues.append(checks.Warning(
+                    f"{label}: parent deletes with this on_delete handler fail closed when surviving paths would be inconsistent.",
+                    hint="Delete or rewrite surviving children through the owned ORM first.", id="rebac.W020",
+                ))
+            fields = {lineage.path.name, *(field.name for field in lineage.scope)}
+            unique = any(
+                isinstance(constraint, models.UniqueConstraint)
+                and set(constraint.fields) == fields
+                and (not any(field.null for field in lineage.scope) or constraint.nulls_distinct is False)
+                for constraint in lineage.model._meta.constraints
+            )
+            if not unique:
+                issues.append(checks.Warning(
+                    f"{label}: no scope/path uniqueness constraint; a nonunique segment can duplicate canonical paths.",
+                    hint="Add UniqueConstraint on scope and path, excluding empty paths and using nulls_distinct=False for nullable scopes. Unique identity segments already prevent duplicate nonempty canonical paths.",
+                    id="rebac.W021",
+                ))
+
 
     # RebacModelBase owns this metadata and Django's app registry owns the
     # concrete model inventory. Resolve the prefixed type through the same

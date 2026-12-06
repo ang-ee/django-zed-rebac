@@ -21,6 +21,9 @@ from typing import Any, TypeGuard, cast
 BUILTIN_ACTOR_TYPES = frozenset({"anonymous", "authenticated"})
 
 
+from django.core.validators import RegexValidator
+
+
 @dataclass(frozen=True, slots=True)
 class AllowedSubject:
     """One subject term in a relation's type union.
@@ -102,44 +105,25 @@ class ConstBinding:
 
 
 @dataclass(frozen=True, slots=True)
-class LineageEncoding:
-    """The opt-in, portable fixed-width decimal path contract."""
-
-    kind: str
-    width: int
-    separator: str
-
-    def validate(self) -> None:
-        if self.kind != "fixed_width_decimal":
-            raise ValueError("unsupported lineage encoding kind")
-        if type(self.width) is not int or self.width < 1:
-            raise ValueError("lineage encoding width must be a positive integer")
-        if self.separator != "/":
-            raise ValueError("lineage encoding separator must be '/'")
-
-    def matches(self, path: str) -> bool:
-        return not path or re.fullmatch(rf"/?(?:[0-9]{{{self.width}}}/)+", path) is not None
-
-
-@dataclass(frozen=True, slots=True)
 class LineageBinding:
-    """A row and its ancestors, read from a maintained materialized path.
-
-    Declared with ``// rebac:lineage={"path":...,"parent":...,"scope":[...]}``
-    on a relation that names its own type. On a row the relation holds the
-    row itself and every row whose non-empty ``path`` is a string prefix of
-    the row's and which shares its ``scope`` values. ``parent`` names the
-    self foreign key that places an unsaved row (``check_new``); a stored
-    row's ancestors are read from the path alone.
-    """
+    """A canonical decimal path, its parent, and the scope shared by ancestors."""
 
     path: str
     parent: str
+    width: int
     scope: tuple[str, ...] = ()
-    encoding: LineageEncoding | None = None
+    segment: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "scope", tuple(sorted(set(self.scope))))
+
+    def path_validator(self) -> RegexValidator:
+        """Django field validator for canonical shape; writes also check parent and identity."""
+        return RegexValidator(
+            regex=rf"\A(?:|/(?:[0-9]{{{self.width}}}/)+)\Z",
+            message=f"Use '/' followed by {self.width}-digit decimal segments ending in '/', or an empty path.",
+            code="invalid_lineage_path",
+        )
 
 
 Backing = FieldBinding | ConstBinding | AttributeBinding | LineageBinding
@@ -202,7 +186,7 @@ def _field_name(value: object) -> bool:
 
 
 def _lineage_from_dict(value: dict[str, Any]) -> LineageBinding:
-    if set(value) - {"kind", "path", "parent", "scope", "encoding"}:
+    if set(value) - {"kind", "path", "parent", "scope", "width", "segment"}:
         raise ValueError("unknown lineage backing fields")
     names: dict[str, str] = {}
     for key in ("path", "parent"):
@@ -218,15 +202,15 @@ def _lineage_from_dict(value: dict[str, Any]) -> LineageBinding:
         raise ValueError("lineage backing scope names a field twice")
     if {names["path"], names["parent"]} & set(scope) or names["path"] == names["parent"]:
         raise ValueError("lineage backing path, parent and scope must name different fields")
-    encoding = None
-    if "encoding" in value:
-        declared = value["encoding"]
-        if not isinstance(declared, dict) or set(declared) != {"kind", "width", "separator"}:
-            raise ValueError("lineage encoding requires kind, width and separator")
-        encoding = LineageEncoding(**declared)
-        encoding.validate()
+    width = value.get("width")
+    if type(width) is not int or width < 1:
+        raise ValueError('lineage backing requires width: add "width":12 (a positive integer)')
+    segment = value.get("segment")
+    if "segment" in value and not _field_name(segment):
+        raise ValueError("lineage backing segment must name an integer field")
     return LineageBinding(
-        path=names["path"], parent=names["parent"], scope=tuple(scope), encoding=encoding
+        path=names["path"], parent=names["parent"], width=width,
+        scope=tuple(scope), segment=segment,
     )
 
 
@@ -299,12 +283,9 @@ def backing_to_dict(
         }
         if backing.scope:
             lineage["scope"] = list(backing.scope)
-        if backing.encoding is not None:
-            lineage["encoding"] = {
-                "kind": backing.encoding.kind,
-                "width": backing.encoding.width,
-                "separator": backing.encoding.separator,
-            }
+        lineage["width"] = backing.width
+        if backing.segment is not None:
+            lineage["segment"] = backing.segment
         return lineage
     if isinstance(backing, ConstBinding):
         result: dict[str, Any] = {"kind": "const", "target_id": backing.target_id}

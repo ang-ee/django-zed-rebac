@@ -700,6 +700,7 @@ class TreeNode(RebacMixin):
     space = models.ForeignKey(
         TreeSpace, null=True, blank=True, on_delete=models.PROTECT, related_name="nodes"
     )
+    zone = models.IntegerField(null=True, blank=True)
     parent = models.ForeignKey(
         "self", null=True, blank=True, on_delete=models.CASCADE, related_name="children"
     )
@@ -715,7 +716,11 @@ class TreeNode(RebacMixin):
     class Meta:
         app_label = "testapp"
         rebac_resource_type = "tree/node"
-        indexes = (models.Index(fields=["space", "path"], name="tree_scope_path"),)
+        indexes = (
+            models.Index(fields=["space", "path"], name="tree_scope_path"),
+            models.Index(fields=["path"], name="tree_path"),
+            models.Index(fields=["space", "zone", "path"], name="tree_two_scope_path"),
+        )
 
 
 class TreeLeaf(RebacMixin):

@@ -22,6 +22,7 @@ from django.db import DatabaseError, connections, models, transaction
 
 from ._id import model_identity_fields, resource_id_attr
 from .field_backing import (
+    ResolvedLineageBacking,
     _relation_path,
     resolve_attribute_backing,
     resolve_const_backing,
@@ -161,29 +162,10 @@ def watched_for(schema: Schema) -> Mapping[str, WatchSpec]:
                     watches.path(const.source_model, lookup, type_)
             lineage = resolve_lineage_backing(definition, relation)
             if lineage is not None:
-                # A row's lineage is read from its path and scope; the parent
-                # column places only an unsaved row (check_new).
                 watches.identity(lineage.model, lineage.identity, type_)
-                # A multi-table child or a proxy writes the same columns through
-                # its own saves and querysets: it is watched for them too.
-                for owner in (lineage.model, *_descendants(lineage.model)):
-                    for column in lineage.columns():
-                        watches.field(owner, column, type_)
+                for column in lineage.columns():
+                    watches.field(lineage.model, column, type_)
     return watches.freeze()
-
-
-def _descendants(model: type[models.Model]) -> list[type[models.Model]]:
-    """The installed proxies and multi-table children of ``model``, at any depth."""
-    from django.apps import apps
-
-    return sorted(
-        (
-            candidate
-            for candidate in apps.get_models()
-            if candidate is not model and issubclass(candidate, model)
-        ),
-        key=lambda candidate: candidate._meta.label_lower,
-    )
 
 
 def generic_columns(schema: Schema) -> Mapping[str, frozenset[str]]:
@@ -211,23 +193,18 @@ def edge_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozen
         return frozenset()
     return frozenset(
         name
-        for owner in model_lineage(model)
+        for owner in model_tables(model)
         for name in policy.edges.get(owner._meta.label_lower, frozenset())
     )
 
 
 def lineage_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozenset[str]:
-    """Path and scope names/attnames written by this model, its proxies or children."""
+    """Cached path, scope, parent and segment columns, including inherited tables."""
     if policy is None:
         return frozenset()
     return frozenset(
-        name
-        for definition in policy.schema.definitions
-        for relation in definition.relations
-        if (lineage := resolve_lineage_backing(definition, relation)) is not None
-        and issubclass(model, lineage.model)
-        for column in lineage.columns()
-        for name in (column.name, column.attname)
+        name for owner in model_tables(model)
+        for name in policy.lineage_fields.get(owner._meta.label_lower, frozenset())
     )
 
 
@@ -287,7 +264,7 @@ def codec_fields(schema: Schema) -> tuple[tuple[type[models.Model], str], ...]:
     return tuple(result[key] for key in sorted(result))
 
 
-def model_lineage(model: type[models.Model]) -> tuple[type[models.Model], ...]:
+def model_tables(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     """Include proxy targets and every concrete ancestor of an MTI write."""
     concrete = model._meta.concrete_model
     assert concrete is not None
@@ -298,20 +275,20 @@ def model_lineage(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     )
 
 
-def _lineage_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> list[WatchSpec]:
+def _inherited_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> list[WatchSpec]:
     return [
         watch
-        for candidate in model_lineage(model)
+        for candidate in model_tables(model)
         if (watch := watched.get(candidate._meta.label_lower)) is not None
         and watch.model is candidate
     ]
 
 
-def lineage_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> WatchSpec | None:
+def inherited_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> WatchSpec | None:
     """What a write to ``model``'s rows can change: its own watch, and those of
     the models whose tables its rows span (a proxy's concrete model, a
     multi-table child's ancestors)."""
-    specs = _lineage_specs(watched, model)
+    specs = _inherited_specs(watched, model)
     if not specs:
         return None
     if len(specs) == 1 and specs[0].model is model:
@@ -328,7 +305,7 @@ def lineage_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -
 def model_is_watched(
     watched: Mapping[str, WatchSpec], model: type[models.Model], names: Iterable[str] | None = None
 ) -> bool:
-    specs = _lineage_specs(watched, model)
+    specs = _inherited_specs(watched, model)
     if names is None:
         return bool(specs)
     normalized = set(names)
@@ -347,6 +324,20 @@ class GatePolicy:
     # The columns of a GenericForeignKey backing, by model label: an edge is
     # not moved under an actor.
     edges: Mapping[str, frozenset[str]]
+    lineages: Mapping[str, tuple[ResolvedLineageBacking, ...]]
+    lineage_fields: Mapping[str, frozenset[str]]
+
+    def lineages_for(
+        self, model: type[models.Model], names: Iterable[str] | None = None,
+    ) -> tuple[ResolvedLineageBacking, ...]:
+        changed = None if names is None else set(names)
+        return tuple(
+            lineage for owner in model_tables(model)
+            for lineage in self.lineages.get(owner._meta.label_lower, ())
+            if changed is None or any(
+                {column.name, column.attname} & changed for column in lineage.columns()
+            )
+        )
 
     def has_node(self, resource_type: str, name: str) -> bool:
         definition = self.schema.get_definition(resource_type)
@@ -452,7 +443,22 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
         if kept is not None and kept[0] is schema:
             _policies.move_to_end(id(schema))
             return kept[1]
-    policy = GatePolicy(schema, watched_for(schema), generic_columns(schema))
+    lineages: dict[str, list[ResolvedLineageBacking]] = {}
+    for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
+        for relation in sorted(definition.relations, key=lambda r: r.name):
+            resolved = resolve_lineage_backing(definition, relation)
+            if resolved is not None:
+                lineages.setdefault(resolved.model._meta.label_lower, []).append(resolved)
+    lineage_fields = {
+        label: frozenset(name for lineage in values for column in lineage.columns()
+                         for name in (column.name, column.attname))
+        for label, values in sorted(lineages.items())
+    }
+    policy = GatePolicy(
+        schema, watched_for(schema), generic_columns(schema),
+        MappingProxyType({label: tuple(values) for label, values in sorted(lineages.items())}),
+        MappingProxyType(lineage_fields),
+    )
     with _lock:
         _policies[id(schema)] = schema, policy
         while len(_policies) > 64:

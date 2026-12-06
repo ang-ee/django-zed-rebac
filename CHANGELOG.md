@@ -3,6 +3,37 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.2] — 2026-12-06
+
+### Added
+
+- Lineage-backed relations read ancestors-or-self from a maintained path with
+  scope equality, a portable indexed range and exact prefix residuals, without
+  a recursive permission depth bound. Candidate projection and all existing
+  public query and schema interfaces retain their shapes.
+- Owned writes validate identity segments, parent paths and scope consistency,
+  including under sudo, system context and disabled enforcement. Actor moves
+  use the existing database-computed backed-edge gate, including expressions
+  and bulk updates; partial and deferred saves decide only written columns.
+- `rebac lineage --check` checks adoption data through indexed prefix lookups.
+
+### Upgrading
+
+- **Declaring:** use `// rebac:lineage={"parent":"parent","path":"path","scope":["drive"],"width":12}`.
+  Width is mandatory; optional `segment` names an integer field and defaults
+  to identity. The former encoding object and unencoded mode are removed.
+- **Path rules:** empty paths hold only themselves and are allowed on any
+  write. Otherwise a path is the parent's path (or `/` for a root) plus the
+  row's zero-padded segment and `/`; scope must match the parent. Moves rewrite
+  the subtree paths, scope and moved row's parent in one statement. Invalid
+  writes roll back; a `SET_NULL` parent delete fails closed while it would leave
+  stale children. Use `LineageBinding.path_validator()` for early form validation.
+- **Before adopting:** run `rebac lineage <type> --binding='<declaration JSON>' --check`.
+  Run `check --database=<alias>` for the collation probe. Address manager,
+  parent-delete and uniqueness checks before enabling lineage on existing data.
+- **Downgrading:** older parsers silently ignore `rebac:lineage`. Before
+  downgrading, remove the relation and its arrows from sources and run `rebac sync`.
+
 ## [0.42.1] — 2026-12-06
 
 ### Fixed
@@ -45,34 +76,6 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   InnoDB, `FOR UPDATE` locks rows in scan order, so the binary lock-order
   guarantee holds on PostgreSQL only. Test writes on a staging database before
   upgrading a MySQL deployment.
-
-## [0.42.1+lineage] — 2026-12-05
-
-### Added
-
-- Lineage-backed relations read ancestors-or-self from an application-maintained
-  path, with scope columns and no recursive depth bound. An optional
-  `fixed_width_decimal` encoding enables a portable range; every path comparison
-  retains `startswith` plus exact `Left`/`Length` prefix equality. Undeclared
-  paths require a binary or deterministic, case-sensitive column collation.
-- Path and scope writes gate both affected subtrees through instance, queryset,
-  base-manager, proxy and multi-table-child writes. Actor writes refuse lineage
-  expressions. Declared encodings constrain saves and bulk writes even under
-  sudo or disabled enforcement; invalid system expression results roll back.
-- `rebac lineage-check --check` reports inconsistent or malformed paths and exits
-  nonzero. Applications own path maintenance on moves and parent deletion, and
-  must apply any parent field permission to the path and scope columns too.
-
-### Integration
-
-- Rebased the reviewed lineage patch onto 0.42.0 without changing its write gates,
-  schema admission, audit routing or dependency versions. Lineage declaration
-  errors use the shared source/runtime validator (`rebac.E029`); model and
-  explicitly requested database collation checks remain `rebac.E009`.
-- Built on v0.42.1, which includes the #113 stale-statistics fix and its
-  concurrent-overlap correction.
-- List-valued backing filters remain unsupported; the intermediate list-filter
-  extension is not included in this lineage build.
 
 ## [0.42.0] — 2026-12-05
 
@@ -377,48 +380,6 @@ views remain anonymous until it runs. The database migrations require maintenanc
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
-
-## [0.41.5] — 2026-12-05
-
-### Added
-
-- **Lineage-backed relations.** `// rebac:lineage={"path":...,"parent":...,"scope":[...]}`
-  reads a row and its ancestors from an application-maintained path, without recursive SQL
-  or a depth bound. Candidate checks use the parent and any supplied path; path and scope
-  writes gate both affected subtrees, including base-manager updates and bulk inserts,
-  proxies and multi-table children. Instance and queryset expressions in path or scope
-  columns are refused under an actor.
-- **Portable path ranges.** An optional `encoding` declaration specifies fixed-width,
-  zero-padded ASCII decimal segments ending in `/`, with an optional leading `/`.
-  Encoded paths require a bounded `CharField`, are validated on writes,
-  and use a range plus a `startswith` residual with a
-  plain scope/path index. `rebac.E009` rejects invalid declarations and numeric collations.
-  Every prefix lookup also checks exact prefix-substring equality, including for unencoded paths.
-- **`rebac lineage-check --check`** reports stale or malformed paths and exits nonzero on
-  any disagreement, including when row output is limited.
-
-### Compatibility
-
-- Lineage is opt-in; policies without it retain 0.41.4 behavior. A synced lineage policy
-  cannot be loaded by older releases. Restore the previous policy before rolling back.
-- A stale path can retain former ancestors' grants. Applications own transactional path
-  maintenance and must check existing data before adopting lineage or declaring an encoding.
-- Moving a row of a type that adopts lineage needs `write` on every affected descendant,
-  where a parent foreign key needed it on the moved row only.
-
-### Known issue
-
-- On PostgreSQL, a bulk relationship write in one transaction can become quadratic
-  when the planner's statistics say the relationship tables are empty
-  (`reltuples = 0` after an `ANALYZE` of the emptied tables), and some
-  lower-bound reads slow down under the same statistics. Answers are correct.
-  See issue #113; the fix targets 0.42.1. The case at risk is a large write in
-  one transaction into tables that were already analyzed while empty, for example
-  by autovacuum after a committed delete. Until the fix, `ANALYZE` the
-  relationship tables once the first few thousand relationships are written;
-  inside the same transaction is fine, as it counts that transaction's own rows.
-
-Fixed in **0.42.1**.
 
 ## [0.41.4] — 2026-12-03
 

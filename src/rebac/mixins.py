@@ -624,8 +624,8 @@ def _next_delete_is_model(instance: models.Model, owner: type[models.Model]) -> 
 
     Only then does the collector run here; a consumer override keeps its call.
     """
-    lineage = type(instance).__mro__
-    for base in lineage[lineage.index(owner) + 1 :]:
+    bases = type(instance).__mro__
+    for base in bases[bases.index(owner) + 1 :]:
         if "delete" in base.__dict__:
             return base is models.Model
     return False
@@ -658,7 +658,7 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
     ) -> None:
         from .audit import audit_denials, save_check
         from .errors import PermissionDenied
-        from .watch import model_write
+        from .watch import gate_policy, model_write
 
         alias = using or router.db_for_write(type(self), instance=self)
         if raw:
@@ -672,12 +672,18 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
                 from .signals import _gate_backed_field_change
 
                 _gate_backed_field_change(type(self), self, alias, update_fields)
+                policy = gate_policy(alias)
+                lineages = policy.lineages_for(type(self), update_fields) if policy is not None else ()
+                for lineage in lineages:
+                    lineage.validate_written(using=alias, instances=[self], written=update_fields)
                 if check is not None:
                     if check.target is self:
                         # check_save(): the gates passed; Django would write now.
                         raise _SaveChecked
                     check.saved.append((self, self.pk, self._state.adding, self._state.db))
                 super().save_base(raw, force_insert, force_update, alias, update_fields)
+                for lineage in lineages:
+                    lineage.validate_written([getattr(self, lineage.model._meta.pk.attname)], using=alias)
         except PermissionDenied as exc:
             if check is not None and check.target is self:
                 check.denied = exc
@@ -1957,7 +1963,7 @@ def _enforce_expression_reads(
         runtime_field_deny_mode,
     )
     from .managers import (
-        _column_on_model_lineage,
+        _column_on_model_tables,
         _expression_columns,
         _has_gated_subquery,
         _has_opaque_write_expression,
@@ -2001,7 +2007,7 @@ def _enforce_expression_reads(
         required.update(
             column.target.name
             for column in _expression_columns(resolved)
-            if _column_on_model_lineage(column, sender) and column.target.name in gated
+            if _column_on_model_tables(column, sender) and column.target.name in gated
         )
     for field_name in sorted(required):
         if not check_field_access(
