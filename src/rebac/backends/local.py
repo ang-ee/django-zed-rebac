@@ -962,16 +962,22 @@ class LocalBackend:
         )
 
     @_schema_operation
-    def write_relationships(self, writes: Iterable[RelationshipTuple]) -> Zookie:
+    def write_relationships(
+        self,
+        writes: Iterable[RelationshipTuple],
+        *,
+        _before: dict[tuple[str, ...], dict[str, Any]] | None = None,
+    ) -> Zookie:
         from django.db import router, transaction
 
         from ..models import active_relationship_model
         from ..models.relationship import RelationshipRegistry
         from ..models.resource import RebacResource
+        from ..relationships import _identity, _identity_order, _metadata
 
         RelationshipModel = active_relationship_model()
 
-        rows = list(writes)
+        rows = sorted(writes, key=_identity_order)
         using = router.db_for_write(RelationshipModel)
         max_xid = 0
         with transaction.atomic(using=using):
@@ -993,29 +999,14 @@ class LocalBackend:
                     ),
                     using=using,
                 )
-            manager = RelationshipModel._base_manager.db_manager(using)
+            manager = RelationshipModel.objects.get_queryset().using(using).select_related(None)
             for tup in rows:
                 xid = self._next_xid()
                 max_xid = max(max_xid, xid)
-                if RelationshipModel is RelationshipRegistry:
-                    key = {
-                        "resource_fk_id": ids[
-                            (tup.resource.resource_type, tup.resource.resource_id)
-                        ],
-                        "relation": tup.relation,
-                        "subject_fk_id": ids[(tup.subject.subject_type, tup.subject.subject_id)],
-                        "optional_subject_relation": tup.subject.optional_relation,
-                    }
-                else:
-                    key = {
-                        "resource_type": tup.resource.resource_type,
-                        "resource_id": tup.resource.resource_id,
-                        "relation": tup.relation,
-                        "subject_type": tup.subject.subject_type,
-                        "subject_id": tup.subject.subject_id,
-                        "optional_subject_relation": tup.subject.optional_relation,
-                    }
-                existing = manager.select_for_update().filter(**key).first()
+                key = manager._identity_key(tup, ids)
+                existing = manager._locked_identity(key)
+                if _before is not None and existing is not None:
+                    _before[tuple(_identity(tup).values())] = _metadata(existing)
                 row = existing if existing is not None else RelationshipModel(**key)
                 row.caveat_name = tup.caveat_name
                 row.caveat_context = tup.caveat_context or None
@@ -1058,7 +1049,9 @@ class LocalBackend:
             if backed is not None:
                 resource_type, relation = backed
                 raise self._backed_write_error(resource_type, relation, schema=schema)
-            RelationshipModel.objects.using(using).filter(**filter_.lookups()).delete()
+            RelationshipModel.objects.get_queryset().using(using)._identity_filter(
+                filter_.lookups()
+            ).delete()
         mark_relationships_changed()
         return self._zookie()
 
@@ -1081,13 +1074,8 @@ class LocalBackend:
                     raise self._backed_write_error(
                         tuple_.resource.resource_type, relation, schema=schema
                     )
-            RelationshipModel.objects.using(using).filter(
-                resource_type=tuple_.resource.resource_type,
-                resource_id=tuple_.resource.resource_id,
-                relation=tuple_.relation,
-                subject_type=tuple_.subject.subject_type,
-                subject_id=tuple_.subject.subject_id,
-                optional_subject_relation=tuple_.subject.optional_relation,
+            RelationshipModel.objects.get_queryset().using(using)._matching_identities(
+                [tuple_]
             ).delete()
         mark_relationships_changed()
         return self._zookie()

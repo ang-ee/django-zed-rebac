@@ -18,6 +18,7 @@ callers writing string kwargs see no shape change.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from itertools import batched
 from typing import TYPE_CHECKING, Self
 
@@ -115,6 +116,31 @@ class RebacResource(models.Model):
             return obj
 
     @classmethod
+    def resolve_refs_bulk(
+        cls, pairs: Iterable[tuple[str, str]], *, using: str
+    ) -> dict[tuple[str, str], int]:
+        """Resolve existing identities by complete unique-key probes, without writes.
+
+        A type plus an id IN-list can scan every identity of that type when
+        PostgreSQL last analyzed an empty table. Separate scalar probes retain
+        both unique-index conditions even under those estimates.
+        """
+        manager = cls._default_manager.using(using)
+        size = min(400, (connections[using].features.max_query_params or 800) // 2)
+        result: dict[tuple[str, str], int] = {}
+        for batch in batched(sorted(set(pairs)), size, strict=False):
+            probes = [
+                manager.filter(resource_type=type_, resource_id=id_).values_list(
+                    "resource_type", "resource_id", "pk"
+                )
+                for type_, id_ in batch
+            ]
+            result.update(
+                ((type_, id_), pk) for type_, id_, pk in probes[0].union(*probes[1:], all=True)
+            )
+        return result
+
+    @classmethod
     def upsert_refs_bulk(
         cls: type[Self],
         pairs: list[tuple[str, str]],
@@ -143,18 +169,7 @@ class RebacResource(models.Model):
                     ignore_conflicts=True,
                     batch_size=batch_size,
                 )
-                by_type: dict[str, list[str]] = {}
-                for type_, id_ in batch:
-                    by_type.setdefault(type_, []).append(id_)
-                lookup = models.Q()
-                for type_, resource_ids in sorted(by_type.items()):
-                    lookup |= models.Q(resource_type=type_, resource_id__in=resource_ids)
-                found = {
-                    (type_, id_): pk
-                    for type_, id_, pk in manager.filter(lookup).values_list(
-                        "resource_type", "resource_id", "pk"
-                    )
-                }
+                found = cls.resolve_refs_bulk(batch, using=alias)
                 missing = [pair for pair in batch if pair not in found]
                 if missing:
                     raise SchemaError(

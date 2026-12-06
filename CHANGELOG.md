@@ -136,8 +136,10 @@ views remain anonymous until it runs. The database migrations require maintenanc
    WARNING logs identify retained and removed row IDs; full removed records,
    including potentially sensitive caveat context, appear only at DEBUG. If
    needed, securely retain that debug log alongside the backup. Migration 0012
-   adds audit actor/origin fields and audit kinds. Allow time for both migrations'
-   table/constraint DDL; PostgreSQL takes exclusive locks until each migration
+   adds audit actor/origin fields and audit kinds. Migration 0013 adds the capture
+   indexes in both relationship tables. Budget index-build time and disk space;
+   its ordinary index creation locks writers until the migration commits. Allow
+   time for these migrations' table/constraint DDL; PostgreSQL takes locks until each migration
    commits. Reverse migration cannot restore collapsed data; restoration requires
    the backup.
 9. **Check before resuming service.** Run `manage.py check` and
@@ -170,12 +172,27 @@ views remain anonymous until it runs. The database migrations require maintenanc
   analyzed 3,000-group conditional chains, incoming grants with unrelated
   relations or qualifiers, and SQLite's frontier-driven index lookup in both
   layouts. The empty-registry guard fails within a local statement timeout.
-- Factored repeated identity fields in relationship audit snapshots. A batch
-  granting one resource to many subjects uses a bounded subject-id set for
-  each otherwise identical identity, retaining exact tuple matches, binary
-  lock order, stored TOUCH metadata, model save signals and transactional audits.
-  Registry identity resolution similarly groups requested ids by type, avoiding
-  a large disjunction without admitting unrequested type/id pairs.
+- Relationship audit snapshots and TOUCH lookups stay bounded when PostgreSQL
+  analyzed the tables empty before a large transaction. Each locked lookup uses
+  equal bounds on the complete native key, prefixed with `Length(relation)`,
+  without joining registry identities. Migration 0013 adds that full-key expression
+  index in each layout, preventing short-prefix scans while retaining the existing
+  unique constraints and read/FK indexes. The write owner captures before-values
+  in that locked read, in binary wire-identity order. Batched `UNION ALL` point reads reload stored after-values
+  after model saves and signals while tuple locks remain held. Registry references
+  use individual type/id probes, with wire-identity rechecks on stored snapshots.
+  Capture metadata, caveat preparation and residual candidates use scalar registry
+  identity lookups;
+  native endpoint predicates also avoid identity joins in revoke and cleanup
+  filters. PostgreSQL upper-bound frontier steps use primary-key probes for
+  resource metadata, avoiding the same repeated identity scan under empty
+  estimates. Frontier-dependent expiry checks keep cold chains from scanning
+  the expiry index's broad NULL range; subject/relation/qualifier predicates
+  remain native index conditions.
+  Stored TOUCH metadata, model save signals, exact identities and atomic
+  audits are preserved. Plan guards seed
+  zero statistics on populated pages and bound rows visited and index buffers in
+  both layouts, preflighting the old quadratic capture before execution.
 - Refreshed the eight PostgreSQL 16 timeout SQL and plan fingerprints for typed
   recursive joins. Parameters and indexes are unchanged. The registry recursive
   step replaces a hash join with a work-table-first nested loop; the enclosing

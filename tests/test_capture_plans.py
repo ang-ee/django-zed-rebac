@@ -1,0 +1,311 @@
+"""Write identity probes must stay bounded after empty-table ANALYZE."""
+
+import json
+
+import pytest
+from django.db import connection, transaction
+
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    SubjectRef,
+    delete_relationship,
+    delete_relationships,
+    write_relationships,
+)
+from rebac.models import RebacResource, active_relationship_model
+from rebac.testing import install_schema
+from rebac.types import RelationshipFilter
+
+pytestmark = [pytest.mark.scale, pytest.mark.django_db(transaction=True)]
+
+
+def _nodes(node):
+    yield node
+    for child in node.get("Plans", ()):
+        yield from _nodes(child)
+
+
+@pytest.mark.parametrize("storage", ["registry", "denormalized"])
+@pytest.mark.parametrize("statistics", ["fresh", "emptied", "analyzed"])
+def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statistics):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL plan and statistics guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    install_schema("""
+        definition cost/person {}
+        definition cost/group { relation member: cost/person }
+    """)
+    model = active_relationship_model()
+    count = 3_000
+    facts = [
+        RelationshipTuple(
+            ObjectRef("cost/group", "root"), "member", SubjectRef.of("cost/person", str(i))
+        )
+        for i in range(count)
+    ]
+
+    def seed():
+        if storage == "registry":
+            refs = RebacResource.upsert_refs_bulk(
+                [("cost/group", "root"), *(("cost/person", str(i)) for i in range(count))]
+            )
+            rows = [
+                model(
+                    resource_fk_id=refs[("cost/group", "root")],
+                    relation="member",
+                    subject_fk_id=refs[("cost/person", str(i))],
+                )
+                for i in range(count)
+            ]
+        else:
+            rows = [
+                model(
+                    resource_type="cost/group",
+                    resource_id="root",
+                    relation="member",
+                    subject_type="cost/person",
+                    subject_id=str(i),
+                )
+                for i in range(count)
+            ]
+        model.objects.bulk_create(rows, batch_size=500)
+
+    plans = {}
+    output = tmp_path / f"capture-{storage}-{statistics}.json"
+    phase = "insert"
+    native_fields = (
+        ("resource_fk_id", "relation", "subject_fk_id", "optional_subject_relation")
+        if storage == "registry"
+        else (
+            "resource_type",
+            "resource_id",
+            "relation",
+            "subject_type",
+            "subject_id",
+            "optional_subject_relation",
+        )
+    )
+
+    def guard(execute, sql, params, many, context):
+        relevant = sql.lstrip("(").startswith("SELECT") and (
+            f'FROM "{model._meta.db_table}"' in sql or 'FROM "rebac_rebacresource"' in sql
+        )
+        key = f"{phase}\n{sql}"
+        if relevant and key not in plans:
+            with connection.cursor() as cursor:
+                cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+                plan = cursor.fetchone()[0][0]
+                plans[key] = plan
+                output.write_text(json.dumps(plans, indent=2) + "\n")
+                # Preflight before executing: the old capture can run for minutes.
+                for node in _nodes(plan["Plan"]):
+                    table = node.get("Relation Name", "")
+                    index = node.get("Index Name", "")
+                    condition = node.get("Index Cond", "")
+                    assert not (
+                        node["Node Type"] == "Seq Scan"
+                        and table in {model._meta.db_table, "rebac_rebacresource"}
+                    ), ("capture must probe identities, not scan a table", node)
+                    if index.endswith("_pkey"):
+                        assert "id =" in condition, ("metadata must probe its primary key", node)
+                    elif index.startswith("rebac_resource_"):
+                        assert all(
+                            field in condition for field in ("resource_type", "resource_id")
+                        ), ("registry resolution must probe both identity fields", node)
+                    elif index and not index.endswith("_pkey"):
+                        assert all(field in condition for field in native_fields), (
+                            "capture must probe the complete native identity",
+                            node,
+                        )
+                cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
+                plan = cursor.fetchone()[0][0]
+                plans[key] = plan
+                output.write_text(json.dumps(plans, indent=2) + "\n")
+            visits = sum(
+                (node.get("Actual Rows", 0) + node.get("Rows Removed by Filter", 0))
+                * node.get("Actual Loops", 0)
+                for node in _nodes(plan["Plan"])
+                if "Scan" in node["Node Type"]
+            )
+            # At most 200 tuples / 400 reference identities per statement. This
+            # counts bitmap and heap visits separately and is independent of time.
+            assert visits <= 3_200, ("identity batch visited unrelated rows", visits, plan)
+            buffers = plan["Plan"].get("Shared Hit Blocks", 0) + plan["Plan"].get(
+                "Shared Read Blocks", 0
+            )
+            # A registry snapshot reads the key, row and two stored endpoints.
+            assert buffers <= 4_800, ("identity batch walked unrelated index pages", buffers, plan)
+        return execute(sql, params, many, context)
+
+    with transaction.atomic():
+        # Populate pages first: a newly created empty table misses the incident.
+        if statistics != "fresh":
+            seed()
+            with connection.cursor() as cursor:
+                for table in (model._meta.db_table, "rebac_rebacresource"):
+                    cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+            model.objects.all().delete()
+            RebacResource.objects.all().delete()
+        with connection.cursor() as cursor:
+            for table in (model._meta.db_table, "rebac_rebacresource"):
+                cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+                cursor.execute("SELECT reltuples FROM pg_class WHERE relname = %s", [table])
+                assert cursor.fetchone()[0] == 0
+        seed()
+        if statistics == "analyzed":
+            with connection.cursor() as cursor:
+                for table in (model._meta.db_table, "rebac_rebacresource"):
+                    cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+        with connection.execute_wrapper(guard):
+            write_relationships(
+                [
+                    RelationshipTuple(
+                        ObjectRef("cost/group", "root"),
+                        "member",
+                        SubjectRef.of("cost/person", "new"),
+                    )
+                ]
+            )
+            phase = "touch"
+            write_relationships(reversed(facts))
+            phase = "delete"
+            delete_relationship(facts[-1])
+        assert model.objects.count() == count
+        if storage == "registry" and statistics == "emptied":
+
+            def main_nodes(node):
+                yield node
+                for child in node.get("Plans", ()):
+                    if child.get("Parent Relationship") not in {"InitPlan", "SubPlan"}:
+                        yield from main_nodes(child)
+
+            def broad_guard(execute, sql, params, many, context):
+                if sql.startswith("SELECT") and "FOR UPDATE" in sql:
+                    with connection.cursor() as cursor:
+                        cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+                        plan = cursor.fetchone()[0][0]
+                        assert not any(
+                            node.get("Relation Name") == "rebac_rebacresource"
+                            for node in main_nodes(plan["Plan"])
+                        ), "type-wide captures must not join and rescan registry identities"
+                        cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+                        plan = cursor.fetchone()[0][0]
+                    visits = sum(
+                        (node.get("Actual Rows", 0) + node.get("Rows Removed by Filter", 0))
+                        * node.get("Actual Loops", 0)
+                        for node in _nodes(plan["Plan"])
+                        if "Scan" in node["Node Type"]
+                    )
+                    assert visits <= count * 20, ("type-wide capture did superlinear work", plan)
+                    (tmp_path / "type-wide-capture.json").write_text(json.dumps(plan, indent=2))
+                return execute(sql, params, many, context)
+
+            with connection.execute_wrapper(broad_guard):
+                delete_relationships(RelationshipFilter(resource_type="cost/group"))
+            assert model.objects.count() == 0
+    assert any("FOR UPDATE" in sql for sql in plans), "must exercise ordered TOUCH locks"
+    assert any("UNION ALL" in sql and '"caveat_context"' in sql for sql in plans), (
+        "must exercise batched stored after-images"
+    )
+
+
+@pytest.mark.parametrize("kind", ["arrows", "sets"])
+def test_caveat_candidates_probe_registry_identities(settings, tmp_path, kind):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL registry candidate plan guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    local = install_schema("""
+        caveat flag(on bool, n int) { on && n >= -1 }
+        definition auth/user {}
+        definition cost/group { relation member: auth/user | cost/group#member with flag }
+        definition cost/doc {
+            relation reader: auth/user with flag | cost/group#member
+            relation grp: cost/group with flag
+            permission read = reader + grp->member
+        }
+    """)
+    count = 2_000
+    facts = [
+        RelationshipTuple(
+            ObjectRef("cost/doc", "one") if kind == "arrows" else ObjectRef("cost/group", "root"),
+            "grp" if kind == "arrows" else "member",
+            SubjectRef.of("cost/group", f"g{i}", "" if kind == "arrows" else "member"),
+            caveat_name="flag",
+            caveat_context={"n": i},
+        )
+        for i in range(count)
+    ] + [
+        RelationshipTuple(
+            ObjectRef("cost/doc", "one"),
+            "reader",
+            SubjectRef.of("auth/user", "1"),
+            caveat_name="flag",
+            caveat_context={"n": -1},
+        )
+    ]
+    if kind == "sets":
+        facts.append(
+            RelationshipTuple(
+                ObjectRef("cost/doc", "one"),
+                "reader",
+                SubjectRef.of("cost/group", "root", "member"),
+            )
+        )
+    model = active_relationship_model()
+    plans = []
+
+    def candidates(node):
+        # Existing recursive-step guards own the closure CTEs. Inspect the
+        # caveat selection itself, including scalar metadata subplans.
+        if node.get("Subplan Name", "").startswith("CTE "):
+            return
+        yield node
+        for child in node.get("Plans", ()):
+            yield from candidates(child)
+
+    def guard(execute, sql, params, many, context):
+        if sql.startswith("WITH RECURSIVE") and (
+            'SELECT DISTINCT "rebac_relationshipregistry"."caveat_name"' in sql
+            or 'AS "caveat_context"' in sql
+        ):
+            with connection.cursor() as cursor:
+                cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+                plan = cursor.fetchone()[0][0]
+                plans.append(plan)
+                (tmp_path / "caveat-candidates.json").write_text(json.dumps(plans, indent=2))
+                for node in _nodes(plan["Plan"]):
+                    if node["Node Type"] == "Recursive Union":
+                        for step in _nodes(node["Plans"][1]):
+                            if step.get("Relation Name") == "rebac_rebacresource":
+                                assert "id =" in step.get("Index Cond", ""), (
+                                    "recursive metadata must probe its primary key",
+                                    step,
+                                )
+                for node in candidates(plan["Plan"]):
+                    if node.get("Relation Name") == "rebac_rebacresource":
+                        condition = node.get("Index Cond", "")
+                        assert "id =" in condition or all(
+                            field in condition for field in ("resource_type", "resource_id")
+                        ), (
+                            "candidate metadata must probe the registry identity, not rescan it",
+                            node,
+                        )
+        return execute(sql, params, many, context)
+
+    with transaction.atomic():
+        local.write_relationships(facts)
+        model.objects.all().delete()
+        RebacResource.objects.all().delete()
+        with connection.cursor() as cursor:
+            for table in (model._meta.db_table, "rebac_rebacresource"):
+                cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+        local.write_relationships(facts)
+        with connection.execute_wrapper(guard):
+            answer = local.check_access(
+                subject=SubjectRef.of("auth/user", "1"),
+                action="read",
+                resource=ObjectRef("cost/doc", "one"),
+            )
+        assert (answer.result.value, answer.conditional_on) == ("CONDITIONAL_PERMISSION", ("on",))
+    assert plans, "must preflight the caveat-instance selection"

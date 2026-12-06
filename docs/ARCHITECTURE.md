@@ -1178,9 +1178,37 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-Within each snapshot batch, subjects sharing every other identity field use one
-membership predicate. The two ends are never matched as independent sets, and
-the rows are still locked in binary identity order.
+The write owner acquires tuple locks once, in binary wire-identity order, and
+captures stored before-values in that existing-row read. Each locked lookup uses
+equal lower/upper bounds on the complete native key, in key order, without
+joining the registry identity table. The capture index and its bounds prefix
+that key with `Length(relation)`. This redundant expression changes
+no identity comparison, but makes the short read/FK indexes ineligible for a
+partial range followed by filtering and sorting. Migration 0013 adds the two capture
+indexes; it retains the existing unique constraints and read/FK indexes.
+After model saves and their signals, bounded `UNION ALL` batches reload stored
+after-values while the transaction still holds those tuple locks. Each arm is one
+ordered complete-key lookup. On SQLite, which prohibits ordered UNION arms, that
+lookup selects the primary key in a scalar subquery before reading its row. An
+outer primary-key membership list could become a table scan at empty estimates.
+Registry reference resolution likewise unions individual type/id probes. Each after-image reads the stored type
+and id together through a scalar primary-key lookup for each endpoint, then
+rechecks the complete returned wire identity against the requested identities. The
+two ends are never matched as independent sets, and registry ids never decide
+lock order. Revoke and cleanup retain their binary ordered captures, locking only
+relationship rows. Their wire metadata uses scalar primary-key lookups, avoiding
+joined identity-table scans. Partial type/id filters use scalar or existential
+registry lookups; they do not introduce metadata joins into the capture.
+Caveat-instance preparation and residual candidate reads use the same
+layout-owned identity-probe projection:
+registry wire fields are scalar primary-key lookups from each tuple, so empty-table
+estimates cannot turn its disjunctions into repeated scans of the identity table.
+Recursive frontier joins keep their separate indexed entering-edge projection.
+On PostgreSQL, its upper-bound step also reads resource metadata through scalar
+primary-key probes, so zero estimates cannot put an identity-table scan inside
+each edge. Native subject, relation and qualifier predicates still bound the hop.
+The expiry test stays dependent on the frontier too: empty estimates must not
+drive a deep chain from the expiry index's broad NULL range.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,

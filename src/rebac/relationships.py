@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from itertools import batched
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from django.db import connections, models, router
-from django.db.models import Q, QuerySet
+from django.db.models import QuerySet
 from django.db.models.functions import Collate
 
 from .resources import model_for_subject_type, stores_rows
-from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
+from .types import ObjectRef, RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
+
+if TYPE_CHECKING:
+    from .models.relationship import RelationshipQuerySet, RelationshipRegistryQuerySet
 
 _IDENTITY_FIELDS = (
     "resource_type",
@@ -24,18 +27,24 @@ _IDENTITY_FIELDS = (
 
 
 def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
-    return {
-        "resource_type": tuple_.resource.resource_type,
-        "resource_id": tuple_.resource.resource_id,
-        "relation": tuple_.relation,
-        "subject_type": tuple_.subject.subject_type,
-        "subject_id": tuple_.subject.subject_id,
-        "optional_subject_relation": tuple_.subject.optional_relation,
-    }
+    from .models.relationship import _wire_identity
+
+    return _wire_identity(tuple_)
 
 
-def _capture(rows: QuerySet[Any]) -> list[Any]:
-    from .models.relationship import _REGISTRY_WIRE_FIELD_MAP, RelationshipRegistry
+def _stored_tuple(row: dict[str, Any]) -> RelationshipTuple:
+    return RelationshipTuple(
+        ObjectRef(row["resource_type"], row["resource_id"]),
+        row["relation"],
+        SubjectRef.of(row["subject_type"], row["subject_id"], row["subject_relation"]),
+        caveat_name=row["caveat_name"],
+        caveat_context=row["caveat_context"],
+        expires_at=row["expires_at"],
+    )
+
+
+def _capture(rows: QuerySet[Any]) -> list[tuple[int, RelationshipTuple]]:
+    from .models.relationship import WIRE_PROJECTION_FIELDS
 
     # Batch boundaries and row locks must share one order. A locale collation
     # can reverse two identities that fall on opposite sides of a batch.
@@ -44,17 +53,16 @@ def _capture(rows: QuerySet[Any]) -> list[Any]:
         "sqlite": "BINARY",
         "mysql": "utf8mb4_0900_bin",
     }[connections[rows.db].vendor]
-    fields = (
-        [_REGISTRY_WIRE_FIELD_MAP.get(field, field) for field in _IDENTITY_FIELDS]
-        if issubclass(rows.model, RelationshipRegistry)
-        else _IDENTITY_FIELDS
+    fields = (*_IDENTITY_FIELDS[:-1], "subject_relation")
+    projected = (
+        cast(Any, rows).wire_projection(identity_probes=True).values("pk", *WIRE_PROJECTION_FIELDS)
     )
-    # RelationshipRegistry's manager already joins both identity foreign keys.
-    return list(
-        rows.order_by(*(Collate(field, collation) for field in fields)).select_for_update(
-            of=("self",)
-        )
-    )
+    return [
+        (row["pk"], _stored_tuple(row))
+        for row in projected.order_by(
+            *(Collate(field, collation) for field in fields)
+        ).select_for_update(of=("self",))
+    ]
 
 
 def _identity_order(tuple_: RelationshipTuple) -> tuple[bytes, ...]:
@@ -70,26 +78,23 @@ def _metadata(row: Any) -> dict[str, Any]:
 
 
 def _snapshots(
-    manager: QuerySet[Any], tuples: list[RelationshipTuple]
-) -> dict[tuple[str, ...], Any]:
-    """Bound OR expressions and parameters; capture each batch in one statement."""
+    manager: RelationshipQuerySet | RelationshipRegistryQuerySet, tuples: list[RelationshipTuple]
+) -> dict[tuple[str, ...], RelationshipTuple]:
+    """Read after-images in bounded batches; the write owner already holds locks."""
     stored = {}
     ordered = sorted(tuples, key=_identity_order)
-    fields = tuple(field for field in _IDENTITY_FIELDS if field != "subject_id")
-    for batch in batched(ordered, 100, strict=False):
-        # A grant to many subjects repeats the resource and subject shape.
-        # Factor only identical other fields: independent IN lists for both
-        # ends would also capture relationships the caller did not name.
-        groups: dict[tuple[str, ...], list[str]] = {}
-        for tup in batch:
-            identity = _identity(tup)
-            group = tuple(identity[field] for field in fields)
-            groups.setdefault(group, []).append(identity["subject_id"])
-        match = Q()
-        for group, subjects in sorted(groups.items()):
-            match |= Q(**dict(zip(fields, group, strict=True)), subject_id__in=subjects)
-        for row in _capture(manager.filter(match)):
-            stored[tuple(getattr(row, field) for field in _IDENTITY_FIELDS)] = row
+    for batch in batched(ordered, manager._snapshot_batch_size(), strict=False):
+        requested = {tuple(_identity(tuple_).values()) for tuple_ in batch}
+        for row in sorted(
+            (
+                _stored_tuple(manager._snapshot_wire(values))
+                for values in manager._matching_identities(batch, wire=True)
+            ),
+            key=_identity_order,
+        ):
+            key = tuple(_identity(row).values())
+            if key in requested:
+                stored[key] = row
     return stored
 
 
@@ -139,16 +144,13 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     using = router.db_for_write(model)
     alias = _audit_alias(using)
     with transaction.atomic(using=using):
-        manager = model.objects.using(using)
-        before = _snapshots(manager, rows)
-        zookie = backend().write_relationships(rows)
+        manager = model.objects.get_queryset().using(using)
+        before: dict[tuple[str, ...], dict[str, Any]] = {}
+        zookie = backend().write_relationships(rows, _before=before)
         after = _snapshots(manager, rows)
         _audit_rows(
             PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
-            (
-                (stored, _metadata(before[key]) if key in before else None, _metadata(stored))
-                for key, stored in after.items()
-            ),
+            ((stored, before.get(key), _metadata(stored)) for key, stored in after.items()),
             using=alias,
         )
     record_zookie(zookie)
@@ -166,11 +168,11 @@ def _delete_relationships(lookups: dict[str, Any], delete: Any) -> Zookie:
     using = router.db_for_write(model)
     alias = _audit_alias(using)
     with transaction.atomic(using=using):
-        captured = _capture(model.objects.using(using).filter(**lookups))
+        captured = _capture(model.objects.get_queryset().using(using)._identity_filter(lookups))
         zookie: Zookie = delete()
         _audit_rows(
             PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-            ((row, _metadata(row), None) for row in captured),
+            ((row, _metadata(row), None) for _, row in captured),
             using=alias,
         )
     record_zookie(zookie)
@@ -249,7 +251,7 @@ def _delete_audited(
         for batch in batched(captured, max(1, size), strict=False):
             deleted, labels = (
                 rows.model._default_manager.using(rows.db)
-                .filter(pk__in=[row.pk for row in batch])
+                .filter(pk__in=[pk for pk, _ in batch])
                 .delete()
             )
             total += deleted
@@ -257,7 +259,7 @@ def _delete_audited(
                 counts[label] = counts.get(label, 0) + count
         _audit_rows(
             PermissionAuditEvent.KIND_RELATIONSHIP_REVOKE,
-            ((row, _metadata(row), None) for row in captured),
+            ((row, _metadata(row), None) for _, row in captured),
             using=alias,
             actor=actor,
         )

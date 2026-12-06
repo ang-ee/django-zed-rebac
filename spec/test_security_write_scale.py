@@ -183,14 +183,21 @@ def test_overlapping_touch_batches_lock_in_identity_order(record_property):
 @pytest.mark.slow
 @pytest.mark.contract("WRITE.write-atomic", "AUDIT.follows-transaction", "AUDIT.tier3-mutation")
 @pytest.mark.parametrize("pair", [("B", "a"), ("user_2", "user-1")], ids=["case", "punctuation"])
-def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
+@pytest.mark.parametrize("padding", [99, 199])
+def test_overlapping_touch_batches_use_binary_collation(pair, padding, record_property):
     first, second = sorted(pair, key=lambda value: value.encode("utf-8"))
-    # Writer 0 locks `first` in its first batch and `second` in its next.
+    # Exercise both the 100- and 200-identity boundaries. Writer 0 locks
+    # `first` in its first batch and `second` in its next at that boundary.
     # Writer 1 has both in its first batch. A locale ORDER BY can lock
     # `second` before `first`, forming a cycle across the batch boundary.
     subjects = [
-        [first, second, *(f"0{i:03}" for i in range(99)), *(f"z0{i:03}" for i in range(99))],
-        [first, second, *(f"z1{i:03}" for i in range(198))],
+        [
+            first,
+            second,
+            *(f"0{i:03}" for i in range(padding)),
+            *(f"z0{i:03}" for i in range(padding)),
+        ],
+        [first, second, *(f"z1{i:03}" for i in range(2 * padding))],
     ]
 
     def tuples(ids):
@@ -257,8 +264,10 @@ def test_overlapping_touch_batches_use_binary_collation(pair, record_property):
             for ids in subjects:
                 write_relationships(tuples(reversed(ids)))
             record_property("spec.writer_overlap", "serialized: backend has no row locks")
-        assert model.objects.count() == 398
+        identities = len(set(subjects[0] + subjects[1]))
+        touched = sum(len(ids) for ids in subjects)
+        assert model.objects.count() == identities
         events = PermissionAuditEvent.objects.filter(kind="rel.grant")
-        assert events.count() == 798
-        assert events.filter(before__isnull=False).count() == 400
-        assert events.values("target_repr").distinct().count() == 398
+        assert events.count() == identities + touched
+        assert events.filter(before__isnull=False).count() == touched
+        assert events.values("target_repr").distinct().count() == identities
