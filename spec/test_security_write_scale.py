@@ -214,9 +214,9 @@ def test_overlapping_touch_batches_use_binary_collation(
     pair, padding, record_property, audit_enabled
 ):
     first, second = sorted(pair, key=lambda value: value.encode("utf-8"))
-    # Exercise both the 100- and 200-identity boundaries. Writer 0 locks
-    # `first` in its first batch and `second` in its next at that boundary.
-    # Writer 1 has both in its first batch. A locale ORDER BY can lock
+    # The existing-row lock pass uses batches of at most 100. Writer 0
+    # separates `first` and `second` at its 100th or 200th identity; writer 1
+    # has both in its first batch. A locale ORDER BY can lock
     # `second` before `first`, forming a cycle across the batch boundary.
     subjects = [
         [
@@ -396,3 +396,127 @@ def test_delete_racing_touch_keeps_identity_lock_order(operation, audit_enabled,
         events = PermissionAuditEvent.objects
         assert events.filter(kind="rel.grant").count() == (101 if audit_enabled else 0)
         assert events.filter(kind="rel.revoke").count() == (101 if audit_enabled else 0)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("WRITE.touch-lock-order", "WRITE.write-atomic", "AUDIT.follows-transaction")
+def test_new_before_existing_touch_batches_serialize(record_property):
+    """A shared existing tuple serializes a batch before an earlier new insert."""
+    if not connection.features.has_select_for_update:
+        pytest.skip("Concurrent relationship row locks require PostgreSQL")
+
+    def tuple_for(doc, person):
+        return RelationshipTuple(
+            ObjectRef("spec/doc", doc), "viewer", SubjectRef.of("spec/person", person)
+        )
+
+    new, existing = tuple_for("1", "a"), tuple_for("1", "b")
+    # Intern every registry endpoint first. An endpoint insert must not hide
+    # the relationship race by serializing the writers on RebacResource.
+    auxiliary = tuple_for("2", "a")
+    with security_world(ZED):
+        write_relationships([existing, auxiliary])
+        first_written, second_started, second_finished = Event(), Event(), Event()
+        table = active_relationship_model()._meta.db_table
+
+        def first():
+            from django.db import transaction
+
+            db = connections["default"]
+            try:
+                with transaction.atomic():
+                    write_relationships([new, existing])
+                    first_written.set()
+                    assert second_started.wait(timeout=10)
+                    # Let the second writer reach the database while X is
+                    # uncommitted. Both the row-lock wait and the broken unique
+                    # insert wait remain blocked until this transaction commits.
+                    second_finished.wait(timeout=1)
+            finally:
+                first_written.set()
+                db.close()
+
+        def second():
+            db = connections["default"]
+
+            def entering(execute, sql, params, many, context):
+                if table in sql and ("FOR UPDATE" in sql or sql.startswith("INSERT")):
+                    second_started.set()
+                return execute(sql, params, many, context)
+
+            try:
+                assert first_written.wait(timeout=10)
+                with db.execute_wrapper(entering):
+                    write_relationships([new, existing])
+            finally:
+                second_finished.set()
+                db.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(first), pool.submit(second)]
+            for job in jobs:
+                job.result(timeout=30)
+        assert active_relationship_model().objects.count() == 3
+        events = PermissionAuditEvent.objects.filter(kind="rel.grant")
+        assert events.count() == 6
+        record_property("spec.existing_before_images", events.filter(before__isnull=False).count())
+        record_property("spec.writer_overlap", "new a precedes existing b; both writers commit")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.contract("WRITE.write-atomic", "AUDIT.tier3-mutation", "AUDIT.follows-transaction")
+@pytest.mark.parametrize("change", ["metadata", "replace", "move"])
+def test_touch_rereads_later_identity_after_save_hook(change):
+    """Earlier saves may change a later tuple's values, identity or primary key."""
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from django.db.models.signals import post_save
+
+    first, later = [
+        RelationshipTuple(
+            ObjectRef("spec/doc", "1"), "viewer", SubjectRef.of("spec/person", person)
+        )
+        for person in ("a", "b")
+    ]
+    changed = replace(later, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
+    schema = "use expiration\n" + ZED.replace(
+        "relation viewer: spec/person",
+        "relation viewer: spec/person | spec/person with expiration\n"
+        "    relation other: spec/person",
+    )
+    with security_world(schema):
+        write_relationships([first, later])
+        model = active_relationship_model()
+        first_pk = model.objects.get(subject_type="spec/person", subject_id="a").pk
+        called = False
+
+        def change_later(sender, instance, **kwargs):
+            nonlocal called
+            if instance.pk != first_pk or called:
+                return
+            called = True
+            if change == "replace":
+                delete_relationships(
+                    RelationshipFilter(resource_type="spec/doc", resource_id="1", subject_id="b")
+                )
+            elif change == "move":
+                row = model.objects.get(subject_type="spec/person", subject_id="b")
+                row.relation = "other"
+                row.save(update_fields=["relation"])
+            write_relationships([changed])
+
+        post_save.connect(change_later, sender=model, weak=False)
+        try:
+            write_relationships([first, later])
+        finally:
+            post_save.disconnect(change_later, sender=model)
+        assert called
+        stored = model.objects.get(relation="viewer", subject_type="spec/person", subject_id="b")
+        assert stored.expires_at is None
+        event = PermissionAuditEvent.objects.filter(
+            kind="rel.grant", target_repr=str(later)
+        ).latest("pk")
+        assert event.before["expires_at"] == changed.expires_at.isoformat()
+        assert event.after["expires_at"] is None
+        assert model.objects.count() == (3 if change == "move" else 2)

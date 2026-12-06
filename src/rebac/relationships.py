@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from itertools import batched
 from typing import TYPE_CHECKING, Any, cast
 
@@ -11,19 +11,10 @@ from django.db.models import QuerySet
 from django.db.models.functions import Collate
 
 from .resources import model_for_subject_type, stores_rows
-from .types import ObjectRef, RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
+from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
 
 if TYPE_CHECKING:
     from .models.relationship import RelationshipQuerySet, RelationshipRegistryQuerySet
-
-_IDENTITY_FIELDS = (
-    "resource_type",
-    "resource_id",
-    "relation",
-    "subject_type",
-    "subject_id",
-    "optional_subject_relation",
-)
 
 
 def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
@@ -32,37 +23,26 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
     return _wire_identity(tuple_)
 
 
-def _stored_tuple(row: dict[str, Any]) -> RelationshipTuple:
-    return RelationshipTuple(
-        ObjectRef(row["resource_type"], row["resource_id"]),
-        row["relation"],
-        SubjectRef.of(row["subject_type"], row["subject_id"], row["subject_relation"]),
-        caveat_name=row["caveat_name"],
-        caveat_context=row["caveat_context"],
-        expires_at=row["expires_at"],
-    )
+def _binary_order(using: str) -> tuple[Collate, ...]:
+    from .models.relationship import WIRE_IDENTITY_FIELDS
+
+    collation = {"postgresql": "C", "sqlite": "BINARY", "mysql": "utf8mb4_0900_bin"}[
+        connections[using].vendor
+    ]
+    fields = (*WIRE_IDENTITY_FIELDS[:-1], "subject_relation")
+    return tuple(Collate(field, collation) for field in fields)
 
 
 def _capture(rows: QuerySet[Any], *, metadata: bool = True) -> list[Any]:
-    from .models.relationship import WIRE_PROJECTION_FIELDS
+    from .models.relationship import WIRE_PROJECTION_FIELDS, _tuple_of
 
-    # Batch boundaries and row locks must share one order. A locale collation
-    # can reverse two identities that fall on opposite sides of a batch.
-    collation = {
-        "postgresql": "C",
-        "sqlite": "BINARY",
-        "mysql": "utf8mb4_0900_bin",
-    }[connections[rows.db].vendor]
-    fields = (*_IDENTITY_FIELDS[:-1], "subject_relation")
     projected = (
         cast(Any, rows).wire_projection(identity_probes=True).values("pk", *WIRE_PROJECTION_FIELDS)
     )
-    locked = projected.order_by(*(Collate(field, collation) for field in fields)).select_for_update(
-        of=("self",)
-    )
+    locked = projected.order_by(*_binary_order(rows.db)).select_for_update(of=("self",))
     if not metadata:
         return list(locked.values_list("pk", flat=True))
-    return [(row["pk"], _stored_tuple(row)) for row in locked]
+    return [(row["pk"], _tuple_of(row)) for row in locked]
 
 
 def _identity_order(tuple_: RelationshipTuple) -> tuple[bytes, ...]:
@@ -78,15 +58,24 @@ def _metadata(row: Any) -> dict[str, Any]:
 
 
 def _snapshots(
-    manager: RelationshipQuerySet | RelationshipRegistryQuerySet, tuples: list[RelationshipTuple]
+    manager: RelationshipQuerySet | RelationshipRegistryQuerySet,
+    tuples: list[RelationshipTuple],
+    refs: Mapping[tuple[str, str], int],
 ) -> dict[tuple[str, ...], RelationshipTuple]:
     """Read after-images in bounded batches; the write owner already holds locks."""
+    from .models.relationship import _tuple_of
+
     stored = {}
     ordered = sorted(tuples, key=_identity_order)
     for batch in batched(ordered, manager._snapshot_batch_size(), strict=False):
         requested = {tuple(_identity(tuple_).values()) for tuple_ in batch}
         for row in sorted(
-            (_stored_tuple(values) for values in manager._snapshot_rows(batch)),
+            (
+                _tuple_of(values)
+                for values in manager._identity_rows(batch, refs).wire_projection(
+                    identity_probes=True
+                )
+            ),
             key=_identity_order,
         ):
             key = tuple(_identity(row).values())
@@ -147,9 +136,12 @@ def write_relationships(writes: Iterable[RelationshipTuple]) -> Zookie:
     with transaction.atomic(using=using):
         manager = model.objects.get_queryset().using(using)
         before: dict[tuple[str, ...], dict[str, Any]] = {}
-        zookie = backend().write_relationships(rows, _before=before if auditing else None)
+        refs: dict[tuple[str, str], int] = {}
+        zookie = backend().write_relationships(
+            rows, _before=before if auditing else None, _resolved_refs=refs if auditing else None
+        )
         if auditing:
-            after = _snapshots(manager, rows)
+            after = _snapshots(manager, rows, refs)
             _audit_rows(
                 PermissionAuditEvent.KIND_RELATIONSHIP_GRANT,
                 ((stored, before.get(key), _metadata(stored)) for key, stored in after.items()),

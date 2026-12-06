@@ -1,6 +1,7 @@
 """Write identity probes must stay bounded after empty-table ANALYZE."""
 
 import json
+import re
 
 import pytest
 from django.db import connection, transaction
@@ -24,6 +25,34 @@ def _nodes(node):
     yield node
     for child in node.get("Plans", ()):
         yield from _nodes(child)
+
+
+def _identity_probe(node):
+    """Validate the index node and its exact key terms, not substrings."""
+    index = node.get("Index Name", "")
+    condition = node.get("Index Cond", "")
+    condition = re.sub(r"::[a-zA-Z_][a-zA-Z0-9_]*", "", condition)
+    condition = condition.replace("(", "").replace(")", "")
+    assert node["Node Type"] in {"Index Scan", "Index Only Scan", "Bitmap Index Scan"}, node
+    if index == "rebac_rebacresource_pkey":
+        assert re.search(r"(?<![\w])id\s*=", condition), node
+    else:
+        assert index == "rebac_resource_uniq", node
+        for field in ("resource_type", "resource_id"):
+            assert re.search(rf"(?<![\w]){field}\s*=", condition), node
+
+
+def _capture_probe(node, native_fields):
+    assert node["Node Type"] in {"Index Scan", "Index Only Scan", "Bitmap Index Scan"}, node
+    assert node.get("Index Name") in {"rebac_rel_capture_idx", "rebac_reg_rel_capture_idx"}, node
+    bounds = re.findall(r"ROW\((.*?)\)\s*[<>]=\s*ROW\(", node.get("Index Cond", ""))
+    assert len(bounds) == 2, node
+    for bound in bounds:
+        columns = bound.split(",")
+        assert len(columns) == len(native_fields) + 1, node
+        assert "length(" in columns[0], node
+        for column, field in zip(columns[1:], native_fields, strict=True):
+            assert re.search(rf"(?<![\w]){field}(?![\w])", column), node
 
 
 @pytest.mark.parametrize("storage", ["registry", "denormalized"])
@@ -107,17 +136,35 @@ def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statis
                         node["Node Type"] == "Seq Scan"
                         and table in {model._meta.db_table, "rebac_rebacresource"}
                     ), ("capture must probe identities, not scan a table", node)
-                    if index.endswith("_pkey"):
-                        assert "id =" in condition, ("metadata must probe its primary key", node)
-                    elif index.startswith("rebac_resource_"):
-                        assert all(
-                            field in condition for field in ("resource_type", "resource_id")
-                        ), ("registry resolution must probe both identity fields", node)
-                    elif index and not index.endswith("_pkey"):
-                        assert all(field in condition for field in native_fields), (
-                            "capture must probe the complete native identity",
-                            node,
-                        )
+                    if table == "rebac_rebacresource" or index == "rebac_resource_uniq":
+                        if index:
+                            _identity_probe(node)
+                    elif index.endswith("_pkey"):
+                        assert re.search(r"(?<![\w])id\s*=", condition), node
+                    elif index:
+                        _capture_probe(node, native_fields)
+                # A locking output subplan must consume an already sorted
+                # input. A second outer sort is harmless; locking below the
+                # first binary sort is not.
+                for node in _nodes(plan["Plan"]):
+                    locking_output = any(
+                        child.get("Parent Relationship") == "SubPlan"
+                        and any(part["Node Type"] == "LockRows" for part in _nodes(child))
+                        for child in node.get("Plans", ())
+                    )
+                    if locking_output:
+                        inputs = [
+                            part
+                            for child in node.get("Plans", ())
+                            if child.get("Parent Relationship") not in {"InitPlan", "SubPlan"}
+                            for part in _nodes(child)
+                        ]
+                        assert any(
+                            part["Node Type"] == "Sort"
+                            and len(part["Sort Key"]) == 6
+                            and all('COLLATE "C"' in key for key in part["Sort Key"])
+                            for part in inputs
+                        ), ("row locks must consume the binary-sorted input", node)
                 cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
                 plan = cursor.fetchone()[0][0]
                 plans[key] = plan
@@ -128,9 +175,22 @@ def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statis
                 for node in _nodes(plan["Plan"])
                 if "Scan" in node["Node Type"]
             )
-            # At most 200 tuples / 400 reference identities per statement. This
-            # counts bitmap and heap visits separately and is independent of time.
-            assert visits <= 3_200, ("identity batch visited unrelated rows", visits, plan)
+            # A single-row lookup must not walk the 3,000 seeded rows.
+            # Count bounded probe executions from plan nodes; batch statements
+            # retain their existing aggregate bound, independent of SQL text.
+            units = sum(
+                node.get("Actual Loops", 0)
+                for node in _nodes(plan["Plan"])
+                if node.get("Index Name")
+                in {"rebac_rel_capture_idx", "rebac_reg_rel_capture_idx", "rebac_resource_uniq"}
+            )
+            visit_limit = min(3_200, max(50, 16 * units))
+            assert visits <= visit_limit, (
+                "identity probe visited unrelated rows",
+                visits,
+                visit_limit,
+                plan,
+            )
             buffers = plan["Plan"].get("Shared Hit Blocks", 0) + plan["Plan"].get(
                 "Shared Read Blocks", 0
             )
@@ -205,9 +265,9 @@ def test_capture_probes_with_zero_statistics(settings, tmp_path, storage, statis
                 delete_relationships(RelationshipFilter(resource_type="cost/group"))
             assert model.objects.count() == 0
     assert any("FOR UPDATE" in sql for sql in plans), "must exercise ordered TOUCH locks"
-    assert any("UNION ALL" in sql and "caveat_context" in sql for sql in plans), (
-        "must exercise batched stored after-images"
-    )
+    assert any(
+        "caveat_context" in sql and "FOR UPDATE" not in sql and "touch\n" in sql for sql in plans
+    ), "must exercise batched stored after-images"
 
 
 @pytest.mark.parametrize("kind", ["arrows", "sets"])
@@ -278,19 +338,10 @@ def test_caveat_candidates_probe_registry_identities(settings, tmp_path, kind):
                     if node["Node Type"] == "Recursive Union":
                         for step in _nodes(node["Plans"][1]):
                             if step.get("Relation Name") == "rebac_rebacresource":
-                                assert "id =" in step.get("Index Cond", ""), (
-                                    "recursive metadata must probe its primary key",
-                                    step,
-                                )
+                                _identity_probe(step)
                 for node in candidates(plan["Plan"]):
                     if node.get("Relation Name") == "rebac_rebacresource":
-                        condition = node.get("Index Cond", "")
-                        assert "id =" in condition or all(
-                            field in condition for field in ("resource_type", "resource_id")
-                        ), (
-                            "candidate metadata must probe the registry identity, not rescan it",
-                            node,
-                        )
+                        _identity_probe(node)
         return execute(sql, params, many, context)
 
     with transaction.atomic():
@@ -364,10 +415,7 @@ def test_nested_lower_bound_probes_registry_identities(settings, tmp_path):
             # entire identity primary-key index for a seed or point read.
             for node in _nodes(plan["Plan"]):
                 if node.get("Relation Name") == "rebac_rebacresource":
-                    condition = node.get("Index Cond", "")
-                    assert "id =" in condition or all(
-                        field in condition for field in ("resource_type", "resource_id")
-                    ), ("lower-bound metadata must probe a complete identity key", node)
+                    _identity_probe(node)
         return execute(sql, params, many, context)
 
     with transaction.atomic():

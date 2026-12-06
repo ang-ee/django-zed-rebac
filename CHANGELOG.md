@@ -3,33 +3,42 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [0.42.1]
+## [0.42.1] — 2026-12-06
 
 ### Fixed
 
-- **#113 — stale PostgreSQL statistics.** Relationship captures and TOUCH
-  lookups probe the complete native identity even when the tables were analyzed
-  empty before a large transaction. Locks remain in binary wire-identity order.
-  Bounded stored after-image batches reuse their resolved Django probe structure;
-  model saves/signals, exact identity rechecks and atomic audit metadata remain
-  intact. Registry reference resolution shares complete type/id probes over
-  bounded constant input-key tables.
-- Registry lower-bound seeds and point reads use bounded identity metadata
-  probes. PostgreSQL recursion carries native registry keys for both bounds,
-  keeping subject, relation and qualifier predicates indexable. The layout owns
-  the internal `_wire_entering()` step and declares its frontier columns.
-- Revoke and cleanup retain ordered relationship-only locks, with native endpoint
-  filters and scalar metadata probes instead of repeated joined identity scans.
-  Audit-off operations still delete captured keys in bounded batches and make
-  one audit decision per operation. Zero-statistics EXPLAIN guards cover writes,
-  cleanup, caveat candidates and nested lower-bound reads.
+- **Bulk relationship writes no longer go quadratic on PostgreSQL when
+  statistics say the tables are empty (#113).** This happened after a table was
+  emptied and autovacuum analyzed it: each batch of a large write then scanned
+  the whole relationship table. Writes, TOUCH, revoke and cleanup now probe
+  complete identity keys whatever the statistics say. Locks keep their binary
+  identity order: existing rows are locked in batches of 100 before any insert.
+  Two writers whose batches overlap therefore still serialize instead of failing
+  on the unique constraint.
+- Registry permission checks that start from a nested group (lower-bound seeds
+  and point reads) look up identities by key under the same stale statistics. A
+  2,000-member nested check went from 5.4 s to 0.2 s in the reproduction.
+- `EXPLAIN` guards now cover writes, cleanup, caveat candidates and nested
+  lower-bound reads, starting from emptied and analyzed tables.
+
+### Known cost
+
+- PostgreSQL registry TOUCH builds more queries per batch. Two alternating
+  local measurements of 10,000 tuples averaged 1.3× the elapsed time of 0.42.0.
+  Write and cleanup are on par, and statement counts are lower. SQLite write
+  and TOUCH are within 1.1× of 0.42.0 on both layouts.
 
 ### Upgrading
 
-Migration **0013** adds a capture index to each relationship layout, retaining
-existing unique constraints and read/FK indexes. Budget index-build time and disk
-space. Ordinary index creation **blocks writers until the migration commits**;
-schedule it with that locking requirement in mind.
+- Migration **0013** adds one capture index to each relationship layout.
+  - **Cost:** budget index build time and disk space. The index adds write
+    maintenance, and the existing unique constraints stay.
+  - **Locking:** ordinary index creation blocks writers until the migration
+    commits. On large PostgreSQL tables, an operator can build the same index
+    with `AddIndexConcurrently` in a non-atomic migration instead.
+- MariaDB has no expression indexes: Django skips these with `models.W043`, and
+  the plan guarantee covers PostgreSQL only. MySQL plans were not verified for
+  this release.
 
 ## [0.42.0] — 2026-12-05
 

@@ -1199,35 +1199,46 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-The write owner acquires tuple locks once, in binary wire-identity order, and
-captures stored before-values in that existing-row read. Each locked lookup uses
-equal lower/upper bounds on the complete native key, without
-joining the registry identity table. The capture index and its bounds prefix
-that key with `Length(relation)`. This redundant expression changes
-no identity comparison, but makes the short read/FK indexes ineligible for a
-partial range followed by filtering and sorting. Migration 0013 adds the two capture
-indexes; it retains the existing unique constraints and read/FK indexes.
-The lock owner prepares the resolved Django query once per operation and binds
-fresh bounds for each tuple. Its ordering uses the capture index's expression
-prefix; the equal bounds already fix every suffix column. It reuses no results
-or compiled SQL, and saves and hooks still run between individual ordered locks.
-After model saves and their signals, bounded `UNION ALL` batches reload stored
-after-values while the transaction still holds those tuple locks. Each batch
-reuses its resolved Django point-query structure, binding literal complete-key
-bounds per arm. Correlated row bounds can instead choose a broad bitmap index
-walk under emptied-table estimates, even with all fields in the index condition.
-A native-row CTE collects the bounded UNION; endpoint metadata is projected
-outside it, so those scalar lookup definitions compile once per batch. On SQLite
-the ordered lookup sits inside a scalar primary-key subquery because ordered
-UNION arms are unsupported. Field converters decode stored metadata.
-An outer primary-key membership list could become a table scan at empty estimates.
-Registry reference resolution shares a scalar type/id probe over bounded
-constant input rows, returning the actual stored type/id spelling with its key.
-Each after-image reads the stored type and id together through
-a scalar primary-key lookup for each endpoint, then rechecks the complete returned
-wire identity against the requested identities. The
-two ends are never matched as independent sets, and registry ids never decide
-lock order. Revoke and cleanup retain their binary ordered captures, locking only
+The write owner first locks all existing tuples in binary wire-identity order,
+in batches of at most 100, before any insert or registry upsert. Each batch
+selects bounded native rows through complete-key probes and orders their stored
+wire identities under the same binary collation as cleanup and revoke. On
+PostgreSQL, an ordered input with an explicit batch limit is followed by scalar
+primary-key row locks; the limit prevents locking projections from moving below
+the sort. A flat primary-key membership selection can still scan the entire
+outer relationship table at zero estimates, so it cannot own this lock pass. This
+serializes overlapping batches even when a new tuple sorts before their shared
+existing row. SQLite has no row locks and omits this lock-only pass.
+After registry upserts, the per-tuple read runs again: it must see tuples another
+writer committed while the initial pass waited. Stored before-values come from
+this read. For an already locked tuple, its transaction-local primary key gives
+a cheaper fresh lookup; its complete native identity is checked again. A miss or
+changed identity falls back to the complete-key probe. No row values are reused:
+saves and consumer hooks still run between those per-tuple reads and may replace
+a later row.
+PostgreSQL probes use equal lower/upper bounds on the complete native key,
+prefixed by `Length(relation)`. This redundant expression changes no identity
+comparison but excludes partial read/FK index ranges. `LIMIT 1` is load-bearing:
+PostgreSQL estimates row-range selectivity from the length prefix, so the limit
+makes the complete capture index attractive over a broad bitmap walk.
+Migration 0013 adds the capture indexes while retaining existing uniqueness and
+read/FK indexes. SQLite uses complete unique-key equalities instead.
+The owner prepares the resolved columns, bounds and ordering once per operation
+or batch, then binds fresh keys. It retains transaction-local identity keys,
+never row metadata or compiled SQL.
+After saves and signals, bounded batches reload stored after-values using the
+backend's already resolved registry identities. PostgreSQL retains bounded
+native UNION arms because the outer PK membership shape can scan broadly;
+SQLite uses indexed PK membership with scalar complete-key probes. The shared
+wire projection reads endpoint metadata through scalar primary-key lookups and
+uses normal Django field converters. Returned full wire identities are rechecked
+against the requested identities; the two ends are never independent IN lists.
+The probe's ORDER BY stays unresolved until Django binds its query alias;
+pre-resolving that ordering would accidentally correlate a nested probe to its
+outer table. Registry reference resolution uses complete type/id scalar probes on
+PostgreSQL and factored unique-key equalities on SQLite, returning actual stored
+identity spelling in both cases. Registry ids never determine lock order.
+Revoke and cleanup retain their binary ordered captures, locking only
 relationship rows. Their wire metadata uses scalar primary-key lookups, avoiding
 joined identity-table scans. Partial type/id filters use scalar or existential
 registry lookups; they do not introduce metadata joins into the capture.

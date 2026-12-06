@@ -132,6 +132,20 @@ class RebacResource(models.Model):
         size = min(400, (connections[using].features.max_query_params or 800) // 2)
         result: dict[tuple[str, str], int] = {}
         for batch in batched(sorted(set(pairs)), size, strict=False):
+            if connections[using].vendor == "sqlite":
+                groups: dict[str, list[str]] = {}
+                for type_, id_ in batch:
+                    groups.setdefault(type_, []).append(id_)
+                match = models.Q()
+                for type_, ids in groups.items():
+                    match |= models.Q(resource_type=type_, resource_id__in=ids)
+                result.update(
+                    ((type_, id_), pk)
+                    for type_, id_, pk in manager.filter(match).values_list(
+                        "resource_type", "resource_id", "pk"
+                    )
+                )
+                continue
             keys, selected = constant_rows(
                 cls,
                 ({"_type": type_, "_id": id_} for type_, id_ in batch),
