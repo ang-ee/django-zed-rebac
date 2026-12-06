@@ -3,39 +3,6 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [0.42.1]
-
-### Added
-
-- `REBAC_AUDIT_ENABLED = True` is the master switch for the complete audit trail.
-  Setting it to `False` suppresses every event, including explicit public
-  emissions, bypasses and denials, and skips audit-only metadata capture.
-  Permissions, write gates, relationship lock order and save signals are unchanged.
-  Existing rows are untouched. The switch is read once per owning operation,
-  and again for deferred commit callbacks. `rebac.E030` is inapplicable while off; `rebac.W019` names
-  enabled bypass/denial audit switches that therefore have no effect. Malformed
-  values read as `True` and report `rebac.E028`.
-
-Local statement counts (PostgreSQL 16 registry/client and SQLite denormalized).
-Counts include transaction statements, with fixture setup and teardown excluded.
-The measurement script is maintained separately from the specification suite.
-
-| Operation | 0.42.0 audit on | 0.42.1 audit on | 0.42.1 audit off |
-| --- | --- | --- | --- |
-| PostgreSQL: cleanup of 10,000 tuples | 52 | 52 | 42 |
-| PostgreSQL: TOUCH of 1,000 tuples | 2,035 | 2,035 | 2,024 |
-| SQLite: cleanup of 10,000 tuples | 50 | 50 | 40 |
-| SQLite: TOUCH of 1,000 tuples | 2,024 | 2,024 | 2,013 |
-
-With audit off, both operations issue **zero audit statements**. Cleanup and
-relationship deletes retain the ordered lock read and bounded deletion of the
-captured keys, avoiding deadlocks against concurrent TOUCH. Only the audit
-metadata and inserts are skipped. TOUCH keeps its ordered lock reads and per-row
-mutation/save signals, while dropping the after-snapshot reads and audit insert.
-Audit-on statement counts match 0.42.0. The earlier 0.41.4 cleanup reference below
-was about 7 statements; audit-off cleanup retains the correctness and write-gate
-changes since that release. Shared-server timings are not comparable here.
-
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
@@ -162,6 +129,8 @@ views remain anonymous until it runs. The database migrations require maintenanc
    rows are untouched and may be pruned under the deployment's retention policy,
    for example
    `PermissionAuditEvent.objects.filter(kind="sudo.bypass", occurred_at__lt=cutoff).delete()`.
+   Set `REBAC_AUDIT_ENABLED = False` to turn the library's audit trail off
+   entirely, including relationship, cleanup, policy, bypass and denial rows.
 8. **Back up, stop relationship writers, upgrade and migrate.** Migration 0011
    collapses duplicate identities, retaining the highest write witness (highest
    primary key on ties), then replaces the unique constraints. This can narrow
@@ -319,9 +288,36 @@ views remain anonymous until it runs. The database migrations require maintenanc
 
 ### Added
 
+- `REBAC_AUDIT_ENABLED = True` is the master switch for the complete audit trail.
+  Setting it to `False` suppresses every event, including explicit public
+  emissions, bypasses and denials, and skips audit-only metadata capture.
+  Permissions, write gates, relationship lock order and save signals are unchanged:
+  cleanup and relationship deletes keep the ordered lock read and bounded deletion
+  of the captured keys, so they cannot deadlock against a concurrent TOUCH.
+  Existing rows are untouched. The switch is read once per owning operation, and
+  again for deferred commit callbacks. `rebac.E030` is inapplicable while off;
+  `rebac.W019` names enabled bypass/denial audit switches that therefore have no
+  effect. Malformed values read as `True` and report `rebac.E028`. With audit off,
+  cleanup of 10,000 tuples issues 42 statements instead of 52 on PostgreSQL 16
+  registry with client binding (40 instead of 50 on SQLite denormalized), and
+  TOUCH of 1,000 tuples 2,024 instead of 2,035 (2,013 instead of 2,024), none of
+  them audit statements. These counts include transaction statements; the
+  approximate cleanup figure under "Breaking / Upgrading" does not.
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
+
+### Known issue
+
+- On PostgreSQL, a bulk relationship write in one transaction can become quadratic
+  when the planner's statistics say the relationship tables are empty
+  (`reltuples = 0` after an `ANALYZE` of the emptied tables), and some
+  lower-bound reads slow down under the same statistics. Answers are correct.
+  See issue #113; the fix targets 0.42.1. The case at risk is a large write in
+  one transaction into tables that were already analyzed while empty, for example
+  by autovacuum after a committed delete. Until the fix, `ANALYZE` the
+  relationship tables once the first few thousand relationships are written;
+  inside the same transaction is fine, as it counts that transaction's own rows.
 
 ## [0.41.4] — 2026-12-03
 
