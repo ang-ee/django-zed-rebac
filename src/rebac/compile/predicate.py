@@ -2258,14 +2258,26 @@ class Compiler:
         # looks only at the subject's type, a subject set at its type and
         # relation.  Each test is compiled once and joined with all its shapes,
         # so a recursive arrow stays one reference per level.
+        # Caveat alternatives on the same subject shape share their metadata
+        # predicates too. Repeating scalar registry lookups for each caveat
+        # otherwise makes an ordinary 50-item bulk probe exceed its SQL budget.
+        alternatives: dict[AllowedSubject, set[str]] = {}
+        allowed_subjects = relation.allowed_subjects if only is None else only
+        for allowed in allowed_subjects:
+            shape_key = replace(allowed, with_caveat="")
+            alternatives.setdefault(shape_key, set()).add(allowed.with_caveat)
         shapes: dict[tuple[str, str, str], Q] = {}
-        for allowed in relation.allowed_subjects if only is None else only:
+        for allowed in allowed_subjects:
+            caveats = alternatives.pop(replace(allowed, with_caveat=""), None)
+            if caveats is None:
+                continue
             if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
                 continue
+            names = sorted(caveats)
             shape = Q(
                 subject_type=allowed.type,
                 subject_relation=allowed.relation,
-                caveat_name=allowed.with_caveat,
+                **({"caveat_name": names[0]} if len(names) == 1 else {"caveat_name__in": names}),
             )
             if allowed.wildcard:
                 shape &= Q(subject_id="*")

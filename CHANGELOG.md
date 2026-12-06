@@ -37,8 +37,14 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
     commits. On large PostgreSQL tables, an operator can build the same index
     with `AddIndexConcurrently` in a non-atomic migration instead.
 - MariaDB has no expression indexes: Django skips these with `models.W043`, and
-  the plan guarantee covers PostgreSQL only. MySQL plans were not verified for
-  this release.
+  the plan guarantee covers PostgreSQL only.
+- **MySQL and MariaDB writes are untested in this release.** The test suite
+  runs on PostgreSQL and SQLite; the MySQL job checks only schema generation.
+  Exact deletes and the non-PostgreSQL lock pass now use
+  `pk IN ((SELECT … LIMIT 1), …)`, which MySQL may reject (error 1235). On
+  InnoDB, `FOR UPDATE` locks rows in scan order, so the binary lock-order
+  guarantee holds on PostgreSQL only. Test writes on a staging database before
+  upgrading a MySQL deployment.
 
 ## [0.42.0] — 2026-12-05
 

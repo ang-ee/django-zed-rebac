@@ -3281,7 +3281,10 @@ of items with the same actor, permission and context. Up to 50 lower-bound check
 are columns of one SQL statement over the generation row. The items that
 remain undecided receive upper-bound and depth probes. A batch is split
 when its SQL text exceeds about 64 KB; each predicate retains its actor
-membership inline. Residual evaluation runs for each unresolved item.
+membership inline. Caveat alternatives on the same allowed subject shape share
+one identity predicate and select their caveat names together; scalar registry
+metadata lookups therefore do not repeat once per alternative. Residual
+evaluation runs for each unresolved item.
 
 #### Writes
 

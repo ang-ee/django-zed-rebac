@@ -23,13 +23,14 @@ from typing import Any, Self, cast
 
 from django.db import connections, models, router, transaction
 from django.db.models import F, Q
-from django.db.models.expressions import BaseExpression
+from django.db.models.expressions import BaseExpression, Col
 from django.db.models.fields.tuple_lookups import (
+    Tuple,
     TupleGreaterThanOrEqual,
     TupleLessThanOrEqual,
 )
 from django.db.models.functions import Length
-from django.db.models.lookups import In, IsNull
+from django.db.models.lookups import Exact, In, IsNull
 from django_cte import CTE, with_cte
 
 from ..caveats import instance_key
@@ -199,11 +200,56 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
             )
             for field in key
         )
+        values = (
+            len(str(key["relation"])),
+            *(key[cast(Col, column).target.attname] for column in columns),
+        )
         columns = (Length("relation"), *columns)
-        values = (len(str(key["relation"])), *key.values())
         return self.filter(
             Q(TupleGreaterThanOrEqual(columns, values)) & Q(TupleLessThanOrEqual(columns, values))
         ).order_by(Length("relation"), *key)
+
+    def _probe_column(self, expression: Any, expected: set[str]) -> str:
+        """Validate a resolved native column before preparing a value binding."""
+        if not isinstance(expression, Col):
+            raise RuntimeError("Unexpected prepared identity probe expression")
+        name = expression.target.attname
+        if name not in expected or expression.target is not self.model._meta.get_field(name):
+            raise RuntimeError(f"Unexpected prepared identity probe column: {name}")
+        return name
+
+    def _equality_probe(
+        self, fields: Iterable[str]
+    ) -> Callable[[Mapping[str, str | int]], _RelationshipReferencesQuerySet[T]]:
+        """Bind the validated column names of an owned equality template."""
+        expected = set(fields)
+        where = self.query.where
+        bindings: list[tuple[Exact, str]] = []
+        found: set[str] = set()
+        if where.negated or where.connector != Q.AND:
+            raise RuntimeError("Unexpected prepared identity probe predicate")
+        for child in cast(list[Any], where.children):
+            if not isinstance(child, Exact):
+                raise RuntimeError("Expected equality in prepared identity probe")
+            name = self._probe_column(child.lhs, expected)
+            if name in found:
+                raise RuntimeError(f"Duplicate prepared identity probe column: {name}")
+            found.add(name)
+            bindings.append((child, name))
+        if found != expected:
+            raise RuntimeError("Missing prepared identity probe columns")
+
+        def bind(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
+            bound = self.all()
+            children: list[Any] = []
+            for lookup, name in bindings:
+                fresh = copy(lookup)
+                fresh.rhs = key[name]
+                children.append(fresh)
+            bound.query.where.children = children
+            return bound
+
+        return bind
 
     def _identity_probe(
         self, example: Mapping[str, str | int]
@@ -211,39 +257,61 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
         """Prepare an operation-local Django probe, binding fresh literal bounds.
 
         Reuse only the resolved query structure, never results or compiled SQL.
-        Literal bounds keep the complete ordered index probe even when empty
-        estimates would turn correlated row bounds into a broad bitmap scan.
+        Validate its complete column mapping once; every later value is bound
+        by that column's name, independent of mapping or lookup child order.
         """
         template = self._identity_candidates(example)[:1]
         if connections[self.db].vendor == "sqlite":
-            fields = sorted(example)
-            lookups = template.query.where.children[-len(fields) :]
-
-            def equality(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
-                bound = template.all()
-                fresh = [copy(cast(Any, lookup)) for lookup in lookups]
-                for field, lookup in zip(fields, fresh, strict=True):
-                    lookup.rhs = key[field]
-                bound.query.where.children[-len(fields) :] = fresh
-                return bound
-
-            return equality
-        lower = cast(TupleGreaterThanOrEqual, template.query.where.children[-2])
-        upper = cast(TupleLessThanOrEqual, template.query.where.children[-1])
-        # The equal bounds already fix every native identity column. Ordering
-        # by the capture index's expression prefix is sufficient to retain an
-        # ordered probe; recompiling the fixed suffix adds work for every lock.
-        # Keep ORDER BY unresolved: Django relabels WHERE columns when a probe
-        # becomes a Subquery, but a pre-resolved ordering Col would keep the
-        # outer table alias and accidentally correlate this lookup.
+            return template._equality_probe(example)
+        where = template.query.where
+        if where.negated or where.connector != Q.AND or len(where.children) != 2:
+            raise RuntimeError("Expected two prepared identity probe bounds")
+        bounds: list[
+            tuple[TupleGreaterThanOrEqual | TupleLessThanOrEqual, tuple[tuple[str, bool], ...]]
+        ] = []
+        expected = set(example)
+        kinds = set()
+        for child in cast(list[Any], where.children):
+            if type(child) not in (TupleGreaterThanOrEqual, TupleLessThanOrEqual):
+                raise RuntimeError("Unexpected prepared identity probe bound")
+            lookup = cast(TupleGreaterThanOrEqual | TupleLessThanOrEqual, child)
+            if not isinstance(lookup.lhs, Tuple):
+                raise RuntimeError("Expected tuple columns in prepared identity probe")
+            columns = []
+            for expression in lookup.lhs.get_source_expressions():
+                length = isinstance(expression, Length)
+                if length:
+                    arguments = expression.get_source_expressions()
+                    if len(arguments) != 1:
+                        raise RuntimeError("Unexpected prepared identity probe length")
+                    expression = arguments[0]
+                name = self._probe_column(expression, {"relation"} if length else expected)
+                columns.append((name, length))
+            native = [name for name, length in columns if not length]
+            if (
+                len(native) != len(expected)
+                or set(native) != expected
+                or [column for column in columns if column[1]] != [("relation", True)]
+            ):
+                raise RuntimeError("Incomplete prepared identity probe tuple")
+            kinds.add(type(lookup))
+            bounds.append((lookup, tuple(columns)))
+        if kinds != {TupleGreaterThanOrEqual, TupleLessThanOrEqual} or bounds[0][1] != bounds[1][1]:
+            raise RuntimeError("Mismatched prepared identity probe bounds")
+        # Keep ORDER BY unresolved so Django binds the inner alias when the
+        # probe becomes a Subquery. Equal bounds fix every suffix column.
         template.query.order_by = (Length("relation"),)
 
         def probe(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
             bound = template.all()
-            values = (len(str(key["relation"])), *key.values())
-            bound_lower, bound_upper = copy(lower), copy(upper)
-            bound_lower.rhs = bound_upper.rhs = values
-            cast(Any, bound.query.where).children[-2:] = [bound_lower, bound_upper]
+            children: list[Any] = []
+            for lookup, columns in bounds:
+                fresh = copy(lookup)
+                fresh.rhs = tuple(
+                    len(str(key[name])) if length else key[name] for name, length in columns
+                )
+                children.append(fresh)
+            bound.query.where.children = children
             return bound
 
         return probe
@@ -253,16 +321,12 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
     ) -> Callable[[Mapping[str, str | int], int | None], T | None]:
         locked = self.select_related(None).select_for_update()
         probe = locked._identity_probe(example)
-        by_pk = locked.filter(pk=0).order_by()[:1]
-        pk_lookup = cast(Any, by_pk.query.where.children[-1])
+        pk_name = self.model._meta.pk.attname
+        by_pk = locked.filter(pk=0).order_by()[:1]._equality_probe((pk_name,))
 
         def read(key: Mapping[str, str | int], known_pk: int | None) -> T | None:
             if known_pk is not None:
-                point = by_pk.all()
-                lookup = copy(pk_lookup)
-                lookup.rhs = known_pk
-                point.query.where.children[-1] = lookup
-                row = next(iter(point), None)
+                row = next(iter(by_pk({pk_name: known_pk})), None)
                 # Only the key is remembered, never row values. A preceding
                 # save hook can move/delete/recreate a later identity; fall
                 # back to the complete native probe if the fresh row differs.
