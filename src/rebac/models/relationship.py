@@ -883,23 +883,26 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             return rows.filter(self._native_endpoints(condition))
         return rows
 
-    def _native_endpoints(self, condition: Q) -> Q:
-        """Add complete typed endpoint probes to constant wire seed predicates.
+    def _native_endpoints(self, condition: Q, *, recheck: bool = False) -> Q:
+        """Replace constant wire endpoints with complete typed identity probes.
 
-        The wire predicates remain as exact rechecks. Only conjunctive constant
-        type/id pairs are eligible; disjunctions and negation keep their scope.
+        ``rebac_resource_uniq`` makes each probe imply both wire equalities:
+        they compare the same RebacResource columns and collations. Other
+        predicates, including disjunctions and negation, keep their scope.
         """
         from .resource import RebacResource
 
+        recheck = recheck or condition.negated or condition.connector != Q.AND
         result = condition.copy()
         result.children = [
-            self._native_endpoints(child) if isinstance(child, Q) else child
+            self._native_endpoints(child, recheck=recheck) if isinstance(child, Q) else child
             for child in condition.children
         ]
         if condition.negated or condition.connector != Q.AND:
             return result
         fields = {child[0]: child[1] for child in condition.children if isinstance(child, tuple)}
         for prefix in ("resource", "subject"):
+            names = {f"{prefix}_type", f"{prefix}_id"}
             type_, id_ = fields.get(f"{prefix}_type"), fields.get(f"{prefix}_id")
             constant_id = isinstance(id_, str) or (
                 isinstance(id_, BaseExpression)
@@ -912,6 +915,18 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
                     .filter(resource_type=type_, resource_id=id_)
                     .values("pk")[:1]
                 )
+                if (
+                    not recheck
+                    and sum(
+                        isinstance(child, tuple) and child[0] in names for child in result.children
+                    )
+                    == 2
+                ):
+                    result.children = [
+                        child
+                        for child in result.children
+                        if not (isinstance(child, tuple) and child[0] in names)
+                    ]
                 result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
         return result
 
@@ -925,7 +940,24 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             .filter(resource_type=resource_type, resource_id=resource_id)
             .values("pk")[:1]
         )
-        return rows.filter(resource_fk_id=models.Subquery(point), resource_id=resource_id)
+        rows = rows.filter(resource_fk_id=models.Subquery(point))
+        # The compiler has already restricted the projected resource type.
+        # Remove only that exact positive conjunct: the unique probe implies
+        # it, including on databases with case-insensitive column collations.
+        where = rows.query.where
+        if not where.negated and where.connector == Q.AND:
+            column = rows.query.resolve_ref("resource_type")
+            where.children = [
+                child
+                for child in where.children
+                if not (
+                    isinstance(child, Exact)
+                    and child.lhs == column
+                    and isinstance(child.rhs, str)
+                    and child.rhs == resource_type
+                )
+            ]
+        return rows
 
     _identity_arity = 4
 

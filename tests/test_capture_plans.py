@@ -5,6 +5,7 @@ import re
 
 import pytest
 from django.db import connection, transaction
+from django.db.models import F, Q
 
 from rebac import (
     ObjectRef,
@@ -19,6 +20,69 @@ from rebac.testing import install_schema
 from rebac.types import RelationshipFilter
 
 pytestmark = [pytest.mark.scale, pytest.mark.django_db(transaction=True)]
+
+
+def test_complete_registry_probes_imply_wire_equalities(settings, tmp_path):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL scalar identity projection guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    install_schema("""
+        definition width/person {}
+        definition width/doc { relation reader: width/person }
+    """)
+    write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("width/doc", doc), "reader", SubjectRef.of("width/person", person)
+            )
+            for doc, person in (("one", "alice"), ("two", "bob"))
+        ]
+    )
+    owner = active_relationship_model().objects.all()
+    complete = Q(
+        resource_type="width/doc",
+        resource_id="one",
+        subject_type="width/person",
+        subject_id="alice",
+    )
+    seed = owner._read_projection(complete)
+    point = owner._point_rows(
+        owner._read_projection(Q(resource_type="width/doc")), "width/doc", "one"
+    )
+    for name, rows in (("seed", seed), ("point", point)):
+        rows = rows.values("pk")
+        sql, params = rows.query.sql_with_params()
+        (tmp_path / f"{name}.json").write_text(json.dumps({"sql": sql, "params": params}))
+        assert len(rows) == 1
+        # Selecting a type/id through a correlated PK probe is redundant
+        # beside the complete unique-key probe. No wire metadata is projected.
+        assert not re.search(
+            r'SELECT [^ ]+\."(?:resource_type|resource_id)"(?: AS "[^"]+")? '
+            r'FROM "rebac_rebacresource"',
+            sql,
+        ), sql
+        assert '"resource_fk_id" = (SELECT' in sql
+        if name == "seed":
+            assert '"subject_fk_id" = (SELECT' in sql
+    for condition in (
+        ~complete,
+        complete | Q(resource_id="two"),
+        ~(complete | Q(resource_id="two")),
+        Q(resource_type="width/doc", resource_id=F("relation")),
+        Q(("resource_type", "width/doc"), ("resource_type", "other/doc"), ("resource_id", "one")),
+    ):
+        assert list(owner._read_projection(condition).order_by("pk").values("pk")) == list(
+            owner.wire_projection(identity_probes=True)
+            .filter(condition)
+            .order_by("pk")
+            .values("pk")
+        )
+    # Branches under OR/NOT retain both their existing probes and rechecks.
+    for condition in (complete | Q(resource_id="two"), ~(complete | Q(resource_id="two"))):
+        sql, _params = owner._read_projection(condition).values("pk").query.sql_with_params()
+        assert '"resource_fk_id" = (SELECT' in sql
+        assert '"subject_fk_id" = (SELECT' in sql
+        assert 'SELECT "U0"."resource_type" AS "resource_type"' in sql
 
 
 def _nodes(node):

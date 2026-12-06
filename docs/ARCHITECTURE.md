@@ -893,6 +893,14 @@ covers filter/exclude/get kwargs, nested `Q(...)` objects, positional
 prefixes), so chained filters and natural Django projection code work without
 consumer storage-mode branches.
 
+For constant conjunctive endpoints, the registry read projection replaces the
+wire type/id equalities with a complete unique-key FK probe. The unconditional
+`rebac_resource_uniq` constraint on `RebacResource(resource_type, resource_id)`
+ships on every vendor in migration 0002; the probe and the removed equalities
+compare those same columns with the same collation. Point reads likewise omit
+the resource-type recheck implied by their complete probe. Disjunctions,
+negations and endpoints without a constant complete key retain their checks.
+
 Expression surfaces that cannot be translated without changing Django's query
 semantics, such as `annotate(subject=F("subject_id"))`, fail early with
 `RelationshipReadError` instead of leaking a raw `FieldError`. Use
@@ -2857,6 +2865,15 @@ Two bounded caches per process hold the prepared policies and the statements,
 carries caveat verdicts is compiled at each use. A policy with an override
 deadline still ahead is prepared at each use; once its deadlines have passed it
 is kept again.
+
+Each distinct policy fence (database alias, manual/stored revision and deadline
+interval) is one shared CTE within an owned SELECT statement. Its references
+stay inside the predicates they guard; a false annotation cannot disable an
+unrelated OR arm. Fences have no actor-dependent id sets, so they remain shared
+when different actors require separate nested id-set bindings. Different bound
+manual revisions retain separate definitions. Unowned roots keep local
+WITH definitions, and a kept predicate executed alone carries its own fence.
+SQLite's id-set expansion retains fence definitions rather than copying them.
 
 Every statement carries the policy fence: it selects from the
 `SchemaGeneration` row and requires the revision it was compiled for. A scope

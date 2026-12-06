@@ -5,74 +5,74 @@
     "16/denormalized-single-inside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
+      "params_sha256": "eae893dbf4f5ec98b6db7117861c46036397e259cd8d820e709d6433eb3d6da4",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
       "plan_sha256": "175452ec244004c85bb3fe14f3b52aabcae558719ccd46e69d94b142b7d90b91",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout",
-      "sql_sha256": "5c9af1b598edd8b06b33de92987375e789241f4925ddb9d1a42988c2ab56d7f0"
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; the structural plan is identical",
+      "sql_sha256": "939ef7ccbd861d8ef89b29340f82f830c7141cffd8dc01d1694c86e7ff085e5e"
     },
     "16/denormalized-single-inside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
+      "params_sha256": "eae893dbf4f5ec98b6db7117861c46036397e259cd8d820e709d6433eb3d6da4",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
       "plan_sha256": "175452ec244004c85bb3fe14f3b52aabcae558719ccd46e69d94b142b7d90b91",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout",
-      "sql_sha256": "5c9af1b598edd8b06b33de92987375e789241f4925ddb9d1a42988c2ab56d7f0"
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; the structural plan is identical",
+      "sql_sha256": "939ef7ccbd861d8ef89b29340f82f830c7141cffd8dc01d1694c86e7ff085e5e"
     },
     "16/denormalized-single-outside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
+      "params_sha256": "7016c8217d87a1102db0a49bb8bbad12bc717b6d703e7cac72f6c28f7fc0d394",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
       "plan_sha256": "6c3949c246ab8f4d6f0f548d30552a46cce26f9cb09a18d00002e1b670ead880",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout",
-      "sql_sha256": "6e96e7fdee488712f5c966d7b4fc2cb19988ce634d255d1ee1dab6769bb7050f"
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; the structural plan is identical",
+      "sql_sha256": "f4c33bbe92bb62a84e8774cec28a5a1a41ec1345cd1a1960f6b50eb700ccadce"
     },
     "16/denormalized-single-outside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
+      "params_sha256": "7016c8217d87a1102db0a49bb8bbad12bc717b6d703e7cac72f6c28f7fc0d394",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
       "plan_sha256": "6c3949c246ab8f4d6f0f548d30552a46cce26f9cb09a18d00002e1b670ead880",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout",
-      "sql_sha256": "6e96e7fdee488712f5c966d7b4fc2cb19988ce634d255d1ee1dab6769bb7050f"
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; node and index sets unchanged; the enclosing timeout plan is unchanged apart from generated CTE names; independent R10 review executed this cell on 5096c441 and confirmed the 30 s timeout; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; the structural plan is identical",
+      "sql_sha256": "f4c33bbe92bb62a84e8774cec28a5a1a41ec1345cd1a1960f6b50eb700ccadce"
     },
     "16/registry-single-inside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
+      "params_sha256": "b5b0563d4de0edfb78b5d6c9ca78c48d0d90cf0803729a4fe5fe0dd55c633d11",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "4f99805c963045fb4f7ad408c8697d7e8a1f23a56bc272d9f7fac967222ad2b9",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
-      "sql_sha256": "758267c1562f7624eccaa2c9c0e64bb35323b43f3c540e4924cb15a3138d94b0"
+      "plan_sha256": "f41dd1a3874f4c2ff1e0a583e24d7ceeb7dc82ed661d2ba5962e81d1e78cc9a7",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; node/index kinds are unchanged, with 2 redundant rebac_rebacresource_pkey probes removed; also incorporates the 0.42.1 complete-key probes omitted from the earlier fingerprint",
+      "sql_sha256": "12b301153d7770d1b8b111b0f32e04c6507d67debc774cb4f08262d3a6b5c261"
     },
     "16/registry-single-inside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "c3d873f96436e45369ec9c0313c47ed38c46513179fcb6bbb0064a8d52bb349e",
+      "params_sha256": "b5b0563d4de0edfb78b5d6c9ca78c48d0d90cf0803729a4fe5fe0dd55c633d11",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "4f99805c963045fb4f7ad408c8697d7e8a1f23a56bc272d9f7fac967222ad2b9",
-      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
-      "sql_sha256": "758267c1562f7624eccaa2c9c0e64bb35323b43f3c540e4924cb15a3138d94b0"
+      "plan_sha256": "f41dd1a3874f4c2ff1e0a583e24d7ceeb7dc82ed661d2ba5962e81d1e78cc9a7",
+      "reason": "Sparse-member broad-listing 30 s statement timeout of proposal 0018 on the 0.35.1 actor-profile statement; timeout re-measured and SQL, parameters and non-executing plan re-taken; proposal 0019, Known limits; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; node/index kinds are unchanged, with 2 redundant rebac_rebacresource_pkey probes removed; also incorporates the 0.42.1 complete-key probes omitted from the earlier fingerprint",
+      "sql_sha256": "12b301153d7770d1b8b111b0f32e04c6507d67debc774cb4f08262d3a6b5c261"
     },
     "16/registry-single-outside/off-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
+      "params_sha256": "4d2a7226ca4263c8ceed4d322819f1f115ba0cc3fd8199688d662299461d12f2",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "7c040378f228cce5b0a3738c5d727f39e9333015c88d3de553b779869d89914a",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
-      "sql_sha256": "fb6ec20b3257b14158f3b0cd363617675752e43d19ff9bd383b7dd9cda3e88a0"
+      "plan_sha256": "3e2a480499ea6816d6ff2d5968fb500a21de6ff3c01e2babc315109e00a21d9f",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; node/index kinds are unchanged, with 6 redundant rebac_rebacresource_pkey probes removed; also incorporates the 0.42.1 complete-key probes omitted from the earlier fingerprint",
+      "sql_sha256": "08263065fa8484ebcd6580ce4a370a1870e226496028fe8c8167f5501fc5f374"
     },
     "16/registry-single-outside/on-member-broad-listing": {
       "baseline_error": "canceling statement due to statement timeout",
       "kind": "timeout",
-      "params_sha256": "24a5174858d5a95d23fc6c9311be3e81206f602b904f8aaae81b778b86f0f8f7",
+      "params_sha256": "4d2a7226ca4263c8ceed4d322819f1f115ba0cc3fd8199688d662299461d12f2",
       "plan_capture": "EXPLAIN (FORMAT JSON)",
-      "plan_sha256": "7c040378f228cce5b0a3738c5d727f39e9333015c88d3de553b779869d89914a",
-      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names",
-      "sql_sha256": "fb6ec20b3257b14158f3b0cd363617675752e43d19ff9bd383b7dd9cda3e88a0"
+      "plan_sha256": "3e2a480499ea6816d6ff2d5968fb500a21de6ff3c01e2babc315109e00a21d9f",
+      "reason": "Pre-existing 0.33.0 sparse-member broad-listing 30 s statement timeout; bounded after SQL/parameters/non-executing plan identity checks; proposal 0018, Known limitations / follow-up; 0.42.0 migration 0011's corrected rebac_relationship_reg_uniq changes index selection and predicate placement only; timeout plan nodes unchanged; 0.42.0 R1c typed recursive joins add constant type/relation work-table predicates; the recursive Hash Join and Hash become a work-table-first Nested Loop; the enclosing timeout plan is unchanged apart from generated CTE names; 0.42.2 R3 shares the policy fence and removes implied wire endpoint rechecks. The 0.42.1 and R3 statements both timed out at 30 s on PostgreSQL 16 with JIT on and off; node/index kinds are unchanged, with 6 redundant rebac_rebacresource_pkey probes removed; also incorporates the 0.42.1 complete-key probes omitted from the earlier fingerprint",
+      "sql_sha256": "08263065fa8484ebcd6580ce4a370a1870e226496028fe8c8167f5501fc5f374"
     },
     "17/denormalized-shared-inside/off-large-narrow-count": {
       "kind": "rescan",

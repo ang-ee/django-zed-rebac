@@ -3,6 +3,17 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.2] — 2026-12-06
+
+### Fixed
+
+- Registry permission reads omit wire type/id rechecks when a complete unique
+  identity probe already implies them, reducing correlated scalar subqueries
+  and PostgreSQL planning width without changing decisions.
+- Embedded permission predicates share each distinct schema revision/deadline
+  fence within their statement. Kept predicates retain their own fail-closed
+  fence when reused alone or alongside a different policy snapshot.
+
 ## [0.42.1] — 2026-12-06
 
 ### Fixed

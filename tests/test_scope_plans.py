@@ -885,7 +885,7 @@ def test_parent_universal_witness_observes_revocation_and_expiration(
 
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
 @pytest.mark.parametrize("mixed_actors", [False, True])
-def test_embedded_scopes_preserve_each_actor(storage, mixed_actors, settings):
+def test_embedded_scopes_preserve_each_actor(storage, mixed_actors, settings, tmp_path):
     settings.REBAC_LOCAL_BACKEND_STORAGE = storage
     _policy()
     _small_rows()
@@ -901,9 +901,36 @@ def test_embedded_scopes_preserve_each_actor(storage, mixed_actors, settings):
             }
         )
     rows = rows.scoped()
+    sql, params = rows.query.get_compiler(using="default").as_sql()
+    report = {"sql": sql, "params": params, "fences": sql.count('FROM "rebac_schemageneration"')}
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
+            report["plan"] = cursor.fetchone()[0][0]
+    (tmp_path / "embedded-fences.json").write_text(json.dumps(report, indent=2, default=str))
+    assert report["fences"] == 1, sql
     assert all(
         row.allowed_0 and row.allowed_1 and row.allowed_2 == (not mixed_actors) for row in rows
     )
+
+
+@pytest.mark.parametrize("storage", ["denormalized", "registry"])
+def test_embedded_scopes_keep_distinct_policy_fences(storage, settings):
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    first = _policy()
+    _small_rows()
+    old = first.queryset_filter(model=ScopePart, subject=ADMIN, action="read", using="default")
+    install_schema(SCHEMA + "\ndefinition scope/extra {}")
+    rows = ScopePart.objects.with_actor(ADMIN).filter(old).scoped()
+    sql, _params = rows.query.get_compiler(using="default").as_sql()
+    assert sql.count('FROM "rebac_schemageneration"') == 2
+    assert rows.count() == 3
+    # The old backend is independent of the current one. A new manual
+    # revision on it must not borrow the current backend's passing fence.
+    from rebac.schema import parse_zed
+
+    first.set_schema(parse_zed(SCHEMA + "\ndefinition scope/changed {}"))
+    assert not rows.exists()
 
 
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])

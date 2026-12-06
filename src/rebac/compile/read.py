@@ -133,7 +133,14 @@ class _Kept:
         for item in self.definitions:
             stop = offset + len(item.params)
             definitions.append(
-                ctes.Definition(item.name, item.sql, values[offset:stop], item.template)
+                ctes.Definition(
+                    item.name,
+                    item.sql,
+                    values[offset:stop],
+                    item.template,
+                    item.materialized,
+                    item.independent,
+                )
             )
             offset = stop
         return tuple(definitions), (self.body, values[offset:])
@@ -153,6 +160,9 @@ class _Kept:
         definitions, body = self._bind(tuple(bound))
         if definitions and ctes.register(definitions):
             return f"({body[0]})", body[1]
+        definitions = tuple(
+            item for item in definitions if not (item.independent and ctes.register((item,)))
+        )
         # Nothing collects id sets here, or what does names these for another binding.
         return self._alone(definitions, body, second=ctes.embedded())
 
@@ -343,7 +353,7 @@ def _fence(
     """Close a prepared predicate when its policy revision or deadline changes."""
 
     snapshot = policy.snapshot
-    rows = SchemaGeneration.objects.using(using).filter(pk=1) if parametric else _probe_root(using)
+    rows = SchemaGeneration.objects.using(using).filter(pk=1)
     if snapshot.revision is None:
         return rows.none()
     if backend._schema_is_manual:
@@ -359,7 +369,12 @@ def _fence(
     for deadline, ahead in policy.fence:
         at = Value(deadline, output_field=models.DateTimeField())
         rows = rows.filter(LessThan(now, at) if ahead else GreaterThanOrEqual(now, at))
-    return rows
+    # The name identifies the policy fence, not its actor or permission. Its
+    # body stays Django's and is compiled by the statement collector, so a
+    # non-parametric deadline still samples the executing statement's clock.
+    key = ctes.signature("", (using, backend._schema_is_manual, snapshot.revision, policy.fence))
+    fence = CTE(rows, name=safe_name("rebac_fence_" + key.hex()[:16], table_names()))
+    return ctes.attach(fence.queryset().using(using), (), fence=(fence, key))
 
 
 # ---------- Kept statements ----------

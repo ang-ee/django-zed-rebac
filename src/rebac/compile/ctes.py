@@ -133,6 +133,7 @@ class Definition:
     params: tuple[Any, ...]
     template: bytes
     materialized: bool | None = None
+    independent: bool = False
 
 
 class _CompiledQuery(Query):
@@ -227,13 +228,17 @@ def _in_place(
     """Write each id set where it is named, in a statement of ``budget`` cursors or more.
 
     Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, application CTEs alone otherwise. Values
+    a statement that stays as it is, application CTEs and fences otherwise. Values
     follow the text: a set written at several places binds its values at each.
     """
     texts: tuple[_Text, ...] = (
         *(
-            # An application CTE has no template: it keeps its name.
-            (quote(item.name) if item.template else None, item.sql, len(item.params))
+            # Application CTEs and independent fences keep their names.
+            (
+                quote(item.name) if item.template and not item.independent else None,
+                item.sql,
+                len(item.params),
+            )
             for item in definitions
         ),
         (None, body[0], len(body[1])),
@@ -253,9 +258,12 @@ def _in_place(
             tuple(pool[position] for position in placed_order),
             item.template,
             item.materialized,
+            item.independent,
         )
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if not item.template), applications, strict=True
+            (item for item in definitions if not item.template or item.independent),
+            applications,
+            strict=True,
         )
     )
     return (sql, tuple(pool[position] for position in order)), kept
@@ -504,11 +512,19 @@ def embedded() -> bool:
 def _compile(compiler: Any, method: Callable[[], Any], body: Callable[[], Any]) -> Any:
     query = compiler.query
     own = getattr(query, "_rebac_id_sets", ())
+    for fence, key in getattr(query, "_rebac_fences", ()):
+        # Render now, under the executing statement's clock. A kept template
+        # captures placeholders here; an ordinary predicate captures live values.
+        sql, params = id_sql(fence.query, compiler.using or compiler.connection.alias)
+        own += (Definition(fence.name, sql, params, key, independent=True),)
     if _current.get() is not None:
         if not own or register(own):
             return method()
         # Another binding already owns these names. Its dependencies must
         # shadow the outer binding together, including any embedded scopes.
+        # A fence has no id-set dependencies. Share it even when different
+        # actors require the dependent id sets to keep a nested WITH.
+        own = tuple(item for item in own if not (item.independent and register((item,))))
         return _render(compiler, body, own)
     if compiler._rebac_cte_root or own:
         return _render(compiler, body, own)
@@ -636,10 +652,12 @@ class _SharedRootQuery(JITMixin, RootQuery):  # type: ignore[misc]  # django-cte
 class _IdSetQuery(_SharedRootQuery):
     _jit_mixin_prefix = "RebacIdSet"
     _rebac_id_sets: tuple[Definition, ...] = ()
+    _rebac_fences: tuple[tuple[CTE, bytes], ...] = ()
 
     def combine(self, rhs: Any, connector: Any) -> None:
         cast(Any, super()).combine(rhs, connector)
         self._rebac_id_sets += getattr(rhs, "_rebac_id_sets", ())
+        self._rebac_fences += getattr(rhs, "_rebac_fences", ())
 
 
 def rebase_query(query: Any, base: type[Query]) -> None:
@@ -650,12 +668,19 @@ def rebase_query(query: Any, base: type[Query]) -> None:
         query.__class__ = jit_mixin_type(base, *cast(Any, query)._jit_mixins)
 
 
-def attach(rows: QuerySet[Any], definitions: tuple[Definition, ...]) -> QuerySet[Any]:
+def attach(
+    rows: QuerySet[Any],
+    definitions: tuple[Definition, ...],
+    *,
+    fence: tuple[CTE, bytes] | None = None,
+) -> QuerySet[Any]:
     rows = rows.all()
     query = rows.query
     jit_mixin(query, _IdSetQuery)
     owned = cast(Any, query)
     owned._rebac_id_sets = getattr(query, "_rebac_id_sets", ()) + definitions
+    if fence is not None:
+        owned._rebac_fences = (*getattr(query, "_rebac_fences", ()), fence)
     return rows
 
 
