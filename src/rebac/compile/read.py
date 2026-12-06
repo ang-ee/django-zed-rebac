@@ -160,11 +160,8 @@ class _Kept:
         definitions, body = self._bind(tuple(bound))
         if definitions and ctes.register(definitions):
             return f"({body[0]})", body[1]
-        definitions = tuple(
-            item for item in definitions if not (item.independent and ctes.register((item,)))
-        )
         # Nothing collects id sets here, or what does names these for another binding.
-        return self._alone(definitions, body, second=ctes.embedded())
+        return self._alone(ctes.keep_local(definitions), body, second=ctes.embedded())
 
 
 class _Candidate:

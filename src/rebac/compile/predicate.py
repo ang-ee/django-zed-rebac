@@ -2253,7 +2253,12 @@ class Compiler:
         depth_possible: bool,
         only: Sequence[AllowedSubject] | None = None,
     ) -> Q:
-        rows = self._tuples().filter(resource_type=definition.resource_type, relation=relation.name)
+        condition = Q(resource_type=definition.resource_type, relation=relation.name)
+        if at.key is None and _one_object(at.ref):
+            # Supply the complete endpoint before the layout chooses its probe;
+            # no compiled wire recheck needs to be removed afterwards.
+            condition &= Q(resource_id=at.ref)
+        rows = self._tuples(condition)
         # Several allowed subjects can share one membership test: an arrow
         # looks only at the subject's type, a subject set at its type and
         # relation.  Each test is compiled once and joined with all its shapes,
@@ -2394,11 +2399,7 @@ class Compiler:
 
     def _tuple_membership(self, at: At, rows: QuerySet[Any], last: Q | None = None) -> Q:
         if at.key is None and _one_object(at.ref):
-            # One object: look its tuples up by key instead of building the set.
-            from ..models import active_relationship_model
-
-            owner = cast(Any, active_relationship_model().objects.using(self.using))
-            rows = owner._point_rows(rows, at.resource_type, at.ref)
+            # _stored_relation supplied this point's complete endpoint to _tuples.
             return Q(Exists(rows.filter(last) if last is not None else rows))
         return self._in(at.ref, self._tuple_identity_rows(at, rows, last))
 

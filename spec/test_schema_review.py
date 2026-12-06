@@ -1,5 +1,6 @@
 """Schema admission and the public upgrade/repair commands."""
 
+import re
 from datetime import timedelta
 from io import StringIO
 from time import monotonic
@@ -11,8 +12,9 @@ from django.contrib.contenttypes.models import ContentType
 from django.core import checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
+from django.db import connection
 from django.db.migrations.state import ProjectState
-from django.db.models import Case, Value, When
+from django.db.models import Case, Exists, OuterRef, Value, When
 from django.utils import timezone
 
 from rebac import (
@@ -21,11 +23,13 @@ from rebac import (
     SchemaError,
     SubjectRef,
     backend,
+    share_id_sets,
     write_relationships,
 )
 from rebac.backends import reset_backend
 from rebac.models import SchemaCaveat, SchemaOverride, SchemaPermission
 from rebac.schema import parse_zed, validate_schema
+from rebac.testing import install_schema
 from spec.app.models import Doc
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
@@ -34,6 +38,134 @@ from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
+
+
+@pytest.mark.contract("CONS.policy-fence", "SURF.embedded-same-rows")
+def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property):
+    """R16's seven-level diamond reaches a second fence after 1,000 cursors."""
+    levels = 7
+    lines = [
+        "definition auth/user {}",
+        "definition spec/doc {",
+        "relation parent: spec/doc // rebac:field=parent",
+        "relation viewer: auth/user",
+    ]
+    for level in range(levels):
+        expression = f"(viewer + parent->p{level + 1:02d}) + parent->q{level + 1:02d}"
+        lines += [
+            f"permission p{level:02d} = {expression}",
+            f"permission q{level:02d} = p{level:02d} + viewer",
+        ]
+    lines += [
+        f"permission p{levels:02d} = viewer",
+        f"permission q{levels:02d} = viewer",
+        "permission read = p00",
+        "}",
+    ]
+    scenario = world(
+        "\n".join(lines),
+        [edge(f"spec/doc:{levels + 1}#viewer@auth/user:1")],
+        [
+            Row("spec/doc", str(n), parent=str(n + 1) if n <= levels else None)
+            for n in reversed(range(1, levels + 2))
+        ],
+        projected=[edge(f"spec/doc:{n}#parent@spec/doc:{n + 1}") for n in range(1, levels + 1)],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    assert oracle.decision(subject("auth/user:1"), "read", "spec/doc", "1") == (
+        "HAS_PERMISSION",
+        (),
+    )
+    actor = SubjectRef.of("auth/user", "1")
+    with materialize(scenario), library.observation_scope():
+        rows = (
+            Doc.objects.with_actor(actor)
+            .filter(label="doc-1")
+            .filter(Exists(Doc.objects.with_actor(actor).filter(pk=OuterRef("pk"))))
+            .scoped()
+        )
+        sql, _params = rows.query.sql_with_params()
+        record_property("vendor", connection.vendor)
+        record_property("database_version", str(connection.get_database_version()))
+        record_property("from_items", len(re.findall(r"\b(?:FROM|JOIN)\b", sql)))
+        record_property("fence_references", len(re.findall(r'FROM "_*rebac_fence_', sql)))
+        record_property("id_set_definitions", len(re.findall(r'"_*rebac_ids_[0-9a-f]+" AS', sql)))
+        assert list(rows.values_list("pk", flat=True)) == [1]
+
+
+@pytest.mark.contract("CONS.policy-fence", "SURF.share-id-sets-same-rows")
+@pytest.mark.parametrize("root", ["shared", "plain", "actor"])
+def test_same_revision_backends_keep_distinct_fence_bindings(root):
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/doc {
+            relation reader: auth/user
+            permission read = reader
+        }
+        """,
+        [edge("spec/doc:1#reader@auth/user:1")],
+        [Row("spec/doc", "1"), Row("spec/doc", "2")],
+    )
+    actor = SubjectRef.of("auth/user", "1")
+    with materialize(scenario):
+        first = backend()
+        closed = first.queryset_filter(model=Doc, subject=actor, action="read", using="default")
+        second = install_schema(scenario.zed)
+        opened = second.queryset_filter(model=Doc, subject=actor, action="read", using="default")
+
+        def base():
+            if root == "shared":
+                return share_id_sets(Doc._base_manager.all())
+            if root == "actor":
+                return Doc.objects.with_actor(actor).scoped()
+            return Doc._base_manager.all()
+
+        # Identical manual policies first share a name AND binding. Guard the
+        # actual sharing path: the old per-predicate table fences cannot pass.
+        sql, _params = base().filter(opened & closed).query.sql_with_params()
+        names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
+        assert len(names) == (2 if root == "plain" else 1)
+        assert len(set(names)) == 1
+        first.set_schema(parse_zed(scenario.zed + "\ndefinition spec/changed {}"))
+
+        assert list(base().filter(closed).values_list("pk", flat=True)) == []
+        assert list(base().filter(opened).values_list("pk", flat=True)) == [1]
+        # The passing binding goes first as well as last. Incorrectly sharing
+        # it would turn the stale annotation true and admit rows through AND.
+        for left, right in ((opened, closed), (closed, opened)):
+            assert list(base().filter(left | right).values_list("pk", flat=True)) == [1]
+            assert not base().filter(left & right).exists()
+        expected = [(1, False, True)] + ([] if root == "actor" else [(2, False, False)])
+        for order in (
+            (("opened", opened), ("closed", closed)),
+            (("closed", closed), ("opened", opened)),
+        ):
+            rows = base().annotate(
+                **{
+                    name: Case(When(predicate, then=Value(True)), default=Value(False))
+                    for name, predicate in order
+                }
+            )
+            assert sorted(rows.values_list("pk", "closed", "opened")) == expected
+            sql, _params = rows.query.sql_with_params()
+            names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
+            # SQLite 3.54 writes the conflicting nested binding in place,
+            # even below 900 cursors, while the outer binding stays shared.
+            in_place = (
+                root != "plain"
+                and connection.vendor == "sqlite"
+                and connection.get_database_version() >= (3, 54)
+            )
+            # If the closed annotation registers first, an actor root needs
+            # passing definitions at both its annotation and WHERE boundaries.
+            definitions = 2 + (root == "actor" and order[0][0] == "closed")
+            assert len(names) == (1 if in_place else definitions)
+            assert len(set(names)) == 1, "one fence name must retain both manual-revision bindings"
+        assert list(base().exclude(closed).order_by("pk").values_list("pk", flat=True)) == (
+            [1] if root == "actor" else [1, 2]
+        )
 
 
 @pytest.mark.contract("CONS.policy-fence")

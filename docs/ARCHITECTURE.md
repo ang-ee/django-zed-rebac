@@ -894,12 +894,13 @@ prefixes), so chained filters and natural Django projection code work without
 consumer storage-mode branches.
 
 For constant conjunctive endpoints, the registry read projection replaces the
-wire type/id equalities with a complete unique-key FK probe. The unconditional
-`rebac_resource_uniq` constraint on `RebacResource(resource_type, resource_id)`
-ships on every vendor in migration 0002; the probe and the removed equalities
-compare those same columns with the same collation. Point reads likewise omit
-the resource-type recheck implied by their complete probe. Disjunctions,
-negations and endpoints without a constant complete key retain their checks.
+wire type/id equalities with a complete unique-key FK probe. The probe's WHERE
+conditions imply those equalities: both compare the same `RebacResource` columns
+with the same collation. The unconditional `rebac_resource_uniq` constraint on
+`RebacResource(resource_type, resource_id)`, shipped on every vendor in migration
+0002, makes the single-row probe complete. Point reads supply their type and id
+to this same projection and omit both implied rechecks. Disjunctions, negations
+and endpoints without a constant complete key retain their checks.
 
 Expression surfaces that cannot be translated without changing Django's query
 semantics, such as `annotate(subject=F("subject_id"))`, fail early with
@@ -2284,9 +2285,9 @@ No raw SQL, trigger, database function or hand-written statement is used,
 with two deliberate exceptions, in both of which the SQL is Django's own:
 
 1. **Kept statements.** A permission statement is compiled by Django once,
-   through `compiler.as_sql()`, and kept as frozen body and ordered id-set
-   definition SQL/parameter tuples with placeholders. A custom expression
-   embeds the body and registers its definitions with the selecting statement
+   through `compiler.as_sql()`, and kept as frozen body and ordered id-set and
+   policy-fence definition SQL/parameter tuples with placeholders. A custom
+   expression embeds the body and registers its definitions with the selecting statement
    (see [Kept statements and the policy fence](#kept-statements-and-the-policy-fence)).
    django-cte assembles the definitions into the outer prefix (see
    [Inline permission scopes](#inline-permission-scopes)).
@@ -2321,9 +2322,9 @@ several arrows. The compiler builds each node once per statement, whatever
 arm reaches it, unless a recursion or alias cycle in its reach makes the path
 matter. Each distinct uncorrelated id set (its SQL and parameters) is one CTE
 of the statement, built with django-cte, and every occurrence selects from its
-name; the statement's root attaches them, so a statement has a `WITH` only
-when it nests an id set. Django resolves a selection from a name, not the id
-set, inside every enclosing `filter()`, so building a statement does not
+name; the statement's root attaches them alongside its policy fences. Django
+resolves a selection from a name, not the id set, inside every enclosing
+`filter()`, so building a statement does not
 re-resolve its id sets at every level. A statement therefore grows with the
 number of distinct id sets in reach, not with the number of paths to them.
 A kept template is independent of the actor's id; sharing in the final statement
@@ -2383,18 +2384,18 @@ set; its recursive helper stays inside that definition. Correlated recursive
 helpers stay at their original boundary. Existing application CTEs follow the
 collected id sets in the outer prefix, with positional parameters in that order.
 
-**Id sets written in place on SQLite 3.54 and later.** SQLite 3.54 copies a CTE
+**Id sets and fences written in place on SQLite 3.54 and later.** SQLite 3.54 copies a CTE
 at every FROM item that names it, and refuses a statement (`VIEWs and/or
 subqueries nested too deep`) when the cursors it has allocated reach
 `SQLITE_LIMIT_EXPR_DEPTH` as it resolves a CTE's name: 1,000 on a standard
 build. A statement that names no CTE is not held to that count. On those
 versions `rebac.compile.ctes.assemble` counts from the text what a statement
-unfolds to: the FROM items of each text, and at each one that names an id set,
-that set's count again. For the text the library writes this is SQLite's own
-count. From 900 it writes every id set where it is named, as a subquery under
-the alias the name had, and no `WITH` for them. Values are bound in the order
+unfolds to: the FROM items of each text, and at each one that names an id set or
+fence, that definition's count again. For the text the library writes this is
+SQLite's own count. From 900 it writes every id set and fence where it is named,
+as a subquery under the alias the name had, and no `WITH` for them. Values are bound in the order
 of the text: a set written at three places binds its values three times.
-Application CTEs keep their names, with the id sets they read written into
+Application CTEs keep their names, with the id sets and fences they read written into
 them. The count is taken for each `WITH` the library would write: a
 statement's root, or alone the scope of a write and each scope under a root
 that does not share id sets. A second binding of sets the statement already
@@ -2873,7 +2874,9 @@ unrelated OR arm. Fences have no actor-dependent id sets, so they remain shared
 when different actors require separate nested id-set bindings. Different bound
 manual revisions retain separate definitions. Unowned roots keep local
 WITH definitions, and a kept predicate executed alone carries its own fence.
-SQLite's id-set expansion retains fence definitions rather than copying them.
+When SQLite's in-place expansion applies, it copies fences at their references
+alongside id sets, so a later predicate does not resolve a CTE name after the
+statement has allocated 1,000 cursors. Other statements keep shared definitions.
 
 Every statement carries the policy fence: it selects from the
 `SchemaGeneration` row and requires the revision it was compiled for. A scope
@@ -5231,8 +5234,9 @@ otherwise correct checks.
 
 Only checks without a replacement remain under `tests/`:
 
-- `test_scope_plans.py`, `test_scope_scale_limits.py`, `scope_scale_limits.py`
-  and the frozen limitation manifest retain cost and plan measurements.
+- `test_capture_plans.py`, `test_scope_plans.py`, `test_scope_scale_limits.py`,
+  `scope_scale_limits.py` and the frozen limitation manifest retain cost and plan
+  measurements, including complete identity-probe decision and shape guards.
 - `bench/`, `benchapp/`, `benchmark_scope.py` and `settings_bench.py` retain
   exported policies and generated data. `make bench-smoke` checks the tiny
   policy against each mechanism, and `make bench-scope` measures the small

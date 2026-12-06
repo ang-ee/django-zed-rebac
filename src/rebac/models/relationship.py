@@ -137,11 +137,6 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
         rows = cast(models.QuerySet[Any], cast(Any, self).wire_projection())
         return rows.filter(condition) if condition is not None else rows
 
-    def _point_rows(
-        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
-    ) -> models.QuerySet[Any]:
-        return rows.filter(resource_id=resource_id)
-
     def _wire_entering(
         self,
         frontier: CTE,
@@ -886,9 +881,10 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
     def _native_endpoints(self, condition: Q, *, recheck: bool = False) -> Q:
         """Replace constant wire endpoints with complete typed identity probes.
 
-        ``rebac_resource_uniq`` makes each probe imply both wire equalities:
-        they compare the same RebacResource columns and collations. Other
-        predicates, including disjunctions and negation, keep their scope.
+        Each probe's WHERE implies both wire equalities: they compare the same
+        RebacResource columns and collations. ``rebac_resource_uniq`` makes the
+        single-row probe complete. Other predicates, including disjunctions
+        and negation, keep their scope.
         """
         from .resource import RebacResource
 
@@ -929,35 +925,6 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
                     ]
                 result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
         return result
-
-    def _point_rows(
-        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
-    ) -> models.QuerySet[Any]:
-        from .resource import RebacResource
-
-        point = (
-            RebacResource.objects.using(self.db)
-            .filter(resource_type=resource_type, resource_id=resource_id)
-            .values("pk")[:1]
-        )
-        rows = rows.filter(resource_fk_id=models.Subquery(point))
-        # The compiler has already restricted the projected resource type.
-        # Remove only that exact positive conjunct: the unique probe implies
-        # it, including on databases with case-insensitive column collations.
-        where = rows.query.where
-        if not where.negated and where.connector == Q.AND:
-            column = rows.query.resolve_ref("resource_type")
-            where.children = [
-                child
-                for child in where.children
-                if not (
-                    isinstance(child, Exact)
-                    and child.lhs == column
-                    and isinstance(child.rhs, str)
-                    and child.rhs == resource_type
-                )
-            ]
-        return rows
 
     _identity_arity = 4
 

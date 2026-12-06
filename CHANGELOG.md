@@ -8,11 +8,18 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 ### Fixed
 
 - Registry permission reads omit wire type/id rechecks when a complete unique
-  identity probe already implies them, reducing correlated scalar subqueries
-  and PostgreSQL planning width without changing decisions.
+  identity probe already implies them. Removing redundant correlated identity
+  subqueries makes these statements narrower without changing decisions.
 - Embedded permission predicates share each distinct schema revision/deadline
-  fence within their statement. Kept predicates retain their own fail-closed
-  fence when reused alone or alongside a different policy snapshot.
+  fence as one definition per statement. Kept predicates retain their own
+  fail-closed fence when reused alone or alongside a different policy snapshot.
+  SQLite 3.54's in-place expansion writes fences alongside id sets, avoiding
+  late CTE references that SQLite refuses in wide statements with several scopes.
+
+### Upgrading
+
+- The [0.42.1 MySQL and MariaDB write limitations](#0421--2026-12-06) still apply.
+  Fence and id-set CTEs are nested inside UPDATE and DELETE subqueries; this shape is untested on MySQL.
 
 ## [0.42.1] — 2026-12-06
 

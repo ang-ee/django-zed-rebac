@@ -902,7 +902,11 @@ def test_embedded_scopes_preserve_each_actor(storage, mixed_actors, settings, tm
         )
     rows = rows.scoped()
     sql, params = rows.query.get_compiler(using="default").as_sql()
-    report = {"sql": sql, "params": params, "fences": sql.count('FROM "rebac_schemageneration"')}
+    report = {
+        "sql": sql,
+        "params": params,
+        "fences": len(re.findall(r'"_*rebac_fence_[0-9a-f]+" AS', sql)),
+    }
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:
             cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
@@ -923,7 +927,7 @@ def test_embedded_scopes_keep_distinct_policy_fences(storage, settings):
     install_schema(SCHEMA + "\ndefinition scope/extra {}")
     rows = ScopePart.objects.with_actor(ADMIN).filter(old).scoped()
     sql, _params = rows.query.get_compiler(using="default").as_sql()
-    assert sql.count('FROM "rebac_schemageneration"') == 2
+    assert len(re.findall(r'"_*rebac_fence_[0-9a-f]+" AS', sql)) == 2
     assert rows.count() == 3
     # The old backend is independent of the current one. A new manual
     # revision on it must not borrow the current backend's passing fence.
