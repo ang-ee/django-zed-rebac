@@ -134,3 +134,30 @@ def test_batch_snapshots_match_whole_identities():
                 "caveat_context": {"on": False},
                 "expires_at": None,
             }
+
+
+@pytest.mark.contract("WRITE.registry-wire-names")
+def test_wire_filter_missing_endpoint_negation_and_expression_namespace():
+    from django.db.models import F, Q
+
+    zed = """
+        definition spec/person {}
+        definition spec/doc { relation viewer: spec/person }
+    """
+    with security_world(zed):
+        write_relationships(
+            [
+                RelationshipTuple(
+                    ObjectRef("spec/doc", "1"), "viewer", SubjectRef.of("spec/person", person)
+                )
+                for person in ("viewer", "other")
+            ]
+        )
+        rows = active_relationship_model().objects
+        missing = Q(subject_type="spec/person", subject_id="missing")
+        assert rows.filter(missing).count() == 0
+        assert rows.filter(~missing).count() == 2
+        assert rows.exclude(subject_type="spec/person", subject_id="missing").count() == 2
+        assert rows.exclude(subject_type="spec/person", subject_id="viewer").count() == 1
+        assert rows.filter(missing | Q(subject_id="viewer")).count() == 1
+        assert rows.filter(subject_type="spec/person", subject_id=F("relation")).count() == 1

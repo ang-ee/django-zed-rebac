@@ -493,6 +493,12 @@ def test_audit_only_captures_and_statements_are_removed(operation, record_proper
                 "statements": len(captured),
                 "audit_statements": len(audit_statements(captured)),
                 "materialized_relationships": len(loaded),
+                "metadata_reads": sum(
+                    query["sql"].lstrip("(").startswith(("SELECT", "WITH"))
+                    and model._meta.db_table in query["sql"]
+                    and "caveat_context" in query["sql"]
+                    for query in captured
+                ),
             }
             if not enabled:
                 assert not audit_statements(captured)
@@ -500,8 +506,11 @@ def test_audit_only_captures_and_statements_are_removed(operation, record_proper
                 if operation == "cleanup":
                     assert not loaded
     assert costs["False"]["statements"] < costs["True"]["statements"]
+    # Stored audit metadata may be projected directly, without constructing
+    # model instances. Observe the omitted reads, not an ORM hydration strategy.
+    assert costs["False"]["metadata_reads"] < costs["True"]["metadata_reads"]
     assert (
-        costs["False"]["materialized_relationships"] < costs["True"]["materialized_relationships"]
+        costs["False"]["materialized_relationships"] <= costs["True"]["materialized_relationships"]
     )
     record_property(f"spec.audit_{operation}", costs)
 

@@ -199,7 +199,7 @@ def django_db_setup(django_db_setup, django_db_blocker):
     Autovacuum analyzes a table once enough rows changed. A table an earlier
     test emptied can then carry an "empty" estimate into the next test's bulk
     writes, so outcomes would depend on when it ran. Robustness to such
-    statistics is a known defect (issue #113); its guards come with the fix.
+    statistics is guarded by tests/test_capture_plans.py (issue #113).
     """
     from django.db import connections
 

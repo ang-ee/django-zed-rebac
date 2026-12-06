@@ -18,11 +18,20 @@ returns the one selected by the setting. The wire shape (``RelationshipTuple``
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import copy
 from typing import Any, Self, cast
 
 from django.db import connections, models, router, transaction
 from django.db.models import F, Q
-from django_cte import CTE
+from django.db.models.expressions import BaseExpression, Col
+from django.db.models.fields.tuple_lookups import (
+    Tuple,
+    TupleGreaterThanOrEqual,
+    TupleLessThanOrEqual,
+)
+from django.db.models.functions import Length
+from django.db.models.lookups import Exact, In, IsNull
+from django_cte import CTE, with_cte
 
 from ..caveats import instance_key
 from ..conf import app_settings
@@ -38,6 +47,7 @@ WIRE_VALUE_FIELDS = (
     "optional_subject_relation",
     "caveat_name",
 )
+WIRE_IDENTITY_FIELDS = WIRE_VALUE_FIELDS[:-1]
 
 WIRE_PROJECTION_FIELDS = (
     "resource_type",
@@ -59,14 +69,26 @@ _REGISTRY_WIRE_FIELD_MAP = {
 }
 
 
-def _tuple_of(row: Relationship | RelationshipRegistry) -> RelationshipTuple:
+def _wire_identity(tuple_: RelationshipTuple) -> dict[str, str]:
+    return {
+        "resource_type": tuple_.resource.resource_type,
+        "resource_id": tuple_.resource.resource_id,
+        "relation": tuple_.relation,
+        "subject_type": tuple_.subject.subject_type,
+        "subject_id": tuple_.subject.subject_id,
+        "optional_subject_relation": tuple_.subject.optional_relation,
+    }
+
+
+def _tuple_of(row: Mapping[str, Any]) -> RelationshipTuple:
+    """Convert the shared stored wire projection, preserving audit metadata."""
     return RelationshipTuple(
-        resource=ObjectRef(row.resource_type, row.resource_id),
-        relation=row.relation,
-        subject=SubjectRef.of(row.subject_type, row.subject_id, row.optional_subject_relation),
-        caveat_name=row.caveat_name,
-        caveat_context=row.caveat_context or {},
-        expires_at=row.expires_at,
+        resource=ObjectRef(row["resource_type"], row["resource_id"]),
+        relation=row["relation"],
+        subject=SubjectRef.of(row["subject_type"], row["subject_id"], row["subject_relation"]),
+        caveat_name=row["caveat_name"],
+        caveat_context=row["caveat_context"],
+        expires_at=row["expires_at"],
     )
 
 
@@ -108,6 +130,326 @@ def _identity_query(identities: Iterable[ObjectRef], *, include_subjects: bool) 
 class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
     """One stored wire-identity predicate shared by both native storage shapes."""
 
+    def frontier_fields(self, *, upper_bound: bool) -> tuple[str, ...]:
+        return ("resource_type", "resource_id", "relation")
+
+    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
+        rows = cast(models.QuerySet[Any], cast(Any, self).wire_projection())
+        return rows.filter(condition) if condition is not None else rows
+
+    def _point_rows(
+        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
+    ) -> models.QuerySet[Any]:
+        return rows.filter(resource_id=resource_id)
+
+    def _wire_entering(
+        self,
+        frontier: CTE,
+        edges: Q,
+        *,
+        upper_bound: bool,
+        component: frozenset[tuple[str, str]],
+    ) -> models.QuerySet[Any]:
+        """Project stored sets entering a typed recursive frontier."""
+        return cast(
+            models.QuerySet[Any],
+            frontier.join(
+                cast(Any, self).wire_projection().filter(edges),
+                subject_type=frontier.col.resource_type,
+                subject_id=frontier.col.resource_id,
+                subject_relation=frontier.col.relation,
+            )
+            .order_by()
+            .values(*self.frontier_fields(upper_bound=upper_bound)),
+        )
+
+    _identity_arity = 6
+
+    def _snapshot_batch_size(self) -> int:
+        features = connections[self.db].features
+        # Two bounds, including the expression prefix. Wire identities are
+        # checked against the actual projected values after this read.
+        return min(200, (features.max_query_params or 65535) // (2 * (self._identity_arity + 1)))
+
+    def _identity_refs(self, tuples: Iterable[RelationshipTuple]) -> dict[tuple[str, str], int]:
+        return {}
+
+    def _identity_key(
+        self, tuple_: RelationshipTuple, refs: Mapping[tuple[str, str], int]
+    ) -> Mapping[str, str | int]:
+        """Return this layout's complete native unique key."""
+        return _wire_identity(tuple_)
+
+    def _identity_candidates(self, key: Mapping[str, str | int]) -> Self:
+        """Select exactly one native key through the complete capture index.
+
+        The capture index prefixes the complete key with Length(relation), an
+        expression the short read/FK indexes cannot match. Equal tuple bounds
+        therefore cannot degrade to a prefix probe plus filtering/sorting at
+        empty estimates. The redundant length changes no identity comparison.
+        Every identity column is non-null. Callers retain LIMIT 1: PostgreSQL
+        estimates the range from its length prefix, and the limit makes it
+        choose the capture index's first matching row over a broad bitmap walk.
+        SQLite uses its complete unique-key equality lookup instead.
+        """
+        if connections[self.db].vendor == "sqlite":
+            return self.filter(**key).order_by()
+        columns: tuple[BaseExpression, ...] = tuple(
+            cast("models.Field[Any, Any]", self.model._meta.get_field(field)).get_col(
+                self.model._meta.db_table
+            )
+            for field in key
+        )
+        values = (
+            len(str(key["relation"])),
+            *(key[cast(Col, column).target.attname] for column in columns),
+        )
+        columns = (Length("relation"), *columns)
+        return self.filter(
+            Q(TupleGreaterThanOrEqual(columns, values)) & Q(TupleLessThanOrEqual(columns, values))
+        ).order_by(Length("relation"), *key)
+
+    def _probe_column(self, expression: Any, expected: set[str]) -> str:
+        """Validate a resolved native column before preparing a value binding."""
+        if not isinstance(expression, Col):
+            raise RuntimeError("Unexpected prepared identity probe expression")
+        name = expression.target.attname
+        if name not in expected or expression.target is not self.model._meta.get_field(name):
+            raise RuntimeError(f"Unexpected prepared identity probe column: {name}")
+        return name
+
+    def _equality_probe(
+        self, fields: Iterable[str]
+    ) -> Callable[[Mapping[str, str | int]], _RelationshipReferencesQuerySet[T]]:
+        """Bind the validated column names of an owned equality template."""
+        expected = set(fields)
+        where = self.query.where
+        bindings: list[tuple[Exact, str]] = []
+        found: set[str] = set()
+        if where.negated or where.connector != Q.AND:
+            raise RuntimeError("Unexpected prepared identity probe predicate")
+        for child in cast(list[Any], where.children):
+            if not isinstance(child, Exact):
+                raise RuntimeError("Expected equality in prepared identity probe")
+            name = self._probe_column(child.lhs, expected)
+            if name in found:
+                raise RuntimeError(f"Duplicate prepared identity probe column: {name}")
+            found.add(name)
+            bindings.append((child, name))
+        if found != expected:
+            raise RuntimeError("Missing prepared identity probe columns")
+
+        def bind(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
+            bound = self.all()
+            children: list[Any] = []
+            for lookup, name in bindings:
+                fresh = copy(lookup)
+                fresh.rhs = key[name]
+                children.append(fresh)
+            bound.query.where.children = children
+            return bound
+
+        return bind
+
+    def _identity_probe(
+        self, example: Mapping[str, str | int]
+    ) -> Callable[[Mapping[str, str | int]], _RelationshipReferencesQuerySet[T]]:
+        """Prepare an operation-local Django probe, binding fresh literal bounds.
+
+        Reuse only the resolved query structure, never results or compiled SQL.
+        Validate its complete column mapping once; every later value is bound
+        by that column's name, independent of mapping or lookup child order.
+        """
+        template = self._identity_candidates(example)[:1]
+        if connections[self.db].vendor == "sqlite":
+            return template._equality_probe(example)
+        where = template.query.where
+        if where.negated or where.connector != Q.AND or len(where.children) != 2:
+            raise RuntimeError("Expected two prepared identity probe bounds")
+        bounds: list[
+            tuple[TupleGreaterThanOrEqual | TupleLessThanOrEqual, tuple[tuple[str, bool], ...]]
+        ] = []
+        expected = set(example)
+        kinds = set()
+        for child in cast(list[Any], where.children):
+            if type(child) not in (TupleGreaterThanOrEqual, TupleLessThanOrEqual):
+                raise RuntimeError("Unexpected prepared identity probe bound")
+            lookup = cast(TupleGreaterThanOrEqual | TupleLessThanOrEqual, child)
+            if not isinstance(lookup.lhs, Tuple):
+                raise RuntimeError("Expected tuple columns in prepared identity probe")
+            columns = []
+            for expression in lookup.lhs.get_source_expressions():
+                length = isinstance(expression, Length)
+                if length:
+                    arguments = expression.get_source_expressions()
+                    if len(arguments) != 1:
+                        raise RuntimeError("Unexpected prepared identity probe length")
+                    expression = arguments[0]
+                name = self._probe_column(expression, {"relation"} if length else expected)
+                columns.append((name, length))
+            native = [name for name, length in columns if not length]
+            if (
+                len(native) != len(expected)
+                or set(native) != expected
+                or [column for column in columns if column[1]] != [("relation", True)]
+            ):
+                raise RuntimeError("Incomplete prepared identity probe tuple")
+            kinds.add(type(lookup))
+            bounds.append((lookup, tuple(columns)))
+        if kinds != {TupleGreaterThanOrEqual, TupleLessThanOrEqual} or bounds[0][1] != bounds[1][1]:
+            raise RuntimeError("Mismatched prepared identity probe bounds")
+        # Keep ORDER BY unresolved so Django binds the inner alias when the
+        # probe becomes a Subquery. Equal bounds fix every suffix column.
+        template.query.order_by = (Length("relation"),)
+
+        def probe(key: Mapping[str, str | int]) -> _RelationshipReferencesQuerySet[T]:
+            bound = template.all()
+            children: list[Any] = []
+            for lookup, columns in bounds:
+                fresh = copy(lookup)
+                fresh.rhs = tuple(
+                    len(str(key[name])) if length else key[name] for name, length in columns
+                )
+                children.append(fresh)
+            bound.query.where.children = children
+            return bound
+
+        return probe
+
+    def _identity_lock(
+        self, example: Mapping[str, str | int]
+    ) -> Callable[[Mapping[str, str | int], int | None], T | None]:
+        locked = self.select_related(None).select_for_update()
+        probe = locked._identity_probe(example)
+        pk_name = self.model._meta.pk.attname
+        by_pk = locked.filter(pk=0).order_by()[:1]._equality_probe((pk_name,))
+
+        def read(key: Mapping[str, str | int], known_pk: int | None) -> T | None:
+            if known_pk is not None:
+                row = next(iter(by_pk({pk_name: known_pk})), None)
+                # Only the key is remembered, never row values. A preceding
+                # save hook can move/delete/recreate a later identity; fall
+                # back to the complete native probe if the fresh row differs.
+                # Byte-identical values imply SQL equality under any collation;
+                # all other comparisons remain the database's decision.
+                if row is not None and all(
+                    getattr(row, name) == value for name, value in key.items()
+                ):
+                    return row
+            return next(iter(probe(key)), None)
+
+        return read
+
+    def _identity_recheck(self, tuple_: RelationshipTuple) -> Q:
+        return Q(**_wire_identity(tuple_))
+
+    def _identity_rows(
+        self,
+        tuples: Iterable[RelationshipTuple],
+        refs: Mapping[tuple[str, str], int],
+        *,
+        metadata: bool = True,
+    ) -> Self:
+        """Select bounded native identities for lock inputs, rereads and deletes."""
+        keys = []
+        for tuple_ in tuples:
+            try:
+                keys.append(self._identity_key(tuple_, refs))
+            except KeyError:
+                # An absent registry endpoint cannot name an existing tuple.
+                continue
+        if not keys:
+            return self.none()
+        if connections[self.db].vendor == "postgresql" and len(keys) > 1:
+            # At empty estimates even PK IN (scalar probes) can scan the whole
+            # outer table. Keep only the bounded native rows in this input.
+            fields = ("caveat_name", "caveat_context", "expires_at") if metadata else ()
+            native = self.values("id", *keys[0], *fields)
+            point = cast(_RelationshipReferencesQuerySet[Any], native)._identity_probe(keys[0])
+            selected = [point(key) for key in keys]
+            captured = CTE(selected[0].union(*selected[1:], all=True), name="rebac_identity_rows")
+            return cast(Self, with_cte(captured, select=captured.queryset()).using(self.db))
+        point = cast(_RelationshipReferencesQuerySet[Any], self.values("pk"))._identity_probe(
+            keys[0]
+        )
+        return self.filter(In(F("pk"), [models.Subquery(point(key)) for key in keys])).order_by()
+
+    def _lock_identities(
+        self, tuples: Iterable[RelationshipTuple], refs: Mapping[tuple[str, str], int]
+    ) -> dict[tuple[str, ...], int]:
+        from ..relationships import _binary_order, _capture
+
+        selected = tuple(tuples)
+        rows = self._identity_rows(selected, refs, metadata=False)
+        if rows.query.is_empty():
+            return {}
+        if connections[self.db].vendor != "postgresql":
+            _capture(rows, metadata=False)
+            return {}
+        projected = cast(Any, rows).wire_projection(identity_probes=True).annotate(id=F("id"))
+        # Keep a bounded, ordered input boundary. Without the slice PostgreSQL
+        # can push the locking output expression below the binary sort.
+        ordered = CTE(
+            projected.order_by(*_binary_order(self.db)).values("id", *WIRE_PROJECTION_FIELDS[:6])[
+                : len(selected)
+            ],
+            name="rebac_lock_order",
+        )
+        inputs: models.QuerySet[Any] = models.QuerySet(
+            model=self.model, query=ordered.queryset().query, using=self.db
+        )
+        point = (
+            self.filter(pk=models.OuterRef("id"))
+            .order_by("pk")
+            .select_for_update(of=("self",))
+            .values("pk")[:1]
+        )
+        locked = (
+            inputs.order_by(*_binary_order(self.db))
+            .annotate(_locked_identity=models.Subquery(point))
+            .values("_locked_identity", *WIRE_PROJECTION_FIELDS[:6])
+        )
+        return {
+            tuple(row[field] for field in WIRE_PROJECTION_FIELDS[:6]): row["_locked_identity"]
+            for row in with_cte(ordered, select=locked)
+            if row["_locked_identity"] is not None
+        }
+
+    def _matching_identities(self, tuples: Iterable[RelationshipTuple]) -> models.QuerySet[Any]:
+        """Select one exact identity; the result supports delete and row locks."""
+        selected = tuple(tuples)
+        if len(selected) > 1:
+            raise ValueError("_matching_identities accepts at most one relationship")
+        if not selected:
+            return self.none()
+        tuple_ = selected[0]
+        rows = self._identity_rows(selected, self._identity_refs(selected))
+        # Atomic deletes recheck the actual wire identity in SQL.
+        return rows.filter(
+            models.Case(models.When(self._identity_recheck(tuple_), then=True), default=False)
+        )
+
+    def _identity_filter(self, lookups: Mapping[str, str]) -> Self:
+        """Select an identity filter, using the full key when available."""
+        if set(lookups) == set(WIRE_IDENTITY_FIELDS):
+            return cast(
+                Self,
+                self._matching_identities(
+                    [
+                        RelationshipTuple(
+                            ObjectRef(lookups["resource_type"], lookups["resource_id"]),
+                            lookups["relation"],
+                            SubjectRef.of(
+                                lookups["subject_type"],
+                                lookups["subject_id"],
+                                lookups["optional_subject_relation"],
+                            ),
+                        )
+                    ]
+                ),
+            )
+        return self.filter(**lookups)
+
     def referencing(self, identities: Iterable[ObjectRef]) -> Self:
         """Select tuples naming these identities at either end; empty selects none."""
 
@@ -142,33 +484,12 @@ class RelationshipQuerySet(_RelationshipReferencesQuerySet["Relationship"]):
             "and write_relationships() to change tuples."
         )
 
-    def wire_projection(self) -> models.QuerySet[Any]:
+    def wire_projection(self, *, identity_probes: bool = False) -> models.QuerySet[Any]:
         return cast(
             models.QuerySet[Any],
             self.annotate(subject_relation=F("optional_subject_relation")).values(
                 *WIRE_PROJECTION_FIELDS
             ),
-        )
-
-    def wire_entering(
-        self,
-        frontier: CTE,
-        edges: Q,
-        *,
-        upper_bound: bool,
-        component: frozenset[tuple[str, str]],
-    ) -> models.QuerySet[Any]:
-        """Project stored sets entering a typed recursive frontier."""
-        return cast(
-            models.QuerySet[Any],
-            frontier.join(
-                self.wire_projection().filter(edges),
-                subject_type=frontier.col.resource_type,
-                subject_id=frontier.col.resource_id,
-                subject_relation=frontier.col.relation,
-            )
-            .order_by()
-            .values("resource_type", "resource_id", "relation"),
         )
 
     def for_resource(self, resource_type: str, resource_id: str) -> RelationshipQuerySet:
@@ -213,6 +534,9 @@ class RelationshipQuerySet(_RelationshipReferencesQuerySet["Relationship"]):
 
 class RelationshipManager(models.Manager.from_queryset(RelationshipQuerySet)):  # type: ignore[misc]
     """Manager exposing the public relationship-query helper surface."""
+
+    def get_queryset(self) -> RelationshipQuerySet:
+        return cast(RelationshipQuerySet, super().get_queryset())
 
 
 class _CaveatedRelationship(models.Model):
@@ -328,6 +652,16 @@ class Relationship(_CaveatedRelationship):
         verbose_name = "Relationship"
         verbose_name_plural = "Relationships"
         indexes = [
+            models.Index(
+                Length("relation"),
+                "resource_type",
+                "resource_id",
+                "relation",
+                "subject_type",
+                "subject_id",
+                "optional_subject_relation",
+                name="rebac_rel_capture_idx",
+            ),
             # Forward: "what subjects have <relation> on <resource>?"
             models.Index(
                 fields=["resource_type", "resource_id", "relation"],
@@ -404,54 +738,79 @@ def _raise_for_wire_field_expression(value: Any, *, surface: str) -> None:
             _raise_for_wire_field_expression(child, surface=surface)
 
 
-def _translate_q_object(q_object: Q) -> Q:
+def _translate_q_object(q_object: Q, *, using: str) -> Q:
     translated = q_object.copy()
     children: list[Any] = []
+    lookups = [child for child in q_object.children if isinstance(child, tuple)]
+    combine = q_object.connector == Q.AND and len({key for key, _ in lookups}) == len(lookups)
+    if combine and lookups:
+        children.append(_translate_read_kwargs(dict(lookups), using=using))
     for child in q_object.children:
         if isinstance(child, Q):
-            children.append(_translate_q_object(child))
+            children.append(_translate_q_object(child, using=using))
         elif isinstance(child, tuple) and len(child) == 2 and isinstance(child[0], str):
-            key, value = child
-            _raise_for_wire_field_expression(value, surface="filter()/exclude()")
-            children.append((_translate_read_lookup(key), value))
+            if not combine:
+                children.append(_translate_read_kwargs(dict([child]), using=using))
         else:
             children.append(child)
     translated.children = children
     return translated
 
 
-def _translate_read_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
+def _translate_read_args(args: tuple[Any, ...], *, using: str) -> tuple[Any, ...]:
     translated: list[Any] = []
     for arg in args:
         if isinstance(arg, Q):
-            translated.append(_translate_q_object(arg))
+            translated.append(_translate_q_object(arg, using=using))
         else:
             _raise_for_wire_field_expression(arg, surface="filter()/exclude()")
             translated.append(arg)
     return tuple(translated)
 
 
-def _translate_read_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Rewrite denormalized-style string lookups into FK-side lookups.
+def _translate_read_kwargs(kwargs: dict[str, Any], *, using: str) -> Q:
+    """Translate wire filters at their owner, keeping identity reads bounded.
 
-    The registry model stores ``(type, id)`` pairs in ``RebacResource`` and
-    references them via ``resource_fk`` / ``subject_fk``. Engine code is
-    written against the denormalized shape (where the strings are inline
-    columns), so we translate at the manager boundary::
-
-        resource_type="x" / resource_id="y" → resource_fk__resource_type / __resource_id
-        subject_type__in=[...]              → subject_fk__resource_type__in=[...]
-
-    Only the four denormalized field names ``resource_type`` /
-    ``resource_id`` / ``subject_type`` / ``subject_id`` are rewritten; all
-    other lookup kwargs pass through unchanged so the manager is a
-    drop-in for the denormalized one.
+    Complete type/id pairs become native FK probes. Partial exact identities
+    use a scalar PK existence check instead of a join whose empty estimates
+    could walk the identity table per relationship. Other lookup operators
+    retain the shared wire-to-FK mapping and expression refusal.
     """
-    out: dict[str, Any] = {}
+    from .resource import RebacResource
+
+    native: dict[str, Any] = {}
     for key, value in kwargs.items():
         _raise_for_wire_field_expression(value, surface="filter()/exclude()/get()")
-        out[_translate_read_lookup(key)] = value
-    return out
+        native[key] = value
+    condition = Q()
+    for prefix in ("resource", "subject"):
+        endpoint = {
+            field: native[f"{prefix}_{field.removeprefix('resource_')}"]
+            for field in ("resource_type", "resource_id")
+            if f"{prefix}_{field.removeprefix('resource_')}" in native
+        }
+        if not endpoint or any(hasattr(value, "resolve_expression") for value in endpoint.values()):
+            # Expressions retain the relationship query's namespace.
+            continue
+        for field in endpoint:
+            del native[f"{prefix}_{field.removeprefix('resource_')}"]
+        references = RebacResource.objects.using(using).filter(**endpoint)
+        if len(endpoint) == 2:
+            point = models.Subquery(references.values("pk")[:1])
+            # Missing endpoints yield NULL. Make that comparison false (also
+            # under exclude()/~Q), while keeping FK equality indexable.
+            condition &= Q(IsNull(point, False)) & Q(**{f"{prefix}_fk_id": point})
+        else:
+            condition &= Q(
+                models.Case(
+                    models.When(
+                        models.Exists(references.filter(pk=models.OuterRef(f"{prefix}_fk_id"))),
+                        then=True,
+                    ),
+                    default=False,
+                )
+            )
+    return condition & Q(**{_translate_read_lookup(key): value for key, value in native.items()})
 
 
 def _translate_projection_fields(fields: tuple[Any, ...], *, surface: str) -> tuple[Any, ...]:
@@ -512,6 +871,126 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
     returns this class so the rewrite is in scope for the whole chain.
     """
 
+    def frontier_fields(self, *, upper_bound: bool) -> tuple[str, ...]:
+        wire = super().frontier_fields(upper_bound=upper_bound)
+        if upper_bound or connections[self.db].vendor == "postgresql":
+            return (*wire, "resource_fk_id")
+        return wire
+
+    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
+        rows = self.wire_projection(identity_probes=connections[self.db].vendor == "postgresql")
+        if condition is not None:
+            return rows.filter(self._native_endpoints(condition))
+        return rows
+
+    def _native_endpoints(self, condition: Q) -> Q:
+        """Add complete typed endpoint probes to constant wire seed predicates.
+
+        The wire predicates remain as exact rechecks. Only conjunctive constant
+        type/id pairs are eligible; disjunctions and negation keep their scope.
+        """
+        from .resource import RebacResource
+
+        result = condition.copy()
+        result.children = [
+            self._native_endpoints(child) if isinstance(child, Q) else child
+            for child in condition.children
+        ]
+        if condition.negated or condition.connector != Q.AND:
+            return result
+        fields = {child[0]: child[1] for child in condition.children if isinstance(child, tuple)}
+        for prefix in ("resource", "subject"):
+            type_, id_ = fields.get(f"{prefix}_type"), fields.get(f"{prefix}_id")
+            constant_id = isinstance(id_, str) or (
+                isinstance(id_, BaseExpression)
+                and not id_.contains_column_references
+                and not id_.contains_subquery
+            )
+            if isinstance(type_, str) and constant_id:
+                point = (
+                    RebacResource.objects.using(self.db)
+                    .filter(resource_type=type_, resource_id=id_)
+                    .values("pk")[:1]
+                )
+                result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
+        return result
+
+    def _point_rows(
+        self, rows: models.QuerySet[Any], resource_type: str, resource_id: Any
+    ) -> models.QuerySet[Any]:
+        from .resource import RebacResource
+
+        point = (
+            RebacResource.objects.using(self.db)
+            .filter(resource_type=resource_type, resource_id=resource_id)
+            .values("pk")[:1]
+        )
+        return rows.filter(resource_fk_id=models.Subquery(point), resource_id=resource_id)
+
+    _identity_arity = 4
+
+    def _identity_refs(self, tuples: Iterable[RelationshipTuple]) -> dict[tuple[str, str], int]:
+        from .resource import RebacResource
+
+        return RebacResource.resolve_refs_bulk(
+            (
+                pair
+                for tuple_ in tuples
+                for pair in (
+                    (tuple_.resource.resource_type, tuple_.resource.resource_id),
+                    (tuple_.subject.subject_type, tuple_.subject.subject_id),
+                )
+            ),
+            using=self.db,
+        )
+
+    def _identity_key(
+        self, tuple_: RelationshipTuple, refs: Mapping[tuple[str, str], int]
+    ) -> dict[str, str | int]:
+        return {
+            "resource_fk_id": refs[(tuple_.resource.resource_type, tuple_.resource.resource_id)],
+            "relation": tuple_.relation,
+            "subject_fk_id": refs[(tuple_.subject.subject_type, tuple_.subject.subject_id)],
+            "optional_subject_relation": tuple_.subject.optional_relation,
+        }
+
+    def _identity_recheck(self, tuple_: RelationshipTuple) -> Q:
+        from .resource import RebacResource
+
+        return Q(
+            models.Exists(
+                RebacResource.objects.using(self.db).filter(
+                    pk=models.OuterRef("resource_fk_id"),
+                    resource_type=tuple_.resource.resource_type,
+                    resource_id=tuple_.resource.resource_id,
+                )
+            ),
+            models.Exists(
+                RebacResource.objects.using(self.db).filter(
+                    pk=models.OuterRef("subject_fk_id"),
+                    resource_type=tuple_.subject.subject_type,
+                    resource_id=tuple_.subject.subject_id,
+                )
+            ),
+            relation=tuple_.relation,
+            optional_subject_relation=tuple_.subject.optional_relation,
+        )
+
+    def referencing(self, identities: Iterable[ObjectRef]) -> Self:
+        from .resource import RebacResource
+
+        keys = [
+            models.Subquery(
+                RebacResource.objects.using(self.db)
+                .filter(resource_type=identity.resource_type, resource_id=identity.resource_id)
+                .values("pk")[:1]
+            )
+            for identity in sorted(set(identities), key=str)
+        ]
+        return cast(
+            Self, self.filter(Q(In(F("resource_fk_id"), keys)) | Q(In(F("subject_fk_id"), keys)))
+        )
+
     def delete(self) -> tuple[int, dict[str, int]]:
         return _owned_tuple_delete(self)
 
@@ -534,10 +1013,28 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             "and write_relationships() to change tuples."
         )
 
-    def wire_projection(self) -> models.QuerySet[Any]:
-        return self._wire_projection().values(*WIRE_PROJECTION_FIELDS)
+    def wire_projection(self, *, identity_probes: bool = False) -> models.QuerySet[Any]:
+        if not identity_probes:
+            return self._wire_projection().values(*WIRE_PROJECTION_FIELDS)
+        return self._wire_projection(**self._wire_identity_probes()).values(*WIRE_PROJECTION_FIELDS)
 
-    def _wire_projection(self, **identities: models.Expression) -> models.QuerySet[Any]:
+    def _wire_identity_probes(self) -> dict[str, models.Subquery]:
+        from .resource import RebacResource
+
+        # Candidate caveats can name many unrelated resource/subject types in
+        # one disjunction. At empty estimates ordinary joins may repeatedly scan
+        # both identity tables. Scalar PK lookups bound each metadata read; the
+        # recursive entering-edge path retains its indexed joins instead.
+        return {
+            name: models.Subquery(
+                RebacResource.objects.using(self.db)
+                .filter(pk=models.OuterRef(f"{path.split('__')[0]}_id"))
+                .values(path.split("__")[1])
+            )
+            for name, path in _REGISTRY_WIRE_FIELD_MAP.items()
+        }
+
+    def _wire_projection(self, **identities: BaseExpression | F) -> models.QuerySet[Any]:
         # Unspecified identities use the shared FK mapping. The internal
         # projection is plain: its wire aliases are now real annotations, and later
         # derivation F()/OuterRef() expressions must not hit the public wire
@@ -556,7 +1053,7 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             hints=getattr(self, "_hints", None),
         )
 
-    def wire_entering(
+    def _wire_entering(
         self,
         frontier: CTE,
         edges: Q,
@@ -564,23 +1061,29 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         upper_bound: bool,
         component: frozenset[tuple[str, str]],
     ) -> models.QuerySet[Any]:
-        """Project entering sets using the registry's native identity for upper bounds."""
-        if not upper_bound:
-            return cast(
-                models.QuerySet[Any],
-                frontier.join(
-                    self.wire_projection().filter(edges),
-                    subject_type=frontier.col.resource_type,
-                    subject_id=frontier.col.resource_id,
-                    subject_relation=frontier.col.relation,
-                )
-                .order_by()
-                .values("resource_type", "resource_id", "relation"),
+        """Project entering sets through the registry's native frontier identity."""
+        if not upper_bound and connections[self.db].vendor != "postgresql":
+            return super()._wire_entering(
+                frontier, edges, upper_bound=upper_bound, component=component
             )
         type_ = models.ExpressionWrapper(
             frontier.col.resource_type, output_field=models.CharField()
         )
         id_ = models.ExpressionWrapper(frontier.col.resource_id, output_field=models.CharField())
+        resource_fields: dict[str, BaseExpression | F] = {
+            name: F(path)
+            for name, path in _REGISTRY_WIRE_FIELD_MAP.items()
+            if name.startswith("resource_")
+        }
+        if connections[self.db].vendor == "postgresql":
+            # At empty estimates even the unfiltered resource join may become
+            # a full identity-table scan per entering edge. Its scalar PK read
+            # cannot be reordered ahead of the native frontier probe.
+            resource_fields.update(
+                (name, probe)
+                for name, probe in self._wire_identity_probes().items()
+                if name in resource_fields
+            )
         # The joined foreign keys identify the same RebacResource row, so the
         # subject's wire identity is already available from the frontier.
         # Planner fence: keep the resource-type test dependent on the frontier.
@@ -590,16 +1093,19 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         resource_type = models.Case(
             models.When(
                 subject_fk_id=frontier.col.resource_fk_id,
-                then=F(_REGISTRY_WIRE_FIELD_MAP["resource_type"]),
+                then=resource_fields["resource_type"],
             ),
             output_field=models.CharField(),
         )
         incoming = self._wire_projection(
-            resource_type=resource_type, subject_type=type_, subject_id=id_
+            resource_type=resource_type,
+            resource_id=resource_fields["resource_id"],
+            subject_type=type_,
+            subject_id=id_,
         )
-        if connections[self.db].vendor == "sqlite":
-            # SQLite otherwise drives each hop from the expiry index's large
-            # NULL range. Fence that liveness check too, retaining the native
+        if connections[self.db].vendor in {"sqlite", "postgresql"}:
+            # Empty estimates can drive each hop from the expiry index's large
+            # NULL range. Fence only that liveness check, retaining the native
             # subject/relation index conditions that bound incoming fan-in.
             expiry = models.Case(
                 models.When(subject_fk_id=frontier.col.resource_fk_id, then=F("expires_at")),
@@ -607,6 +1113,7 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             )
             # Django replaces F expressions here; its stubs only admit tree nodes.
             edges = cast(Any, edges).replace_expressions({F("expires_at"): expiry})
+        if connections[self.db].vendor == "sqlite":
             # In an embedded listing SQLite otherwise builds a partial index
             # on relation/caveat/qualifier, omitting the frontier's subject key.
             # Equal relation bounds keep the existing composite index usable.
@@ -622,20 +1129,29 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             # The fence belongs to eligibility, not the returned identity. Keep
             # the column's varchar length for PostgreSQL's recursive UNION;
             # CASE drops that type modifier even though its values are exact.
-            step = step.annotate(resource_type=F(_REGISTRY_WIRE_FIELD_MAP["resource_type"]))
+            step = step.annotate(resource_type=resource_fields["resource_type"])
         return cast(
             models.QuerySet[Any],
-            step.order_by().values("resource_type", "resource_id", "relation", "resource_fk_id"),
+            step.order_by().values(*self.frontier_fields(upper_bound=upper_bound)),
         )
 
     def filter(self, *args: Any, **kwargs: Any) -> RelationshipRegistryQuerySet:
-        return super().filter(*_translate_read_args(args), **_translate_read_kwargs(kwargs))
+        return super().filter(
+            *_translate_read_args(args, using=self.db),
+            _translate_read_kwargs(kwargs, using=self.db),
+        )
 
     def exclude(self, *args: Any, **kwargs: Any) -> RelationshipRegistryQuerySet:
-        return super().exclude(*_translate_read_args(args), **_translate_read_kwargs(kwargs))
+        return super().exclude(
+            *_translate_read_args(args, using=self.db),
+            _translate_read_kwargs(kwargs, using=self.db),
+        )
 
     def get(self, *args: Any, **kwargs: Any) -> Any:
-        return super().get(*_translate_read_args(args), **_translate_read_kwargs(kwargs))
+        return super().get(
+            *_translate_read_args(args, using=self.db),
+            _translate_read_kwargs(kwargs, using=self.db),
+        )
 
     def values(
         self, *fields: Any, **expressions: Any
@@ -671,7 +1187,7 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         return super().annotate(*args, **kwargs)
 
     def for_resource(self, resource_type: str, resource_id: str) -> RelationshipRegistryQuerySet:
-        return self.filter(**{"resource_type": resource_type, "resource_id": resource_id})
+        return self._identity_filter({"resource_type": resource_type, "resource_id": resource_id})
 
     def for_subject(
         self,
@@ -925,6 +1441,14 @@ class RelationshipRegistry(_CaveatedRelationship):
         verbose_name = "Relationship (registry)"
         verbose_name_plural = "Relationships (registry)"
         indexes = [
+            models.Index(
+                Length("relation"),
+                "resource_fk",
+                "relation",
+                "subject_fk",
+                "optional_subject_relation",
+                name="rebac_reg_rel_capture_idx",
+            ),
             # Forward / reverse / subject-set parallels of the denormalized
             # indexes; integer-FK leading columns shrink the leaf-page
             # footprint ~5-10x for the hot lookup paths.

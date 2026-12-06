@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from itertools import batched
 from threading import Lock
 from typing import Any
 from weakref import WeakSet
@@ -962,16 +963,23 @@ class LocalBackend:
         )
 
     @_schema_operation
-    def write_relationships(self, writes: Iterable[RelationshipTuple]) -> Zookie:
-        from django.db import router, transaction
+    def write_relationships(
+        self,
+        writes: Iterable[RelationshipTuple],
+        *,
+        _before: dict[tuple[str, ...], dict[str, Any]] | None = None,
+        _resolved_refs: dict[tuple[str, str], int] | None = None,
+    ) -> Zookie:
+        from django.db import connections, router, transaction
 
         from ..models import active_relationship_model
         from ..models.relationship import RelationshipRegistry
         from ..models.resource import RebacResource
+        from ..relationships import _identity, _identity_order, _metadata
 
         RelationshipModel = active_relationship_model()
 
-        rows = list(writes)
+        rows = sorted(writes, key=_identity_order)
         using = router.db_for_write(RelationshipModel)
         max_xid = 0
         with transaction.atomic(using=using):
@@ -984,6 +992,15 @@ class LocalBackend:
                 if identity in identities:
                     raise ValueError(f"Duplicate relationship identity in batch: {identity}")
                 identities.add(identity)
+            manager = RelationshipModel.objects.get_queryset().using(using).select_related(None)
+            # Lock every existing identity before inserting anything, including
+            # registry endpoints. A concurrent batch may insert an earlier new
+            # tuple while we wait; the per-tuple probes below must read it anew.
+            locked_keys: dict[tuple[str, ...], int] = {}
+            if connections[using].features.has_select_for_update:
+                known = manager._identity_refs(rows)
+                for batch in batched(rows, min(100, manager._snapshot_batch_size()), strict=False):
+                    locked_keys.update(manager._lock_identities(batch, known))
             ids: dict[tuple[str, str], int] = {}
             if RelationshipModel is RelationshipRegistry:
                 ids = RebacResource.upsert_refs_bulk(
@@ -993,29 +1010,18 @@ class LocalBackend:
                     ),
                     using=using,
                 )
-            manager = RelationshipModel._base_manager.db_manager(using)
+            if _resolved_refs is not None:
+                _resolved_refs.update(ids)
+            lock = manager._identity_lock(manager._identity_key(rows[0], ids)) if rows else None
             for tup in rows:
                 xid = self._next_xid()
                 max_xid = max(max_xid, xid)
-                if RelationshipModel is RelationshipRegistry:
-                    key = {
-                        "resource_fk_id": ids[
-                            (tup.resource.resource_type, tup.resource.resource_id)
-                        ],
-                        "relation": tup.relation,
-                        "subject_fk_id": ids[(tup.subject.subject_type, tup.subject.subject_id)],
-                        "optional_subject_relation": tup.subject.optional_relation,
-                    }
-                else:
-                    key = {
-                        "resource_type": tup.resource.resource_type,
-                        "resource_id": tup.resource.resource_id,
-                        "relation": tup.relation,
-                        "subject_type": tup.subject.subject_type,
-                        "subject_id": tup.subject.subject_id,
-                        "optional_subject_relation": tup.subject.optional_relation,
-                    }
-                existing = manager.select_for_update().filter(**key).first()
+                key = manager._identity_key(tup, ids)
+                assert lock is not None
+                known_pk = locked_keys.get(tuple(_identity(tup).values())) if locked_keys else None
+                existing = lock(key, known_pk)
+                if _before is not None and existing is not None:
+                    _before[tuple(_identity(tup).values())] = _metadata(existing)
                 row = existing if existing is not None else RelationshipModel(**key)
                 row.caveat_name = tup.caveat_name
                 row.caveat_context = tup.caveat_context or None
@@ -1063,7 +1069,11 @@ class LocalBackend:
             if backed is not None:
                 resource_type, relation = backed
                 raise self._backed_write_error(resource_type, relation, schema=schema)
-            delete(RelationshipModel.objects.using(using).filter(**filter_.lookups()))
+            delete(
+                RelationshipModel.objects.get_queryset()
+                .using(using)
+                ._identity_filter(filter_.lookups())
+            )
         mark_relationships_changed()
         return self._zookie()
 
@@ -1092,14 +1102,7 @@ class LocalBackend:
                         tuple_.resource.resource_type, relation, schema=schema
                     )
             delete(
-                RelationshipModel.objects.using(using).filter(
-                    resource_type=tuple_.resource.resource_type,
-                    resource_id=tuple_.resource.resource_id,
-                    relation=tuple_.relation,
-                    subject_type=tuple_.subject.subject_type,
-                    subject_id=tuple_.subject.subject_id,
-                    optional_subject_relation=tuple_.subject.optional_relation,
-                )
+                RelationshipModel.objects.get_queryset().using(using)._matching_identities([tuple_])
             )
         mark_relationships_changed()
         return self._zookie()

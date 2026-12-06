@@ -1271,7 +1271,7 @@ class Command(BaseCommand):
             )
         if not router.allow_migrate_model(using, model):
             return {}
-        rows = model.objects.using(using)
+        rows = model.objects.get_queryset().using(using)
         resource_types: set[str] = set()
         relations: set[tuple[str, str]] = set()
         caveats: set[str] = set()
@@ -1287,15 +1287,17 @@ class Command(BaseCommand):
                 caveats.add(name)
         queries: dict[str, Any] = {}
         for resource_type in sorted(resource_types):
-            queries[f"definition {resource_type}"] = rows.filter(
-                Q(resource_type=resource_type) | Q(subject_type=resource_type)
-            )
+            queries[f"definition {resource_type}"] = cast(
+                "models.QuerySet[Any]", rows._identity_filter({"resource_type": resource_type})
+            ) | rows._identity_filter({"subject_type": resource_type})
         for resource_type, relation in sorted(relations):
             if resource_type in resource_types:
                 continue
-            queries[f"relation {resource_type}#{relation}"] = rows.filter(
-                Q(resource_type=resource_type, relation=relation)
-                | Q(subject_type=resource_type, optional_subject_relation=relation)
+            queries[f"relation {resource_type}#{relation}"] = cast(
+                "models.QuerySet[Any]",
+                rows._identity_filter({"resource_type": resource_type, "relation": relation}),
+            ) | rows._identity_filter(
+                {"subject_type": resource_type, "optional_subject_relation": relation}
             )
         for caveat in sorted(caveats):
             queries[f"caveat {caveat}"] = rows.filter(caveat_name=caveat)

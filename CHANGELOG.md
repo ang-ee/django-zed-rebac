@@ -3,6 +3,49 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.1] — 2026-12-06
+
+### Fixed
+
+- **Bulk relationship writes no longer go quadratic on PostgreSQL when
+  statistics say the tables are empty (#113).** This happened after a table was
+  emptied and autovacuum analyzed it: each batch of a large write then scanned
+  the whole relationship table. Writes, TOUCH, revoke and cleanup now probe
+  complete identity keys whatever the statistics say. Locks keep their binary
+  identity order: existing rows are locked in batches of 100 before any insert.
+  Two writers whose batches overlap therefore still serialize instead of failing
+  on the unique constraint.
+- Registry permission checks that start from a nested group (lower-bound seeds
+  and point reads) look up identities by key under the same stale statistics. A
+  2,000-member nested check went from 5.4 s to 0.2 s in the reproduction.
+- `EXPLAIN` guards now cover writes, cleanup, caveat candidates and nested
+  lower-bound reads, starting from emptied and analyzed tables.
+
+### Known cost
+
+- PostgreSQL registry TOUCH builds more queries per batch. Two alternating
+  local measurements of 10,000 tuples averaged 1.3× the elapsed time of 0.42.0.
+  Write and cleanup are on par, and statement counts are lower. SQLite write
+  and TOUCH are within 1.1× of 0.42.0 on both layouts.
+
+### Upgrading
+
+- Migration **0013** adds one capture index to each relationship layout.
+  - **Cost:** budget index build time and disk space. The index adds write
+    maintenance, and the existing unique constraints stay.
+  - **Locking:** ordinary index creation blocks writers until the migration
+    commits. On large PostgreSQL tables, an operator can build the same index
+    with `AddIndexConcurrently` in a non-atomic migration instead.
+- MariaDB has no expression indexes: Django skips these with `models.W043`, and
+  the plan guarantee covers PostgreSQL only.
+- **MySQL and MariaDB writes are untested in this release.** The test suite
+  runs on PostgreSQL and SQLite; the MySQL job checks only schema generation.
+  Exact deletes and the non-PostgreSQL lock pass now use
+  `pk IN ((SELECT … LIMIT 1), …)`, which MySQL may reject (error 1235). On
+  InnoDB, `FOR UPDATE` locks rows in scan order, so the binary lock-order
+  guarantee holds on PostgreSQL only. Test writes on a staging database before
+  upgrading a MySQL deployment.
+
 ## [0.42.0] — 2026-12-05
 
 ### Breaking / Upgrading
@@ -318,6 +361,8 @@ views remain anonymous until it runs. The database migrations require maintenanc
   by autovacuum after a committed delete. Until the fix, `ANALYZE` the
   relationship tables once the first few thousand relationships are written;
   inside the same transaction is fine, as it counts that transaction's own rows.
+
+Fixed in **0.42.1**.
 
 ## [0.41.4] — 2026-12-03
 

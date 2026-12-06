@@ -18,12 +18,16 @@ callers writing string kwargs see no shape change.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from itertools import batched
 from typing import TYPE_CHECKING, Self
 
 from django.db import connections, models, router, transaction
+from django.db.models.functions import JSONArray
+from django_cte import with_cte
 
 from ..errors import SchemaError
+from ._constant_rows import constant_rows
 
 if TYPE_CHECKING:
     from django.contrib.contenttypes.models import ContentType
@@ -115,6 +119,59 @@ class RebacResource(models.Model):
             return obj
 
     @classmethod
+    def resolve_refs_bulk(
+        cls, pairs: Iterable[tuple[str, str]], *, using: str
+    ) -> dict[tuple[str, str], int]:
+        """Resolve existing identities by complete unique-key probes, without writes.
+
+        A type plus an id IN-list can scan every identity of that type when
+        PostgreSQL last analyzed an empty table. Separate scalar probes retain
+        both unique-index conditions even under those estimates.
+        """
+        manager = cls._default_manager.using(using)
+        size = min(400, (connections[using].features.max_query_params or 800) // 2)
+        result: dict[tuple[str, str], int] = {}
+        for batch in batched(sorted(set(pairs)), size, strict=False):
+            if connections[using].vendor == "sqlite":
+                groups: dict[str, list[str]] = {}
+                for type_, id_ in batch:
+                    groups.setdefault(type_, []).append(id_)
+                match = models.Q()
+                for type_, ids in groups.items():
+                    match |= models.Q(resource_type=type_, resource_id__in=ids)
+                result.update(
+                    ((type_, id_), pk)
+                    for type_, id_, pk in manager.filter(match).values_list(
+                        "resource_type", "resource_id", "pk"
+                    )
+                )
+                continue
+            keys, selected = constant_rows(
+                cls,
+                ({"_type": type_, "_id": id_} for type_, id_ in batch),
+                using=using,
+                name="rebac_reference_keys",
+            )
+            point = (
+                manager.filter(
+                    resource_type=models.OuterRef("_type"), resource_id=models.OuterRef("_id")
+                )
+                .annotate(_stored=JSONArray("resource_type", "resource_id", "pk"))
+                .values("_stored")[:1]
+            )
+            found = with_cte(
+                keys,
+                select=selected.annotate(_stored=models.Subquery(point)).values_list(
+                    "_stored", flat=True
+                ),
+            )
+            # Return the stored spelling, as the old direct projection did.
+            # A case-insensitive database match must not validate a different
+            # requested wire identity merely by echoing its input columns.
+            result.update(((row[0], row[1]), row[2]) for row in found if row is not None)
+        return result
+
+    @classmethod
     def upsert_refs_bulk(
         cls: type[Self],
         pairs: list[tuple[str, str]],
@@ -143,18 +200,7 @@ class RebacResource(models.Model):
                     ignore_conflicts=True,
                     batch_size=batch_size,
                 )
-                by_type: dict[str, list[str]] = {}
-                for type_, id_ in batch:
-                    by_type.setdefault(type_, []).append(id_)
-                lookup = models.Q()
-                for type_, resource_ids in sorted(by_type.items()):
-                    lookup |= models.Q(resource_type=type_, resource_id__in=resource_ids)
-                found = {
-                    (type_, id_): pk
-                    for type_, id_, pk in manager.filter(lookup).values_list(
-                        "resource_type", "resource_id", "pk"
-                    )
-                }
+                found = cls.resolve_refs_bulk(batch, using=alias)
                 missing = [pair for pair in batch if pair not in found]
                 if missing:
                     raise SchemaError(

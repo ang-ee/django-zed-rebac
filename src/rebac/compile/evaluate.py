@@ -278,7 +278,7 @@ class _Evaluator:
             )
         rows = compiler.statement(
             cast(Any, active_relationship_model().objects.using(self.using))
-            .wire_projection()
+            .wire_projection(identity_probes=True)
             .filter(selected)
             .values(
                 "resource_type",
@@ -382,7 +382,7 @@ class _Evaluator:
                 cast(Any, active_relationship_model().objects.using(self.using))
                 .for_resource(resource.resource_type, resource.resource_id)
                 .filter(relation=relation.name)
-                .wire_projection()
+                .wire_projection(identity_probes=True)
                 .values(
                     "subject_type",
                     "subject_id",

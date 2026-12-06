@@ -1199,9 +1199,59 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-Within each snapshot batch, subjects sharing every other identity field use one
-membership predicate. The two ends are never matched as independent sets, and
-the rows are still locked in binary identity order.
+The write owner first locks all existing tuples in binary wire-identity order,
+in batches of at most 100, before any insert or registry upsert. Each batch
+selects bounded native rows through complete-key probes and orders their stored
+wire identities under the same binary collation as cleanup and revoke. On
+PostgreSQL, an ordered input with an explicit batch limit is followed by scalar
+primary-key row locks; the limit prevents locking projections from moving below
+the sort. A flat primary-key membership selection can still scan the entire
+outer relationship table at zero estimates, so it cannot own this lock pass. This
+serializes overlapping batches even when a new tuple sorts before their shared
+existing row. SQLite has no row locks and omits this lock-only pass.
+After registry upserts, the per-tuple read runs again: it must see tuples another
+writer committed while the initial pass waited. Stored before-values come from
+this read. For an already locked tuple, its transaction-local primary key gives
+a cheaper fresh lookup; its complete native identity is checked again. A miss or
+changed identity falls back to the complete-key probe. No row values are reused:
+saves and consumer hooks still run between those per-tuple reads and may replace
+a later row.
+PostgreSQL probes use equal lower/upper bounds on the complete native key,
+prefixed by `Length(relation)`. This redundant expression changes no identity
+comparison but excludes partial read/FK index ranges. `LIMIT 1` is load-bearing:
+PostgreSQL estimates row-range selectivity from the length prefix, so the limit
+makes the complete capture index attractive over a broad bitmap walk.
+Migration 0013 adds the capture indexes while retaining existing uniqueness and
+read/FK indexes. SQLite uses complete unique-key equalities instead.
+The owner prepares the resolved columns, bounds and ordering once per operation
+or batch, then binds fresh keys. It retains transaction-local identity keys,
+never row metadata or compiled SQL.
+After saves and signals, bounded batches reload stored after-values using the
+backend's already resolved registry identities. PostgreSQL retains bounded
+native UNION arms because the outer PK membership shape can scan broadly;
+SQLite uses indexed PK membership with scalar complete-key probes. The shared
+wire projection reads endpoint metadata through scalar primary-key lookups and
+uses normal Django field converters. Returned full wire identities are rechecked
+against the requested identities; the two ends are never independent IN lists.
+The probe's ORDER BY stays unresolved until Django binds its query alias;
+pre-resolving that ordering would accidentally correlate a nested probe to its
+outer table. Registry reference resolution uses complete type/id scalar probes on
+PostgreSQL and factored unique-key equalities on SQLite, returning actual stored
+identity spelling in both cases. Registry ids never determine lock order.
+Revoke and cleanup retain their binary ordered captures, locking only
+relationship rows. Their wire metadata uses scalar primary-key lookups, avoiding
+joined identity-table scans. Partial type/id filters use scalar or existential
+registry lookups; they do not introduce metadata joins into the capture.
+Caveat-instance preparation and residual candidate reads use the same
+layout-owned identity-probe projection:
+registry wire fields are scalar primary-key lookups from each tuple, so empty-table
+estimates cannot turn its disjunctions into repeated scans of the identity table.
+Recursive frontier joins keep their separate indexed entering-edge projection.
+On PostgreSQL, both bounds also read resource metadata through scalar
+primary-key probes, so zero estimates cannot put an identity-table scan inside
+each edge. Native subject, relation and qualifier predicates still bound the hop.
+The expiry test stays dependent on the frontier too: empty estimates must not
+drive a deep chain from the expiry index's broad NULL range.
 Denials and pinned instance bypasses preserve their decided actor while recording the ambient actor as origin. A queryset `sudo()` clears its earlier actor pin, so its bypass is attributed to the ambient actor; instance `sudo()` retains its pinned actor. Public audit emitters default an omitted origin to the ambient actor.
 
 Audited entry points are the top-level relationship write/delete helpers,
@@ -2127,16 +2177,22 @@ component only if it has no key for it and all external seeds are decidable
 from stored membership.
 
 Stored closures carry the full type/id/relation key. The active relationship
-layout owns their entering step through its queryset's `wire_entering()` method;
-the compiler asks `active_relationship_model()` for that queryset. Lower bounds
-and denormalized upper bounds join all three wire columns, letting a small work
-table drive SQLite's composite subject index. Registry upper bounds also carry
+layout owns their entering step through its queryset's `_wire_entering()` method;
+the compiler asks `active_relationship_model()` for that queryset and uses its
+`frontier_fields()` declaration. Denormalized bounds and SQLite registry lower
+bounds share the typed wire join on the base layout queryset, letting a small work
+table drive SQLite's composite subject index. PostgreSQL registry bounds and
+other vendors' registry upper bounds also carry
 the resource foreign key and join it to the next tuple's subject foreign key,
 always joining the subject relation too. Equal foreign keys identify the same
 `RebacResource` row, so the layout's wire projection takes the incoming subject's
-type and id from the frontier and joins only the new resource identity.
+type and id from the frontier. PostgreSQL reads the new resource identity through
+a scalar primary-key probe; its lower-bound seeds and point reads use that same
+layout-owned metadata projection. Constant typed seeds and point reads also
+probe their native endpoint by the complete registry type/id key. Empty estimates
+cannot turn those lookups into repeated scans of the identity table.
 
-A planner fence covers the registry upper-bound resource-type expression:
+A planner fence covers the native registry step's resource-type expression:
 a Django `Case` returns that type when the already-joined foreign keys match.
 This preserves the type check while keeping cold estimates from putting a broad
 registry type scan inside every hop. The fence stays in eligibility; components
@@ -2151,7 +2207,7 @@ step. Retained PostgreSQL plan guards bound edge/identity visits for cold and
 analyzed 3,000-group conditional chains and for unrelated incoming grants with
 either a different relation or a different subject relation. The empty-frontier
 guard has a transaction-local statement timeout so a bad plan fails in seconds.
-On SQLite, the layout also fences the expiry check: otherwise SQLite can
+On PostgreSQL and SQLite, the layout also fences the expiry check: otherwise SQLite can
 start every hop from the expiry index's broad NULL range. Native subject and
 relation index conditions stay exposed. Fixed relation names use equal lower
 and upper bounds on SQLite, with the same collation and NULL behavior as equality.
@@ -3225,7 +3281,10 @@ of items with the same actor, permission and context. Up to 50 lower-bound check
 are columns of one SQL statement over the generation row. The items that
 remain undecided receive upper-bound and depth probes. A batch is split
 when its SQL text exceeds about 64 KB; each predicate retains its actor
-membership inline. Residual evaluation runs for each unresolved item.
+membership inline. Caveat alternatives on the same allowed subject shape share
+one identity predicate and select their caveat names together; scalar registry
+metadata lookups therefore do not repeat once per alternative. Residual
+evaluation runs for each unresolved item.
 
 #### Writes
 

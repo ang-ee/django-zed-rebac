@@ -5624,8 +5624,8 @@ surfaces = ["relationship_api"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P2"
-status = "known-defect"
-notes = "KNOWN-DEFECT (#113): with pg_class.reltuples = 0 the registry capture plans an unconditioned foreign-key index scan per 100-identity batch (about 106 s per batch at 30,000 relationships), and some lower-bound reads slow down too. The specification suite disables autovacuum on its test databases so its other results do not depend on autovacuum timing. Fix and zero-statistics guards target 0.42.1 (branch fix/stale-statistics)."
+status = "tested"
+notes = "Met in 0.42.1 (#113). tests/test_capture_plans.py guards test_capture_probes_with_zero_statistics (both layouts; fresh/emptied/analyzed), test_caveat_candidates_probe_registry_identities and test_nested_lower_bound_probes_registry_identities. EXPLAIN preflights complete identity keys before execution, then bounds scan work. The specification keeps autovacuum disabled for deterministic fixtures."
 
 [AUDIT.master-switch]
 statement = "REBAC_AUDIT_ENABLED is a bool, default True. False suppresses every library audit row, including explicit emit_audit_event/aemit_audit_event calls, relationship mutations, cleanup, prune-stale, overrides, schema.sync, bypasses and denials. It issues no audit statement; permission decisions, write gates, save signals, policy validation and publication, mutations and existing audit rows are unchanged."

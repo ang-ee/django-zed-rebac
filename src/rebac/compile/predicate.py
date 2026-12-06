@@ -904,10 +904,12 @@ class Compiler:
 
     # ---------- Recursion: flat forms ----------
 
-    def _tuples(self) -> Any:
+    def _tuples(self, condition: Q | None = None) -> Any:
         from ..models import active_relationship_model
 
-        return cast(Any, active_relationship_model().objects.using(self.using)).wire_projection()
+        return cast(Any, active_relationship_model().objects.using(self.using))._read_projection(
+            condition
+        )
 
     def _live_q(self, relation: Relation, bound: Bound) -> Q:
         """A tuple row is not expired and its caveat is one this bound admits."""
@@ -963,13 +965,12 @@ class Compiler:
 
         def body(cte: CTE) -> QuerySet[Any]:
             rows = cast(Any, active_relationship_model().objects.using(self.using))
-            step: QuerySet[Any] = rows.wire_entering(
+            step: QuerySet[Any] = rows._wire_entering(
                 cte, edges, upper_bound=bound is Bound.UPPER, component=component
             )
             # The layout owns the frontier's key, including any native identity
             # it needs to carry alongside the wire type/id/relation.
-            assert step.query.selected is not None
-            return seed.values(*step.query.selected).union(step)
+            return seed.values(*rows.frontier_fields(upper_bound=bound is Bound.UPPER)).union(step)
 
         cte = CTE.recursive(body, name=self._cte_name(name))
         return cast(QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte)))
@@ -1106,7 +1107,7 @@ class Compiler:
                 return _FALSE
             columns = ("resource_type", "resource_id", "relation")
             closure = self._sets_closure(
-                self._tuples().filter(seeds).order_by().values(*columns),
+                self._tuples(seeds).order_by().values(*columns),
                 edges,
                 component=component,
                 bound=bound,
@@ -2257,14 +2258,26 @@ class Compiler:
         # looks only at the subject's type, a subject set at its type and
         # relation.  Each test is compiled once and joined with all its shapes,
         # so a recursive arrow stays one reference per level.
+        # Caveat alternatives on the same subject shape share their metadata
+        # predicates too. Repeating scalar registry lookups for each caveat
+        # otherwise makes an ordinary 50-item bulk probe exceed its SQL budget.
+        alternatives: dict[AllowedSubject, set[str]] = {}
+        allowed_subjects = relation.allowed_subjects if only is None else only
+        for allowed in allowed_subjects:
+            shape_key = replace(allowed, with_caveat="")
+            alternatives.setdefault(shape_key, set()).add(allowed.with_caveat)
         shapes: dict[tuple[str, str, str], Q] = {}
-        for allowed in relation.allowed_subjects if only is None else only:
+        for allowed in allowed_subjects:
+            caveats = alternatives.pop(replace(allowed, with_caveat=""), None)
+            if caveats is None:
+                continue
             if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
                 continue
+            names = sorted(caveats)
             shape = Q(
                 subject_type=allowed.type,
                 subject_relation=allowed.relation,
-                caveat_name=allowed.with_caveat,
+                **({"caveat_name": names[0]} if len(names) == 1 else {"caveat_name__in": names}),
             )
             if allowed.wildcard:
                 shape &= Q(subject_id="*")
@@ -2382,7 +2395,10 @@ class Compiler:
     def _tuple_membership(self, at: At, rows: QuerySet[Any], last: Q | None = None) -> Q:
         if at.key is None and _one_object(at.ref):
             # One object: look its tuples up by key instead of building the set.
-            rows = rows.filter(resource_id=at.ref)
+            from ..models import active_relationship_model
+
+            owner = cast(Any, active_relationship_model().objects.using(self.using))
+            rows = owner._point_rows(rows, at.resource_type, at.ref)
             return Q(Exists(rows.filter(last) if last is not None else rows))
         return self._in(at.ref, self._tuple_identity_rows(at, rows, last))
 

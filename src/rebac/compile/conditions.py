@@ -224,7 +224,9 @@ class CaveatVerdicts:
             return cls(frozenset(), frozenset(), {})
 
         base = (
-            cast(Any, active_relationship_model().objects.using(using)).wire_projection().order_by()
+            cast(Any, active_relationship_model().objects.using(using))
+            .wire_projection(identity_probes=True)
+            .order_by()
         )
         uses = _relation_uses(schema, key) if actors is not None else {}
         subjects = tuple(sorted(set(actors), key=str)) if actors is not None else (None,)

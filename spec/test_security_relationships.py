@@ -254,7 +254,6 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
 
     handler = ObserveCollapse()
     logging.getLogger().addHandler(handler)
-    migrated = False
     try:
         call_command("migrate", "rebac", "0010", verbosity=0)
         survivors = {}
@@ -274,7 +273,6 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
                 )
                 survivors[model] = row.pk
         call_command("migrate", "rebac", "0012", verbosity=0)
-        migrated = True
         for model in (Relationship, RelationshipRegistry):
             kept = model.objects.get()
             assert kept.pk == survivors[model]
@@ -322,8 +320,9 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
         assert old_constraints and all(old_constraints)
     finally:
         logging.getLogger().removeHandler(handler)
-        if not migrated:
-            call_command("migrate", "rebac", "0012", verbosity=0)
+        # The assertions target 0012, but the next test must see the current
+        # schema, including migrations added after this upgrade regression.
+        call_command("migrate", "rebac", verbosity=0)
 
 
 @pytest.mark.django_db(transaction=True)
