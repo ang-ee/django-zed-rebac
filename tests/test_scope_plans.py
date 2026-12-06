@@ -265,39 +265,182 @@ def test_stored_closure_recursive_step_plan(storage, action, settings, tmp_path)
             if storage == "registry" and 'AS "resource_fk_id"' not in sql:
                 continue
             guarded += 1
-            _assert_sqlite_frontier(plan, storage)
+            _assert_sqlite_frontier(plan, sql)
         assert guarded, "the decision must exercise an indexed frontier"
 
 
-def _assert_sqlite_frontier(plan, storage):
-    steps = [row[0] for row in plan if row[3] == "RECURSIVE STEP"]
+def _sqlite_plan_nodes(plan):
+    """Decode EQP's access records; keep parent IDs instead of rendering a plan.
+
+    SQLite exposes the operation, target and index in the detail column rather
+    than separate columns. Ignore predicate spelling and generated index names:
+    assertions use the decoded access and the physical table's index inventory.
+    """
+    nodes = []
+    for id_, parent, _, detail in plan:
+        words = detail.split()
+        operation = " ".join(words[:2]) if words[:2] == ["RECURSIVE", "STEP"] else words[0]
+        index = re.search(r"\bINDEX (\S+)", detail.partition(" USING ")[2])
+        nodes.append(
+            {
+                "id": id_,
+                "parent": parent,
+                "operation": operation,
+                "target": words[1] if len(words) > 1 else None,
+                "index": index[1] if index else None,
+            }
+        )
+    return nodes
+
+
+def _relationship_indexes():
+    with connection.cursor() as cursor:
+        constraints = connection.introspection.get_constraints(
+            cursor, active_relationship_model()._meta.db_table
+        )
+    return {name for name, constraint in constraints.items() if constraint["index"]}
+
+
+def _assert_sqlite_frontier(plan, sql):
+    nodes = _sqlite_plan_nodes(plan)
+    by_id = {node["id"]: node for node in nodes}
+    steps = [node for node in nodes if node["operation"] == "RECURSIVE STEP"]
     assert steps
+    edge_indexes = _relationship_indexes()
     for step in steps:
-        children = [row[3] for row in plan if row[1] == step]
-        # SQLite exposes join order and index terms, but alias/index names and
-        # formatting can change. Either registry composite index is suitable.
-        work = [i for i, text in enumerate(children) if text.startswith("SCAN ")]
-        probe = []
-        for i, text in enumerate(children):
-            if not text.startswith("SEARCH "):
+        owner = by_id[step["parent"]]
+        assert owner["operation"] in {"CO-ROUTINE", "MATERIALIZE"}, owner
+        children = [node for node in nodes if node["parent"] == step["id"]]
+        scans = [node for node in children if node["operation"] == "SCAN"]
+        # Only the reached work table is scanned. The edge table must use one
+        # of its real indexes, not a broad automatic index built from a scan.
+        assert len(scans) == 1 and scans[0]["target"] in _sqlite_table_targets(
+            sql, owner["target"]
+        ), children
+        probes = [
+            node
+            for node in children
+            if node["operation"] == "SEARCH" and node["index"] in edge_indexes
+        ]
+        assert probes, children
+        assert children.index(scans[0]) < children.index(probes[0]), children
+
+
+def _sqlite_table_targets(sql, table):
+    """Resolve only table aliases in Django's emitted FROM/JOIN clauses."""
+    targets = {table}
+    quoted = re.escape(connection.ops.quote_name(table))
+    for match in re.finditer(rf"\b(?:FROM|JOIN) {quoted}(?: (?:AS )?([\w\"]+))?", sql):
+        alias = (match[1] or "").strip('"')
+        if alias and alias not in {
+            "WHERE",
+            "INNER",
+            "LEFT",
+            "RIGHT",
+            "CROSS",
+            "ON",
+            "ORDER",
+            "GROUP",
+            "LIMIT",
+            "UNION",
+        }:
+            targets.add(alias)
+    return targets
+
+
+def _sqlite_edge_accesses(plan, sql, table):
+    nodes = _sqlite_plan_nodes(plan)
+    by_id = {node["id"]: node for node in nodes}
+    targets = _sqlite_table_targets(sql, table)
+    materialized = [node for node in nodes if node["operation"] in {"MATERIALIZE", "CO-ROUTINE"}]
+    for node in nodes:
+        if node["operation"] not in {"SCAN", "SEARCH"} or node["target"] not in targets:
+            continue
+        parent = by_id.get(node["parent"], {})
+        # SQL aliases are local to a SELECT. SQLite can call both the physical
+        # edge table inside a CTE and the CTE's small result outside it U0.
+        # A result access is a sibling of its materializer; a recursive work
+        # access is a child of that materializer's RECURSIVE STEP.
+        owners = [
+            cte
+            for cte in materialized
+            if cte["parent"] == node["parent"]
+            or (parent.get("operation") == "RECURSIVE STEP" and parent["parent"] == cte["id"])
+        ]
+        if any(node["target"] in _sqlite_table_targets(sql, cte["target"]) for cte in owners):
+            # A real edge index disambiguates a coincident alias. Automatic
+            # indexes on a materialized result are not physical edge indexes.
+            if node["index"] not in _relationship_indexes():
                 continue
-            if storage == "denormalized":
-                matches = all(
-                    re.search(rf"\b{column}\s*=\s*\?", text)
-                    for column in ("subject_type", "subject_id", "optional_subject_relation")
-                )
-            else:
-                matches = re.search(r"\bsubject_fk_id\s*=\s*\?", text) and (
-                    re.search(r"\boptional_subject_relation\s*=\s*\?", text)
-                    or re.search(r"\brelation\s*=\s*\?", text)
-                    or (
-                        re.search(r"\brelation\s*>\s*\?", text)
-                        and re.search(r"\brelation\s*<\s*\?", text)
-                    )
-                )
-            if matches:
-                probe.append(i)
-        assert work and probe and work[0] < probe[0], children
+        yield node
+
+
+@pytest.mark.parametrize("storage", ["denormalized", "registry"])
+def test_stored_closure_avoids_full_edge_read(storage, settings, tmp_path, record_property):
+    """A six-edge membership path must not read the unrelated 20,000-edge tree."""
+    if connection.vendor not in {"postgresql", "sqlite"}:
+        pytest.skip("PostgreSQL and SQLite full-edge-read plan guards")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = storage
+    local, count = _stored_closure_fixture(storage)
+    table = active_relationship_model()._meta.db_table
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        # Capture every edge read, including a non-recursive preload before
+        # the closure. A per-step guard alone misses a once-per-statement scan.
+        if sql.startswith(("SELECT", "WITH")) and connection.ops.quote_name(table) in sql:
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = local.check_access(
+            subject=MEMBER, action="exclusion", resource=ObjectRef("cost/doc", "one")
+        )
+    assert answer.result.value == "HAS_PERMISSION"
+    assert statements
+    plans = []
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            prefix = (
+                "EXPLAIN (ANALYZE, FORMAT JSON) "
+                if connection.vendor == "postgresql"
+                else "EXPLAIN QUERY PLAN "
+            )
+            cursor.execute(prefix + sql, params)
+            plans.append(
+                cursor.fetchone()[0][0] if connection.vendor == "postgresql" else cursor.fetchall()
+            )
+    (tmp_path / f"{storage}-full-edge-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
+    if connection.vendor == "postgresql":
+        reads = [
+            node
+            for plan in plans
+            for node in _nodes(plan["Plan"])
+            if node.get("Relation Name") == table
+        ]
+        assert reads
+        assert not [node for node in reads if node["Node Type"] == "Seq Scan"], reads
+        visits = sum(
+            (
+                node["Actual Rows"]
+                + node.get("Rows Removed by Filter", 0)
+                + node.get("Rows Removed by Index Recheck", 0)
+            )
+            * node["Actual Loops"]
+            for node in reads
+        )
+        # A generous edge-work bound, still far below even one full traversal.
+        assert visits < count // 100, reads
+        record_property("edge_rows_visited", visits)
+    else:
+        reads = [
+            node
+            for plan, (sql, _) in zip(plans, statements, strict=True)
+            for node in _sqlite_edge_accesses(plan, sql, table)
+        ]
+        assert reads
+        assert all(node["operation"] == "SEARCH" for node in reads), reads
+        record_property("edge_accesses", reads)
 
 
 def test_registry_listing_recursive_step_plan(settings, tmp_path):
@@ -313,7 +456,7 @@ def test_registry_listing_recursive_step_plan(settings, tmp_path):
         cursor.execute("EXPLAIN QUERY PLAN " + sql, params)
         plan = cursor.fetchall()
     (tmp_path / "registry-listing-closure-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-    _assert_sqlite_frontier(plan, "registry")
+    _assert_sqlite_frontier(plan, sql)
 
 
 @pytest.mark.parametrize("fanin", ["relation", "subject_relation"])

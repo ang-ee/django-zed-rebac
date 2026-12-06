@@ -13,15 +13,17 @@ from pathlib import Path
 
 SUITE = Path(os.environ.get("SPEC_ROOT", "spec/"))
 DURATIONS = Path(__file__).with_name("spec-durations.json")
-# Shards per configuration, from GitHub PR timings: the registry layout with client
-# binding runs two to three times longer than the others, so it gets three times the shards.
-# Nightly keeps its full example/volume counts and six-hour shard ceiling.
-SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 12, "sqlite-3-54": 4}
+# PR run 47587004833: registry took 712 seconds across 12 shards, about three
+# minutes per shard at four. Nightly retains 12 registry shards for its full
+# example/volume counts (7-25 minutes per shard) and the six-hour ceiling.
+SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 4, "sqlite-3-54": 4}
 # Nightly-only configurations (each mechanism alone, mechanisms off) use their vendor's count.
 VENDOR_SHARDS = {"sqlite": 4, "postgresql": 4}
 
 
-def shard_count(name):
+def shard_count(name, profile):
+    if profile == "nightly" and name == "postgres-registry":
+        return 12
     return SHARDS.get(name, VENDOR_SHARDS[CONFIGURATIONS[name][0]])
 
 
@@ -108,7 +110,7 @@ def configurations(profile):
 
 def run(name, shard, profile, seed, extra=()):
     vendor, binding, layout, mechanisms, scope, second, python, selection = CONFIGURATIONS[name]
-    shards = shard_count(name)
+    shards = shard_count(name, profile)
     if not 1 <= shard <= shards:
         raise SystemExit(f"{name} requires --shard 1..{shards}")
     env = {
@@ -258,7 +260,7 @@ def main():
                     "include": [
                         {"configuration": name, "shard": shard, "python": CONFIGURATIONS[name][6]}
                         for name in configurations(args.profile)
-                        for shard in range(1, shard_count(name) + 1)
+                        for shard in range(1, shard_count(name, args.profile) + 1)
                     ]
                 }
             )
@@ -268,7 +270,7 @@ def main():
         return run(args.config, args.shard, args.profile, args.seed, extra)
     results = []
     for name in configurations("nightly"):
-        for shard in range(1, shard_count(name) + 1):
+        for shard in range(1, shard_count(name, "nightly") + 1):
             results.append((f"{name}/{shard}", run(name, shard, "nightly", args.seed, extra)))
     # Run the scale measurements without other workers contending for PostgreSQL.
     for target in (

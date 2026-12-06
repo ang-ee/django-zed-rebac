@@ -5147,8 +5147,9 @@ remain enabled. Pytest order is randomized with a printed seed (`SPEC_SEED`,
 An unavailable oracle is an error, never a skipped pass.
 The 16-level caveat diamond compares with SpiceDB in every profile. The 22-level
 oracle comparison runs only in `nightly`: that RPC took about 33 seconds alone
-and exceeded its 120-second deadline under load. Both library-side budget
-assertions remain in every profile, including `pr`.
+and exceeded its 120-second deadline under load. Library-side refusal and memory
+assertions remain in every profile, including `pr`; elapsed-time bounds apply only in `nightly`, as shared runners can delay
+otherwise correct checks.
 
 ### The policy benchmark and retained checks
 
@@ -5182,7 +5183,8 @@ alone, without other workers competing for its planning and memory budgets.
 | Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
 | Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
-Pull-request configurations, also reused by the nightly:
+Pull-request configurations, also reused by the nightly (which retains twelve
+registry shards for its larger example and volume counts):
 
 | Configuration | Shards | Layout | Mechanisms | Scope | Second database |
 |---|---|---|---|---|---|
@@ -5206,7 +5208,7 @@ The matrix runner is shared by CI and local release verification. For example,
 reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
 `.github/workflows/spec-durations.json`; it partitions by node ID independently
 of random ordering. The weights are the maximum completed per-node PR timings
-from GitHub run 47472625062, with the PR-only caps below scaled by new/old counts.
+from GitHub run 47587004833, retaining earlier weights for unobserved node IDs.
 The committed input must stay unchanged for a whole matrix.
 Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
 and prints each shard's actual wall time and seed in the job summary. Refresh
