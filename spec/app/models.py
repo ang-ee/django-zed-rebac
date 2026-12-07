@@ -8,6 +8,60 @@ from django.db import models
 from rebac import RebacMixin, RebacTrackedMixin, rebac_subject
 
 
+class TreeScope(RebacMixin):
+    class Meta:
+        rebac_resource_type = "tree/scope"
+
+
+class TreeNode(RebacMixin):
+    """Consumer-maintained paths; writes never derive them in the engine."""
+
+    name = models.CharField(max_length=100, default="")
+    space = models.IntegerField(null=True, blank=True)
+    zone = models.IntegerField(null=True, blank=True)
+    partition = models.ForeignKey(TreeScope, null=True, on_delete=models.SET_NULL)
+    serial = models.BigIntegerField(default=0)
+    parent = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.CASCADE, related_name="children"
+    )
+    path = models.CharField(max_length=255, default="", blank=True)
+    owner = models.ForeignKey("auth.User", null=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta:
+        rebac_resource_type = "tree/node"
+        indexes = (
+            models.Index(fields=["space", "zone", "path"], name="spec_tree_scope_path"),
+            models.Index(fields=["path"], name="spec_tree_path"),
+        )
+
+
+class TreeChild(TreeNode):
+    body = models.TextField(default="")
+
+    class Meta:
+        rebac_resource_type = "tree/child"
+
+
+class TreeProxy(TreeNode):
+    class Meta:
+        proxy = True
+
+
+class TreeLeaf(RebacMixin):
+    node = models.ForeignKey(TreeNode, on_delete=models.CASCADE)
+
+    class Meta:
+        rebac_resource_type = "tree/leaf"
+
+
+class TreeNullable(RebacMixin):
+    parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
+    path = models.CharField(max_length=255, default="", blank=True)
+
+    class Meta:
+        rebac_resource_type = "tree/nullable"
+
+
 class Folder(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
 

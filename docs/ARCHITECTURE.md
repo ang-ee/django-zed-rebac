@@ -355,6 +355,165 @@ The projection burden differs per kind:
 | Dynamic attribute container (`rebac:attribute={"field":...}`) | one per qualifying subject row, into the container named by its column value |
 | Fixed attribute container (`rebac:attribute={...,"resource":...,"value":...}`) | one per subject row whose column matches the declared value |
 | Const (`rebac:const=<id>`) | one per source row, all pointing at the fixed target |
+| Lineage (`rebac:lineage={...}`) | one per `(row, ancestor)` pair; a move rewrites O(subtree × depth) tuples |
+
+#### Lineage-backed relations
+
+A lineage relation reads a row and its ancestors from an application-maintained
+materialized path. It names its own type, with no subject set, wildcard, id,
+caveat or expiration. An arrow reaches a non-recursive permission; an arrow
+to a recursive permission is refused by `rebac.E009`.
+
+```zed
+definition storage/folder {
+    relation owner: auth/user // rebac:field=owner
+    relation lineage: storage/folder // rebac:lineage={"parent":"parent","path":"path","scope":["drive"],"width":12}
+    permission base = owner
+    permission read = lineage->base
+    permission write = lineage->base
+}
+```
+
+**Declaration.** `path` names a bounded `CharField`, `parent` a self foreign key
+(or one-to-one), `scope` an optional list of columns, and `width` a mandatory
+positive integer. Optional `segment` names an integer column; it defaults to
+the model's identity attribute. `LineageBinding(path, parent, width, scope=(),
+segment=None)` is stored on `Relation.backing`. The JSON codec adds
+`"kind":"lineage"`, omits empty scope and absent segment, and sorts scope names.
+Rendering preserves the directive; SpiceDB export omits it. Invalid declarations
+report `rebac.E029`; missing width says to add it. There is no unencoded mode
+and no `encoding` object.
+
+**Path rule.** A path is either `""` (allowed on any write; it holds only the
+row itself), or `/` followed by the ancestors' segments and the row's own
+segment. Each segment is exactly `width` zero-padded ASCII decimal digits
+followed by `/`. A root's path is `/` plus its rendered segment. A negative
+segment or one too wide is invalid. A nonempty path must equal
+`(parent.path if parent_id is not None else "/") + render(segment)`.
+Whenever there is a parent, every scope value must equal the parent's,
+including NULL equal to NULL. A nonempty child cannot have an empty-path parent.
+The path must fit the field's `max_length`. An auto-generated identity can be
+inserted with an empty path and then materialized. Until then it grants only
+its direct relations, so inherited create permission alone does not authorize
+the later materialization. Allocate explicit identities or materialize under
+`system_context()`/`sudo()` in the same transaction as the checked create.
+The engine never derives or writes a path.
+
+**Validation owner.** `ResolvedLineageBacking` owns the one predicate used by
+writes and the adoption command. A failure raises
+`rebac.errors.LineageValidationError`, both a `RebacError` and Django
+`ValidationError`. This is a data constraint, with no permission decision;
+it runs under actors, `sudo()`, `system_context()` and `REBAC_ENABLED=False`.
+Instance saves and bulk inserts validate assigned values against parents read
+with `select_for_update()`. Post-update validation also locks parents in primary-key
+order and evaluates the predicate against those locked current values, closing
+the materialization-versus-parent-move race. Partial
+and deferred saves overlay only columns Django writes on the stored row.
+A queryset update writes captured keys in `KEY_CHUNK` batches inside its
+owner transaction, gating all parts before any write. Validation runs once
+after all batches, including the written rows and their unwritten children.
+A partial subtree rewrite rolls back. Instance updates also
+check surviving children inside the write transaction. An overlay equal to the
+stored lineage columns skips lineage locking and validation; ordinary full
+saves do not serialize sibling edits on the parent. Collector field updates
+validate the combined proposed parent and scope values; bulk inserts keep
+stored parents ahead of pending rows when conflicts are ignored. A database constraint
+(such as PostgreSQL's bounded character column) may reject the statement
+before read-back with Django's database exception; it rolls back as well.
+`check_save()` also propagates `LineageValidationError` for an invalid lineage;
+it returns a verdict only for permission decisions. For early form/admin
+shape validation, attach `LineageBinding(...).path_validator()` to the path
+field's `validators`; the owned write still validates identity, parent and scope.
+Raw fixtures, historical migration models, raw SQL and pre-adoption data remain
+the application's responsibility.
+
+**Moves.** Every `update()` call must preserve the rule. Rewrite all subtree paths,
+any changed scope, and the moved root's parent in one `update()` call, within the
+application's transaction:
+
+```python
+from django.db.models import Case, F, Value, When
+from django.db.models.functions import Concat, Substr
+
+Model.objects.filter(path__startswith=old, drive=d).update(
+    path=Concat(Value(new), Substr("path", len(old) + 1)),
+    parent=Case(
+        When(pk=moved.pk, then=Value(dest.pk)),
+        default=F("parent"),
+        output_field=Model._meta.get_field("parent").target_field,
+    ),
+)
+```
+
+There is no move helper. Separate parent and path calls are refused. The call
+may emit several key-bounded UPDATEs and validates once after all of them.
+The per-row Concat/Substr and Case expressions above give the same result in
+every batch. An expression reading other rows through a subquery may observe
+earlier batches; the validator decides whether its final state is valid.
+Assignments to primary-key or resource-identity columns are refused, including
+under bypass and disabled enforcement. An upsert of lineage columns is refused
+when the database cannot return the affected keys.
+`SET_NULL`, `SET_DEFAULT`, `SET()`, `DO_NOTHING` and database SET handlers
+on parent or scope foreign keys receive `rebac.W020`: deletes validate the
+combined proposed state and refuse inconsistent survivors. `DB_CASCADE` is
+collected and does not warn. `rebac.W021` applies only to explicit segments:
+add scope/path uniqueness with NULL-equal semantics on a vendor that enforces
+it. `unique_together` is honoured for nonnullable scopes; a UniqueConstraint
+may be unconditional or use `condition=~Q(path="")`. With a unique identity
+segment, canonical nonempty paths cannot duplicate. Explicit segments must
+come from trusted allocation, never actor-chosen future identities: even a
+unique constraint cannot prevent an actor squatting on a future segment.
+Empty paths may repeat and hold only their own rows.
+
+**Model fit.** `rebac.E009` requires owned default and base querysets
+(`RebacQuerySet` or `TrackedQuerySet`), own-table path/parent/scope/segment columns,
+a path field long enough for a root (`width + 2`), and an integer segment.
+Numeric collations are refused: `check --database=<alias>` probes digit ordering
+with Django ORM expressions, using the declared collation or database default.
+An unavailable collation is reported separately. The probe preserves an open
+transaction with a savepoint. No query runs in `ready()`.
+
+**Reads.** A row holds itself and each row with a nonempty path that is a prefix
+of its path and shares every scope value (NULL equal to NULL). An absent row
+holds nothing. `lineage->base` equals `(base + parent->read)` on a canonical,
+materialized tree whose scope is consistent. Empty paths deliberately narrow.
+The statement uses holders and the rows below them, with a portable indexed
+range and both Django's `startswith` and exact `Left`/`Length` prefix residual:
+`holder.path <= row.path <= holder.path + "9" * (max_length - len(holder.path))`.
+Each nullable scope column splits the joins into equality and NULL cases.
+A plain `models.Index(fields=[*scope, "path"], name=...)` supports the range;
+no index is added by the engine and consumer plans must be measured. There is
+no self-referencing CTE and no permission depth bound; path length bounds depth.
+
+**Preflight and public projection.** `check_new` includes the candidate itself,
+its parent, and that parent's stored ancestors within the candidate's scope.
+A supplied nonempty candidate path narrows these to its prefixes; an unresolved
+path, parent or scope is unknown. `proposed_forward_relationships` supplies only
+stored targets; a model's `proposed_relationships` must not supply the lineage.
+The `backend().schema().get_definition()`, `FieldBinding`/`.backing`,
+`Relation.allowed_subjects`, `queryset_filter`, `relation_dependencies`,
+`proposed_forward_relationships` and `check_new` interfaces are unchanged.
+
+**Write gate.** Path, scope, parent and segment are watched. Actor writes need
+`write` on each changed row and on every stored row in its old and new subtree.
+A save's proposed place overlays only written columns, including deferred saves.
+Queryset expressions and `bulk_update` use the existing database projection:
+Django computes the values, the gate decides them, and the write stores exactly
+them. There is one permission gate; validation makes no second permission
+decision. Base managers, proxies and multi-table children use the same owners.
+Types with permissions but no literal `write` refuse backed-edge writes; types
+without permissions have no backed-edge gate. Bypasses skip permission checks
+while retaining validation. Tuple writes to lineage raise `SchemaError`.
+Adopting lineage can make moves stricter than a simple parent FK, since every
+affected descendant needs `write`. Protect path and scope with equivalent field
+permissions when the parent has `write__parent`.
+
+**Adoption.** Run `rebac lineage --check`, or before declaring the relation run
+`rebac lineage storage/folder --binding='{"parent":"parent","path":"path","scope":["drive"],"width":12}' --check`.
+The command uses the same rule, lists violations by type, and exits nonzero on
+any violation. It enumerates each row's prefixes in Python and queries
+`path__in=[...]` within scope, using the scope/path index. It never repairs data.
+
 
 ### Const-backed (synthetic) relations
 
@@ -547,6 +706,8 @@ from rebac.field_visibility import omitted_fields, redacted_fields        # fiel
 from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import parse_zed, validate_schema   # for tooling
+from rebac.schema import Backing, LineageBinding   # backing kinds and path_validator()
+from rebac.errors import LineageValidationError  # Django ValidationError and RebacError
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
 from rebac.testing import install_schema, assert_decisions   # test helpers: a current schema; a decision table
@@ -1513,7 +1674,9 @@ System checks (in `rebac/checks.py`):
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
-| `rebac.E009` | Error | A field-, attribute- or const-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); or a const-backed relation whose target type has no schema definition. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
+| `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
+| `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; inconsistent survivors are refused. CASCADE and DB_CASCADE do not warn. |
+| `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
 | `rebac.E011` | Error | `Meta.rebac_subject_relation` names a relation the model's effective schema definition does not declare. |
 | `rebac.E014` | Error (database) | The identity of a resource model, a field-backed target or a dynamic attribute container column cannot be compared with stored tuples: it has no canonical wire/column codec (supported: integer/auto, char/text/slug, UUID). Custom encoded field conversions that SQL cannot reproduce are refused. Fixed Boolean attribute anchors do not require a Boolean codec. |
@@ -3130,6 +3293,13 @@ A cycle of permissions that refer to each other at the same object, without
 an arrow or a subject set, is not recursion in this sense. It is resolved
 from the schema as its least fixed point and consumes no depth.
 
+An arrow over a lineage relation (`lineage->base`) is not recursion either:
+its targets are a row and all its ancestors at once, read from the path
+column, so the statement has no chain to unroll and no depth bound
+([Lineage-backed relations](#lineage-backed-relations)). Where a tree
+maintains a path column, a lineage relation is the bound-free alternative to
+`p = base + parent->p`.
+
 | Recursive shape | Statement | Upper bound adds |
 |---|---|---|
 | A component made only of stored subject-set relations (nested groups, including several types) | One recursive CTE carries type, id and relation, starts from direct membership and membership in subject sets outside the component, and follows containment to a fixed point. Multiple internal edges are allowed. | Nothing: the component's closure is exact, data cycles included, independently of `REBAC_DEPTH_LIMIT`. |
@@ -3407,7 +3577,7 @@ the changed column or through row, for the old and the new edge.
 | `create()`, `save()`, `get_or_create()` and instance `delete()` of an auto-created through model | `save_base` and `delete` installed on the through model, which Django sends no signals for | ambient | as the related manager |
 | tracked source instance `save()`, `bulk_create()`, `bulk_update()` | `RebacTrackedMixin.save_base`, `TrackedQuerySet` | ambient (a `RebacMixin` instance's own pin) | declaring rows |
 
-An expression assigned to a watched column is decided on the database's
+An assigned expression on a watched column is decided on the database's
 answer, not on a reading of the expression in Python. The owner reads the
 statement's keyed rows under a row lock, selects each row's value with the
 statement's own query (its filters, annotations and aliases), checks the
@@ -4934,7 +5104,16 @@ python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent memb
 python manage.py rebac revoke storage/role:viewer auth/user:42 # print identity deletion count; --strict fails on 0 (--caveat is deprecated)
 python manage.py rebac relationships --resource storage/role:viewer # tuple listing; --subject TYPE:ID[#rel] --relation NAME --limit N
 python manage.py rebac unset-ids                  # rows and principals whose id is unset; --check fails if any
+python manage.py rebac lineage --check
+python manage.py rebac lineage storage/folder --binding='{"parent":"parent","path":"path","scope":["drive"],"width":12}' --check
 ```
+
+`rebac lineage` checks every declared lineage, or the types named, using the
+same data predicate as writes. `--binding` accepts the declaration JSON before
+adoption. It reads primary-key batches (`--batch-size`) joined to their parents
+and reports violations of the shared row predicate by type. Empty paths satisfy
+the rule. `--check` exits nonzero on any violation even if `--limit=0` hides the
+individual rows. No data is repaired.
 
 `rebac explain` renders the effective permission expression after active
 `SchemaOverride` rows have been composed with the baseline.

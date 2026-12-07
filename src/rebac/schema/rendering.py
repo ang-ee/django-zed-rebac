@@ -7,6 +7,7 @@ from .ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -72,7 +73,7 @@ def _render_relation(relation: Relation, *, include_backing: bool) -> str:
         return f"{line} // rebac:const={backing.target_id}"
     if isinstance(backing, FieldBinding) and not backing.filters:
         return f"{line} // rebac:field={backing.path}"
-    if isinstance(backing, (FieldBinding, AttributeBinding, ConstBinding)):
+    if isinstance(backing, (FieldBinding, AttributeBinding, ConstBinding, LineageBinding)):
         # The directive name carries the kind; the JSON body is the codec shape
         # minus that key, canonically ordered so rendering is byte-stable.
         data = backing_to_dict(backing)

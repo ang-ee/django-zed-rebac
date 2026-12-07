@@ -437,7 +437,17 @@ def check_field_read_mode_setting(
     return issues
 
 
-@_register(ids=("rebac.E009", "rebac.E010", "rebac.E011", "rebac.W009", "rebac.W016"))
+@_register(
+    ids=(
+        "rebac.E009",
+        "rebac.E010",
+        "rebac.E011",
+        "rebac.W009",
+        "rebac.W016",
+        "rebac.W020",
+        "rebac.W021",
+    )
+)
 def check_field_backed_relations(
     app_configs: Any = None,
     **kwargs: Any,
@@ -450,6 +460,10 @@ def check_field_backed_relations(
         const_backing_model_errors,
         const_target_definition_errors,
         field_backing_model_errors,
+        lineage_arrow_errors,
+        lineage_backing_model_errors,
+        lineage_collation_errors,
+        resolve_lineage_backing,
     )
     from .resources import model_resource_type
 
@@ -462,6 +476,7 @@ def check_field_backed_relations(
             *field_backing_model_errors(definition, relation),
             *attribute_backing_model_errors(definition, relation),
             *const_backing_model_errors(definition, relation),
+            *lineage_backing_model_errors(definition, relation),
         ]
 
     issues: list[checks.CheckMessage] = []
@@ -489,9 +504,74 @@ def check_field_backed_relations(
     # preflight, even though positive data cycles terminate in stored reads.
     for error in const_target_definition_errors(schema):
         issues.append(checks.Error(error, id="rebac.E009"))
+    for error in lineage_arrow_errors(schema):
+        issues.append(checks.Error(error, id="rebac.E009"))
+    for error in lineage_collation_errors(schema, kwargs.get("databases")):
+        issues.append(checks.Error(error, id="rebac.E009"))
     for error in const_arrow_cycle_errors(schema):
         issues.append(checks.Error(error, id="rebac.E010"))
     issues.extend(_attribute_collation_warnings(schema))
+    from django.db import connections, models, router
+
+    from .schema.ast import LineageBinding
+
+    for definition in schema.definitions:
+        for relation in definition.relations:
+            lineage = resolve_lineage_backing(definition, relation)
+            if lineage is None:
+                continue
+            label = f"{definition.resource_type}#{relation.name}"
+            for field in (lineage.parent, *lineage.scope):
+                if not isinstance(field, models.ForeignKey) or field.remote_field.on_delete in (
+                    models.CASCADE,
+                    models.DB_CASCADE,
+                    models.PROTECT,
+                    models.RESTRICT,
+                ):
+                    continue
+                issues.append(
+                    checks.Warning(
+                        f"{label}: deleting {field.name} targets validates the combined proposed lineage; inconsistent survivors are refused.",
+                        hint="Delete or rewrite affected rows through the owned ORM first when their proposed paths or scopes would disagree.",
+                        id="rebac.W020",
+                    )
+                )
+            if not isinstance(relation.backing, LineageBinding) or relation.backing.segment is None:
+                continue
+            fields = {lineage.path.name, *(field.name for field in lineage.scope)}
+            nullable = any(field.null for field in lineage.scope)
+            aliases = kwargs.get("databases") or [router.db_for_write(lineage.model)]
+            unique = True
+            for alias in aliases:
+                features = connections[alias].features
+                covered = not nullable and any(
+                    set(group) == fields for group in lineage.model._meta.unique_together
+                )
+                covered |= any(
+                    isinstance(constraint, models.UniqueConstraint)
+                    and set(constraint.fields) == fields
+                    and constraint.condition in (None, ~models.Q(**{lineage.path.name: ""}))
+                    and (constraint.condition is None or features.supports_partial_indexes)
+                    and (
+                        constraint.deferrable is None
+                        or features.supports_deferrable_unique_constraints
+                    )
+                    and (
+                        constraint.nulls_distinct is None
+                        or features.supports_nulls_distinct_unique_constraints
+                    )
+                    and (not nullable or constraint.nulls_distinct is False)
+                    for constraint in lineage.model._meta.constraints
+                )
+                unique &= covered
+            if not unique:
+                issues.append(
+                    checks.Warning(
+                        f"{label}: explicit segment has no effective scope/path uniqueness constraint.",
+                        hint="Use trusted segment allocation and UniqueConstraint or unique_together on scope and path; nullable scopes require database-supported NULL-equal uniqueness.",
+                        id="rebac.W021",
+                    )
+                )
 
     # RebacModelBase owns this metadata and Django's app registry owns the
     # concrete model inventory. Resolve the prefixed type through the same

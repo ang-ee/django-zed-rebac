@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary, WeakSet
 
 from django.apps import apps
 from django.db import connections, models, router
-from django.db.models import Model
+from django.db.models import Model, Q
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
 from django.db.models.functions import Cast
 from django.db.models.signals import (
@@ -27,8 +27,10 @@ from django.dispatch import receiver
 
 from .actors import current_actor, model_can_resolve_subject, model_identities
 from .audit import audit_denials
+from .codec import identity_codec
 from .conf import app_settings
-from .errors import PermissionDenied
+from .errors import LineageValidationError, PermissionDenied
+from .field_backing import ResolvedLineageBacking
 from .resources import model_resource_type, to_object_ref
 from .types import ObjectRef, SubjectRef
 
@@ -538,7 +540,7 @@ def _stored(model: type[Model], using: str) -> models.QuerySet[Any]:
     Inside a transaction the rows are locked, so that no other writer changes
     them between the decision and the write.
     """
-    rows = model._base_manager.using(using).order_by()
+    rows = model._base_manager.using(using).order_by("pk")
     connection = connections[using]
     if connection.features.has_select_for_update and connection.in_atomic_block:
         return rows.select_for_update()
@@ -860,6 +862,9 @@ def _affected_backing_ids(
     through: type[Model] | None = None,
     changed_field: models.Field[Any, Any] | None = None,
     proposed: Model | None = None,
+    proposed_rows: Sequence[Model] = (),
+    written: Iterable[str] | None = None,
+    row_pks: dict[type[Model], set[Any]] | None = None,
 ) -> dict[str, set[str]]:
     """Find source rows reached through a changed hop, including nested paths."""
     from .field_backing import (
@@ -868,12 +873,31 @@ def _affected_backing_ids(
         resolve_field_backing,
     )
 
+    resolved_lineages = {
+        (lineage.resource_type, lineage.relation.name): lineage
+        for values in program.lineages.values()
+        for lineage in values
+    }
     affected: dict[str, set[str]] = {}
     for definition in program.schema.definitions:
         type_ = definition.resource_type
         if type_ not in resource_types:
             continue
         for relation in definition.relations:
+            lineage = resolved_lineages.get((type_, relation.name))
+            if lineage is not None:
+                if through is None and changed_field is not None:
+                    ids = _lineage_affected_ids(
+                        lineage,
+                        using=using,
+                        owner_pks=owner_pks if row_pks is None else row_pks,
+                        written=written,
+                        changed_field=changed_field,
+                        proposed_rows=(*proposed_rows, *([proposed] if proposed else [])),
+                    )
+                    if ids:
+                        affected.setdefault(type_, set()).update(ids)
+                continue
             backing = resolve_field_backing(definition, relation)
             attribute = resolve_attribute_backing(definition, relation)
             const = resolve_const_backing(definition, relation)
@@ -937,6 +961,93 @@ def _affected_backing_ids(
     return affected
 
 
+# Subtree predicates contain several comparisons per place. Keep OR depth
+# below SQLite's expression-depth limit; KEY_CHUNK bounds flat key lists instead.
+_LINEAGE_CHUNK = 200
+
+
+def _lineage_affected_ids(
+    lineage: ResolvedLineageBacking,
+    *,
+    using: str,
+    owner_pks: dict[type[Model], set[Any]],
+    changed_field: models.Field[Any, Any],
+    proposed_rows: Sequence[Model],
+    written: Iterable[str] | None = None,
+) -> set[str]:
+    """The rows whose lineage a write to a path or scope column changes.
+
+    The written rows, and the stored rows whose path starts with a written
+    row's stored path (in its stored scope) or its proposed path (in its
+    proposed scope): what a row at either path reaches.
+    """
+    model = lineage.model
+    concrete = model._meta.concrete_model
+    assert concrete is not None
+    columns = lineage.columns()
+    if changed_field.model._meta.concrete_model is not model._meta.concrete_model or not any(
+        changed_field is column for column in columns
+    ):
+        return set()
+    rows = model._base_manager.using(using)
+    # A multi-table child's row is its ancestor's row: read the ancestor's key
+    # through the child, whatever the child names its own key.
+    pks: set[Any] = set()
+    for owner, keys in owner_pks.items():
+        if owner is concrete:
+            pks |= keys
+        elif keys and issubclass(owner, concrete):
+            pks.update(
+                owner._base_manager.using(using)
+                .filter(pk__in=keys)
+                .values_list(concrete._meta.pk.attname, flat=True)
+            )
+    names = [lineage.path.attname, *(field.attname for field in lineage.scope)]
+    stored_places = {row["pk"]: row for row in rows.filter(pk__in=pks).values("pk", *names)}
+    places = {tuple(row[name] for name in names) for row in stored_places.values()}
+    assigned = (
+        None
+        if written is None
+        else {field.attname for field in columns if {field.name, field.attname} & set(written)}
+    )
+    for row in proposed_rows:
+        if not isinstance(row, concrete):
+            continue
+        pk = getattr(row, concrete._meta.pk.attname)
+        stored = stored_places.get(pk)
+        place = tuple(
+            getattr(row, name)
+            if row._state.adding or stored is None or assigned is None or name in assigned
+            else stored[name]
+            for name in names
+        )
+        if not any(callable(getattr(value, "resolve_expression", None)) for value in place):
+            places.add(place)
+    # Canonical prefixes are ordered before their descendants. One minimal
+    # ancestor covers every longer place in the same scope, old or proposed.
+    minimal: dict[tuple[Any, ...], str] = {}
+    reaches = []
+    for place in sorted(places, key=lambda place: (repr(place[1:]), place[0] or "")):
+        path, scope = place[0], place[1:]
+        if not path or (scope in minimal and path.startswith(minimal[scope])):
+            continue
+        minimal[scope] = path
+        reaches.append(lineage.subtree(path, dict(zip(names, place, strict=True))))
+    codec = identity_codec(model, lineage.identity)
+    found: set[str] = set()
+    selections = [Q(pk__in=pks)] if pks else []
+    for start in range(0, len(reaches), _LINEAGE_CHUNK):
+        part = Q()
+        for reach in reaches[start : start + _LINEAGE_CHUNK]:
+            part |= reach
+        selections.append(part)
+    for selection in selections:
+        for value in rows.filter(selection).order_by().values_list(lineage.identity, flat=True):
+            if value is not None:
+                found.add(codec.wire(value, using=using))
+    return found
+
+
 def _changed_hop_prefixes(
     source: type[Model],
     paths: Iterable[str],
@@ -991,13 +1102,15 @@ class BackedEdgeDenied(PermissionDenied):
         super().__init__(message, actor=actor, action="write", resource=resource)
 
 
-def _unresolved_backed_write(row: Model, actor: SubjectRef | None) -> PermissionDenied:
+def _unresolved_backed_write(
+    row: Model | type[Model], actor: SubjectRef | None
+) -> PermissionDenied:
     """The refusal of a bulk write whose value for a watched column the gate cannot read.
 
     No row is decided: it names the written model's type with the empty id,
     for the statement's actor (the ambient one when the owner pinned none).
     """
-    resource_type = model_resource_type(type(row))
+    resource_type = model_resource_type(row if isinstance(row, type) else type(row))
     return PermissionDenied(
         "Bulk write cannot resolve a backed field expression; use checked saves or sudo.",
         actor=actor if actor is not None else current_actor(),
@@ -1091,7 +1204,7 @@ def _gate_backed_rows(
         materialized = [row for row in materialized if not pre_gated.covers_row(row)]
         if not materialized:
             return
-    from .watch import gate_policy, lineage_watch
+    from .watch import gate_policy, inherited_watch
 
     program = gate_policy(using)
     if program is None:
@@ -1104,7 +1217,7 @@ def _gate_backed_rows(
     for model, pks in model_pks.items():
         if not _current_watch(model, using, changed_names):
             continue
-        watch = lineage_watch(program.watched, model)
+        watch = inherited_watch(program.watched, model)
         if watch is None:
             continue
         columns = sorted(
@@ -1128,7 +1241,7 @@ def _gate_backed_rows(
             _collect_through_pair(row, through_pairs)
         changes = projected.get(row.pk, {}) if projected is not None else proposed
         if changes is not None:
-            watch = lineage_watch(program.watched, type(row))
+            watch = inherited_watch(program.watched, type(row))
             for field in row._meta.concrete_fields:
                 if watch is None or not {field.name, field.attname} & watch.fields:
                     continue
@@ -1171,6 +1284,8 @@ def _gate_backed_update(
     *,
     keys: Sequence[Any],
     actor: SubjectRef | None = None,
+    instance: Model | None = None,
+    bypass: bool = False,
 ) -> dict[str, Any]:
     """Gate a queryset update of watched columns; return the values to write.
 
@@ -1197,13 +1312,16 @@ def _gate_backed_update(
     query.add_update_values(values)
     computed = [
         field
-        for field, _, value in query.values
+        for update in (query, *query.get_related_updates())
+        for field, _, value in update.values
         if callable(getattr(value, "resolve_expression", None))
         and model_is_watched(program.watched, rows.model, (field.attname,))
     ]
     stored = _stored(rows.model, rows.db).filter(pk__in=keys)
     if not computed:
-        _gate_backed_rows(stored, using=rows.db, names=values, proposed=values, actor=actor)
+        _gate_backed_rows(
+            stored, using=rows.db, names=values, proposed=values, actor=actor, bypass=bypass
+        )
         return values
     names = {name for field in computed for name in (field.name, field.attname)}
     given = {name: value for name, value in values.items() if name not in names}
@@ -1230,7 +1348,11 @@ def _gate_backed_update(
         names=values,
         projected={row.pk: {**given, **projected.get(row.pk, {})} for row in locked},
         actor=actor,
+        bypass=bypass,
     )
+    if instance is not None:
+        for field in computed:
+            setattr(instance, field.attname, projected[instance.pk][field.attname])
     # The shape of Django's own bulk_update(), with the stored value as default.
     cast_case = connections[rows.db].features.requires_casted_case_in_updates
     for field in computed:
@@ -1257,10 +1379,8 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     watched column is gated on the rows it selects now and frozen to them:
     Django then writes exactly those rows, by key.
     """
-    from .watch import gate_policy, model_is_watched
+    from .watch import KEY_CHUNK, gate_policy, model_is_watched
 
-    if bypass:
-        return
     using = collector.using
     policy = gate_policy(using)
     if policy is None:
@@ -1269,6 +1389,73 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     # neither a list nor a queryset satisfies for every checker.
     native: Any = collector
     collected = sorted(collector.data.items(), key=lambda item: item[0]._meta.label_lower)
+    # Lineage is a data constraint, including on bypassed collector writes.
+    # Django's collector can write UpdateQuery directly, bypassing managers.
+    removed_keys: dict[type[Model], set[Any]] = {}
+    for model, instances in collected:
+        concrete = model._meta.concrete_model
+        assert concrete is not None
+        removed_keys.setdefault(concrete, set()).update(row.pk for row in instances)
+    for lineages in policy.lineages.values():
+        for lineage in lineages:
+            concrete = lineage.model._meta.concrete_model
+            assert concrete is not None
+            keys = removed_keys.get(concrete, set())
+            if not keys:
+                continue
+            operation = lineage.parent.remote_field.on_delete
+            if operation not in (
+                models.DB_SET_NULL,
+                models.DO_NOTHING,
+                models.DB_SET_DEFAULT,
+                models.DB_CASCADE,
+            ):
+                continue
+            for chunk in batched(sorted(keys), KEY_CHUNK, strict=False):
+                selected = (
+                    lineage.model._base_manager.using(using)
+                    .filter(**{f"{lineage.parent.name}__pk__in": chunk})
+                    .values_list("pk", flat=True)
+                )
+                surviving = sorted(set(selected) - keys)
+                if operation is models.DB_SET_NULL:
+                    for part in batched(surviving, KEY_CHUNK, strict=False):
+                        native.add_field_update(
+                            lineage.parent,
+                            None,
+                            lineage.model._base_manager.using(using).filter(pk__in=part),
+                        )
+                elif surviving:
+                    raise LineageValidationError(
+                        {lineage.path.name: "parent: delete would leave an unvalidated lineage"}
+                    )
+    proposed: dict[tuple[str, str], tuple[ResolvedLineageBacking, dict[Any, Model], set[str]]] = {}
+    for (updated, value), batches in list(native.field_updates.items()):
+        lineages = policy.lineages_for(updated.model, [updated.name])
+        if not lineages:
+            continue
+        # Freeze the same rows the collector will write, including under sudo.
+        frozen = [list(batch) for batch in batches]
+        for lineage in lineages:
+            _, proposals, names = proposed.setdefault(
+                (lineage.resource_type, lineage.relation.name), (lineage, {}, set())
+            )
+            names.add(updated.name)
+            for group in frozen:
+                for row in group:
+                    if row.pk in removed_keys.get(row._meta.concrete_model, set()):
+                        continue
+                    target = proposals.setdefault(row.pk, row)
+                    setattr(
+                        target, updated.attname, value.pk if isinstance(value, Model) else value
+                    )
+        native.field_updates[updated, value] = frozen
+    for lineage, proposals, names in proposed.values():
+        lineage.validate_written(
+            using=using, instances=proposals.values(), written=names, proposed_parents=True
+        )
+    if bypass:
+        return
     removed = _removed_resources(dict(collected))
     for model, instances in collected:
         rows: list[Model] = list(cast(Iterable[Model], instances))
@@ -1559,7 +1746,7 @@ def _batched_backed_field_candidates(
 ) -> dict[str, set[str]]:
     """Resolve each watched FK and reverse source once for a queryset write."""
     from .field_backing import resolve_attribute_backing
-    from .watch import lineage_watch
+    from .watch import inherited_watch
 
     groups: dict[
         tuple[type[Model], models.Field[Any, Any]],
@@ -1567,7 +1754,7 @@ def _batched_backed_field_candidates(
     ] = {}
     for row in rows:
         model = type(row)
-        watch = lineage_watch(program.watched, model)
+        watch = inherited_watch(program.watched, model)
         if watch is None:
             continue
         old_values = stored.get((model, row.pk), {})
@@ -1594,6 +1781,7 @@ def _batched_backed_field_candidates(
                 proposed_rows.append(row)
     candidates: dict[str, set[str]] = {}
     for (model, field), (owner_pks, fk_values, proposed_rows, resource_types) in groups.items():
+        row_pks = {owner: set(keys) for owner, keys in owner_pks.items()}
         if fk_values and isinstance(field, (models.ForeignKey, models.OneToOneField)):
             target_model = field.related_model._meta.concrete_model
             assert target_model is not None
@@ -1608,6 +1796,9 @@ def _batched_backed_field_candidates(
             owner_pks=owner_pks,
             changed_field=field,
             resource_types=resource_types,
+            proposed_rows=proposed_rows,
+            written=changed_names,
+            row_pks=row_pks,
         ).items():
             candidates.setdefault(type_, set()).update(ids)
         for definition in program.schema.definitions:
@@ -1740,13 +1931,46 @@ def _gate_backed_field_change(
     deleting: bool = False,
 ) -> None:
     """Check old and new owners when a watched backing column changes."""
+    from .watch import gate_policy
+
+    program = gate_policy(using)
+    if not deleting and program is not None and not instance._state.adding:
+        lineages = program.lineages_for(sender, update_fields)
+        written = (
+            set(update_fields)
+            if update_fields is not None
+            else {
+                field.attname
+                for field in sender._meta.concrete_fields
+                if field.attname not in instance.get_deferred_fields() and not field.primary_key
+            }
+        )
+        if lineages and any(
+            {field.name, field.attname} & written
+            and callable(getattr(getattr(instance, field.attname), "resolve_expression", None))
+            for lineage in lineages
+            for field in lineage.columns()
+        ):
+            values = {
+                field.attname: getattr(instance, field.attname)
+                for field in sender._meta.concrete_fields
+                if {field.name, field.attname} & written and not field.primary_key
+            }
+            actor, bypass = _edge_actor(instance)
+            _gate_backed_update(
+                sender._base_manager.using(using).filter(pk=instance.pk),
+                values,
+                keys=[instance.pk],
+                actor=actor,
+                instance=instance,
+                bypass=bypass,
+            )
+            return
     candidates = _backed_field_change_candidates(
         sender, instance, using, update_fields, deleting=deleting
     )
     if not candidates:
         return
-    from .watch import gate_policy
-
     program = gate_policy(using)
     if program is None:
         return
@@ -1769,14 +1993,14 @@ def _backed_field_change_candidates(
     deleting: bool = False,
     stored: dict[str, Any] | None = None,
 ) -> dict[str, set[str]]:
-    from .watch import gate_policy, lineage_watch
+    from .watch import gate_policy, inherited_watch
 
     if not _current_watch(sender, using, update_fields):
         return {}
     program = gate_policy(using)
     if program is None:
         return {}
-    watch = lineage_watch(program.watched, sender)
+    watch = inherited_watch(program.watched, sender)
     if watch is None:
         return {}
     candidates: dict[str, set[str]] = {}
@@ -1806,6 +2030,7 @@ def _backed_field_change_candidates(
         owner_pks: dict[type[Model], set[Any]] = {
             sender_model: {instance.pk} if instance.pk is not None else set(),
         }
+        row_pks = {owner: set(keys) for owner, keys in owner_pks.items()}
         if isinstance(field, (models.ForeignKey, models.OneToOneField)):
             values = {value for value in (old, new) if value is not None}
             target_model = field.related_model._meta.concrete_model
@@ -1822,6 +2047,8 @@ def _backed_field_change_candidates(
             changed_field=field,
             proposed=None if deleting else instance,
             resource_types=set(watch.resource_types),
+            written=update_fields,
+            row_pks=row_pks,
         ).items():
             candidates.setdefault(type_, set()).update(ids)
     return candidates

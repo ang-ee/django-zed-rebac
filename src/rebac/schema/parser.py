@@ -16,12 +16,11 @@ from dataclasses import dataclass
 from .ast import (
     BUILTIN_ACTOR_TYPES,
     AllowedSubject,
-    AttributeBinding,
+    Backing,
     Caveat,
     CaveatParam,
-    ConstBinding,
     Definition,
-    FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -35,7 +34,7 @@ from .ast import (
 )
 
 _HEADER_RE = re.compile(r"^//\s*@(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<value>.+?)\s*$")
-_BACKING_DIRECTIVE_RE = re.compile(r"//\s*rebac:(field|const|attribute)\s*=\s*(.*?)\s*$")
+_BACKING_DIRECTIVE_RE = re.compile(r"//\s*rebac:(field|const|attribute|lineage)\s*=\s*(.*?)\s*$")
 _TYPE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -247,8 +246,8 @@ class _Parser:
 
     def _extract_backing_directives(
         self,
-    ) -> dict[int, FieldBinding | ConstBinding | AttributeBinding]:
-        directives: dict[int, FieldBinding | ConstBinding | AttributeBinding] = {}
+    ) -> dict[int, Backing]:
+        directives: dict[int, Backing] = {}
         for lineno, line in enumerate(self.text.splitlines(), start=1):
             comment_start = line.find("//")
             if comment_start == -1:
@@ -256,7 +255,7 @@ class _Parser:
             comment = line[comment_start:].strip()
             match = _BACKING_DIRECTIVE_RE.fullmatch(comment)
             if match is None:
-                if re.match(r"//\s*rebac:(field|const|attribute)\b", comment):
+                if re.match(r"//\s*rebac:(field|const|attribute|lineage)\b", comment):
                     raise ParseError(f"Malformed relation backing directive at line {lineno}")
                 continue
             kind, raw = match.groups()
@@ -281,9 +280,7 @@ class _Parser:
                 directives[lineno] = backing
         return directives
 
-    def _backing_between(
-        self, *, start_line: int, end_line: int
-    ) -> FieldBinding | ConstBinding | AttributeBinding | None:
+    def _backing_between(self, *, start_line: int, end_line: int) -> Backing | None:
         matches = [
             (line, backing)
             for line, backing in self.backing_directives_by_line.items()
@@ -747,6 +744,13 @@ def backing_errors(schema: Schema) -> list[str]:
                     errors.append(
                         f"{definition.resource_type}#{relation.name}: "
                         "backed relation cannot use expiration"
+                    )
+                if isinstance(relation.backing, LineageBinding) and any(
+                    sub.type != definition.resource_type for sub in relation.allowed_subjects
+                ):
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: "
+                        "lineage-backed relation must name its own type"
                     )
             for sub in relation.allowed_subjects:
                 if relation.backing is not None:

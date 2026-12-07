@@ -22,10 +22,12 @@ from django.db import DatabaseError, connections, models, transaction
 
 from ._id import model_identity_fields, resource_id_attr
 from .field_backing import (
+    ResolvedLineageBacking,
     _relation_path,
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from .resources import model_for_resource_type, model_for_subject_type
 from .schema.ast import AttributeBinding, FieldBinding, Schema
@@ -158,6 +160,11 @@ def watched_for(schema: Schema) -> Mapping[str, WatchSpec]:
                 watches.identity(const.source_model, resource_id_attr(const.source_model), type_)
                 for lookup in sorted(const.filters):
                     watches.path(const.source_model, lookup, type_)
+            lineage = resolve_lineage_backing(definition, relation)
+            if lineage is not None:
+                watches.identity(lineage.model, lineage.identity, type_)
+                for column in lineage.columns():
+                    watches.field(lineage.model, column, type_)
     return watches.freeze()
 
 
@@ -186,7 +193,7 @@ def edge_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozen
         return frozenset()
     return frozenset(
         name
-        for owner in model_lineage(model)
+        for owner in model_tables(model)
         for name in policy.edges.get(owner._meta.label_lower, frozenset())
     )
 
@@ -247,7 +254,7 @@ def codec_fields(schema: Schema) -> tuple[tuple[type[models.Model], str], ...]:
     return tuple(result[key] for key in sorted(result))
 
 
-def model_lineage(model: type[models.Model]) -> tuple[type[models.Model], ...]:
+def model_tables(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     """Include proxy targets and every concrete ancestor of an MTI write."""
     concrete = model._meta.concrete_model
     assert concrete is not None
@@ -258,20 +265,24 @@ def model_lineage(model: type[models.Model]) -> tuple[type[models.Model], ...]:
     )
 
 
-def _lineage_specs(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> list[WatchSpec]:
+def _inherited_specs(
+    watched: Mapping[str, WatchSpec], model: type[models.Model]
+) -> list[WatchSpec]:
     return [
         watch
-        for candidate in model_lineage(model)
+        for candidate in model_tables(model)
         if (watch := watched.get(candidate._meta.label_lower)) is not None
         and watch.model is candidate
     ]
 
 
-def lineage_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -> WatchSpec | None:
+def inherited_watch(
+    watched: Mapping[str, WatchSpec], model: type[models.Model]
+) -> WatchSpec | None:
     """What a write to ``model``'s rows can change: its own watch, and those of
     the models whose tables its rows span (a proxy's concrete model, a
     multi-table child's ancestors)."""
-    specs = _lineage_specs(watched, model)
+    specs = _inherited_specs(watched, model)
     if not specs:
         return None
     if len(specs) == 1 and specs[0].model is model:
@@ -288,7 +299,7 @@ def lineage_watch(watched: Mapping[str, WatchSpec], model: type[models.Model]) -
 def model_is_watched(
     watched: Mapping[str, WatchSpec], model: type[models.Model], names: Iterable[str] | None = None
 ) -> bool:
-    specs = _lineage_specs(watched, model)
+    specs = _inherited_specs(watched, model)
     if names is None:
         return bool(specs)
     normalized = set(names)
@@ -307,6 +318,21 @@ class GatePolicy:
     # The columns of a GenericForeignKey backing, by model label: an edge is
     # not moved under an actor.
     edges: Mapping[str, frozenset[str]]
+    lineages: Mapping[str, tuple[ResolvedLineageBacking, ...]]
+
+    def lineages_for(
+        self,
+        model: type[models.Model],
+        names: Iterable[str] | None = None,
+    ) -> tuple[ResolvedLineageBacking, ...]:
+        changed = None if names is None else set(names)
+        return tuple(
+            lineage
+            for owner in model_tables(model)
+            for lineage in self.lineages.get(owner._meta.label_lower, ())
+            if changed is None
+            or any({column.name, column.attname} & changed for column in lineage.columns())
+        )
 
     def has_node(self, resource_type: str, name: str) -> bool:
         definition = self.schema.get_definition(resource_type)
@@ -412,7 +438,18 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
         if kept is not None and kept[0] is schema:
             _policies.move_to_end(id(schema))
             return kept[1]
-    policy = GatePolicy(schema, watched_for(schema), generic_columns(schema))
+    lineages: dict[str, list[ResolvedLineageBacking]] = {}
+    for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
+        for relation in sorted(definition.relations, key=lambda r: r.name):
+            resolved = resolve_lineage_backing(definition, relation)
+            if resolved is not None:
+                lineages.setdefault(resolved.model._meta.label_lower, []).append(resolved)
+    policy = GatePolicy(
+        schema,
+        watched_for(schema),
+        generic_columns(schema),
+        MappingProxyType({label: tuple(values) for label, values in sorted(lineages.items())}),
+    )
     with _lock:
         _policies[id(schema)] = schema, policy
         while len(_policies) > 64:
@@ -451,7 +488,7 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
     row lock, and the write changes exactly these rows.  A row that starts
     matching the caller's filter in between is neither gated nor written.
     """
-    return list(queryset.order_by().values_list("pk", flat=True))
+    return list(queryset.order_by("pk").values_list("pk", flat=True))
 
 
 def by_key[Rows: models.QuerySet[Any]](

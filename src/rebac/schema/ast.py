@@ -16,7 +16,10 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
+
+if TYPE_CHECKING:
+    from django.core.validators import RegexValidator
 
 BUILTIN_ACTOR_TYPES = frozenset({"anonymous", "authenticated"})
 
@@ -102,11 +105,38 @@ class ConstBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class LineageBinding:
+    """A canonical decimal path, its parent, and the scope shared by ancestors."""
+
+    path: str
+    parent: str
+    width: int
+    scope: tuple[str, ...] = ()
+    segment: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scope", tuple(sorted(set(self.scope))))
+
+    def path_validator(self) -> RegexValidator:
+        """Django field validator for canonical shape; writes also check parent and identity."""
+        from django.core.validators import RegexValidator
+
+        return RegexValidator(
+            regex=rf"\A(?:|/(?:[0-9]{{{self.width}}}/)+)\Z",
+            message=f"Use '/' followed by {self.width}-digit decimal segments ending in '/', or an empty path.",
+            code="invalid_lineage_path",
+        )
+
+
+Backing = FieldBinding | ConstBinding | AttributeBinding | LineageBinding
+
+
+@dataclass(frozen=True, slots=True)
 class Relation:
     name: str
     allowed_subjects: tuple[AllowedSubject, ...]
     with_expiration: bool = False
-    backing: FieldBinding | ConstBinding | AttributeBinding | None = None
+    backing: Backing | None = None
 
     def has_backing(self, resource_id: str | None = None) -> bool:
         """Whether the relation is live-backed for this resource scope.
@@ -152,9 +182,46 @@ def _binding_filters(value: Any) -> tuple[tuple[str, Any], ...]:
     return tuple(sorted(value.items()))
 
 
+def _field_name(value: object) -> bool:
+    """A model field's own name: an identifier that traverses no relation."""
+    return isinstance(value, str) and value.isidentifier() and "__" not in value
+
+
+def _lineage_from_dict(value: dict[str, Any]) -> LineageBinding:
+    if set(value) - {"kind", "path", "parent", "scope", "width", "segment"}:
+        raise ValueError("unknown lineage backing fields")
+    names: dict[str, str] = {}
+    for key in ("path", "parent"):
+        name = value.get(key)
+        if not _field_name(name):
+            raise ValueError(f"lineage backing requires a {key} field name")
+        assert isinstance(name, str)
+        names[key] = name
+    scope = value.get("scope", [])
+    if not isinstance(scope, (list, tuple)) or not all(_field_name(name) for name in scope):
+        raise ValueError("lineage backing scope must be a list of field names")
+    if len(set(scope)) != len(scope):
+        raise ValueError("lineage backing scope names a field twice")
+    if {names["path"], names["parent"]} & set(scope) or names["path"] == names["parent"]:
+        raise ValueError("lineage backing path, parent and scope must name different fields")
+    width = value.get("width")
+    if type(width) is not int or width < 1:
+        raise ValueError('lineage backing requires width: add "width":12 (a positive integer)')
+    segment = value.get("segment")
+    if "segment" in value and not _field_name(segment):
+        raise ValueError("lineage backing segment must name an integer field")
+    return LineageBinding(
+        path=names["path"],
+        parent=names["parent"],
+        width=width,
+        scope=tuple(scope),
+        segment=segment,
+    )
+
+
 def backing_from_dict(
     value: dict[str, Any] | None,
-) -> FieldBinding | ConstBinding | AttributeBinding | None:
+) -> Backing | None:
     """Decode and validate the native persisted relation-backing contract."""
 
     if value is None:
@@ -162,6 +229,8 @@ def backing_from_dict(
     if not isinstance(value, dict):
         raise ValueError("relation backing must be a JSON object")
     kind = value.get("kind", "fk")
+    if kind == "lineage":
+        return _lineage_from_dict(value)
     if kind == "const":
         if set(value) - {"kind", "target_id", "filters"}:
             raise ValueError("unknown constant backing fields")
@@ -201,7 +270,7 @@ def backing_from_dict(
 
 
 def backing_to_dict(
-    backing: FieldBinding | ConstBinding | AttributeBinding | None,
+    backing: Backing | None,
 ) -> dict[str, Any] | None:
     """Encode one backing without losing filters, fixed IDs, or false/null values.
 
@@ -211,6 +280,18 @@ def backing_to_dict(
 
     if backing is None:
         return None
+    if isinstance(backing, LineageBinding):
+        lineage: dict[str, Any] = {
+            "kind": "lineage",
+            "path": backing.path,
+            "parent": backing.parent,
+        }
+        if backing.scope:
+            lineage["scope"] = list(backing.scope)
+        lineage["width"] = backing.width
+        if backing.segment is not None:
+            lineage["segment"] = backing.segment
+        return lineage
     if isinstance(backing, ConstBinding):
         result: dict[str, Any] = {"kind": "const", "target_id": backing.target_id}
     elif isinstance(backing, FieldBinding):

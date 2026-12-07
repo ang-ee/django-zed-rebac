@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+from django.core.exceptions import ValidationError
 
 if TYPE_CHECKING:
     from .types import ObjectRef, SubjectRef
@@ -12,6 +13,10 @@ if TYPE_CHECKING:
 
 class RebacError(Exception):
     """Base for all rebac errors."""
+
+
+class LineageValidationError(ValidationError, RebacError):
+    """An owned write would violate a declared lineage's data constraint."""
 
 
 class NoActorError(RebacError):

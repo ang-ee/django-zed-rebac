@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Iterable, Itera
 from contextlib import AbstractContextManager
 from contextvars import Context, ContextVar, copy_context
 from enum import Enum, auto
+from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar, cast, overload
 
@@ -808,7 +809,7 @@ def _selected_gated(
     for expression in expressions:
         for column in _expression_columns(expression, outer, reader=reader):
             name = column.target.name
-            if name in own and _column_on_model_lineage(column, model):
+            if name in own and _column_on_model_tables(column, model):
                 found.setdefault(model, set()).add(name)
             elif name in gated_read_fields(column.target.model):
                 found.setdefault(column.target.model, set()).add(name)
@@ -862,7 +863,7 @@ def _hand_written_selection(query: Query, using: str) -> bool:
 _EVERY_FIELD: tuple[frozenset[str], bool] = (frozenset(), True)
 
 
-def _column_on_model_lineage(column: Col, model: type[models.Model]) -> bool:
+def _column_on_model_tables(column: Col, model: type[models.Model]) -> bool:
     """A parent-table column still belongs to an MTI child's gated fields."""
     return any(column.target is field for field in model._meta.concrete_fields)
 
@@ -2267,6 +2268,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         unique_fields: Collection[str] | None = None,
     ) -> list[_M]:
         """Authorize inserts before Django's signal-free bulk path runs."""
+
         self._for_write = True
         candidates = list(objs)
         for candidate in candidates:
@@ -2275,6 +2277,24 @@ class RebacQuerySet(models.QuerySet[_M]):
                     f"{self.model.__name__}.bulk_create() accepts only exact "
                     f"{self.model.__name__} instances; got {type(candidate).__name__}."
                 )
+        from .watch import gate_policy
+
+        policy = gate_policy(self.db)
+        lineages = policy.lineages_for(self.model) if policy is not None else ()
+        if (
+            update_conflicts
+            and update_fields
+            and policy is not None
+            and policy.lineages_for(self.model, update_fields)
+            and not connections[self.db].features.can_return_rows_from_bulk_insert
+        ):
+            from .errors import LineageValidationError
+
+            raise LineageValidationError(
+                "lineage: conflicting bulk inserts require returned row keys"
+            )
+        for lineage in lineages:
+            lineage.validate_written(using=self.db, instances=candidates)
         actor, unscoped = self.effective_actor(strict=True)
         self._audit_bypass_once()
         from .signals import _gate_backed_rows
@@ -2313,6 +2333,8 @@ class RebacQuerySet(models.QuerySet[_M]):
             update_fields=update_fields,
             unique_fields=unique_fields,
         )
+        for lineage in lineages:
+            lineage.validate_written([row.pk for row in rows if row.pk is not None], using=self.db)
         if actor is not None and not unscoped:
             for row in rows:
                 row._rebac_actor = actor  # type: ignore[attr-defined]
@@ -2321,6 +2343,7 @@ class RebacQuerySet(models.QuerySet[_M]):
 
     def update(self, **kwargs: Any) -> int:
         from .audit import audit_denials
+        from .field_backing import update_lineage_paths
         from .signals import _gate_backed_update
         from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
@@ -2366,7 +2389,9 @@ class RebacQuerySet(models.QuerySet[_M]):
                     else kwargs
                 )
                 parts.append((rows, values))
-            written = sum(models.QuerySet.update(rows, **values) for rows, values in parts)
+            written = update_lineage_paths(
+                self, kwargs, partial(models.QuerySet.update, **kwargs), keys=keys, parts=parts
+            )
             self._result_cache = None
             return written
 
@@ -2395,12 +2420,17 @@ class RebacQuerySet(models.QuerySet[_M]):
         return query
 
     def _rebac_update(self, **kwargs: Any) -> int:
+        from .field_backing import update_lineage_paths
         from .watch import gate_policy, refuse_moving_edges
+
+        def write(rows: RebacQuerySet[_M]) -> int:
+            # The receiver can be a selected clone, rather than this queryset.
+            return super(RebacQuerySet, rows).update(**kwargs)  # noqa: UP008
 
         actor, sudo = self.effective_actor(strict=True)
         self._audit_bypass_once()
         if sudo:
-            return super().update(**kwargs)
+            return update_lineage_paths(self, kwargs, write)
         with self._refusing(actor, "write"):
             refuse_moving_edges(gate_policy(self.db), self.model, kwargs)
             self._guard_clause_field_reads(actor, sudo, query=self._update_query())
@@ -2413,7 +2443,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 # must also pass that check.
                 self._guard_bulk_field_writes(actor, kwargs)  # type: ignore[arg-type]
                 self._guard_bulk_expression_reads(actor, kwargs)  # type: ignore[arg-type]
-        return super().update(**kwargs)
+        return update_lineage_paths(self, kwargs, write)
 
     def delete(self) -> tuple[int, dict[str, int]]:
         from .audit import audit_denials
@@ -2584,7 +2614,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             required.update(
                 column.target.name
                 for column in _expression_columns(resolved)
-                if _column_on_model_lineage(column, self.model) and column.target.name in gated
+                if _column_on_model_tables(column, self.model) and column.target.name in gated
             )
         if not required:
             return
@@ -2747,24 +2777,26 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         """
         from .actors import bypassing
         from .audit import audit_denials, naming_denial
+        from .field_backing import update_lineage_paths
         from .signals import _check_edge_writes, _gate_backed_update
         from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
+        def write(rows: TrackedQuerySet[T]) -> int:
+            return super(TrackedQuerySet, rows).update(**kwargs)  # noqa: UP008
+
+        if self.query.is_sliced or self.query.combinator:
+            # Preserve Django's refusal before selecting or validating any row.
+            return super().update(**kwargs)
         self._for_write = True
         with audit_denials(), model_write(model=self.model, using=self.db, names=kwargs) as watched:
-            if (
-                self.query.is_sliced
-                or self.query.combinator
-                or bypassing()
-                or not (watched or self.model._meta.auto_created)
-            ):
-                return super().update(**kwargs)
+            if bypassing() or not (watched or self.model._meta.auto_created):
+                return update_lineage_paths(self, kwargs, write)
             # Not strict yet: a statement whose rows need no gate needs no actor.
             actor, bypass = resolve(
                 mode="ambient", strict=False, subject_label="Backed relation write"
             )
             if bypass:
-                return super().update(**kwargs)
+                return update_lineage_paths(self, kwargs, write)
             policy = gate_policy(self.db)
             edge_type = model_resource_type(self.model)
             with naming_denial(actor, "write", ObjectRef(edge_type, "") if edge_type else None):
@@ -2772,8 +2804,9 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
             moved = edge_type if watched else None
             if policy is None or (moved is not None and not policy.gates_edges(moved)):
                 moved = None
+            keys = statement_keys(self)
             parts = []
-            for chunk, rows in by_key(self, statement_keys(self)):
+            for chunk, rows in by_key(self, keys):
                 if moved is not None and chunk:
                     if actor is None:
                         # Strict mode raises here: the moved rows need an actor.
@@ -2790,7 +2823,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                     if ids:
                         _check_edge_writes(actor, moved, ids, using=self.db, bulk=True)
                 parts.append((rows, _gate_backed_update(rows, kwargs, keys=chunk, actor=actor)))
-            return sum(models.QuerySet.update(rows, **values) for rows, values in parts)
+            return update_lineage_paths(self, kwargs, write, keys=keys, parts=parts)
 
     def delete(self) -> tuple[int, dict[str, int]]:
         """Django's, through the collection owner (``mixins.delete_collected``).
@@ -2869,14 +2902,29 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         from .actors import bypassing
         from .audit import audit_denials
         from .signals import _gate_backed_rows
-        from .watch import gate_policy, lineage_watch, model_write
+        from .watch import gate_policy, inherited_watch, model_write
 
         self._for_write = True
         candidates = list(objs)
         with audit_denials(), model_write(model=self.model, using=self.db) as watched:
             policy = gate_policy(self.db) if watched else None
+            lineages = policy.lineages_for(self.model) if policy is not None else ()
+            if (
+                update_conflicts
+                and update_fields
+                and policy is not None
+                and policy.lineages_for(self.model, update_fields)
+                and not connections[self.db].features.can_return_rows_from_bulk_insert
+            ):
+                from .errors import LineageValidationError
+
+                raise LineageValidationError(
+                    "lineage: conflicting bulk inserts require returned row keys"
+                )
+            for lineage in lineages:
+                lineage.validate_written(using=self.db, instances=candidates)
             if update_conflicts and update_fields and not bypassing() and policy is not None:
-                watch = lineage_watch(policy.watched, self.model)
+                watch = inherited_watch(policy.watched, self.model)
                 if watch is not None and any(
                     {field.name, field.attname} & set(update_fields) & watch.fields
                     for field in self.model._meta.concrete_fields
@@ -2886,7 +2934,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                         "use checked saves or sudo."
                     )
             _gate_backed_rows(candidates, using=self.db, bypass=bypassing())
-            return super().bulk_create(
+            created = super().bulk_create(
                 candidates,
                 batch_size,
                 ignore_conflicts,
@@ -2894,6 +2942,11 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                 update_fields,
                 unique_fields,
             )
+            for lineage in lineages:
+                lineage.validate_written(
+                    [row.pk for row in created if row.pk is not None], using=self.db
+                )
+            return created
 
     def bulk_update(
         self, objs: Iterable[T], fields: Iterable[str], batch_size: int | None = None

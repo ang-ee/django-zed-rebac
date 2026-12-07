@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W019` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W021` (with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -286,6 +286,14 @@ before mutation and, when both `REBAC_AUDIT_ENABLED` and
 Nothing is maintained after a write: the columns change and the next read sees
 them. The gates do not serialize concurrent changes to every permission fact;
 applications needing that guarantee own the stronger transaction protocol.
+
+A lineage path, scope, parent or segment write also gates the declaring type's
+old and new subtrees, including base-manager updates and inserts, proxies and
+multi-table children. Expressions use the same database-computed gate above.
+Every owned write validates canonical width-encoded paths against identity,
+parent and scope, including bypassed and unenforced writes. Moves rewrite
+the subtree and moved row's parent in one `update()` call, in key batches inside
+the owner's transaction, then validate once; the engine never derives paths.
 
 ### 6. Determinism is load-bearing
 

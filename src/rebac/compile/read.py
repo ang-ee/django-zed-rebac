@@ -55,6 +55,7 @@ from rebac.schema.ast import (
     AttributeBinding,
     ConstBinding,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -689,7 +690,7 @@ def _profile_facts(policy: _Policy) -> tuple[tuple[str, ...], tuple[str, ...], t
         stored: set[str] = set()
         for definition in policy.schema.definitions:
             for relation in definition.relations:
-                if not isinstance(relation.backing, (FieldBinding, ConstBinding)):
+                if not isinstance(relation.backing, (FieldBinding, ConstBinding, LineageBinding)):
                     stored.add(relation.name)
                 for allowed in relation.allowed_subjects:
                     if allowed.relation:

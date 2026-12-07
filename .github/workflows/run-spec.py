@@ -36,6 +36,7 @@ SEMANTIC_MODULES = (
     "test_builtins.py",
     "test_divergences.py",
     "test_liveness.py",
+    "test_lineage_backing.py",
     "test_language_liveness.py",
     "test_read_surfaces.py",
     "test_preflight_semantics.py",

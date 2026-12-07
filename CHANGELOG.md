@@ -5,6 +5,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [0.42.2] — 2026-12-06
 
+### Added
+
+- Lineage-backed relations read ancestors-or-self from a maintained path with
+  scope equality, a portable indexed range and exact prefix residuals, without
+  a recursive permission depth bound. Candidate projection and all existing
+  query and schema function signatures retain their shapes.
+- Owned writes validate identity segments, parent paths and scope consistency,
+  including under sudo, system context and disabled enforcement. Actor moves
+  use the existing database-computed backed-edge gate, including expressions
+  and bulk updates; partial and deferred saves decide only written columns.
+- `rebac lineage --check` checks adoption data with the same row predicate in
+  bounded batches.
+
 ### Fixed
 
 - Registry permission reads omit wire type/id rechecks when a complete unique
@@ -19,6 +32,29 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Upgrading
 
+- **Declaring:** use `// rebac:lineage={"parent":"parent","path":"path","scope":["drive"],"width":12}`.
+  Width is mandatory; optional `segment` names an integer field and defaults
+  to identity. The former encoding object and unencoded mode are removed.
+- **Path rules:** empty paths hold only themselves and are allowed on any
+  write. Otherwise a path is the parent's path (or `/` for a root) plus the
+  row's zero-padded segment and `/`; scope must match the parent. Moves rewrite
+  the subtree paths, scope and moved row's parent in one `update()` call;
+  key batches commit together and validate after the last write. Every
+  statement must leave the rows it writes, and their children, valid: when
+  materializing paths over several statements, write parents first. Invalid
+  writes roll back; a `SET_NULL` parent delete fails closed while it would leave
+  stale children. Use `LineageBinding.path_validator()` for early form validation.
+- **Before adopting:** run `rebac lineage <type> --binding='<declaration JSON>' --check`.
+  Run `check --database=<alias>` for the collation probe. Address manager,
+  parent-delete and uniqueness checks before enabling lineage on existing data.
+- **Backing kinds:** `Relation.backing` may now be `LineageBinding`
+  (`Backing | None`, exported by `rebac.schema`). Dispatch on backing kinds
+  must handle lineage; schema function signatures are unchanged.
+- **Materialization:** empty-path rows grant only their direct relations.
+  Allocate explicit identities or materialize under `system_context()`/`sudo()`
+  in the same transaction as the checked create.
+- **Downgrading:** older parsers silently ignore `rebac:lineage`. Before
+  downgrading, remove the relation and its arrows from sources and run `rebac sync`.
 - The [0.42.1 MySQL and MariaDB write limitations](#0421--2026-12-06) still apply.
   Fence and id-set CTEs are nested inside UPDATE and DELETE subqueries; this shape is untested on MySQL.
 

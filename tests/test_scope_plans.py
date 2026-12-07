@@ -1481,3 +1481,121 @@ def _scale_matrix(storage, shape, scope_mode, settings, subtests, tmp_path, *, p
                     entry["planner_memory_delta_kb"] = entry["planner_memory_kb"] - before_memory
                 save()
     assert not violations, violations
+
+
+@pytest.mark.scale
+@pytest.mark.parametrize("scope", [None, (None, None), (1, None), (None, 2), (1, 2)])
+@pytest.mark.parametrize("depth", [3, 19])
+@pytest.mark.parametrize("surface", ["list", "point"])
+def test_lineage_path_index_and_point_narrowing(scope, depth, surface, tmp_path, record_property):
+    """Measure both union arms; a point may not enumerate a holder's subtree."""
+    from rebac import sudo
+    from tests.testapp.models import TreeNode, TreeSpace
+
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL plan measurement")
+    binding = {"path": "path", "parent": "parent", "width": 6}
+    if scope is not None:
+        binding["scope"] = ["space", "zone"]
+    zed = f"""definition auth/user {{}}
+    definition tree/node {{
+     relation viewer: auth/user
+     relation lineage: tree/node // rebac:lineage={json.dumps(binding)}
+     permission read = lineage->viewer
+    }}"""
+    local = install_schema(zed)
+    with sudo(reason="lineage plans"):
+        if scope is not None and scope[0] is not None:
+            TreeSpace.objects.create(pk=scope[0])
+        values = {} if scope is None else {"space_id": scope[0], "zone": scope[1]}
+        nodes = [TreeNode(pk=1, path="/000001/", **values)]
+        for pk in range(2, depth + 1):
+            nodes.append(
+                TreeNode(pk=pk, parent_id=pk - 1, path=nodes[-1].path + f"{pk:06d}/", **values)
+            )
+        nodes.extend(
+            TreeNode(pk=pk, parent_id=1, path=f"/000001/{pk:06d}/", **values)
+            for pk in range(depth + 1, 513)
+        )
+        nodes.extend(TreeNode(pk=pk, path=f"/{pk:06d}/", **values) for pk in range(513, 8001))
+        TreeNode._base_manager.bulk_create(nodes)
+    local.write_relationships([RelationshipTuple(ObjectRef("tree/node", "1"), "viewer", MEMBER)])
+    # Model one consumer index for this declaration; competing single-scope
+    # fixtures would let the planner select a different, equally useful index.
+    if scope is not None:
+        with connection.schema_editor() as editor:
+            for index in TreeNode._meta.indexes:
+                if index.name in {"tree_path", "tree_scope_path"}:
+                    editor.remove_index(TreeNode, index)
+    # ANALYZE is test-only planner setup, never a library permission statement.
+    with connection.cursor() as cursor:
+        cursor.execute('ANALYZE "testapp_treenode"')
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        if sql.lstrip().upper().startswith(("SELECT", "WITH")) and "testapp_treenode" in sql:
+            statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        if surface == "list":
+            assert set(TreeNode.objects.with_actor(MEMBER).values_list("pk", flat=True)) == set(
+                range(1, 513)
+            )
+        else:
+            assert local.has_access(
+                subject=MEMBER, action="read", resource=ObjectRef("tree/node", str(depth))
+            )
+    plans = []
+    for sql, params in statements:
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+            plans.append(cursor.fetchone()[0][0])
+    (tmp_path / f"lineage-{scope}-{depth}-{surface}.json").write_text(
+        json.dumps(plans, indent=2) + "\n"
+    )
+    scans = [
+        node
+        for plan in plans
+        for node in _nodes(plan["Plan"])
+        if node.get("Relation Name") == "testapp_treenode"
+    ]
+    assert scans, plans
+    if surface == "list":
+        expected = "tree_two_scope_path" if scope is not None else "tree_path"
+        assert any(
+            node.get("Index Name") == expected
+            and "path" in node.get("Index Cond", "")
+            and " >= " in node.get("Index Cond", "")
+            and " <= " in node.get("Index Cond", "")
+            and node.get("Actual Loops", 0) > 0
+            for plan in plans
+            for node in _nodes(plan["Plan"])
+        ), plans
+    else:
+        # Every tree scan in the point predicate visits just the holder or the
+        # named row; traversing the 512-row subtree would exceed this by far.
+        visited = sum(
+            (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+            for node in scans
+        )
+        assert visited < 32, scans
+        assert any("id" in node.get("Index Cond", "") for node in scans), scans
+    summary = [
+        {
+            name: node.get(name)
+            for name in (
+                "Node Type",
+                "Index Name",
+                "Index Cond",
+                "Actual Rows",
+                "Actual Loops",
+                "Rows Removed by Filter",
+            )
+        }
+        for node in scans
+    ]
+    record_property("lineage.plan", json.dumps(summary, sort_keys=True))
+    (tmp_path / f"lineage-{scope}-{depth}-{surface}.json").write_text(
+        json.dumps(plans, indent=2) + "\n"
+    )

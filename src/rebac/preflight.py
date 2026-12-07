@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any
 
 from .conf import app_settings
 from .errors import PermissionDepthExceeded, SchemaError
-from .schema.ast import ConstBinding, FieldBinding
+from .schema.ast import ConstBinding, FieldBinding, LineageBinding, PermRef
 from .schema.cache import schema_operation
 from .schema.introspection import relation_dependencies
 from .schema.walker import (
@@ -105,8 +105,14 @@ def _check_new_model(
                     f"{resource_type}#{name} is not a declared relation; "
                     "proposed_relationships() must name schema relations"
                 )
-            if isinstance(relation.backing, (FieldBinding, ConstBinding)):
-                backing_kind = "field" if isinstance(relation.backing, FieldBinding) else "const"
+            if isinstance(relation.backing, (FieldBinding, ConstBinding, LineageBinding)):
+                backing_kind = (
+                    "field"
+                    if isinstance(relation.backing, FieldBinding)
+                    else "lineage"
+                    if isinstance(relation.backing, LineageBinding)
+                    else "const"
+                )
                 raise SchemaError(
                     f"{resource_type}#{name} is {backing_kind}-backed; "
                     "proposed_relationships() must not supply library-owned relations"
@@ -376,7 +382,8 @@ def _build_ctx(
         if proposed is None:
             raise _UnknownRelation(via)
         candidates = list(proposed)
-        if not candidates:
+        lineage = isinstance(via_relation.backing, LineageBinding)
+        if not candidates and not lineage:
             return False
         # Each arrow hop is a dispatch into another (real) resource, so
         # increments the proposed-object walk depth before its persisted lookup.
@@ -398,6 +405,20 @@ def _build_ctx(
                 return True
             if result.result is PermissionResult.CONDITIONAL_PERMISSION:
                 ctx.missing.update(result.conditional_on)
+                saw_conditional = True
+        if lineage:
+            # The candidate is in its own lineage: its target is read from the
+            # candidate's relations, as the stored rows' through the backend.
+            own = eval_expr(
+                PermRef(target),
+                definition=definition,
+                resource_id=_VIRTUAL_RESOURCE_ID,
+                depth=new_depth,
+                ctx=ctx,
+            )
+            if own is True:
+                return True
+            if own is None:
                 saw_conditional = True
         if saw_conditional:
             return None
