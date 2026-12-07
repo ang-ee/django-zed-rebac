@@ -700,10 +700,17 @@ Model.objects.filter(path__startswith=old, drive=d).update(
 ```
 
 The call writes captured keys in bounded batches inside one transaction and
-validates once after all batches. The per-row expressions above are independent
-of batch order. Subqueries reading other rows can observe earlier batches;
+validates once after all batches. Actor batch sizes account for each computed
+field's CASE parameters as well as keys and fixed query parameters. The per-row
+expressions above are independent of batch order. Subqueries reading other rows can observe earlier batches;
 the final validator decides whether the result is valid. Primary-key and
 resource-identity assignments are refused.
+
+Validation locks stored rows, post-write children and parents. Primary-key order
+applies within each lock statement, not across statements: a row-then-parent
+lock can deadlock with a concurrent subtree move. PostgreSQL aborts one side,
+which fails closed. Retry the whole transaction on deadlock or serialization
+errors; locking reads can raise serialization errors under REPEATABLE READ.
 
 Actor writes use the existing database-computed gate for expressions and
 `bulk_update`: they require `write` on the moved row and every affected row
@@ -718,8 +725,10 @@ rule and raise `rebac.errors.LineageValidationError`, a Django `ValidationError`
 
 A `SET_NULL` parent delete fails closed while it would leave stale child paths;
 `rebac.W020` also covers scope foreign keys with unsafe delete handlers;
-CASCADE and DB_CASCADE do not warn. `rebac.W021` applies only to explicit
-segments and recommends a uniqueness constraint on scope and nonempty path,
+database-side scope changes do not run the lineage validator. CASCADE and
+DB_CASCADE do not warn. `rebac.W021` applies only to explicit segments and only
+on database aliases the router allows to migrate the model. It recommends a
+uniqueness constraint on scope and nonempty path,
 with NULL-equal scopes. Unique identity segments already prevent duplicate canonical nonempty
 paths; a nonunique explicit segment needs the constraint. NULL-equal uniqueness
 must be supported by the database. Explicit segments must be allocated by

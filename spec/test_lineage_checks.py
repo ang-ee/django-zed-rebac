@@ -12,8 +12,9 @@ from django.core import checks
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection, connections, models, transaction
+from django.db import connection, connections, models, router, transaction
 from django.db.migrations.state import ProjectState
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
 from rebac import ObjectRef, SchemaError, SubjectRef, backend, sudo
@@ -514,13 +515,31 @@ def test_uniqueness_warning_requires_all_nonempty_paths(
     assert any(issue.id == "rebac.W021" for issue in issues) is warning, [
         issue.msg for issue in issues if issue.id == "rebac.W021"
     ]
-    # Without a database selection Django checks every configured alias. A
-    # PostgreSQL constraint does not cover a second vendor that ignores it.
+    # Without a database selection Django supplies all aliases; the constraint
+    # must hold on each alias that can host this model.
     all_warning = warning or any(
-        not db.features.supports_nulls_distinct_unique_constraints for db in connections.all()
+        not db.features.supports_nulls_distinct_unique_constraints
+        for db in connections.all()
+        if router.allow_migrate_model(db.alias, TreeNode)
     )
     issues = checks.run_checks(tags=["rebac"])
     assert any(issue.id == "rebac.W021" for issue in issues) is all_warning
+
+
+@pytest.mark.contract("SCHEMA.W021")
+@pytest.mark.parametrize("hosts_model", [False, True])
+def test_uniqueness_warning_respects_migration_router(policy, hosts_model):
+    install_schema(SCHEMA.replace(BINDING, BINDING[:-1] + ',"segment":"serial"}'), backend=policy)
+
+    class Router:
+        def allow_migrate(self, db, app_label, model_name=None, **hints):
+            if app_label == "spec_app" and model_name == "treenode":
+                return hosts_model
+            return None
+
+    with override_settings(DATABASE_ROUTERS=[Router()]):
+        issues = checks.run_checks(tags=["rebac"], databases=["default"])
+    assert any(issue.id == "rebac.W021" for issue in issues) is hosts_model
 
 
 @pytest.mark.contract("SCHEMA.W021")

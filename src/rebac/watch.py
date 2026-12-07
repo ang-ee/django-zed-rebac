@@ -492,11 +492,41 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
 
 
 def by_key[Rows: models.QuerySet[Any]](
-    rows: Rows, keys: Sequence[Any]
+    rows: Rows, keys: Sequence[Any], *, values: dict[str, Any] | None = None
 ) -> Iterator[tuple[Sequence[Any], Rows]]:
     """``rows`` restricted to ``keys``, in parts that fit one statement each,
     with the keys of each part."""
-    for chunk in batched(keys, KEY_CHUNK, strict=False):
+    size = KEY_CHUNK
+    if values:
+        from django.core.exceptions import EmptyResultSet, FullResultSet
+        from django.db.models.sql.subqueries import UpdateQuery
+
+        query: Any = rows.query.chain(UpdateQuery)
+        query.add_update_values(values)
+        fixed = 0
+        try:
+            fixed = len(query.get_compiler(rows.db).compile(query.where)[1])
+        except EmptyResultSet, FullResultSet:
+            pass
+        policy = gate_policy(rows.db)
+        per_row = 1  # The captured key in the UPDATE's IN predicate.
+        for update in (query, *query.get_related_updates()):
+            compiler = update.get_compiler(rows.db)
+            for field, _, value in update.values:
+                if callable(getattr(value, "resolve_expression", None)):
+                    value = value.resolve_expression(update, allow_joins=False, for_save=True)
+                    fixed += len(compiler.compile(value)[1])
+                    if policy is not None and model_is_watched(
+                        policy.watched, rows.model, (field.attname,)
+                    ):
+                        per_row += 2  # WHEN key THEN computed value, for each field.
+                else:
+                    fixed += 1
+        # Reserve the original expression parameters too: the gate's SELECT
+        # still evaluates them. Use the portable ceiling even with client binding.
+        limit = min(32766, connections[rows.db].features.max_query_params or 32766)
+        size = max(1, min(size, (limit - fixed) // per_row))
+    for chunk in batched(keys, size, strict=False):
         yield chunk, rows.filter(pk__in=chunk)
     if not keys:
         yield (), rows.filter(pk__in=())

@@ -36,6 +36,7 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - **Backing kinds:** `Relation.backing` may now be `LineageBinding`
   (`Backing | None`, exported by `rebac.schema`). Dispatch on backing kinds
   must handle lineage; schema function signatures are unchanged.
+- **Dependency output:** for lineage types, `relation_dependencies` and `permissions_reaching_relation` now include the relations lineage arrow targets read on the row itself; output is unchanged for policies without lineage.
 - **Materialization:** empty-path rows grant only their direct relations.
   Allocate explicit identities or materialize under `system_context()`/`sudo()`
   in the same transaction as the checked create.

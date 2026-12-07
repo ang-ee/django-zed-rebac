@@ -5732,7 +5732,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.W020]
-statement = "Warn when a lineage parent or scope foreign key uses SET_NULL, SET_DEFAULT, SET(), DO_NOTHING or a database SET handler: deletes validate the combined proposed state and refuse inconsistent survivors. CASCADE, DB_CASCADE, PROTECT and RESTRICT do not warn."
+statement = "Warn when a lineage parent or scope foreign key uses SET_NULL, SET_DEFAULT, SET(), DO_NOTHING or a database SET handler: owned ORM value updates validate the combined proposed state and refuse inconsistent survivors; database-side scope changes do not run lineage validation. CASCADE, DB_CASCADE, PROTECT and RESTRICT do not warn."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5740,7 +5740,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.W021]
-statement = "Warn only when an explicit segment lacks database uniqueness on scope and nonempty path; honour unique_together and vendor support for NULL-equal constraints. Unique identity segments prevent duplicate nonempty canonical paths; explicitly nonunique segments need the constraint, including NULL-equal scopes."
+statement = "Warn only when an explicit segment lacks database uniqueness on scope and nonempty path; honour unique_together and vendor support for NULL-equal constraints on aliases where the router allows the model to migrate. Unique identity segments prevent duplicate nonempty canonical paths; explicitly nonunique segments need the constraint, including NULL-equal scopes."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5748,7 +5748,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-instance]
-statement = "Every owned save validates changed assigned lineage values against its locked parent; an overlay equal to stored lineage columns skips locks and validation; the empty path is allowed on any write, otherwise the path equals parent.path (or / for a root) plus the zero-padded segment and slash; parent scope must agree and a nonempty child needs a nonempty parent."
+statement = "Every owned save validates changed assigned lineage values against its locked parent; an overlay equal to locked stored lineage columns skips parent locks and validation; the empty path is allowed on any write, otherwise the path equals parent.path (or / for a root) plus the zero-padded segment and slash; parent scope must agree and a nonempty child needs a nonempty parent."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["save", "full_clean"]
 oracle = "documented"
@@ -5772,7 +5772,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-update]
-statement = "Queryset updates lock captured keys in primary-key order, write KEY_CHUNK batches in one owned transaction, then validate all written rows and unwritten children against parent values read under ordered row locks. Primary-key and resource-identity assignments are refused. Invalid and partial subtree rewrites roll back."
+statement = "Queryset updates lock captured keys in primary-key order, write batches capped at KEY_CHUNK and sized for fixed parameters plus the key and each computed field's CASE arms, then validate all written rows and unwritten children against parent values, with every read under ordered row locks in the same transaction. Primary-key and resource-identity assignments are refused. Invalid and partial subtree rewrites roll back."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["update"]
 oracle = "documented"
@@ -5788,7 +5788,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-parent-delete]
-statement = "Deleting a lineage parent or scope owner cannot leave inconsistent surviving children, including SET_NULL and database delete handlers, even under sudo or disabled enforcement. Collector updates validate their combined proposed state, including parent scopes changed by that collector."
+statement = "Deleting a lineage parent or scope owner cannot leave inconsistent surviving children, including SET_NULL and database delete handlers, even under sudo or disabled enforcement. Collector updates validate their combined proposed state from locked stored rows, including parent scopes changed by that collector."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["delete"]
 oracle = "documented"

@@ -2377,7 +2377,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             # writes the values its gate decided on (``_gate_backed_update``).
             writer = self._writing_actor(actor)
             parts = []
-            for chunk, rows in by_key(self, keys):
+            for chunk, rows in by_key(self, keys, values=kwargs):
                 if model_resource_type(self.model):
                     with rows._refusing(actor, "write"):
                         rows._guard_bulk_action(writer, "write")
@@ -2806,7 +2806,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                 moved = None
             keys = statement_keys(self)
             parts = []
-            for chunk, rows in by_key(self, keys):
+            for chunk, rows in by_key(self, keys, values=kwargs):
                 if moved is not None and chunk:
                     if actor is None:
                         # Strict mode raises here: the moved rows need an actor.

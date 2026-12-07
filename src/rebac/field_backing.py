@@ -903,7 +903,11 @@ class ResolvedLineageBacking:
         )
         for part in batched(existing, KEY_CHUNK, strict=False):
             stored.update(
-                (value["pk"], value) for value in rows.filter(pk__in=part).values(*value_columns)
+                (value["pk"], value)
+                for value in rows.select_for_update()
+                .filter(pk__in=part)
+                .order_by("pk")
+                .values(*value_columns)
             )
         proposals: dict[Any, dict[str, Any]] = {}
         for pk, instance in zip(identities, assigned, strict=True):
@@ -935,7 +939,8 @@ class ResolvedLineageBacking:
         )
         written_batches = (
             list(
-                rows.filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
+                rows.select_for_update(of=("self",))
+                .filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
                 .order_by("pk")
                 .values(*value_columns)
             )
