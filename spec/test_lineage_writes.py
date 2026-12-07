@@ -1,17 +1,20 @@
 """Owned lineage writes validate data and gate the exact stored destination."""
 
 import copy
+import threading
+from contextlib import nullcontext
 
 import pytest
-from django.db import DataError, IntegrityError, connection, models
+from django.db import DataError, IntegrityError, connection, models, transaction
 from django.db.models import Case, F, Value, When
 from django.db.models.functions import Concat, Substr
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 from rebac import PermissionDenied, RelationshipTuple, actor_context, sudo, system_context
 from rebac.errors import LineageValidationError
 from rebac.testing import install_schema
-from spec.app.models import TreeChild, TreeNode, TreeNullable, TreeProxy
+from spec.app.models import TreeChild, TreeNode, TreeNullable, TreeProxy, TreeScope
 from spec.test_lineage_backing import BINDING, SCHEMA, allowed, node, people, ref, subject
 from spec.test_lineage_backing import policy as policy
 
@@ -35,7 +38,7 @@ def move(rows, moved, destination, *, space=None):
 
 @pytest.mark.contract("WRT.lineage-gate", "WRT.lineage-update", "WRT.lineage-bulk-update")
 @pytest.mark.parametrize("surface", ["update", "base", "bulk_update"])
-def test_actor_move_is_one_database_computed_gate(policy, surface):
+def test_actor_move_uses_database_computed_values(policy, surface):
     with sudo(reason="move world"):
         alice, bob = people()
         root = node(1, owner=alice, space=1)
@@ -74,9 +77,9 @@ def test_actor_move_is_one_database_computed_gate(policy, surface):
 
 
 @pytest.mark.contract("WRT.lineage-update-fields", "WRT.lineage-gate")
-@pytest.mark.parametrize("variant", ["P1", "P2", "deferred"])
+@pytest.mark.parametrize("variant", ["unwritten_scope", "unwritten_path", "deferred"])
 def test_partial_save_cannot_hide_the_stored_destination(policy, variant):
-    # Explicit segments permit the review's two roots in different scopes.
+    # Explicit segments permit two roots in different scopes.
     install_schema(SCHEMA.replace(BINDING, BINDING[:-1] + ',"segment":"serial"}'))
     with sudo(reason="partial save world"):
         alice, bob = people()
@@ -86,10 +89,10 @@ def test_partial_save_cannot_hide_the_stored_destination(policy, variant):
         )
         mine = TreeNode.objects.create(
             pk=3,
-            serial=1 if variant == "P2" else 3,
-            path="/000001/" if variant == "P2" else "/000003/",
+            serial=1 if variant == "unwritten_path" else 3,
+            path="/000001/" if variant == "unwritten_path" else "/000003/",
             owner=alice,
-            space=2 if variant == "P2" else 1,
+            space=2 if variant == "unwritten_path" else 1,
         )
     original = TreeNode._base_manager.get(pk=mine.pk)
     rows = TreeNode._base_manager
@@ -98,12 +101,12 @@ def test_partial_save_cannot_hide_the_stored_destination(policy, variant):
         if variant == "deferred"
         else rows.get(pk=mine.pk)
     )
-    if variant == "P2":
+    if variant == "unwritten_path":
         row.path, row.space = "/999999/", 1
         fields = ["space"]
     else:
         row.path = victim.path
-        if variant == "P1":
+        if variant == "unwritten_scope":
             row.space = 2
         fields = ["path"]
     with pytest.raises(PermissionDenied):
@@ -308,18 +311,48 @@ def test_assigned_parent_is_locked_before_insert(policy, surface):
         assert any("SELECT" in sql and "spec_app_treenode" in sql for sql in statements[:insert])
 
 
-@pytest.mark.contract("WRT.lineage-update")
-def test_one_statement_with_chunked_parent_join_validation(policy):
-    from django.test.utils import CaptureQueriesContext
+@pytest.mark.contract("WRT.lineage-update", "WRT.lineage-gate")
+@pytest.mark.parametrize("actor_write", [False, True], ids=["sudo", "actor"])
+def test_large_move_writes_key_batches_and_validates_final_tree(policy, actor_write):
+    # Adapted from the independent large-move probes. One root plus 33,000
+    # children crosses SQLite's 32,766 parameter limit even for a sudo move.
+    binding = '{"path":"path","parent":"parent","width":6}'
+    install_schema(
+        SCHEMA.replace(BINDING, binding).replace(
+            "permission write = base", "permission write = lineal"
+        ),
+        backend=policy,
+    )
+    count = 33000
+    with sudo(reason="large move fixture"):
+        alice, _ = people()
+        rows = [TreeNode(pk=1, path="/000001/", owner=alice)]
+        rows.extend(
+            TreeNode(pk=pk, parent_id=1, path=f"/000001/{pk:06d}/") for pk in range(2, count + 2)
+        )
+        dest = TreeNode(pk=count + 2, path=f"/{count + 2:06d}/", owner=alice)
+        rows.append(dest)
+        TreeNode._base_manager.bulk_create(rows, batch_size=2000)
+    source = TreeNode.objects.with_actor(subject(alice)) if actor_write else TreeNode.objects
+    statements = []
 
-    with sudo(reason="large statement"):
-        TreeNode.objects.bulk_create([TreeNode(pk=pk) for pk in range(1, 5002)])
-        with CaptureQueriesContext(connection) as captured:
-            assert TreeNode.objects.update(path=F("path")) == 5001
-    sql = [q["sql"] for q in captured.captured_queries]
-    assert sum(query.startswith("UPDATE") for query in sql) == 1
-    joined = [query for query in sql if "LEFT OUTER JOIN" in query and "spec_app_treenode" in query]
-    assert len(joined) == 2
+    def capture(execute, sql, params, many, context):
+        if sql.startswith("UPDATE") and "spec_app_treenode" in sql:
+            statements.append(len(params or ()))
+        return execute(sql, params, many, context)
+
+    with (
+        connection.execute_wrapper(capture),
+        nullcontext() if actor_write else sudo(reason="large move"),
+    ):
+        assert move(source, rows[0], dest) == count + 1
+    assert len(statements) > 1
+    assert max(statements) < 32766
+    assert (
+        TreeNode._base_manager.filter(path__startswith=dest.path + "000001/").count() == count + 1
+    )
+    assert TreeNode._base_manager.get(pk=1).parent_id == dest.pk
+    assert TreeNode._base_manager.get(pk=count + 1).path == dest.path + f"000001/{count + 1:06d}/"
 
 
 @pytest.mark.contract(
@@ -499,8 +532,8 @@ def test_nonempty_child_of_empty_parent_and_scope_mismatch_refused(policy, surfa
 
 
 @pytest.mark.contract("WRT.lineage-squatting", "SCHEMA.lineage-model")
-@pytest.mark.parametrize("path", ["/a/", "/2"], ids=["P3", "P4"])
-def test_r15_unencoded_paths_cannot_seed_future_grants(policy, path):
+@pytest.mark.parametrize("path", ["/a/", "/2"], ids=["letters", "missing_delimiter"])
+def test_unencoded_paths_cannot_seed_future_grants(policy, path):
     field = TreeNode._meta.get_field("path")
     changed = copy.copy(field)
     changed.db_collation = "nocase"
@@ -509,7 +542,7 @@ def test_r15_unencoded_paths_cannot_seed_future_grants(policy, path):
         with connection.schema_editor() as editor:
             editor.alter_field(TreeNode, field, changed)
     try:
-        with sudo(reason="R15 actors"):
+        with sudo(reason="path actors"):
             alice, _ = people()
         with pytest.raises(LineageValidationError):
             TreeNode(pk=1, path=path, owner=alice).with_actor(subject(alice)).save()
@@ -521,8 +554,8 @@ def test_r15_unencoded_paths_cannot_seed_future_grants(policy, path):
 
 
 @pytest.mark.contract("WRT.lineage-bulk-update", "WRT.lineage-gate")
-def test_r15_p7_unchanged_actor_bulk_update(policy):
-    with sudo(reason="R15 unchanged bulk write"):
+def test_unchanged_actor_bulk_update(policy):
+    with sudo(reason="unchanged bulk write"):
         alice, _ = people()
         row = node(1, owner=alice)
     assert TreeNode.objects.with_actor(subject(alice)).bulk_update([row], ["path"]) == 1
@@ -607,3 +640,170 @@ def test_actor_scope_and_parent_expressions_use_database_projection(policy, colu
     child.with_actor(subject(alice)).save(update_fields=[column] if partial else None)
     assert getattr(child, column) == original
     assert getattr(TreeNode._base_manager.get(pk=child.pk), column) == original
+
+
+@pytest.mark.contract("WRT.lineage-update")
+def test_materialization_and_parent_move_serialize(policy):
+    # Two independent Django connections reproduce a path-only materialization
+    # racing a move whose captured keys still omit the empty-path child.
+    if connection.vendor != "postgresql":
+        pytest.skip("requires PostgreSQL concurrent writers")
+    with sudo(reason="concurrent tree"):
+        alice, _ = people()
+        old = node(1, owner=alice)
+        moved = node(2, old)
+        destination = node(3)
+        TreeNode._base_manager.create(pk=5, parent=moved)
+    validated, release, attempted, finished = (threading.Event() for _ in range(4))
+    errors = []
+
+    def materialize():
+        from django.db import connection as own
+
+        try:
+            with sudo(reason="materialize child"), transaction.atomic():
+                TreeNode.objects.filter(pk=5).update(path="/000001/000002/000005/")
+                validated.set()
+                assert release.wait(30)
+        except BaseException as error:
+            errors.append(error)
+            validated.set()
+        finally:
+            own.close()
+
+    def reparent():
+        from django.db import connection as own
+
+        def capture(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and "spec_app_treenode" in sql:
+                attempted.set()
+            return execute(sql, params, many, context)
+
+        try:
+            with own.execute_wrapper(capture), sudo(reason="move parent"):
+                move(TreeNode.objects, moved, destination)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+            own.close()
+
+    first = threading.Thread(target=materialize)
+    second = threading.Thread(target=reparent)
+    first.start()
+    try:
+        assert validated.wait(30)
+        assert not errors
+        second.start()
+        assert attempted.wait(30)
+        # On the old implementation T2 commits here; with parent locking it
+        # waits for T1. This timeout only arranges the race, not a speed claim.
+        finished.wait(2)
+    finally:
+        release.set()
+        first.join(30)
+        if second.ident is not None:
+            second.join(30)
+    assert not first.is_alive() and not second.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], LineageValidationError), errors
+    child = TreeNode._base_manager.get(pk=5)
+    parent = TreeNode._base_manager.get(pk=2)
+    assert child.path == parent.path + "000005/"
+    # A fresh retry captures both rows and removes the old ancestor's grant.
+    with sudo(reason="retry complete move"):
+        move(TreeNode.objects, parent, destination)
+    assert not policy.has_access(subject=subject(alice), action="lineal", resource=ref(child))
+
+
+@pytest.mark.contract("WRT.lineage-parent-delete", "SCHEMA.W020")
+@pytest.mark.parametrize("bypass", [False, True])
+def test_scope_owner_delete_validates_combined_proposed_tree(policy, bypass):
+    binding = BINDING.replace('["space","zone"]', '["partition"]')
+    schema = (
+        SCHEMA.replace(BINDING, binding)
+        + "\ndefinition tree/scope { permission delete = authenticated }"
+    )
+    install_schema(schema, backend=policy)
+    with sudo(reason="scope deletion fixture"):
+        alice, _ = people()
+        scope = TreeScope.objects.create()
+        parent = None
+        for pk in range(1, 5):
+            parent = node(pk, parent, owner=alice, partition=scope)
+    with sudo(reason="scope deletion") if bypass else actor_context(subject(alice)):
+        scope.delete()
+    assert TreeNode._base_manager.filter(partition__isnull=True).count() == 4
+    assert TreeNode._base_manager.get(pk=4).path == "/000001/000002/000003/000004/"
+
+
+@pytest.mark.contract("WRT.lineage-update", "ENF.disabled-lineage")
+@pytest.mark.parametrize("mode", ["actor", "sudo", "system", "disabled"])
+@pytest.mark.parametrize("base", [False, True])
+@pytest.mark.parametrize("key", ["id", "serial"])
+def test_lineage_keys_cannot_be_reassigned(policy, monkeypatch, mode, base, key):
+    if key == "serial":
+        monkeypatch.setattr(TreeNode._meta, "rebac_id_attr", "serial", raising=False)
+        install_schema(SCHEMA, backend=policy)
+    with sudo(reason="immutable identity"):
+        alice, _ = people()
+        TreeNode.objects.create(pk=1, serial=1, path="/000001/", owner=alice)
+    contexts = {
+        "actor": actor_context(subject(alice)),
+        "sudo": sudo(reason="identity write"),
+        "system": system_context(reason="identity write"),
+        "disabled": override_settings(REBAC_ENABLED=False),
+    }
+    with contexts[mode], pytest.raises(LineageValidationError):
+        (TreeNode._base_manager if base else TreeNode.objects).filter(pk=1).update(**{key: 999})
+    assert TreeNode._base_manager.get(pk=1).serial == 1
+
+
+@pytest.mark.contract("WRT.lineage-bulk-create", "ENF.disabled-lineage")
+@pytest.mark.parametrize("mode", ["actor", "sudo", "system", "disabled"])
+@pytest.mark.parametrize("base", [False, True])
+def test_conflict_updates_require_returned_keys(policy, monkeypatch, mode, base):
+    with sudo(reason="upsert fixture"):
+        alice, _ = people()
+        node(1, owner=alice)
+    monkeypatch.setattr(type(connection.features), "can_return_rows_from_bulk_insert", False)
+    contexts = {
+        "actor": actor_context(subject(alice)),
+        "sudo": sudo(reason="upsert"),
+        "system": system_context(reason="upsert"),
+        "disabled": override_settings(REBAC_ENABLED=False),
+    }
+    with contexts[mode], pytest.raises(LineageValidationError, match="returned row keys"):
+        (TreeNode._base_manager if base else TreeNode.objects).bulk_create(
+            [TreeNode(pk=1, path="/000001/", owner=alice)],
+            update_conflicts=True,
+            update_fields=["path"],
+            unique_fields=["pk"],
+        )
+    assert TreeNode._base_manager.get(pk=1).path == "/000001/"
+
+
+@pytest.mark.contract("WRT.lineage-instance")
+def test_unchanged_full_save_does_not_lock_parent_or_validate_children(policy):
+    locked_keys = []
+
+    def capture(execute, sql, params, many, context):
+        if "SELECT" in sql and "FOR UPDATE" in sql and "spec_app_treenode" in sql:
+            locked_keys.extend(params)
+        return execute(sql, params, many, context)
+
+    with sudo(reason="ordinary rename"):
+        root = node(1)
+        child = node(2, root)
+        node(3, child)
+        child.name = "renamed"
+        with CaptureQueriesContext(connection) as captured, connection.execute_wrapper(capture):
+            child.save()
+    selects = [
+        query["sql"]
+        for query in captured.captured_queries
+        if "SELECT" in query["sql"] and "spec_app_treenode" in query["sql"]
+    ]
+    assert not any('"parent_id" IN' in sql or "LEFT OUTER JOIN" in sql for sql in selects)
+    # The backed-edge gate still owns locks on the saved row itself.
+    assert set(locked_keys) <= {child.pk}
+    assert TreeNode._base_manager.get(pk=child.pk).name == "renamed"

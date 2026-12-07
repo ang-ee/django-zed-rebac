@@ -292,7 +292,8 @@ old and new subtrees, including base-manager updates and inserts, proxies and
 multi-table children. Expressions use the same database-computed gate above.
 Every owned write validates canonical width-encoded paths against identity,
 parent and scope, including bypassed and unenforced writes. Moves rewrite
-the subtree and moved row's parent in one statement; the engine never derives paths.
+the subtree and moved row's parent in one `update()` call, in key batches inside
+the owner's transaction, then validate once; the engine never derives paths.
 
 ### 6. Determinism is load-bearing
 

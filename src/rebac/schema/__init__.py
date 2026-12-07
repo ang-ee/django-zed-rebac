@@ -5,6 +5,7 @@ from __future__ import annotations
 from .ast import (
     AllowedSubject,
     AttributeBinding,
+    Backing,
     Caveat,
     CaveatParam,
     ConstBinding,
@@ -38,6 +39,7 @@ from .sources import resolve_schema_path
 __all__ = [
     "AllowedSubject",
     "AttributeBinding",
+    "Backing",
     "Caveat",
     "CaveatParam",
     "ConstBinding",

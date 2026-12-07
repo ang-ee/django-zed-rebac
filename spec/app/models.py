@@ -8,12 +8,18 @@ from django.db import models
 from rebac import RebacMixin, RebacTrackedMixin, rebac_subject
 
 
+class TreeScope(RebacMixin):
+    class Meta:
+        rebac_resource_type = "tree/scope"
+
+
 class TreeNode(RebacMixin):
     """Consumer-maintained paths; writes never derive them in the engine."""
 
     name = models.CharField(max_length=100, default="")
     space = models.IntegerField(null=True, blank=True)
     zone = models.IntegerField(null=True, blank=True)
+    partition = models.ForeignKey(TreeScope, null=True, on_delete=models.SET_NULL)
     serial = models.BigIntegerField(default=0)
     parent = models.ForeignKey(
         "self", null=True, blank=True, on_delete=models.CASCADE, related_name="children"
@@ -23,7 +29,10 @@ class TreeNode(RebacMixin):
 
     class Meta:
         rebac_resource_type = "tree/node"
-        indexes = (models.Index(fields=["space", "zone", "path"], name="spec_tree_scope_path"),)
+        indexes = (
+            models.Index(fields=["space", "zone", "path"], name="spec_tree_scope_path"),
+            models.Index(fields=["path"], name="spec_tree_path"),
+        )
 
 
 class TreeChild(TreeNode):

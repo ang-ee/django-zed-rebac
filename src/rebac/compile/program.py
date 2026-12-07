@@ -15,7 +15,7 @@ from django.core import checks
 
 from ..composition import TaggedComposition
 from ..errors import SchemaError
-from ..field_backing import resolve_const_backing, resolve_field_backing
+from ..field_backing import ResolvedLineageBacking, resolve_const_backing, resolve_field_backing
 from ..schema.ast import (
     ConstBinding,
     PermArrow,
@@ -44,6 +44,7 @@ class CompileProgram:
     alias_cycles: frozenset[Key]
     tagged: TaggedComposition | None = None
     stored_sets: frozenset[Key] = frozenset()
+    _lineages: dict[Key, ResolvedLineageBacking | None] = field(default_factory=dict, compare=False)
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
     _questions: dict[

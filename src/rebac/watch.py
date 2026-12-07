@@ -198,17 +198,6 @@ def edge_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozen
     )
 
 
-def lineage_columns(policy: GatePolicy | None, model: type[models.Model]) -> frozenset[str]:
-    """Cached path, scope, parent and segment columns, including inherited tables."""
-    if policy is None:
-        return frozenset()
-    return frozenset(
-        name
-        for owner in model_tables(model)
-        for name in policy.lineage_fields.get(owner._meta.label_lower, frozenset())
-    )
-
-
 def refuse_moving_edges(
     policy: GatePolicy | None, model: type[models.Model], names: Iterable[str]
 ) -> None:
@@ -330,7 +319,6 @@ class GatePolicy:
     # not moved under an actor.
     edges: Mapping[str, frozenset[str]]
     lineages: Mapping[str, tuple[ResolvedLineageBacking, ...]]
-    lineage_fields: Mapping[str, frozenset[str]]
 
     def lineages_for(
         self,
@@ -456,21 +444,11 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
             resolved = resolve_lineage_backing(definition, relation)
             if resolved is not None:
                 lineages.setdefault(resolved.model._meta.label_lower, []).append(resolved)
-    lineage_fields = {
-        label: frozenset(
-            name
-            for lineage in values
-            for column in lineage.columns()
-            for name in (column.name, column.attname)
-        )
-        for label, values in sorted(lineages.items())
-    }
     policy = GatePolicy(
         schema,
         watched_for(schema),
         generic_columns(schema),
         MappingProxyType({label: tuple(values) for label, values in sorted(lineages.items())}),
-        MappingProxyType(lineage_fields),
     )
     with _lock:
         _policies[id(schema)] = schema, policy
@@ -510,7 +488,7 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
     row lock, and the write changes exactly these rows.  A row that starts
     matching the caller's filter in between is neither gated nor written.
     """
-    return list(queryset.order_by().values_list("pk", flat=True))
+    return list(queryset.order_by("pk").values_list("pk", flat=True))
 
 
 def by_key[Rows: models.QuerySet[Any]](

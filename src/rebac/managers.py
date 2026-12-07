@@ -2281,6 +2281,18 @@ class RebacQuerySet(models.QuerySet[_M]):
 
         policy = gate_policy(self.db)
         lineages = policy.lineages_for(self.model) if policy is not None else ()
+        if (
+            update_conflicts
+            and update_fields
+            and policy is not None
+            and policy.lineages_for(self.model, update_fields)
+            and not connections[self.db].features.can_return_rows_from_bulk_insert
+        ):
+            from .errors import LineageValidationError
+
+            raise LineageValidationError(
+                "lineage: conflicting bulk inserts require returned row keys"
+            )
         for lineage in lineages:
             lineage.validate_written(using=self.db, instances=candidates)
         actor, unscoped = self.effective_actor(strict=True)
@@ -2364,11 +2376,8 @@ class RebacQuerySet(models.QuerySet[_M]):
             # Every part is decided before any is written; a watched part
             # writes the values its gate decided on (``_gate_backed_update``).
             writer = self._writing_actor(actor)
-            policy = gate_policy(self.db)
-            lineage_write = policy is not None and bool(policy.lineages_for(self.model, kwargs))
             parts = []
-            batches = [(keys, self.filter(pk__in=keys))] if lineage_write else by_key(self, keys)
-            for chunk, rows in batches:
+            for chunk, rows in by_key(self, keys):
                 if model_resource_type(self.model):
                     with rows._refusing(actor, "write"):
                         rows._guard_bulk_action(writer, "write")
@@ -2380,9 +2389,8 @@ class RebacQuerySet(models.QuerySet[_M]):
                     else kwargs
                 )
                 parts.append((rows, values))
-            written = sum(
-                update_lineage_paths(rows, values, partial(models.QuerySet.update, **values))
-                for rows, values in parts
+            written = update_lineage_paths(
+                self, kwargs, partial(models.QuerySet.update, **kwargs), keys=keys, parts=parts
             )
             self._result_cache = None
             return written
@@ -2797,10 +2805,8 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
             if policy is None or (moved is not None and not policy.gates_edges(moved)):
                 moved = None
             keys = statement_keys(self)
-            lineage_write = policy is not None and bool(policy.lineages_for(self.model, kwargs))
             parts = []
-            batches = [(keys, self.filter(pk__in=keys))] if lineage_write else by_key(self, keys)
-            for chunk, rows in batches:
+            for chunk, rows in by_key(self, keys):
                 if moved is not None and chunk:
                     if actor is None:
                         # Strict mode raises here: the moved rows need an actor.
@@ -2817,10 +2823,7 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
                     if ids:
                         _check_edge_writes(actor, moved, ids, using=self.db, bulk=True)
                 parts.append((rows, _gate_backed_update(rows, kwargs, keys=chunk, actor=actor)))
-            return sum(
-                update_lineage_paths(rows, values, partial(models.QuerySet.update, **values))
-                for rows, values in parts
-            )
+            return update_lineage_paths(self, kwargs, write, keys=keys, parts=parts)
 
     def delete(self) -> tuple[int, dict[str, int]]:
         """Django's, through the collection owner (``mixins.delete_collected``).
@@ -2906,6 +2909,18 @@ class TrackedQuerySet[T: models.Model](models.QuerySet[T]):
         with audit_denials(), model_write(model=self.model, using=self.db) as watched:
             policy = gate_policy(self.db) if watched else None
             lineages = policy.lineages_for(self.model) if policy is not None else ()
+            if (
+                update_conflicts
+                and update_fields
+                and policy is not None
+                and policy.lineages_for(self.model, update_fields)
+                and not connections[self.db].features.can_return_rows_from_bulk_insert
+            ):
+                from .errors import LineageValidationError
+
+                raise LineageValidationError(
+                    "lineage: conflicting bulk inserts require returned row keys"
+                )
             for lineage in lineages:
                 lineage.validate_written(using=self.db, instances=candidates)
             if update_conflicts and update_fields and not bypassing() and policy is not None:

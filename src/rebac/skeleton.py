@@ -169,7 +169,7 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                     if lineage is None:
                         notes.append(f"{where}: lineage backing unresolved")
                         continue
-                    for watched in (*lineage.columns(), lineage.parent):
+                    for watched in lineage.columns():
                         want(lineage.model, watched.name)
             except Exception as error:
                 # Broad on purpose: the export describes what it can. A backing it

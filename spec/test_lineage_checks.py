@@ -12,7 +12,7 @@ from django.core import checks
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection, models, transaction
+from django.db import connection, connections, models, transaction
 from django.db.migrations.state import ProjectState
 from django.test.utils import CaptureQueriesContext
 
@@ -225,8 +225,8 @@ def test_collation_probe_is_explicit_and_failure_keeps_transaction(policy, monke
 def test_parent_delete_and_duplicate_path_warnings(policy, monkeypatch, operation):
     monkeypatch.setattr(TreeNode._meta.get_field("parent").remote_field, "on_delete", operation)
     issues = checks.run_checks(tags=["rebac"])
-    assert any(issue.id == "rebac.W020" and "fail closed" in issue.msg for issue in issues)
-    assert any(issue.id == "rebac.W021" and "UniqueConstraint" in issue.hint for issue in issues)
+    assert any(issue.id == "rebac.W020" for issue in issues) is (operation is not models.DB_CASCADE)
+    assert not any(issue.id == "rebac.W021" for issue in issues)
 
 
 @pytest.mark.contract("WRT.lineage-instance")
@@ -245,7 +245,7 @@ def test_field_validator_and_library_error_are_django_validation_errors(policy, 
 
 
 @pytest.mark.contract("CMD.lineage", "WRT.lineage-instance")
-def test_adoption_command_reports_rule_violations_and_checks_prefixes(policy):
+def test_adoption_command_applies_only_the_row_predicate(policy):
     with sudo(reason="adoption fixture"):
         root = node(1, space=1)
         for pk in range(2, 6):
@@ -266,7 +266,7 @@ def test_adoption_command_reports_rule_violations_and_checks_prefixes(policy):
         assert f"tree/node:{pk}" in text
     assert "tree/node:6:" not in text  # empty paths satisfy the same rule
     queries = [q["sql"] for q in captured.captured_queries if "spec_app_treenode" in q["sql"]]
-    assert any(" IN " in query and "path" in query for query in queries)
+    assert len(queries) == 2  # one batch and the empty end page; no per-row ancestor pass
     assert not any("LIKE" in query for query in queries)
 
 
@@ -357,9 +357,9 @@ definition storage/folder {
  relation lineage: storage/folder // rebac:lineage={"path":"path","parent":"parent","scope":["drive"],"width":12}
  permission read = (drive->read + lineage->owner)
 }
-definition knowledge/page {
+definition catalog/item {
  relation viewer: auth/user | auth/group#member
- relation lineage: knowledge/page // rebac:lineage={"path":"path","parent":"parent","scope":["vault"],"width":12}
+ relation lineage: catalog/item // rebac:lineage={"path":"path","parent":"parent","scope":["collection"],"width":12}
  permission read = lineage->viewer
 }
 """
@@ -370,7 +370,7 @@ definition knowledge/page {
 def test_collations_keep_decimal_paths_safe(policy, monkeypatch):
     field = TreeNode._meta.get_field("path")
     if connection.vendor == "sqlite":
-        # The old P3 letter witness is now refused even on a NOCASE column.
+        # A path containing letters is now refused even on a NOCASE column.
         original = copy.copy(field)
         changed = copy.copy(field)
         changed.db_collation = "nocase"
@@ -378,7 +378,7 @@ def test_collations_keep_decimal_paths_safe(policy, monkeypatch):
             editor.alter_field(TreeNode, original, changed)
         field.db_collation = "nocase"
         try:
-            with sudo(reason="P3 NOCASE"):
+            with sudo(reason="decimal NOCASE"):
                 with pytest.raises(LineageValidationError):
                     TreeNode.objects.create(pk=1, path="/a/")
                 alice, bob = people()
@@ -496,6 +496,8 @@ def test_command_invalid_arguments(policy, arguments):
 def test_uniqueness_warning_requires_all_nonempty_paths(
     policy, monkeypatch, condition, nulls_distinct, warning
 ):
+    install_schema(SCHEMA.replace(BINDING, BINDING[:-1] + ',"segment":"serial"}'), backend=policy)
+    warning = warning or not connection.features.supports_nulls_distinct_unique_constraints
     monkeypatch.setattr(
         TreeNode._meta,
         "constraints",
@@ -508,5 +510,47 @@ def test_uniqueness_warning_requires_all_nonempty_paths(
             )
         ],
     )
+    issues = checks.run_checks(tags=["rebac"], databases=["default"])
+    assert any(issue.id == "rebac.W021" for issue in issues) is warning, [
+        issue.msg for issue in issues if issue.id == "rebac.W021"
+    ]
+    # Without a database selection Django checks every configured alias. A
+    # PostgreSQL constraint does not cover a second vendor that ignores it.
+    all_warning = warning or any(
+        not db.features.supports_nulls_distinct_unique_constraints for db in connections.all()
+    )
     issues = checks.run_checks(tags=["rebac"])
-    assert any(issue.id == "rebac.W021" for issue in issues) is warning
+    assert any(issue.id == "rebac.W021" for issue in issues) is all_warning
+
+
+@pytest.mark.contract("SCHEMA.W021")
+def test_explicit_segment_unique_together_is_honoured(policy, monkeypatch):
+    binding = '{"parent":"parent","path":"path","scope":["name"],"width":6,"segment":"serial"}'
+    install_schema(SCHEMA.replace(BINDING, binding), backend=policy)
+    monkeypatch.setattr(TreeNode._meta, "unique_together", (("name", "path"),))
+    assert not any(issue.id == "rebac.W021" for issue in checks.run_checks(tags=["rebac"]))
+
+
+@pytest.mark.contract("SCHEMA.W020")
+def test_scope_foreign_key_delete_handler_warns(policy):
+    install_schema(
+        SCHEMA.replace(BINDING, BINDING.replace('["space","zone"]', '["partition"]')),
+        backend=policy,
+    )
+    assert any(
+        issue.id == "rebac.W020" and "partition" in issue.msg
+        for issue in checks.run_checks(tags=["rebac"])
+    )
+
+
+@pytest.mark.contract("CMD.lineage")
+def test_adoption_does_not_blame_valid_rows_for_an_invalid_prefix_peer(policy):
+    with sudo(reason="adoption peers"):
+        node(1)
+    historical = ProjectState.from_apps(apps).apps.get_model("spec_app", "TreeNode")
+    historical.objects.create(pk=999, path="/000001/")
+    out = io.StringIO()
+    with pytest.raises(CommandError):
+        call_command("rebac", "lineage", "--check", stdout=out)
+    assert "tree/node:999:" in out.getvalue()
+    assert "tree/node:1:" not in out.getvalue()

@@ -431,15 +431,13 @@ def test_candidate_self_and_unknown_values(policy, unresolved):
             proposed_forward_relationships(
                 candidate,
                 definition,
-                required_relations=relation_dependencies(policy.schema(), "tree/node", "create")
-                | {"owner"},
+                required_relations=relation_dependencies(policy.schema(), "tree/node", "create"),
             )
         return
     overlay = proposed_forward_relationships(
         candidate,
         definition,
-        required_relations=relation_dependencies(policy.schema(), "tree/node", "create")
-        | {"owner"},
+        required_relations=relation_dependencies(policy.schema(), "tree/node", "create"),
     )
     result = check_new(
         subject=subject(alice), action="create", resource_type="tree/node", relationships=overlay
@@ -496,3 +494,22 @@ def test_maximum_path_length_and_zero_segment(policy):
     policy.write_relationships([RelationshipTuple(ref(root), "viewer", actor)])
     assert policy.has_access(subject=actor, action="lineal", resource=ref(parent))
     assert len(allowed(policy, actor)) == 127
+
+
+@pytest.mark.contract("SEM.lineage-candidate", "WRT.lineage-instance")
+def test_candidate_trio_and_save_agree_on_own_root(policy):
+    with sudo(reason="candidate actors"):
+        alice, bob = people()
+    schema = policy.schema()
+    definition = schema.get_definition("tree/node")
+    candidate = TreeNode(owner=alice)
+    required = relation_dependencies(schema, "tree/node", "create")
+    overlay = proposed_forward_relationships(candidate, definition, required_relations=required)
+    assert check_new(
+        subject=subject(alice), action="create", resource_type="tree/node", relationships=overlay
+    ).allowed
+    assert not check_new(
+        subject=subject(bob), action="create", resource_type="tree/node", relationships=overlay
+    ).allowed
+    candidate.with_actor(subject(alice)).save()
+    assert policy.has_access(subject=subject(alice), action="lineal", resource=ref(candidate))

@@ -676,15 +676,20 @@ class RebacTrackedMixin(models.Model, metaclass=RebacModelBase):
                 lineages = (
                     policy.lineages_for(type(self), update_fields) if policy is not None else ()
                 )
-                for lineage in lineages:
-                    lineage.validate_written(using=alias, instances=[self], written=update_fields)
+                changed_lineages = tuple(
+                    lineage
+                    for lineage in lineages
+                    if lineage.validate_written(
+                        using=alias, instances=[self], written=update_fields
+                    )
+                )
                 if check is not None:
                     if check.target is self:
                         # check_save(): the gates passed; Django would write now.
                         raise _SaveChecked
                     check.saved.append((self, self.pk, self._state.adding, self._state.db))
                 super().save_base(raw, force_insert, force_update, alias, update_fields)
-                for lineage in lineages:
+                for lineage in changed_lineages:
                     lineage.validate_written(
                         [getattr(self, lineage.model._meta.pk.attname)], using=alias
                     )

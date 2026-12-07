@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-from itertools import batched, product
+from itertools import batched, chain, product
 from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ValidationError
@@ -866,12 +866,13 @@ class ResolvedLineageBacking:
         using: str,
         instances: Iterable[models.Model] = (),
         written: Iterable[str] | None = None,
-    ) -> None:
-        """Validate assigned instances or post-statement rows and their unwritten children.
+        proposed_parents: bool = False,
+    ) -> bool:
+        """Validate against locked current parents; return whether an assigned row changed.
 
-        Assigned values overlay only written columns. Parents are locked before
-        an insert/save. After a statement each key batch needs one SELECT with
-        a parent join; no permission decision or path derivation happens here.
+        Collector updates overlay their parents too. Inserts keep stored parents
+        ahead of pending rows, including when conflicts are ignored. Unchanged
+        assigned lineage columns need neither a parent lock nor a read-back.
         """
         from .watch import KEY_CHUNK
 
@@ -879,80 +880,102 @@ class ResolvedLineageBacking:
         columns = self.columns()
         assigned = list(instances)
         changes = None if written is None else set(written)
-        proposals: dict[Any, dict[str, Any]] = {}
+        value_columns = tuple(
+            dict.fromkeys(
+                ("pk", self.parent.target_field.attname, *(field.attname for field in columns))
+            )
+        )
+        identities = []
         for instance in assigned:
             pk = getattr(instance, self.model._meta.pk.attname)
             if pk is None:
-                # Django's _save_parents copies an assigned parent-link key
-                # before writing that table. Validate the same identity, even
-                # though this owner runs before _save_parents.
                 link = instance._meta.get_ancestor_link(self.model)
                 if link is not None:
                     pk = getattr(instance, link.attname)
-            stored = None
-            if not instance._state.adding:
-                stored = (
-                    rows.select_for_update()
-                    .filter(pk=pk)
-                    .values("pk", *(field.attname for field in columns))
-                    .first()
-                )
-            values = dict(stored or {"pk": pk})
+            identities.append(pk)
+        stored: dict[Any, dict[str, Any]] = {}
+        existing = sorted(
+            {
+                pk
+                for pk, row in zip(identities, assigned, strict=True)
+                if pk is not None and not row._state.adding
+            }
+        )
+        for part in batched(existing, KEY_CHUNK, strict=False):
+            stored.update(
+                (value["pk"], value) for value in rows.filter(pk__in=part).values(*value_columns)
+            )
+        proposals: dict[Any, dict[str, Any]] = {}
+        for pk, instance in zip(identities, assigned, strict=True):
+            before = stored.get(pk) if not instance._state.adding else None
+            value = dict(before or {"pk": pk})
             for field in columns:
-                if stored is None or changes is None or {field.name, field.attname} & changes:
-                    value = getattr(instance, field.attname)
-                    if field.primary_key and value is None:
-                        value = pk
-                    if callable(getattr(value, "resolve_expression", None)):
+                if before is None or changes is None or {field.name, field.attname} & changes:
+                    given = getattr(instance, field.attname)
+                    if field.primary_key and given is None:
+                        given = pk
+                    if callable(getattr(given, "resolve_expression", None)):
                         raise LineageValidationError(
                             "lineage: unresolved assigned value; use a queryset update"
                         )
-                    values[field.attname] = field.get_prep_value(value)
-            proposals[pk if pk is not None else id(instance)] = values
-        parents = {
-            value[self.parent.attname]
-            for value in proposals.values()
-            if value[self.parent.attname] is not None
-        }
-        locked = (
-            {
-                value[self.parent.target_field.attname]: value
-                for value in rows.select_for_update()
-                .filter(**{f"{self.parent.target_field.attname}__in": parents})
-                .values(
-                    "pk",
-                    self.parent.target_field.attname,
-                    self.path.attname,
-                    *(field.attname for field in self.scope),
-                )
-            }
-            if parents
-            else {}
-        )
-        # Explicit-key parents inserted in the same bulk_create are proposed
-        # rows too. Existing parents always use their locked, stored values.
+                    value[field.attname] = field.get_prep_value(given)
+            if before is not None and value == before:
+                continue
+            proposals[pk if pk is not None else id(instance)] = value
         pending = {
             value.get(self.parent.target_field.attname, value["pk"]): value
             for value in proposals.values()
         }
-        for value in proposals.values():
-            above = locked.get(
-                value[self.parent.attname], pending.get(value[self.parent.attname], {})
+        # Both assigned and post-statement rows take this same parent-lock path.
+        # Row batches bound parameters; parent reads never reuse a snapshot join.
+        proposed_values = list(proposals.values())
+        batches = (
+            proposed_values[start : start + KEY_CHUNK]
+            for start in range(0, len(proposals), KEY_CHUNK)
+        )
+        written_batches = (
+            list(
+                rows.filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
+                .order_by("pk")
+                .values(*value_columns)
             )
-            for name in ("pk", self.path.attname, *(field.attname for field in self.scope)):
-                value[f"{self.parent.name}__{name}"] = above.get(name)
-            if errors := self.violations(value):
-                raise LineageValidationError({self.path.name: errors})
-        for part in batched(keys, KEY_CHUNK, strict=False):
-            selected = rows.filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
-            for value in selected.values(*self._value_columns()):
-                if errors := self.violations(value):
+            for part in batched(keys, KEY_CHUNK, strict=False)
+        )
+        for values in chain(batches, written_batches):
+            parents = sorted(
+                {
+                    value[self.parent.attname]
+                    for value in values
+                    if value[self.parent.attname] is not None
+                }
+            )
+            locked: dict[Any, dict[str, Any]] = {}
+            for part in batched(parents, KEY_CHUNK, strict=False):
+                locked.update(
+                    (value[self.parent.target_field.attname], value)
+                    for value in rows.select_for_update()
+                    .filter(**{f"{self.parent.target_field.attname}__in": part})
+                    .order_by("pk")
+                    .values(*value_columns)
+                )
+            for value in values:
+                parent_id = value[self.parent.attname]
+                above = (
+                    pending.get(parent_id, locked.get(parent_id, {}))
+                    if proposed_parents
+                    else locked.get(parent_id, pending.get(parent_id, {}))
+                )
+                checked = dict(value)
+                for name in ("pk", self.path.attname, *(field.attname for field in self.scope)):
+                    checked[f"{self.parent.name}__{name}"] = above.get(name)
+                if errors := self.violations(checked):
                     raise LineageValidationError({self.path.name: errors})
+        return bool(proposals)
 
     def disagreements(
         self, *, using: str | None = None, batch: int = 1000
     ) -> Iterator[tuple[str, str]]:
-        """The same predicate, with indexed exact prefix lookups for adoption data."""
+        """The same row predicate, one parent-joined read per adoption batch."""
         rows = self.model._base_manager.db_manager(using).order_by("pk")
         codec = identity_codec(self.model, self.identity)
         last: Any = None
@@ -964,23 +987,6 @@ class ResolvedLineageBacking:
             last = values[-1]["pk"]
             for row in values:
                 errors = self.violations(row)
-                path = row[self.path.attname]
-                if isinstance(path, str) and path:
-                    # Each prefix is an exact lookup, never a correlated LIKE
-                    # scanning the scope partition. Inspect ancestor rows with
-                    # the same predicate, so adoption also reports broken chains.
-                    prefixes = [
-                        path[: index + 1]
-                        for index, char in enumerate(path)
-                        if char == "/" and index > 0
-                    ]
-                    ancestors = rows.filter(**{f"{self.path.attname}__in": prefixes}).filter(
-                        self._scope_equal(row)
-                    )
-                    for ancestor in ancestors.values(*self._value_columns()):
-                        if ancestor["pk"] != row["pk"] and self.violations(ancestor):
-                            errors.append("ancestor: a path prefix violates its parent rule")
-                            break
                 for reason in dict.fromkeys(errors):
                     yield codec.wire(row[self.identity], using=rows.db), reason
 
@@ -1219,21 +1225,48 @@ def lineage_collation_errors(schema: Schema, databases: Iterable[str] | None = N
 
 
 def update_lineage_paths[Rows: QuerySet[Any]](
-    queryset: Rows, values: dict[str, Any], write: Callable[[Rows], int]
+    queryset: Rows,
+    values: dict[str, Any],
+    write: Callable[[Rows], int],
+    *,
+    keys: Sequence[Any] | None = None,
+    parts: Sequence[tuple[Rows, dict[str, Any]]] | None = None,
 ) -> int:
-    """Write once, then validate keys and surviving children in the owner's transaction."""
+    """Write captured key batches, then validate once in the owner's transaction."""
     from .watch import by_key, gate_policy, statement_keys
 
     policy = gate_policy(queryset.db)
+    all_lineages = policy.lineages_for(queryset.model) if policy is not None else ()
+    for lineage in all_lineages:
+        for field in (
+            queryset.model._meta.pk,
+            lineage.model._meta.pk,
+            model_identity_fields(lineage.model, lineage.identity)[0],
+        ):
+            if {
+                field.name,
+                field.attname,
+                "pk" if field.primary_key else field.name,
+            } & values.keys():
+                raise LineageValidationError(
+                    "lineage: primary-key and identity assignments are refused"
+                )
     lineages = policy.lineages_for(queryset.model, values) if policy is not None else ()
     if not lineages:
-        return write(queryset)
-    keys = statement_keys(queryset)
+        return (
+            sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
+            if parts is not None
+            else write(queryset)
+        )
+    keys = statement_keys(queryset) if keys is None else keys
     rows = queryset.model._base_manager.using(queryset.db)
     for _, chunk in by_key(rows, keys):
-        list(chunk.select_for_update().values_list("pk", flat=True))
-    # One move is one statement, even when validation uses several key batches.
-    result = write(queryset.filter(pk__in=keys))
+        list(chunk.select_for_update().order_by("pk").values_list("pk", flat=True))
+    result = (
+        sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
+        if parts is not None
+        else sum(write(chunk) for _, chunk in by_key(queryset, keys))
+    )
     for lineage in lineages:
         lineage.validate_written(keys, using=queryset.db)
     queryset._result_cache = None

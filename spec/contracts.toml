@@ -5700,7 +5700,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SEM.lineage-candidate]
-statement = "Candidate projection uses the parent chain within the candidate scope and narrows it by any assigned nonempty path; unresolved values remain unknown. Schema definitions, FieldBinding.backing, allowed_subjects, relation_dependencies, queryset_filter, proposed_forward_relationships and check_new keep their public shapes."
+statement = "Candidate projection uses the parent chain within the candidate scope and narrows it by any assigned nonempty path; unresolved values remain unknown. relation_dependencies includes the lineage target's own-row relation dependencies, so the public candidate trio and save agree on own-root create. Public function signatures stay unchanged; Relation.backing also admits LineageBinding."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["check_new", "queryset"]
 oracle = "documented"
@@ -5732,7 +5732,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.W020]
-statement = "Warn when a lineage parent uses SET_NULL, SET_DEFAULT, SET(), DO_NOTHING or a DB_* handler: deletes that leave invalid paths fail closed."
+statement = "Warn when a lineage parent or scope foreign key uses SET_NULL, SET_DEFAULT, SET(), DO_NOTHING or a database SET handler: deletes validate the combined proposed state and refuse inconsistent survivors. CASCADE, DB_CASCADE, PROTECT and RESTRICT do not warn."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5740,7 +5740,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.W021]
-statement = "Warn when a lineage lacks a database uniqueness constraint on its scope and nonempty path. Unique identity segments prevent duplicate nonempty canonical paths; explicitly nonunique segments need the constraint, including NULL-equal scopes."
+statement = "Warn only when an explicit segment lacks database uniqueness on scope and nonempty path; honour unique_together and vendor support for NULL-equal constraints. Unique identity segments prevent duplicate nonempty canonical paths; explicitly nonunique segments need the constraint, including NULL-equal scopes."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5748,7 +5748,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-instance]
-statement = "Every owned save validates assigned lineage values against its locked parent; the empty path is allowed on any write, otherwise the path equals parent.path (or / for a root) plus the zero-padded segment and slash; parent scope must agree and a nonempty child needs a nonempty parent."
+statement = "Every owned save validates changed assigned lineage values against its locked parent; an overlay equal to stored lineage columns skips locks and validation; the empty path is allowed on any write, otherwise the path equals parent.path (or / for a root) plus the zero-padded segment and slash; parent scope must agree and a nonempty child needs a nonempty parent."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["save", "full_clean"]
 oracle = "documented"
@@ -5756,7 +5756,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-update-fields]
-statement = "Partial and deferred saves overlay only columns Django writes on the stored row for both the affected-subtree gate and validation. Unwritten in-memory path or scope cannot disguise the stored destination (review P1, P2 and deferred variant)."
+statement = "Partial and deferred saves overlay only columns Django writes on the stored row for both the affected-subtree gate and validation. Unwritten in-memory path or scope cannot disguise the stored destination."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["save"]
 oracle = "documented"
@@ -5764,7 +5764,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-bulk-create]
-statement = "Bulk inserts validate assigned values against locked parents, including base-manager inserts and bypassed writes; invalid paths cannot squat on future identities."
+statement = "Bulk inserts validate assigned values against locked parents, including base-manager inserts and bypassed writes; invalid paths cannot squat on future identities. Conflict updates touching lineage fields require returned row keys, under every mode."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["bulk_create"]
 oracle = "documented"
@@ -5772,7 +5772,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-update]
-statement = "Queryset updates validate written rows joined to parents and unwritten children after the statement in the same transaction, in KEY_CHUNK batches. Invalid and partial subtree rewrites roll back."
+statement = "Queryset updates lock captured keys in primary-key order, write KEY_CHUNK batches in one owned transaction, then validate all written rows and unwritten children against parent values read under ordered row locks. Primary-key and resource-identity assignments are refused. Invalid and partial subtree rewrites roll back."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["update"]
 oracle = "documented"
@@ -5780,7 +5780,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-bulk-update]
-statement = "Bulk updates use the same database-computed gate and lineage predicate; every emitted statement must preserve parent/path/scope consistency."
+statement = "Bulk updates use the same database-computed gate and lineage predicate; each update() call must preserve parent/path/scope consistency after its key batches."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["bulk_update"]
 oracle = "documented"
@@ -5788,7 +5788,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-parent-delete]
-statement = "Deleting a lineage parent cannot leave inconsistent surviving children, including SET_NULL and database delete handlers, even under sudo or disabled enforcement."
+statement = "Deleting a lineage parent or scope owner cannot leave inconsistent surviving children, including SET_NULL and database delete handlers, even under sudo or disabled enforcement. Collector updates validate their combined proposed state, including parent scopes changed by that collector."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["delete"]
 oracle = "documented"
@@ -5804,7 +5804,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRT.lineage-squatting]
-statement = "Segments are nonnegative integers fitting width and paths are canonical and bound to those segments on every owned write. Future-path squatting and missing delimiters (review P8, P4) are refused before they can confer grants."
+statement = "Segments are nonnegative integers fitting width and paths are canonical and bound to those segments on every owned write. Future-path squatting and missing delimiters are refused before they can confer grants."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["save", "update", "bulk_create"]
 oracle = "documented"
@@ -5820,7 +5820,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [CMD.lineage]
-statement = "rebac lineage --check uses the same validation predicate, reports each violation by type and exits nonzero. --binding accepts declaration JSON through the same parser before adoption; prefix lookups are exact path__in queries within scope."
+statement = "rebac lineage --check uses the same validation predicate, reports each violation by type and exits nonzero. --binding accepts declaration JSON through the same parser before adoption; each batch applies only the shared row predicate, without a separate ancestor pass."
 source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["management_command"]
 oracle = "documented"

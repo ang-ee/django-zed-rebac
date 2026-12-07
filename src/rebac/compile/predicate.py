@@ -1972,7 +1972,10 @@ class Compiler:
                 resolved_attr, relation, at, bound, visits, target, depth_possible
             )
         if isinstance(relation.backing, LineageBinding):
-            resolved_lineage = resolve_lineage_backing(definition, relation)
+            key = (definition.resource_type, relation.name)
+            if key not in self.program._lineages:
+                self.program._lineages[key] = resolve_lineage_backing(definition, relation)
+            resolved_lineage = self.program._lineages[key]
             if resolved_lineage is None:
                 raise SchemaError(
                     f"Lineage backing {definition.resource_type}#{relation.name} does not resolve "

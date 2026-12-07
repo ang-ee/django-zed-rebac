@@ -10,12 +10,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - Lineage-backed relations read ancestors-or-self from a maintained path with
   scope equality, a portable indexed range and exact prefix residuals, without
   a recursive permission depth bound. Candidate projection and all existing
-  public query and schema interfaces retain their shapes.
+  query and schema function signatures retain their shapes.
 - Owned writes validate identity segments, parent paths and scope consistency,
   including under sudo, system context and disabled enforcement. Actor moves
   use the existing database-computed backed-edge gate, including expressions
   and bulk updates; partial and deferred saves decide only written columns.
-- `rebac lineage --check` checks adoption data through indexed prefix lookups.
+- `rebac lineage --check` checks adoption data with the same row predicate in
+  bounded batches.
 
 ### Upgrading
 
@@ -25,12 +26,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - **Path rules:** empty paths hold only themselves and are allowed on any
   write. Otherwise a path is the parent's path (or `/` for a root) plus the
   row's zero-padded segment and `/`; scope must match the parent. Moves rewrite
-  the subtree paths, scope and moved row's parent in one statement. Invalid
+  the subtree paths, scope and moved row's parent in one `update()` call;
+  key batches commit together and validate after the last write. Invalid
   writes roll back; a `SET_NULL` parent delete fails closed while it would leave
   stale children. Use `LineageBinding.path_validator()` for early form validation.
 - **Before adopting:** run `rebac lineage <type> --binding='<declaration JSON>' --check`.
   Run `check --database=<alias>` for the collation probe. Address manager,
   parent-delete and uniqueness checks before enabling lineage on existing data.
+- **Backing kinds:** `Relation.backing` may now be `LineageBinding`
+  (`Backing | None`, exported by `rebac.schema`). Dispatch on backing kinds
+  must handle lineage; schema function signatures are unchanged.
+- **Materialization:** empty-path rows grant only their direct relations.
+  Allocate explicit identities or materialize under `system_context()`/`sudo()`
+  in the same transaction as the checked create.
 - **Downgrading:** older parsers silently ignore `rebac:lineage`. Before
   downgrading, remove the relation and its arrows from sources and run `rebac sync`.
 
@@ -380,6 +388,20 @@ views remain anonymous until it runs. The database migrations require maintenanc
 - `rebac.field_visibility.omitted_fields()` lets serializers inspect omitted fields.
 - Audit events record decided and ambient actors and cover relationship metadata
   changes, override updates, identity cleanup, policy writes and sync retirement.
+
+### Known issue
+
+- On PostgreSQL, a bulk relationship write in one transaction can become quadratic
+  when the planner's statistics say the relationship tables are empty
+  (`reltuples = 0` after an `ANALYZE` of the emptied tables), and some
+  lower-bound reads slow down under the same statistics. Answers are correct.
+  See issue #113; the fix targets 0.42.1. The case at risk is a large write in
+  one transaction into tables that were already analyzed while empty, for example
+  by autovacuum after a committed delete. Until the fix, `ANALYZE` the
+  relationship tables once the first few thousand relationships are written;
+  inside the same transaction is fine, as it counts that transaction's own rows.
+
+Fixed in **0.42.1**.
 
 ## [0.41.4] — 2026-12-03
 

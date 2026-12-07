@@ -16,9 +16,10 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
-from django.core.validators import RegexValidator
+if TYPE_CHECKING:
+    from django.core.validators import RegexValidator
 
 BUILTIN_ACTOR_TYPES = frozenset({"anonymous", "authenticated"})
 
@@ -118,6 +119,8 @@ class LineageBinding:
 
     def path_validator(self) -> RegexValidator:
         """Django field validator for canonical shape; writes also check parent and identity."""
+        from django.core.validators import RegexValidator
+
         return RegexValidator(
             regex=rf"\A(?:|/(?:[0-9]{{{self.width}}}/)+)\Z",
             message=f"Use '/' followed by {self.width}-digit decimal segments ending in '/', or an empty path.",

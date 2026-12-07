@@ -540,7 +540,7 @@ def _stored(model: type[Model], using: str) -> models.QuerySet[Any]:
     Inside a transaction the rows are locked, so that no other writer changes
     them between the decision and the write.
     """
-    rows = model._base_manager.using(using).order_by()
+    rows = model._base_manager.using(using).order_by("pk")
     connection = connections[using]
     if connection.features.has_select_for_update and connection.in_atomic_block:
         return rows.select_for_update()
@@ -871,16 +871,20 @@ def _affected_backing_ids(
         resolve_attribute_backing,
         resolve_const_backing,
         resolve_field_backing,
-        resolve_lineage_backing,
     )
 
+    resolved_lineages = {
+        (lineage.resource_type, lineage.relation.name): lineage
+        for values in program.lineages.values()
+        for lineage in values
+    }
     affected: dict[str, set[str]] = {}
     for definition in program.schema.definitions:
         type_ = definition.resource_type
         if type_ not in resource_types:
             continue
         for relation in definition.relations:
-            lineage = resolve_lineage_backing(definition, relation)
+            lineage = resolved_lineages.get((type_, relation.name))
             if lineage is not None:
                 if through is None and changed_field is not None:
                     ids = _lineage_affected_ids(
@@ -1019,11 +1023,16 @@ def _lineage_affected_ids(
         )
         if not any(callable(getattr(value, "resolve_expression", None)) for value in place):
             places.add(place)
-    reaches = [
-        lineage.subtree(place[0], dict(zip(names, place, strict=True)))
-        for place in sorted(places, key=repr)
-        if place[0]
-    ]
+    # Canonical prefixes are ordered before their descendants. One minimal
+    # ancestor covers every longer place in the same scope, old or proposed.
+    minimal: dict[tuple[Any, ...], str] = {}
+    reaches = []
+    for place in sorted(places, key=lambda place: (repr(place[1:]), place[0] or "")):
+        path, scope = place[0], place[1:]
+        if not path or (scope in minimal and path.startswith(minimal[scope])):
+            continue
+        minimal[scope] = path
+        reaches.append(lineage.subtree(path, dict(zip(names, place, strict=True))))
     codec = identity_codec(model, lineage.identity)
     found: set[str] = set()
     selections = [Q(pk__in=pks)] if pks else []
@@ -1370,7 +1379,7 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     watched column is gated on the rows it selects now and frozen to them:
     Django then writes exactly those rows, by key.
     """
-    from .watch import gate_policy, model_is_watched
+    from .watch import KEY_CHUNK, gate_policy, model_is_watched
 
     using = collector.using
     policy = gate_policy(using)
@@ -1394,19 +1403,33 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
             keys = removed_keys.get(concrete, set())
             if not keys:
                 continue
-            survivors = (
-                lineage.model._base_manager.using(using)
-                .filter(**{f"{lineage.parent.name}__pk__in": keys})
-                .exclude(pk__in=keys)
-            )
             operation = lineage.parent.remote_field.on_delete
-            if operation is models.DB_SET_NULL:
-                native.add_field_update(lineage.parent, None, survivors)
-            elif operation in (models.DO_NOTHING, models.DB_SET_DEFAULT, models.DB_CASCADE):
-                if survivors.exists():
+            if operation not in (
+                models.DB_SET_NULL,
+                models.DO_NOTHING,
+                models.DB_SET_DEFAULT,
+                models.DB_CASCADE,
+            ):
+                continue
+            for chunk in batched(sorted(keys), KEY_CHUNK, strict=False):
+                selected = (
+                    lineage.model._base_manager.using(using)
+                    .filter(**{f"{lineage.parent.name}__pk__in": chunk})
+                    .values_list("pk", flat=True)
+                )
+                surviving = sorted(set(selected) - keys)
+                if operation is models.DB_SET_NULL:
+                    for part in batched(surviving, KEY_CHUNK, strict=False):
+                        native.add_field_update(
+                            lineage.parent,
+                            None,
+                            lineage.model._base_manager.using(using).filter(pk__in=part),
+                        )
+                elif surviving:
                     raise LineageValidationError(
                         {lineage.path.name: "parent: delete would leave an unvalidated lineage"}
                     )
+    proposed: dict[tuple[str, str], tuple[ResolvedLineageBacking, dict[Any, Model], set[str]]] = {}
     for (updated, value), batches in list(native.field_updates.items()):
         lineages = policy.lineages_for(updated.model, [updated.name])
         if not lineages:
@@ -1414,15 +1437,23 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
         # Freeze the same rows the collector will write, including under sudo.
         frozen = [list(batch) for batch in batches]
         for lineage in lineages:
-            proposals = []
-            for part in frozen:
-                for row in part:
+            _, proposals, names = proposed.setdefault(
+                (lineage.resource_type, lineage.relation.name), (lineage, {}, set())
+            )
+            names.add(updated.name)
+            for group in frozen:
+                for row in group:
                     if row.pk in removed_keys.get(row._meta.concrete_model, set()):
                         continue
-                    setattr(row, updated.attname, value.pk if isinstance(value, Model) else value)
-                    proposals.append(row)
-            lineage.validate_written(using=using, instances=proposals, written=[updated.name])
+                    target = proposals.setdefault(row.pk, row)
+                    setattr(
+                        target, updated.attname, value.pk if isinstance(value, Model) else value
+                    )
         native.field_updates[updated, value] = frozen
+    for lineage, proposals, names in proposed.values():
+        lineage.validate_written(
+            using=using, instances=proposals.values(), written=names, proposed_parents=True
+        )
     if bypass:
         return
     removed = _removed_resources(dict(collected))
@@ -1904,7 +1935,7 @@ def _gate_backed_field_change(
 
     program = gate_policy(using)
     if not deleting and program is not None and not instance._state.adding:
-        columns = program.lineages_for(sender, update_fields)
+        lineages = program.lineages_for(sender, update_fields)
         written = (
             set(update_fields)
             if update_fields is not None
@@ -1914,10 +1945,10 @@ def _gate_backed_field_change(
                 if field.attname not in instance.get_deferred_fields() and not field.primary_key
             }
         )
-        if columns and any(
+        if lineages and any(
             {field.name, field.attname} & written
             and callable(getattr(getattr(instance, field.attname), "resolve_expression", None))
-            for lineage in columns
+            for lineage in lineages
             for field in lineage.columns()
         ):
             values = {

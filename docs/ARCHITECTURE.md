@@ -341,6 +341,22 @@ definition tags/tag_assignment {
   Delete edges with their target (a `GenericRelation` on the target model
   cascades them) when primary keys can be reused.
 
+#### Backings are `LocalBackend`-only until the projector ships
+
+Every backing kind below is read from its columns by `LocalBackend` and omitted from
+the exported `.zed`. A future remote adapter will need the roadmap's
+library-owned projector to materialize these relations as ordinary tuples.
+The projection burden differs per kind:
+
+| Backing | Edges the projector must maintain |
+|---|---|
+| Forward FK / one-to-one (`rebac:field=folder`) | one per source row holding the FK |
+| Reverse, many-to-many and filtered paths (`rebac:field={"path":...}`) | one per distinct `(source, target)` pair whose through rows satisfy the filters |
+| Dynamic attribute container (`rebac:attribute={"field":...}`) | one per qualifying subject row, into the container named by its column value |
+| Fixed attribute container (`rebac:attribute={...,"resource":...,"value":...}`) | one per subject row whose column matches the declared value |
+| Const (`rebac:const=<id>`) | one per source row, all pointing at the fixed target |
+| Lineage (`rebac:lineage={...}`) | one per `(row, ancestor)` pair; a move rewrites O(subtree × depth) tuples |
+
 #### Lineage-backed relations
 
 A lineage relation reads a row and its ancestors from an application-maintained
@@ -377,7 +393,10 @@ segment or one too wide is invalid. A nonempty path must equal
 Whenever there is a parent, every scope value must equal the parent's,
 including NULL equal to NULL. A nonempty child cannot have an empty-path parent.
 The path must fit the field's `max_length`. An auto-generated identity can be
-inserted with an empty path and then materialized with an explicit update.
+inserted with an empty path and then materialized. Until then it grants only
+its direct relations, so inherited create permission alone does not authorize
+the later materialization. Allocate explicit identities or materialize under
+`system_context()`/`sudo()` in the same transaction as the checked create.
 The engine never derives or writes a path.
 
 **Validation owner.** `ResolvedLineageBacking` owns the one predicate used by
@@ -386,22 +405,30 @@ writes and the adoption command. A failure raises
 `ValidationError`. This is a data constraint, with no permission decision;
 it runs under actors, `sudo()`, `system_context()` and `REBAC_ENABLED=False`.
 Instance saves and bulk inserts validate assigned values against parents read
-with `select_for_update()`, closing the insert-versus-parent-move race. Partial
+with `select_for_update()`. Post-update validation also locks parents in primary-key
+order and evaluates the predicate against those locked current values, closing
+the materialization-versus-parent-move race. Partial
 and deferred saves overlay only columns Django writes on the stored row.
-After a queryset update or bulk update, one parent-joined SELECT per
-`KEY_CHUNK` keys validates the written rows and their children that the statement
-did not write. A partial subtree rewrite rolls back. Instance updates also
-check surviving children inside the write transaction. A database constraint
+A queryset update writes captured keys in `KEY_CHUNK` batches inside its
+owner transaction, gating all parts before any write. Validation runs once
+after all batches, including the written rows and their unwritten children.
+A partial subtree rewrite rolls back. Instance updates also
+check surviving children inside the write transaction. An overlay equal to the
+stored lineage columns skips lineage locking and validation; ordinary full
+saves do not serialize sibling edits on the parent. Collector field updates
+validate the combined proposed parent and scope values; bulk inserts keep
+stored parents ahead of pending rows when conflicts are ignored. A database constraint
 (such as PostgreSQL's bounded character column) may reject the statement
 before read-back with Django's database exception; it rolls back as well.
-For early form/admin
+`check_save()` also propagates `LineageValidationError` for an invalid lineage;
+it returns a verdict only for permission decisions. For early form/admin
 shape validation, attach `LineageBinding(...).path_validator()` to the path
 field's `validators`; the owned write still validates identity, parent and scope.
 Raw fixtures, historical migration models, raw SQL and pre-adoption data remain
 the application's responsibility.
 
-**Moves.** Every statement must preserve the rule. Rewrite all subtree paths,
-any changed scope, and the moved root's parent in one statement, within the
+**Moves.** Every `update()` call must preserve the rule. Rewrite all subtree paths,
+any changed scope, and the moved root's parent in one `update()` call, within the
 application's transaction:
 
 ```python
@@ -418,17 +445,24 @@ Model.objects.filter(path__startswith=old, drive=d).update(
 )
 ```
 
-There is no move helper. Separate parent and path statements are refused.
-`SET_NULL`, `SET_DEFAULT`, `SET()`, `DO_NOTHING` and database `DB_*` parent
-handlers receive `rebac.W020`: deletes that leave inconsistent children fail
-closed, including bypassed deletes. Remove or rewrite surviving children first.
-`rebac.W021` recommends a `UniqueConstraint` on scope and nonempty path (with
-NULL-equal scope semantics). With a unique identity segment, canonical nonempty
-paths cannot duplicate: equal paths imply equal final segments and therefore
-one row. The warning accepts an unconditional constraint or the canonical
-`condition=~Q(path="")`; a narrower conditional constraint does not protect all
-nonempty paths. An explicitly nonunique segment needs database uniqueness; the local
-parent rule alone cannot distinguish two siblings with the same segment.
+There is no move helper. Separate parent and path calls are refused. The call
+may emit several key-bounded UPDATEs and validates once after all of them.
+The per-row Concat/Substr and Case expressions above give the same result in
+every batch. An expression reading other rows through a subquery may observe
+earlier batches; the validator decides whether its final state is valid.
+Assignments to primary-key or resource-identity columns are refused, including
+under bypass and disabled enforcement. An upsert of lineage columns is refused
+when the database cannot return the affected keys.
+`SET_NULL`, `SET_DEFAULT`, `SET()`, `DO_NOTHING` and database SET handlers
+on parent or scope foreign keys receive `rebac.W020`: deletes validate the
+combined proposed state and refuse inconsistent survivors. `DB_CASCADE` is
+collected and does not warn. `rebac.W021` applies only to explicit segments:
+add scope/path uniqueness with NULL-equal semantics on a vendor that enforces
+it. `unique_together` is honoured for nonnullable scopes; a UniqueConstraint
+may be unconditional or use `condition=~Q(path="")`. With a unique identity
+segment, canonical nonempty paths cannot duplicate. Explicit segments must
+come from trusted allocation, never actor-chosen future identities: even a
+unique constraint cannot prevent an actor squatting on a future segment.
 Empty paths may repeat and hold only their own rows.
 
 **Model fit.** `rebac.E009` requires owned default and base querysets
@@ -672,7 +706,7 @@ from rebac.field_visibility import omitted_fields, redacted_fields        # fiel
 from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import parse_zed, validate_schema   # for tooling
-from rebac.schema import LineageBinding   # lineage backing and path_validator()
+from rebac.schema import Backing, LineageBinding   # backing kinds and path_validator()
 from rebac.errors import LineageValidationError  # Django ValidationError and RebacError
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
@@ -1632,8 +1666,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
 | `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
-| `rebac.W020` | Warning | A lineage parent uses a value-writing, DO_NOTHING or DB_* delete handler; deletes leaving inconsistent children fail closed. |
-| `rebac.W021` | Warning | A lineage lacks a UniqueConstraint on scope and nonempty path; nonunique explicit segments require it, with NULL-equal scope semantics. |
+| `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; inconsistent survivors are refused. CASCADE and DB_CASCADE do not warn. |
+| `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
 | `rebac.E011` | Error | `Meta.rebac_subject_relation` names a relation the model's effective schema definition does not declare. |
 | `rebac.E014` | Error (database) | The identity of a resource model, a field-backed target or a dynamic attribute container column cannot be compared with stored tuples: it has no canonical wire/column codec (supported: integer/auto, char/text/slug, UUID). Custom encoded field conversions that SQL cannot reproduce are refused. Fixed Boolean attribute anchors do not require a Boolean codec. |
@@ -5050,8 +5084,8 @@ python manage.py rebac lineage storage/folder --binding='{"parent":"parent","pat
 
 `rebac lineage` checks every declared lineage, or the types named, using the
 same data predicate as writes. `--binding` accepts the declaration JSON before
-adoption. It reads primary-key batches (`--batch-size`), uses indexed exact
-prefix lookups within scope, and reports violations by type. Empty paths satisfy
+adoption. It reads primary-key batches (`--batch-size`) joined to their parents
+and reports violations of the shared row predicate by type. Empty paths satisfy
 the rule. `--check` exits nonzero on any violation even if `--limit=0` hides the
 individual rows. No data is repaired.
 
