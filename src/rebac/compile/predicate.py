@@ -43,12 +43,14 @@ from ..field_backing import (
     ResolvedAttributeBacking,
     ResolvedConstBacking,
     ResolvedFieldBacking,
+    ResolvedLineageBacking,
     _content_type,
     _relation_path,
     _resolve_field_backing,
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from ..resources import model_for_resource_type, model_for_subject_type
 from ..schema.ast import (
@@ -57,6 +59,7 @@ from ..schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -1968,6 +1971,19 @@ class Compiler:
             return self._attribute_relation(
                 resolved_attr, relation, at, bound, visits, target, depth_possible
             )
+        if isinstance(relation.backing, LineageBinding):
+            key = (definition.resource_type, relation.name)
+            if key not in self.program._lineages:
+                self.program._lineages[key] = resolve_lineage_backing(definition, relation)
+            resolved_lineage = self.program._lineages[key]
+            if resolved_lineage is None:
+                raise SchemaError(
+                    f"Lineage backing {definition.resource_type}#{relation.name} does not resolve "
+                    "against the models (rebac.E009)."
+                )
+            return self._lineage_relation(
+                resolved_lineage, at, bound, visits, target, depth_possible
+            )
         return self._stored_relation(
             definition, relation, at, bound, visits, target, depth_possible
         )
@@ -2075,6 +2091,55 @@ class Compiler:
             return source_q
         rows = resolved.source_model._base_manager.using(self.using).filter(source_q)
         return self._model_membership(at, rows, resolved.source_model, resolved.source_id_attr)
+
+    def _lineage_relation(
+        self,
+        resolved: ResolvedLineageBacking,
+        at: At,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        target: str | None,
+        depth_possible: bool,
+    ) -> Q:
+        """A row and its ancestors-or-self, without a self-referencing CTE.
+
+        Lists use holders and indexed subtrees. A literal point constrains
+        every union arm before id-set sharing, so the below arms cannot
+        enumerate the holders' whole subtrees.
+        """
+        model, identity = resolved.model, resolved.identity
+        subjects = self._subject_rows(
+            resolved.resource_type, target, model, identity, bound, visits, depth_possible
+        )
+        if subjects is False:
+            return _FALSE
+        if subjects is _BOUND:
+            return self._bounded(at)
+        assert not isinstance(subjects, Q)
+        rows = model._base_manager.using(self.using)
+        if subjects is True:
+            # Every row admits the actor, and every row is in its own lineage.
+            return _TRUE if at.row else self._model_membership(at, rows.all(), model, identity)
+        holder_ids = self._ids(subjects.order_by().values(identity))
+        holders = rows.filter(**{f"{identity}__in": holder_ids})
+        below = resolved.below(holders, name=self._cte_name("rebac_holders"))
+        if _one_object(at.ref):
+            candidate = (
+                identity_codec(model, identity).to_column(cast(Expression, at.ref))
+                if at.key is None
+                else at.ref
+            )
+            below = [each.filter(**{identity: candidate}) for each in below]
+            holder_ids = self._ids(holders.filter(**{identity: candidate}).values(identity))
+        # The id sets hold identities already: their union is the relation's,
+        # with no second pass through the model's rows.
+        sets = [holder_ids, *(self._ids(each) for each in below)]
+        members = sets[0].union(*sets[1:])
+        if at.row:
+            return self._in(at.ref, members)
+        return self._model_membership(
+            at, rows.filter(**{f"{identity}__in": self._ids(members)}), model, identity
+        )
 
     def _const_relation(
         self,
@@ -2253,7 +2318,7 @@ class Compiler:
         depth_possible: bool,
         only: Sequence[AllowedSubject] | None = None,
     ) -> Q:
-        rows = self._tuples().filter(resource_type=definition.resource_type, relation=relation.name)
+        condition = Q(resource_type=definition.resource_type, relation=relation.name)
         # Several allowed subjects can share one membership test: an arrow
         # looks only at the subject's type, a subject set at its type and
         # relation.  Each test is compiled once and joined with all its shapes,
@@ -2353,7 +2418,7 @@ class Compiler:
             return _FALSE
         if admitted is _BOUND:
             return self._bounded(at)
-        return self._tuple_membership(at, self._live(rows, relation, bound), admitted)
+        return self._tuple_membership(at, condition, admitted, live=self._live_q(relation, bound))
 
     def _decidable_set(self, key: Key, seen: frozenset[Key] = frozenset()) -> bool:
         """Whether membership of a subject set is read from relationship rows alone.
@@ -2392,15 +2457,26 @@ class Compiler:
 
     # ---------- Identity ----------
 
-    def _tuple_membership(self, at: At, rows: QuerySet[Any], last: Q | None = None) -> Q:
-        if at.key is None and _one_object(at.ref):
-            # One object: look its tuples up by key instead of building the set.
-            from ..models import active_relationship_model
-
-            owner = cast(Any, active_relationship_model().objects.using(self.using))
-            rows = owner._point_rows(rows, at.resource_type, at.ref)
-            return Q(Exists(rows.filter(last) if last is not None else rows))
-        return self._in(at.ref, self._tuple_identity_rows(at, rows, last))
+    def _tuple_membership(
+        self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
+    ) -> Q:
+        point = at.key is None and _one_object(at.ref)
+        if point:
+            # A point must supply its positive type condition, not already
+            # compiled rows whose endpoint restriction we cannot establish.
+            assert isinstance(rows, Q), "Point membership requires an uncompiled condition"
+            assert (
+                not rows.negated
+                and rows.connector == Q.AND
+                and ("resource_type", at.resource_type) in rows.children
+            ), "Point membership requires its resource type as a positive conjunct"
+            rows &= Q(resource_id=at.ref)
+        selected: QuerySet[Any] = self._tuples(rows) if isinstance(rows, Q) else rows
+        if live is not None:
+            selected = selected.filter(live)
+        if point:
+            return Q(Exists(selected.filter(last) if last is not None else selected))
+        return self._in(at.ref, self._tuple_identity_rows(at, selected, last))
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None

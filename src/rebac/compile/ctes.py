@@ -133,6 +133,7 @@ class Definition:
     params: tuple[Any, ...]
     template: bytes
     materialized: bool | None = None
+    independent: bool = False
 
 
 class _CompiledQuery(Query):
@@ -168,7 +169,7 @@ def assemble(
     """
     if not body[0]:
         return body
-    if definitions and _counts_cte_copies(connection):
+    if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
         budget = 0 if second else _CURSOR_BUDGET
@@ -185,7 +186,7 @@ def assemble(
     return sql, (*chain.from_iterable(item.params for item in definitions), *body[1])
 
 
-# ---------- Id sets written in place, where SQLite counts a CTE's copies ----------
+# ---------- Id sets and fences in place, where SQLite counts CTE copies ----------
 
 # SQLite 3.54 copies a CTE at every FROM item that names it, and refuses the
 # statement ("VIEWs and/or subqueries nested too deep") when the cursors it has
@@ -206,7 +207,7 @@ _CURSOR_BUDGET = 900
 _CURSOR_CEILING = 8_000
 _IN_PLACE_SIZE = 2_000_000
 _FROM_ITEM = re.compile(r"\b(?:FROM|JOIN)\b")
-# One text of a statement: an id set's quoted name (None for an application
+# One text of a statement: an id set or fence's quoted name (None for an application
 # CTE and for the body), its SQL and how many values it binds.
 type _Text = tuple[str | None, str, int]
 # A text cut at a reference it makes: the text before it with the positions of
@@ -214,7 +215,8 @@ type _Text = tuple[str | None, str, int]
 type _Piece = tuple[str, tuple[int, ...], tuple[str, int, str] | None]
 
 
-def _counts_cte_copies(connection: Any) -> bool:
+def counts_cte_copies(connection: Any) -> bool:
+    """Whether SQLite counts every CTE copy against its cursor limit."""
     # Asked of SQLite alone: its version is the linked library's, read without a connection.
     return connection.vendor == "sqlite" and bool(
         connection.get_database_version() >= _SQLITE_COUNTS_CTE_COPIES
@@ -224,16 +226,20 @@ def _counts_cte_copies(connection: Any) -> bool:
 def _in_place(
     body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str], budget: int
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """Write each id set where it is named, in a statement of ``budget`` cursors or more.
+    """Write id sets and fences in place from ``budget`` cursors.
 
     Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, application CTEs alone otherwise. Values
+    a statement that stays as it is, application CTEs otherwise. Values
     follow the text: a set written at several places binds its values at each.
     """
     texts: tuple[_Text, ...] = (
         *(
-            # An application CTE has no template: it keeps its name.
-            (quote(item.name) if item.template else None, item.sql, len(item.params))
+            # Only application CTEs keep their names.
+            (
+                quote(item.name) if item.template else None,
+                item.sql,
+                len(item.params),
+            )
             for item in definitions
         ),
         (None, body[0], len(body[1])),
@@ -253,16 +259,19 @@ def _in_place(
             tuple(pool[position] for position in placed_order),
             item.template,
             item.materialized,
+            item.independent,
         )
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if not item.template), applications, strict=True
+            (item for item in definitions if not item.template),
+            applications,
+            strict=True,
         )
     )
     return (sql, tuple(pool[position] for position in order)), kept
 
 
 def _references(texts: tuple[_Text, ...]) -> tuple[re.Pattern[str], dict[str, int]]:
-    """A pattern for each placeholder and each use of an id set's name in ``texts``.
+    """Match placeholders and references to id sets or fences in ``texts``.
 
     Groups: the FROM or JOIN keyword, the name and the alias of a reference;
     or the name alone and the dot that makes it a column's qualifier (also
@@ -283,7 +292,7 @@ def _unfolded(texts: tuple[_Text, ...]) -> tuple[int, int] | None:
     """The cursors SQLite allocates for a statement, and its length written in place.
 
     Counted as SQLite does: every FROM item of a text, and at each one naming
-    an id set, that set's count again. The length adds up the same way. None
+    an id set or fence, that definition's count again. The length adds up the same way. None
     when the statement cannot be written in place.
     """
     token, sets = _references(texts)
@@ -496,6 +505,16 @@ def register(definitions: tuple[Definition, ...]) -> bool:
     return statement is not None and statement.add(definitions)
 
 
+def keep_local(definitions: tuple[Definition, ...]) -> tuple[Definition, ...]:
+    """Share independent fences after a whole binding was refused; keep the rest.
+
+    Fences have no id-set dependencies, so compatible ones can still share
+    while another actor's dependent id sets shadow the outer binding together.
+    Without a collector every definition stays local.
+    """
+    return tuple(item for item in definitions if not (item.independent and register((item,))))
+
+
 def embedded() -> bool:
     """Whether what compiles now is part of a statement that collects id sets."""
     return _current.get() is not None
@@ -504,12 +523,17 @@ def embedded() -> bool:
 def _compile(compiler: Any, method: Callable[[], Any], body: Callable[[], Any]) -> Any:
     query = compiler.query
     own = getattr(query, "_rebac_id_sets", ())
+    for fence, key in getattr(query, "_rebac_fences", ()):
+        # A kept template captures placeholders here; an ordinary predicate
+        # captures live values, using the enclosing collector's clock if present.
+        sql, params = id_sql(fence.query, compiler.using or compiler.connection.alias)
+        own += (Definition(fence.name, sql, params, key, independent=True),)
     if _current.get() is not None:
         if not own or register(own):
             return method()
         # Another binding already owns these names. Its dependencies must
         # shadow the outer binding together, including any embedded scopes.
-        return _render(compiler, body, own)
+        return _render(compiler, body, keep_local(own))
     if compiler._rebac_cte_root or own:
         return _render(compiler, body, own)
     return method()
@@ -636,10 +660,12 @@ class _SharedRootQuery(JITMixin, RootQuery):  # type: ignore[misc]  # django-cte
 class _IdSetQuery(_SharedRootQuery):
     _jit_mixin_prefix = "RebacIdSet"
     _rebac_id_sets: tuple[Definition, ...] = ()
+    _rebac_fences: tuple[tuple[CTE, bytes], ...] = ()
 
     def combine(self, rhs: Any, connector: Any) -> None:
         cast(Any, super()).combine(rhs, connector)
         self._rebac_id_sets += getattr(rhs, "_rebac_id_sets", ())
+        self._rebac_fences += getattr(rhs, "_rebac_fences", ())
 
 
 def rebase_query(query: Any, base: type[Query]) -> None:
@@ -650,12 +676,19 @@ def rebase_query(query: Any, base: type[Query]) -> None:
         query.__class__ = jit_mixin_type(base, *cast(Any, query)._jit_mixins)
 
 
-def attach(rows: QuerySet[Any], definitions: tuple[Definition, ...]) -> QuerySet[Any]:
+def attach(
+    rows: QuerySet[Any],
+    definitions: tuple[Definition, ...],
+    *,
+    fence: tuple[CTE, bytes] | None = None,
+) -> QuerySet[Any]:
     rows = rows.all()
     query = rows.query
     jit_mixin(query, _IdSetQuery)
     owned = cast(Any, query)
     owned._rebac_id_sets = getattr(query, "_rebac_id_sets", ()) + definitions
+    if fence is not None:
+        owned._rebac_fences = (*getattr(query, "_rebac_fences", ()), fence)
     return rows
 
 

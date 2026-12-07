@@ -15,6 +15,7 @@ from .ast import (
     AttributeBinding,
     ConstBinding,
     Definition,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -85,9 +86,28 @@ def relation_dependencies(
     resource_type: str,
     permission: str,
 ) -> frozenset[str]:
-    """Return relation names used directly or as arrow ``via`` relations."""
-    sources = permission_sources(schema, resource_type, permission)
-    return sources.direct_relations | frozenset(via for via, _target in sources.arrows)
+    """The candidate's own relations, including targets of ancestors-or-self arrows."""
+    definition = schema.get_definition(resource_type)
+    lineages = (
+        {r.name for r in definition.relations if isinstance(r.backing, LineageBinding)}
+        if definition is not None
+        else set()
+    )
+    found: set[str] = set()
+    pending = [permission]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        sources = permission_sources(schema, resource_type, name)
+        found.update(sources.direct_relations)
+        for via, target in sorted(sources.arrows):
+            found.add(via)
+            if via in lineages:
+                pending.append(target)
+    return frozenset(found)
 
 
 def permissions_reaching_relation(
@@ -262,7 +282,7 @@ def _references_builtin_actor(expr: PermExpr) -> bool:
 def live_backed_resource_types(schema: Schema) -> frozenset[str]:
     """Resource types some permission decision of which reads a model column.
 
-    A field- or attribute-backed relation, or a constant with filters (tested
+    A field-, attribute- or lineage-backed relation, or a constant with filters (tested
     on the object's row), reads one. A type is live when one of its relations
     or permissions reaches such a relation along what the compiler evaluates:
     a subject set's relation, an arrow's relation and its target on each

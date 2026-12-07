@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Any
+from itertools import batched, chain, product
+from typing import TYPE_CHECKING, Any, cast
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ValidationError
-from django.db import DEFAULT_DB_ALIAS, models, router
-from django.db.models import Q, QuerySet, Value
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, models, router, transaction
+from django.db.models import F, Q, QuerySet, Value
 from django.db.models.expressions import BaseExpression, Col, ColPairs, Combinable
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, Collate, Concat, Left, Length, Repeat
+from django.db.models.lookups import (
+    Exact,
+    GreaterThanOrEqual,
+    IsNull,
+    LessThan,
+    LessThanOrEqual,
+    StartsWith,
+)
 from django.db.models.sql import Query
 from django.db.models.sql.constants import SINGLE
+from django_cte import CTE, with_cte
 
 from ._candidate_filters import _candidate_literal, _filter_candidate_targets, _value_is_unresolved
 from ._id import model_identity_fields, model_identity_filter, resource_id_attr
+from .codec import identity_codec
+from .errors import LineageValidationError
 from .resources import (
     _resolve_dotted,
     model_for_resource_type,
@@ -28,6 +41,7 @@ from .schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -384,6 +398,15 @@ def proposed_forward_relationships(
                 else ()
             )
             continue
+        if isinstance(relation.backing, LineageBinding):
+            lineage = resolve_lineage_backing(definition, relation)
+            if lineage is None:
+                raise ValueError(
+                    f"Cannot preflight {definition.resource_type}#{relation.name}: "
+                    "its lineage backing is not resolvable."
+                )
+            relationships[relation.name] = lineage.candidate_targets(instance, using=using)
+            continue
         if not isinstance(relation.backing, FieldBinding):
             continue
         resolved = resolve_field_backing(definition, relation)
@@ -664,6 +687,639 @@ def _candidate_matches(
     )
     result = query.get_compiler(using=using or DEFAULT_DB_ALIAS).execute_sql(SINGLE)
     return bool(result and result[0])
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedLineageBacking:
+    """A row and its ancestors-or-self, read from a maintained path column.
+
+    ``A`` is in the lineage of ``R`` when ``A`` is ``R``, or when ``A``'s path
+    is not empty, is a string prefix of ``R``'s, and ``A`` equals ``R`` in every
+    scope column (NULL equal to NULL).  Every query here is a Django lookup
+    (``startswith`` with an expression on either side); none is written by hand.
+    """
+
+    model: type[models.Model]
+    relation: Relation
+    resource_type: str
+    path: models.Field[Any, Any]
+    parent: models.ForeignKey[Any, Any]
+    scope: tuple[models.Field[Any, Any], ...]
+    segment: models.Field[Any, Any]
+    width: int
+    path_shape: Callable[[Any], None]
+
+    @property
+    def identity(self) -> str:
+        return resource_id_attr(self.model)
+
+    def columns(self) -> tuple[models.Field[Any, Any], ...]:
+        """Columns whose writes can change lineage or its data constraint."""
+        return tuple(dict.fromkeys((self.path, *self.scope, self.parent, self.segment)))
+
+    def _prefix(self, row: Any, prefix: Any) -> Q:
+        """The indexed range and exact residual on every lineage read surface."""
+        ceiling = Concat(
+            prefix,
+            Repeat(Value("9"), Value(self.path.max_length) - Length(prefix)),
+            output_field=self.path,
+        )
+        return (
+            Q(StartsWith(row, prefix))
+            & Q(Exact(Left(row, Length(prefix)), prefix))
+            & Q(GreaterThanOrEqual(row, prefix))
+            & Q(LessThanOrEqual(row, ceiling))
+        )
+
+    def _scope_equal(self, values: Mapping[str, Any]) -> Q:
+        """Rows equal to ``values`` (by attname) in every scope column, NULL equal to NULL.
+
+        A value is a literal or a reference to the enclosing query's row.
+        """
+        found = Q()
+        for field in self.scope:
+            value = values[field.attname]
+            if value is None:
+                found &= Q(**{f"{field.attname}__isnull": True})
+            elif isinstance(value, (BaseExpression, Combinable, F)) and field.null:
+                found &= Q(**{field.attname: value}) | (
+                    Q(**{f"{field.attname}__isnull": True}) & Q(IsNull(value, True))
+                )
+            else:
+                found &= Q(**{field.attname: value})
+        return found
+
+    def ancestors(self, path: Any, scope: Mapping[str, Any]) -> Q:
+        """Rows whose non-empty path is a prefix of ``path`` and which share ``scope``.
+
+        ``path`` is a literal or an expression.
+        """
+        if isinstance(path, str):
+            if not path:
+                return Q(pk__in=[])
+            path = Value(path, output_field=self.path)
+        name = self.path.attname
+        return ~Q(**{name: ""}) & self._prefix(path, F(name)) & self._scope_equal(scope)
+
+    def below(self, holders: QuerySet[Any], *, name: str) -> list[QuerySet[Any]]:
+        """The identities of the rows in the subtree of a holder with a non-empty path.
+
+        Holders' paths and scope values form a CTE joined to the model on
+        the indexed decimal range and exact prefix residual. Index use is a
+        planner decision measured by the PostgreSQL plan cases.
+
+        A nullable scope column splits the holders into those with a value
+        and those without: one join each, on equality or on ``IS NULL``, so
+        that no join condition is a disjunction an index cannot serve.
+        """
+        path = self.path.attname
+        nullable = [field for field in self.scope if field.null]
+        found: list[QuerySet[Any]] = []
+        for nulls in product((False, True), repeat=len(nullable)):
+            null = {
+                field.attname for field, is_null in zip(nullable, nulls, strict=True) if is_null
+            }
+            selected = holders.exclude(**{path: ""}).filter(
+                **{f"{field.attname}__isnull": field.attname in null for field in nullable}
+            )
+            places = CTE(
+                selected.order_by().values(path, *(field.attname for field in self.scope)),
+                name=name,
+            )
+            holder_path = getattr(places.col, path)
+            condition = self._prefix(F(path), holder_path)
+            for field in self.scope:
+                condition &= (
+                    Q(**{f"{field.attname}__isnull": True})
+                    if field.attname in null
+                    else Q(**{field.attname: getattr(places.col, field.attname)})
+                )
+            joined = places.join(self.model._base_manager.using(holders.db), condition)
+            found.append(
+                cast(
+                    "QuerySet[Any]",
+                    with_cte(places, select=joined.order_by().values(self.identity)),
+                )
+            )
+        return found
+
+    def _value_columns(self) -> tuple[str, ...]:
+        parent = self.parent.name
+        return tuple(
+            dict.fromkeys(
+                (
+                    "pk",
+                    self.identity,
+                    *(field.attname for field in self.columns()),
+                    f"{parent}__pk",
+                    f"{parent}__{self.path.attname}",
+                    *(f"{parent}__{field.attname}" for field in self.scope),
+                )
+            )
+        )
+
+    def violations(self, row: Mapping[str, Any]) -> list[str]:
+        """The single data predicate, shared by owned writes and adoption."""
+        path = row[self.path.attname]
+        segment = row[self.segment.attname]
+        parent = self.parent.name
+        errors: list[str] = []
+        try:
+            segment = self.segment.to_python(segment)
+            # An auto identity is not allocated until INSERT; only an empty path
+            # can be validated without it. Explicit integer segments always fit.
+            pending = segment is None and isinstance(self.segment, models.AutoField) and path == ""
+            if not pending and (
+                type(segment) is not int or segment < 0 or len(str(segment)) > self.width
+            ):
+                errors.append("segment: expected a nonnegative integer fitting width")
+        except TypeError, ValueError, ValidationError:
+            errors.append("segment: expected a nonnegative integer fitting width")
+        has_parent = row[self.parent.attname] is not None
+        above = row.get(f"{parent}__{self.path.attname}")
+        if has_parent:
+            if row.get(f"{parent}__pk") is None:
+                errors.append("parent: the referenced row is missing")
+            if any(
+                row[field.attname] != row.get(f"{parent}__{field.attname}") for field in self.scope
+            ):
+                errors.append("scope: values differ from the parent's")
+        if not isinstance(path, str) or len(path) > cast(int, self.path.max_length):
+            errors.append("path: expected a string within max_length")
+        elif path:
+            try:
+                self.path_shape(path)
+            except ValidationError:
+                errors.append("path: expected '/' and fixed-width decimal segments ending in '/'")
+            if has_parent and not above:
+                errors.append("parent: a nonempty child requires a nonempty parent path")
+            if type(segment) is int and segment >= 0 and len(str(segment)) <= self.width:
+                expected = above if has_parent else "/"
+                if not isinstance(expected, str) or path != expected + f"{segment:0{self.width}d}/":
+                    errors.append("path: does not equal the parent's path plus this row's segment")
+        return errors
+
+    def validate_written(
+        self,
+        keys: Sequence[Any] = (),
+        *,
+        using: str,
+        instances: Iterable[models.Model] = (),
+        written: Iterable[str] | None = None,
+        proposed_parents: bool = False,
+    ) -> bool:
+        """Validate against locked current parents; return whether an assigned row changed.
+
+        Collector updates overlay their parents too. Inserts keep stored parents
+        ahead of pending rows, including when conflicts are ignored. Unchanged
+        assigned lineage columns need neither a parent lock nor a read-back.
+        """
+        from .watch import KEY_CHUNK
+
+        rows = self.model._base_manager.using(using)
+        columns = self.columns()
+        assigned = list(instances)
+        changes = None if written is None else set(written)
+        value_columns = tuple(
+            dict.fromkeys(
+                ("pk", self.parent.target_field.attname, *(field.attname for field in columns))
+            )
+        )
+        identities = []
+        for instance in assigned:
+            pk = getattr(instance, self.model._meta.pk.attname)
+            if pk is None:
+                link = instance._meta.get_ancestor_link(self.model)
+                if link is not None:
+                    pk = getattr(instance, link.attname)
+            identities.append(pk)
+        stored: dict[Any, dict[str, Any]] = {}
+        existing = sorted(
+            {
+                pk
+                for pk, row in zip(identities, assigned, strict=True)
+                if pk is not None and not row._state.adding
+            }
+        )
+        for part in batched(existing, KEY_CHUNK, strict=False):
+            stored.update(
+                (value["pk"], value)
+                for value in rows.select_for_update()
+                .filter(pk__in=part)
+                .order_by("pk")
+                .values(*value_columns)
+            )
+        proposals: dict[Any, dict[str, Any]] = {}
+        for pk, instance in zip(identities, assigned, strict=True):
+            before = stored.get(pk) if not instance._state.adding else None
+            value = dict(before or {"pk": pk})
+            for field in columns:
+                if before is None or changes is None or {field.name, field.attname} & changes:
+                    given = getattr(instance, field.attname)
+                    if field.primary_key and given is None:
+                        given = pk
+                    if callable(getattr(given, "resolve_expression", None)):
+                        raise LineageValidationError(
+                            "lineage: unresolved assigned value; use a queryset update"
+                        )
+                    value[field.attname] = field.get_prep_value(given)
+            if before is not None and value == before:
+                continue
+            proposals[pk if pk is not None else id(instance)] = value
+        pending = {
+            value.get(self.parent.target_field.attname, value["pk"]): value
+            for value in proposals.values()
+        }
+        # Both assigned and post-statement rows take this same parent-lock path.
+        # Row batches bound parameters; parent reads never reuse a snapshot join.
+        proposed_values = list(proposals.values())
+        batches = (
+            proposed_values[start : start + KEY_CHUNK]
+            for start in range(0, len(proposals), KEY_CHUNK)
+        )
+        written_batches = (
+            list(
+                rows.select_for_update(of=("self",))
+                .filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
+                .order_by("pk")
+                .values(*value_columns)
+            )
+            for part in batched(keys, KEY_CHUNK, strict=False)
+        )
+        for values in chain(batches, written_batches):
+            parents = sorted(
+                {
+                    value[self.parent.attname]
+                    for value in values
+                    if value[self.parent.attname] is not None
+                }
+            )
+            locked: dict[Any, dict[str, Any]] = {}
+            for part in batched(parents, KEY_CHUNK, strict=False):
+                locked.update(
+                    (value[self.parent.target_field.attname], value)
+                    for value in rows.select_for_update()
+                    .filter(**{f"{self.parent.target_field.attname}__in": part})
+                    .order_by("pk")
+                    .values(*value_columns)
+                )
+            for value in values:
+                parent_id = value[self.parent.attname]
+                above = (
+                    pending.get(parent_id, locked.get(parent_id, {}))
+                    if proposed_parents
+                    else locked.get(parent_id, pending.get(parent_id, {}))
+                )
+                checked = dict(value)
+                for name in ("pk", self.path.attname, *(field.attname for field in self.scope)):
+                    checked[f"{self.parent.name}__{name}"] = above.get(name)
+                if errors := self.violations(checked):
+                    raise LineageValidationError({self.path.name: errors})
+        return bool(proposals)
+
+    def disagreements(
+        self, *, using: str | None = None, batch: int = 1000
+    ) -> Iterator[tuple[str, str]]:
+        """The same row predicate, one parent-joined read per adoption batch."""
+        rows = self.model._base_manager.db_manager(using).order_by("pk")
+        codec = identity_codec(self.model, self.identity)
+        last: Any = None
+        while True:
+            page = rows if last is None else rows.filter(pk__gt=last)
+            values = list(page.values(*self._value_columns())[:batch])
+            if not values:
+                return
+            last = values[-1]["pk"]
+            for row in values:
+                errors = self.violations(row)
+                for reason in dict.fromkeys(errors):
+                    yield codec.wire(row[self.identity], using=rows.db), reason
+
+    def _row(self, resource_id: str, using: str | None) -> dict[str, Any] | None:
+        rows = self.model._base_manager.db_manager(using)
+        return (
+            rows.filter(
+                model_identity_filter(self.model, self.identity, resource_id, using=rows.db)
+            )
+            .values("pk", self.path.attname, *(field.attname for field in self.scope))
+            .first()
+        )
+
+    def lineage(self, resource_id: str, *, using: str | None = None) -> QuerySet[Any]:
+        """The rows in the lineage of the row ``resource_id`` names; none for an id without a row."""
+        rows = self.model._base_manager.db_manager(using)
+        row = self._row(resource_id, using)
+        if row is None:
+            return rows.none()
+        return rows.filter(Q(pk=row["pk"]) | self.ancestors(row[self.path.attname], row))
+
+    def subtree(self, path: str, scope: Mapping[str, Any]) -> Q:
+        """Rows whose path starts with a non-empty ``path`` in ``scope``: what a row at it reaches."""
+        if not path:
+            return Q(pk__in=[])
+        return self._prefix(F(self.path.attname), Value(path, output_field=self.path)) & (
+            self._scope_equal(scope)
+        )
+
+    def candidate_targets(
+        self, instance: models.Model, *, using: str | None = None
+    ) -> tuple[SubjectRef, ...] | None:
+        """The stored rows in an unsaved candidate's lineage; the candidate itself is implied.
+
+        They are the rows in the lineage of the row the candidate's parent
+        names that share the candidate's scope values. A candidate that carries
+        a path of its own is stored under it, and a stored row's lineage is
+        read from its path, not its parent: the rows are then also those whose
+        path is a prefix of it, so a path that disagrees with the parent
+        inherits nothing from either. ``None`` when the parent, the path or a
+        scope value is an expression the database resolves on insert.
+        """
+        label = f"{self.resource_type}#{self.relation.name}"
+        parent_id = getattr(instance, self.parent.attname)
+        if _value_is_unresolved(self.parent, parent_id):
+            return None
+        own_path = getattr(instance, self.path.attname)
+        if _value_is_unresolved(self.path, own_path):
+            return None
+        scope: dict[str, Any] = {}
+        for field in self.scope:
+            value = getattr(instance, field.attname)
+            if _value_is_unresolved(field, value):
+                return None
+            scope[field.attname] = value
+        if parent_id is None:
+            return ()
+        prepared = self.parent.target_field.get_prep_value(parent_id)
+        if isinstance(prepared, (BaseExpression, Combinable)):
+            raise ValueError(
+                f"Cannot preflight {label}: the proposed parent did not resolve to a scalar value."
+            )
+        rows = self.model._base_manager.db_manager(using)
+        parent = (
+            rows.filter(**{self.parent.target_field.name: prepared})
+            .values("pk", self.path.attname, *scope)
+            .first()
+        )
+        if parent is None:
+            raise ValueError(f"Cannot preflight {label}: the proposed parent is unavailable.")
+        reached = rows.filter(
+            Q(pk=parent["pk"]) | self.ancestors(parent[self.path.attname], parent)
+        ).filter(self._scope_equal(scope))
+        if own_path:
+            reached = reached.filter(self.ancestors(own_path, scope))
+        codec = identity_codec(self.model, self.identity)
+        values = reached.order_by().values_list(self.identity, flat=True)
+        wires = sorted(codec.wire(value, using=rows.db) for value in values if value is not None)
+        return tuple(SubjectRef.of(self.resource_type, wire) for wire in wires)
+
+
+def _resolve_lineage_backing(definition: Definition, relation: Relation) -> ResolvedLineageBacking:
+    backing = relation.backing
+    if not isinstance(backing, LineageBinding) or len(relation.allowed_subjects) != 1:
+        raise ValueError("lineage-backed relation must declare exactly one subject type")
+    allowed = relation.allowed_subjects[0]
+    if allowed.type != definition.resource_type:
+        raise ValueError("lineage-backed relation must name its own type")
+    model = model_for_resource_type(definition.resource_type)
+    if model is None:
+        raise ValueError(
+            "lineage-backed relation requires a Django model with matching Meta.rebac_resource_type"
+        )
+    try:
+        _validate_model_identity(model, resource_id_attr(model))
+    except FieldDoesNotExist as exc:
+        raise ValueError(f"missing identity field {exc.args[0]!r}") from exc
+
+    def column(name: str, role: str) -> models.Field[Any, Any]:
+        try:
+            field = model._meta.pk if name == "pk" else model._meta.get_field(name)
+        except FieldDoesNotExist as exc:
+            raise ValueError(f"missing {role} field {name!r} on {model.__name__}") from exc
+        if not isinstance(field, models.Field) or not field.concrete:
+            raise ValueError(f"{model.__name__}.{name} must be a concrete column")
+        if field.generated:
+            raise ValueError(_generated_column(model, field.name))
+        if field.model._meta.concrete_model is not model._meta.concrete_model:
+            raise ValueError(f"{model.__name__}.{name} must be a column of its own table")
+        return field
+
+    path = column(backing.path, "path")
+    if type(backing.width) is not int or backing.width < 1:
+        raise ValueError('lineage requires a positive width; add "width":12')
+    if (
+        not isinstance(path, models.CharField)
+        or type(path.max_length) is not int
+        or path.max_length < backing.width + 2
+    ):
+        raise ValueError(
+            f"{model.__name__}.{backing.path}: lineage requires a bounded CharField long enough for one root segment"
+        )
+    from .managers import RebacQuerySet, TrackedQuerySet
+
+    for manager in (model._default_manager, model._base_manager):
+        if not isinstance(manager.get_queryset(), (RebacQuerySet, TrackedQuerySet)):
+            raise ValueError(
+                f"{model.__name__}: lineage requires managers built on TrackedQuerySet (or RebacQuerySet)"
+            )
+    segment = column(backing.segment or resource_id_attr(model), "segment")
+    if not isinstance(segment, models.IntegerField) or segment.is_relation:
+        raise ValueError(
+            f"{model.__name__}.{segment.name}: lineage segment requires an integer column"
+        )
+    parent = column(backing.parent, "parent")
+    concrete = model._meta.concrete_model
+    if (
+        not isinstance(parent, (models.ForeignKey, models.OneToOneField))
+        or not isinstance(parent.related_model, type)
+        or parent.related_model._meta.concrete_model is not concrete
+    ):
+        raise ValueError(
+            f"{model.__name__}.{backing.parent} must be a foreign key to {model.__name__}"
+        )
+    scope = tuple(column(name, "scope") for name in backing.scope)
+    return ResolvedLineageBacking(
+        model,
+        relation,
+        allowed.type,
+        path,
+        parent,
+        scope,
+        segment,
+        backing.width,
+        backing.path_validator(),
+    )
+
+
+def resolve_lineage_backing(
+    definition: Definition, relation: Relation
+) -> ResolvedLineageBacking | None:
+    """Resolve a ``// rebac:lineage=...`` binding, or ``None`` where checks will reject it."""
+    if not isinstance(relation.backing, LineageBinding):
+        return None
+    try:
+        return _resolve_lineage_backing(definition, relation)
+    except ValueError:
+        return None
+
+
+def lineage_backing_model_errors(definition: Definition, relation: Relation) -> list[str]:
+    """Return model errors for a lineage relation's path, parent and scope columns."""
+    if not isinstance(relation.backing, LineageBinding):
+        return []
+    try:
+        _resolve_lineage_backing(definition, relation)
+    except ValueError as exc:
+        return [f"{definition.resource_type}#{relation.name}: lineage backing: {exc}"]
+    return []
+
+
+def lineage_collation_errors(schema: Schema, databases: Iterable[str] | None = None) -> list[str]:
+    """Check actual digit ordering with ORM expressions, including custom collation names."""
+    if not databases:
+        return []
+    aliases = tuple(databases)
+    errors: list[str] = []
+    checked: set[tuple[str, str | None]] = set()
+    for definition in schema.definitions:
+        for relation in definition.relations:
+            resolved = resolve_lineage_backing(definition, relation)
+            if resolved is None:
+                continue
+            collation = getattr(resolved.path, "db_collation", None)
+            for alias in aliases:
+                if (alias, collation) in checked:
+                    continue
+                checked.add((alias, collation))
+
+                literals = [
+                    Value(value, output_field=resolved.path) for value in ("10", "2", "0", "9")
+                ]
+                ordered = (
+                    [Collate(value, collation) for value in literals] if collation else literals
+                )
+
+                query = Query(None)
+                # Numeric ordering sorts 2 before 10; lexical digit ordering does not.
+                query.add_annotation(
+                    LessThan(ordered[0], ordered[1]) & LessThan(ordered[2], ordered[3]),
+                    "_rebac_lexical_digits",
+                )
+                try:
+                    # A failed probe must not break a caller's transaction.
+                    with (
+                        transaction.atomic(using=alias)
+                        if connections[alias].in_atomic_block
+                        else nullcontext()
+                    ):
+                        result = query.get_compiler(using=alias).execute_sql(SINGLE)
+                    valid = bool(result and result[0])
+                except DatabaseError as error:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: cannot check lineage "
+                        f"encoding collation {collation or '(database default)'} on {alias}: "
+                        f"{error}"
+                    )
+                    continue
+                if not valid:
+                    errors.append(
+                        f"{definition.resource_type}#{relation.name}: lineage encoding requires "
+                        f"lexicographic digit ordering on {alias}; numeric "
+                        f"collation {collation or '(database default)'} is not supported"
+                    )
+    return errors
+
+
+def update_lineage_paths[Rows: QuerySet[Any]](
+    queryset: Rows,
+    values: dict[str, Any],
+    write: Callable[[Rows], int],
+    *,
+    keys: Sequence[Any] | None = None,
+    parts: Sequence[tuple[Rows, dict[str, Any]]] | None = None,
+) -> int:
+    """Write captured key batches, then validate once in the owner's transaction."""
+    from .watch import by_key, gate_policy, statement_keys
+
+    policy = gate_policy(queryset.db)
+    all_lineages = policy.lineages_for(queryset.model) if policy is not None else ()
+    for lineage in all_lineages:
+        for field in (
+            queryset.model._meta.pk,
+            lineage.model._meta.pk,
+            model_identity_fields(lineage.model, lineage.identity)[0],
+        ):
+            if {
+                field.name,
+                field.attname,
+                "pk" if field.primary_key else field.name,
+            } & values.keys():
+                raise LineageValidationError(
+                    "lineage: primary-key and identity assignments are refused"
+                )
+    lineages = policy.lineages_for(queryset.model, values) if policy is not None else ()
+    if not lineages:
+        return (
+            sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
+            if parts is not None
+            else write(queryset)
+        )
+    keys = statement_keys(queryset) if keys is None else keys
+    rows = queryset.model._base_manager.using(queryset.db)
+    for _, chunk in by_key(rows, keys):
+        list(chunk.select_for_update().order_by("pk").values_list("pk", flat=True))
+    result = (
+        sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
+        if parts is not None
+        else sum(write(chunk) for _, chunk in by_key(queryset, keys))
+    )
+    for lineage in lineages:
+        lineage.validate_written(keys, using=queryset.db)
+    queryset._result_cache = None
+    return result
+
+
+def lineage_arrow_errors(schema: Schema) -> list[str]:
+    """Arrows over a lineage relation whose target permission is recursive.
+
+    The relation already holds every ancestor: a recursive target would unroll
+    a chain the path replaces, to the depth bound.
+    """
+    from .compile.program import CompileProgram
+    from .errors import SchemaError
+
+    try:
+        program = CompileProgram.build(schema)
+    except SchemaError:
+        return []  # rebac.E016 reports the component
+    errors: set[str] = set()
+    for definition in schema.definitions:
+        lineages = {
+            relation.name
+            for relation in definition.relations
+            if isinstance(relation.backing, LineageBinding)
+        }
+        if not lineages:
+            continue
+        for permission in definition.permissions:
+            for arrow in _arrows_in(permission.expression):
+                if arrow.via not in lineages:
+                    continue
+                target = (definition.resource_type, arrow.target)
+                if target in program.recursive:
+                    errors.add(
+                        f"{definition.resource_type}#{permission.name}: the arrow "
+                        f"{arrow.via}->{arrow.target} follows a lineage relation to a recursive "
+                        "permission; its target must not recurse"
+                    )
+    return sorted(errors)
+
+
+def _arrows_in(expr: PermExpr) -> Iterator[PermArrow]:
+    if isinstance(expr, PermArrow):
+        yield expr
+    elif isinstance(expr, PermBinOp):
+        yield from _arrows_in(expr.left)
+        yield from _arrows_in(expr.right)
 
 
 def _const_filter_field(model: type[models.Model], lookup: str) -> models.Field[Any, Any]:

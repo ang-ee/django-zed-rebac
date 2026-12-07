@@ -416,6 +416,24 @@ class Command(BaseCommand):
         p_rels.add_argument("--relation", help="Exact relation name.")
         p_rels.add_argument("--limit", type=int, help="Maximum rows (default: unlimited).")
 
+        p_lineage = sub.add_parser(
+            "lineage",
+            help=(
+                "List rows whose lineage path disagrees with their parent chain. Read only. "
+                "Checks every lineage relation of the policy, or one TYPE with --binding."
+            ),
+        )
+        p_lineage.add_argument("types", nargs="*", help="Resource types to check (default: all).")
+        p_lineage.add_argument(
+            "--binding", help="Lineage declaration JSON for one TYPE before adoption."
+        )
+        p_lineage.add_argument("--batch-size", type=int, default=1000, help="Rows per statement.")
+        p_lineage.add_argument("--limit", type=int, default=20, help="Rows listed per relation.")
+        p_lineage.add_argument("--database", default=None, help="Database alias to read.")
+        p_lineage.add_argument(
+            "--check", action="store_true", help="Exit with an error if any row disagrees."
+        )
+
         unset_help = (
             "List relationship rows whose resource or subject id is empty or 'None', and "
             "users, groups and registered subjects whose id attribute is unset or 'None'. "
@@ -467,6 +485,8 @@ class Command(BaseCommand):
             self._handle_migrate_storage(options)
         elif cmd == "unset-ids":
             self._handle_unset_ids(options)
+        elif cmd == "lineage":
+            self._handle_lineage_check(options)
         elif cmd in {"grant", "revoke", "relationships"}:
             try:
                 if cmd == "grant":
@@ -563,6 +583,67 @@ class Command(BaseCommand):
             rows = rows[:limit]
         for row in rows.iterator():
             self.stdout.write(str(row))
+
+    # ---------- lineage paths ----------
+
+    def _handle_lineage_check(self, options: dict[str, Any]) -> None:
+        from ...backends import backend
+        from ...field_backing import _resolve_lineage_backing
+        from ...schema.ast import (
+            AllowedSubject,
+            Definition,
+            LineageBinding,
+            Relation,
+            _lineage_from_dict,
+        )
+
+        if options["batch_size"] < 1 or options["limit"] < 0:
+            raise CommandError("--batch-size must be positive and --limit non-negative")
+        schema = backend().schema()
+        types = list(options["types"])
+        relations: list[tuple[Definition, Relation]] = []
+        if options["binding"] is not None:
+            if len(types) != 1:
+                raise CommandError("--binding needs exactly one TYPE")
+            try:
+                value = json.loads(options["binding"])
+                if not isinstance(value, dict):
+                    raise ValueError("lineage binding must be a JSON object")
+                binding = _lineage_from_dict(value)
+            except (ValueError, TypeError) as exc:
+                raise CommandError(str(exc)) from exc
+            relation = Relation("lineage", (AllowedSubject(types[0]),), backing=binding)
+            relations.append((Definition(types[0], (relation,), ()), relation))
+        else:
+            for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
+                if types and definition.resource_type not in types:
+                    continue
+                relations.extend(
+                    (definition, relation)
+                    for relation in sorted(definition.relations, key=lambda r: r.name)
+                    if isinstance(relation.backing, LineageBinding)
+                )
+        total = 0
+        for definition, relation in relations:
+            try:
+                resolved = _resolve_lineage_backing(definition, relation)
+            except ValueError as exc:
+                raise CommandError(f"{definition.resource_type}#{relation.name}: {exc}") from exc
+            found: set[str] = set()
+            shown: set[str] = set()
+            for identity, reason in resolved.disagreements(
+                using=options["database"], batch=options["batch_size"]
+            ):
+                if identity in shown or len(shown) < options["limit"]:
+                    self.stdout.write(f"  {definition.resource_type}:{identity}: {reason}")
+                    shown.add(identity)
+                found.add(identity)
+            self.stdout.write(
+                f"{definition.resource_type}#{relation.name}: {len(found)} row(s) disagree"
+            )
+            total += len(found)
+        if options["check"] and total:
+            raise CommandError(f"{total} row(s) disagree with their parent chain")
 
     # ---------- unset ids ----------
 

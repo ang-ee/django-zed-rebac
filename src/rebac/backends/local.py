@@ -33,6 +33,7 @@ from ..schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     Relation,
     Schema,
 )
@@ -1224,6 +1225,12 @@ class LocalBackend:
                 f"relation `{relation.name}` on `{resource_type}` is "
                 f"attribute-backed; set the subject model's "
                 f"`{relation.backing.field}` field instead"
+            )
+        if isinstance(relation.backing, LineageBinding):
+            return SchemaError(
+                f"relation `{relation.name}` on `{resource_type}` is lineage-backed; "
+                f"it is read from the `{relation.backing.path}` path column, which the "
+                "hierarchy maintains"
             )
         model_hint = resource_type
         field_hint = (

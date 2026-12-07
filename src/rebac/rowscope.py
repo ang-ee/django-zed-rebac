@@ -92,6 +92,7 @@ from .schema.ast import (
     ConstBinding,
     Definition,
     FieldBinding,
+    LineageBinding,
     PermArrow,
     PermBinOp,
     PermExpr,
@@ -384,7 +385,8 @@ class _Rows:
         if isinstance(relation.backing, ConstBinding):
             return self._constant(definition, relation, target, at, path)
         if relation.backing is not None:
-            return self._no(f"{definition.resource_type}#{relation.name}: an attribute backing")
+            kind = "a lineage" if isinstance(relation.backing, LineageBinding) else "an attribute"
+            return self._no(f"{definition.resource_type}#{relation.name}: {kind} backing")
         return self._stored(definition, relation, target, at, path)
 
     def _below(self, at: _At) -> Any:

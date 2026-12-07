@@ -640,6 +640,114 @@ recursive permission (ARCHITECTURE.md § Recursion). The preflight walker in
 `check_new` has the same bound. Re-parenting a subtree is one row write:
 nothing is stored per descendant.
 
+#### Lineage: inheriting from every ancestor without recursion
+
+Declare a lineage when the application maintains a materialized path:
+
+```zed
+definition storage/folder {
+    relation drive: storage/drive // rebac:field=drive
+    relation owner: auth/user // rebac:field=owner
+    relation lineage: storage/folder // rebac:lineage={"parent":"parent","path":"path","scope":["drive"],"width":12}
+    permission base = owner
+    permission read = (drive->read + lineage->base)
+    permission write = (drive->write + lineage->base)
+}
+```
+
+`width` is mandatory. `path` is a bounded `CharField`; `parent` is the self
+foreign key used by validation and candidate checks, and `scope` lists columns
+that agree with the parent. Optional `segment` names an integer column and
+defaults to the row's identity. Each nonnegative segment fits exactly `width`
+zero-padded decimal digits followed by `/`. A root is `/` plus its segment;
+a child is its parent's path plus its own segment. A child with a nonempty
+path requires a nonempty parent path. An empty path is allowed on any write
+and holds only the row itself. With generated IDs, the empty-path row grants
+only its direct relations; inherited create permission alone does not authorize materialization.
+Allocate explicit identities, or materialize under `system_context()`/`sudo()`
+in the same transaction as the checked create. The engine never derives a path.
+
+The relation holds the row and its ancestors in the same scope, with NULL
+matching NULL. An arrow target must be non-recursive (`rebac.E009`). Thus
+`read = (base + parent->read)` becomes `read = lineage->base`, while a scope-wide
+arm such as `drive->read` can stay outside the arrow. There is no self-referencing
+CTE or permission depth bound. Every comparison uses an indexed decimal range
+plus exact prefix residuals. Add `models.Index(fields=["drive", "path"], name=...)`
+and measure plans on your data; budget MySQL's 3,072-byte InnoDB key limit.
+Numeric collations are refused by `check --database=<alias>`.
+
+Every owned write validates the path, segment, parent and scope, including
+sudo, system context and disabled enforcement. Each `update()` call must leave
+every row it writes and every child of those rows valid after all its key
+batches. A partial subtree
+rewrite rolls back. When materializing many paths over several statements (bulk
+imports, batched `bulk_update`), write parents before their children: a child
+whose path is set while its parent's path is still empty is refused. Move paths,
+scope when needed, and the moved root's parent in **one `update()` call**:
+
+```python
+from django.db.models import Case, F, Value, When
+from django.db.models.functions import Concat, Substr
+
+Model.objects.filter(path__startswith=old, drive=d).update(
+    path=Concat(Value(new), Substr("path", len(old) + 1)),
+    parent=Case(
+        When(pk=moved.pk, then=Value(dest.pk)),
+        default=F("parent"),
+        output_field=Model._meta.get_field("parent").target_field,
+    ),
+)
+```
+
+The call writes captured keys in bounded batches inside one transaction and
+validates once after all batches. Actor batch sizes account for each computed
+field's CASE parameters as well as keys and fixed query parameters. The per-row
+expressions above are independent of batch order. Subqueries reading other rows can observe earlier batches;
+the final validator decides whether the result is valid. Primary-key and
+resource-identity assignments are refused.
+
+Validation locks stored rows, post-write children and parents. Primary-key order
+applies within each lock statement, not across statements: a row-then-parent
+lock can deadlock with a concurrent subtree move. PostgreSQL aborts one side,
+which fails closed. Retry the whole transaction on deadlock or serialization
+errors; locking reads can raise serialization errors under REPEATABLE READ.
+
+Actor writes use the existing database-computed gate for expressions and
+`bulk_update`: they require `write` on the moved row and every affected row
+in its old and new subtree. This is stricter than a parent FK alone. Base-manager,
+proxy and multi-table-child writes follow the same rule. A bypass skips the
+permission gate but retains validation. Give path and scope equivalent field
+permissions if parent has `write__parent`. For form/admin shape validation,
+attach `LineageBinding(path="path", parent="parent", width=12).path_validator()`
+from `rebac.schema` to the field's validators. Owned writes check the complete
+rule and raise `rebac.errors.LineageValidationError`, a Django `ValidationError`;
+`check_save()` propagates this data error as well.
+
+A `SET_NULL` parent delete fails closed while it would leave stale child paths;
+`rebac.W020` also covers scope foreign keys with unsafe delete handlers;
+database-side scope changes do not run the lineage validator. CASCADE and
+DB_CASCADE do not warn. `rebac.W021` applies only to explicit segments and only
+on database aliases the router allows to migrate the model. It recommends a
+uniqueness constraint on scope and nonempty path,
+with NULL-equal scopes. Unique identity segments already prevent duplicate canonical nonempty
+paths; a nonunique explicit segment needs the constraint. NULL-equal uniqueness
+must be supported by the database. Explicit segments must be allocated by
+trusted code, never chosen by an actor who could squat on a future segment.
+Empty paths may repeat.
+
+Before adopting, check existing data using the declaration itself:
+
+```bash
+python manage.py rebac lineage storage/folder --binding='{"parent":"parent","path":"path","scope":["drive"],"width":12}' --check
+python manage.py check --database=default
+```
+
+After adoption, `rebac lineage --check` checks all declared lineages. It uses
+the same predicate, reports violations by type and exits nonzero. It never
+repairs paths. Raw fixtures, historical migration models and raw SQL remain
+application-owned. See ARCHITECTURE.md § Lineage-backed relations for the
+complete write and preflight contract.
+
 **Multi-hop arrows are not supported.** You cannot write `parent->parent->read`. The pattern above works because `read` itself recurses through `parent->read` — that's how multi-hop traversal is expressed in SpiceDB.
 
 **Cycles in data.** SpiceDB doesn't reject `folder:A#parent @ folder:A`. Its dispatcher hits the depth limit. `LocalBackend` answers exactly for a cycle in stored `parent` tuples and grants what the cycle's members reach. For a field-backed `parent` (a self foreign key), a row on a cycle is granted when a grant lies within `REBAC_DEPTH_LIMIT` hops, and a check that finds none raises `PermissionDepthExceeded`. The two backends can disagree. Validate at the application layer:

@@ -5,6 +5,7 @@ import re
 
 import pytest
 from django.db import connection, transaction
+from django.db.models import F, Q, Value
 
 from rebac import (
     ObjectRef,
@@ -19,6 +20,128 @@ from rebac.testing import install_schema
 from rebac.types import RelationshipFilter
 
 pytestmark = [pytest.mark.scale, pytest.mark.django_db(transaction=True)]
+
+
+def test_complete_registry_probes_imply_wire_equalities(settings, tmp_path):
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    install_schema("""
+        definition width/person {}
+        definition width/doc { relation reader: width/person }
+    """)
+    write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("width/doc", doc), "reader", SubjectRef.of("width/person", person)
+            )
+            for doc, person in (("one", "alice"), ("two", "bob"))
+        ]
+    )
+    owner = active_relationship_model().objects.all()
+    complete = Q(
+        resource_type="width/doc",
+        resource_id="one",
+        subject_type="width/person",
+        subject_id="alice",
+    )
+    keys = dict(owner.wire_projection(identity_probes=True).values_list("resource_id", "pk"))
+    cases = (
+        ("complete", complete, ["one"], ("resource", "subject"), False),
+        (
+            "missing-resource",
+            Q(resource_type="width/doc", resource_id="missing"),
+            [],
+            ("resource",),
+            False,
+        ),
+        (
+            "missing-subject",
+            Q(subject_type="width/person", subject_id="missing"),
+            [],
+            ("subject",),
+            False,
+        ),
+        (
+            "mismatched-pair",
+            Q(
+                resource_type="width/doc",
+                resource_id="one",
+                subject_type="width/person",
+                subject_id="bob",
+            ),
+            [],
+            ("resource", "subject"),
+            False,
+        ),
+        (
+            "point",
+            Q(resource_type="width/doc", resource_id=Value("one")),
+            ["one"],
+            ("resource",),
+            False,
+        ),
+        (
+            "missing-point",
+            Q(resource_type="width/doc", resource_id=Value("missing")),
+            [],
+            ("resource",),
+            False,
+        ),
+        ("negated", ~complete, ["two"], (), True),
+        (
+            "disjunction",
+            complete | Q(resource_id="two"),
+            ["one", "two"],
+            ("resource", "subject"),
+            True,
+        ),
+        (
+            "negated-disjunction",
+            ~(complete | Q(resource_id="two")),
+            [],
+            ("resource", "subject"),
+            True,
+        ),
+        (
+            "expression",
+            Q(resource_type="width/doc", resource_id=F("relation")),
+            [],
+            (),
+            True,
+        ),
+        (
+            "duplicate-key",
+            Q(
+                ("resource_type", "width/doc"),
+                ("resource_type", "other/doc"),
+                ("resource_id", "one"),
+            ),
+            [],
+            ("resource",),
+            True,
+        ),
+    )
+    for name, condition, expected, probes, rechecks in cases:
+        rows = owner._read_projection(condition).order_by("pk").values("pk")
+        reference = (
+            owner.wire_projection(identity_probes=True)
+            .filter(condition)
+            .order_by("pk")
+            .values("pk")
+        )
+        sql, params = rows.query.sql_with_params()
+        (tmp_path / f"{name}.json").write_text(json.dumps({"sql": sql, "params": params}))
+        assert list(rows) == list(reference) == [{"pk": keys[key]} for key in expected], name
+        # PostgreSQL rechecks read wire metadata through scalar PK probes;
+        # other vendors read the same columns through the endpoint joins.
+        pattern = (
+            r'SELECT [^ ]+\."(?:resource_type|resource_id)"(?: AS "[^"]+")? '
+            r'FROM "rebac_rebacresource"'
+            if connection.vendor == "postgresql"
+            else r'(?:"rebac_rebacresource"|"?T\d+"?)\."(?:resource_type|resource_id)"'
+        )
+        assert bool(re.search(pattern, sql)) == rechecks, (name, sql)
+        for endpoint in ("resource", "subject"):
+            assert (f'"{endpoint}_fk_id" = (SELECT' in sql) == (endpoint in probes), (name, sql)
 
 
 def _nodes(node):

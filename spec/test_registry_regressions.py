@@ -15,6 +15,50 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.mark.spicedb
+@pytest.mark.contract("SEM.direct-relation", "WRITE.registry-wire-names")
+def test_complete_identity_reads_keep_missing_and_mismatched_pairs_closed(oracle_channel):
+    scenario = world(
+        """
+        definition spec/person {}
+        definition spec/doc {
+            relation reader: spec/person
+            permission read = reader
+        }
+        """,
+        [
+            edge("spec/doc:1#reader@spec/person:alice"),
+            edge("spec/doc:2#reader@spec/person:bob"),
+        ],
+        [Row("spec/doc", "1"), Row("spec/doc", "2")],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        for person, resource, allowed in (
+            ("alice", "1", True),
+            ("alice", "999", False),
+            ("missing", "1", False),
+            ("bob", "1", False),
+            ("alice", "2", False),
+            ("bob", "2", True),
+        ):
+            actor = subject(f"spec/person:{person}")
+            expected = ("HAS_PERMISSION" if allowed else "NO_PERMISSION", ())
+            assert (
+                library.decision(actor, "read", "spec/doc", resource)
+                == oracle.decision(actor, "read", "spec/doc", resource)
+                == expected
+            )
+        for person, expected in (("alice", {"1"}), ("bob", {"2"}), ("missing", set())):
+            actor = subject(f"spec/person:{person}")
+            assert (
+                library.resources(actor, "read", "spec/doc")
+                == oracle.resources(actor, "read", "spec/doc")
+                == expected
+            )
+
+
+@pytest.mark.spicedb
 @pytest.mark.contract(
     "SEM.nested-groups", "SEM.caveat-through-hops", "SEM.caveat-missing-conditional"
 )
