@@ -21,7 +21,7 @@ from spec.test_lineage_backing import policy as policy
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
-def move(rows, moved, destination, *, space=None):
+def move(rows, moved, destination, *, space=None, **expressions):
     new = destination.path + f"{moved.pk:06d}/"
     values = {
         "path": Concat(Value(new), Substr("path", len(moved.path) + 1)),
@@ -33,7 +33,9 @@ def move(rows, moved, destination, *, space=None):
     }
     if space is not None:
         values["space"] = space
-    return rows.filter(path__startswith=moved.path, space=moved.space).update(**values)
+    return rows.filter(path__startswith=moved.path, space=moved.space).update(
+        **(values | expressions)
+    )
 
 
 @pytest.mark.contract("WRT.lineage-gate", "WRT.lineage-update", "WRT.lineage-bulk-update")
@@ -734,6 +736,131 @@ def test_scope_owner_delete_validates_combined_proposed_tree(policy, bypass):
         scope.delete()
     assert TreeNode._base_manager.filter(partition__isnull=True).count() == 4
     assert TreeNode._base_manager.get(pk=4).path == "/000001/000002/000003/000004/"
+
+
+@pytest.mark.contract("WRT.lineage-parent-delete", "WRT.lineage-update")
+def test_scope_delete_serializes_with_leaf_move(policy):
+    if connection.vendor != "postgresql":
+        pytest.skip("requires PostgreSQL concurrent writers")
+    binding = BINDING.replace('["space","zone"]', '["partition"]')
+    install_schema(
+        SCHEMA.replace(BINDING, binding)
+        + "\ndefinition tree/scope { permission delete = authenticated }",
+        backend=policy,
+    )
+    with sudo(reason="scope race fixture"):
+        old, new = TreeScope.objects.create(), TreeScope.objects.create()
+        root = node(1, partition=old)
+        parent = node(2, root, partition=old)
+        node(3, parent, partition=old)
+        destination = node(10, partition=new)
+    old_key = old.pk
+    paused, release, attempted, finished = (threading.Event() for _ in range(4))
+    errors, counts = {}, []
+
+    def delete_scope():
+        from django.db import connection as own
+
+        def pause(execute, sql, params, many, context):
+            if sql.startswith("UPDATE") and "spec_app_treenode" in sql and "partition_id" in sql:
+                paused.set()
+                assert release.wait(15)
+            return execute(sql, params, many, context)
+
+        try:
+            with own.execute_wrapper(pause), sudo(reason="delete scope"):
+                old.delete()
+        except BaseException as error:
+            errors["delete"] = error
+        finally:
+            paused.set()
+            own.close()
+
+    def move_leaf():
+        from django.db import connection as own
+
+        def capture(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and "spec_app_treenode" in sql:
+                attempted.set()
+            return execute(sql, params, many, context)
+
+        try:
+            with own.execute_wrapper(capture), sudo(reason="move leaf"):
+                counts.append(
+                    TreeNode.objects.filter(pk=3, partition_id=old_key).update(
+                        path="/000010/000003/", parent=destination, partition=new
+                    )
+                )
+        except BaseException as error:
+            errors["move"] = error
+        finally:
+            finished.set()
+            own.close()
+
+    first = threading.Thread(target=delete_scope)
+    second = threading.Thread(target=move_leaf)
+    first.start()
+    try:
+        assert paused.wait(15)
+        assert not errors
+        second.start()
+        assert attempted.wait(15)
+        # Arrange the overlap: the mover must wait for the collector's row lock.
+        blocked = not finished.wait(1)
+    finally:
+        release.set()
+        first.join(30)
+        if second.ident is not None:
+            second.join(30)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
+    leaf = TreeNode._base_manager.get(pk=3)
+    parent = TreeNode._base_manager.get(pk=leaf.parent_id)
+    assert leaf.partition_id == parent.partition_id, (counts, leaf.parent_id, parent.partition_id)
+    assert leaf.path == parent.path + "000003/"
+    assert blocked and counts == [0]
+    assert leaf.parent_id == 2 and leaf.partition_id is None
+
+
+@pytest.mark.contract("WRT.lineage-update", "WRT.lineage-gate")
+@pytest.mark.parametrize("base", [False, True], ids=["scoped", "base"])
+def test_actor_move_with_three_expression_columns_fits_parameter_budget(policy, base):
+    install_schema(
+        SCHEMA.replace("permission write = base", "permission write = lineal"), backend=policy
+    )
+    count = 6000
+    with sudo(reason="three expression fixture"):
+        alice, _ = people()
+        rows = [TreeNode(pk=1, path="/000001/", owner=alice, space=1, zone=1)]
+        rows.extend(
+            TreeNode(pk=pk, parent_id=1, path=f"/000001/{pk:06d}/", space=1, zone=1)
+            for pk in range(2, count + 1)
+        )
+        destination = TreeNode(
+            pk=count + 1, path=f"/{count + 1:06d}/", owner=alice, space=1, zone=1
+        )
+        TreeNode._base_manager.bulk_create([*rows, destination], batch_size=2000)
+    updates, children = [], []
+
+    def capture(execute, sql, params, many, context):
+        if "spec_app_treenode" in sql:
+            if sql.startswith("UPDATE"):
+                updates.append(len(params or ()))
+            elif updates and sql.startswith("SELECT") and '"parent_id" IN' in sql:
+                children.append(sql)
+        return execute(sql, params, many, context)
+
+    source = TreeNode._base_manager if base else TreeNode.objects.with_actor(subject(alice))
+    with actor_context(subject(alice)), connection.execute_wrapper(capture):
+        assert move(source, rows[0], destination, zone=F("zone")) == count
+    assert len(updates) > 1 and max(updates) <= 32766
+    if connection.features.has_select_for_update:
+        assert children and all("FOR UPDATE" in sql and "ORDER BY" in sql for sql in children)
+    assert (
+        TreeNode._base_manager.filter(path__startswith=destination.path + "000001/", zone=1).count()
+        == count
+    )
+    assert TreeNode._base_manager.get(pk=1).parent_id == destination.pk
 
 
 @pytest.mark.contract("WRT.lineage-update", "ENF.disabled-lineage")

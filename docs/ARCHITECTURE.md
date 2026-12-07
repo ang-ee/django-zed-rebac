@@ -404,17 +404,21 @@ writes and the adoption command. A failure raises
 `rebac.errors.LineageValidationError`, both a `RebacError` and Django
 `ValidationError`. This is a data constraint, with no permission decision;
 it runs under actors, `sudo()`, `system_context()` and `REBAC_ENABLED=False`.
-Instance saves and bulk inserts validate assigned values against parents read
-with `select_for_update()`. Post-update validation also locks parents in primary-key
-order and evaluates the predicate against those locked current values, closing
-the materialization-versus-parent-move race. Partial
-and deferred saves overlay only columns Django writes on the stored row.
-A queryset update writes captured keys in `KEY_CHUNK` batches inside its
-owner transaction, gating all parts before any write. Validation runs once
+Assigned-instance validation locks stored rows before overlaying assigned values,
+including collector proposals and the unchanged-value comparison. Saves and bulk
+inserts also lock their parents. Post-update validation locks written rows and
+their children, then their parents, and evaluates the predicate against locked
+values. This also prevents stale snapshot validation under REPEATABLE READ:
+MySQL uses current locking reads; PostgreSQL may raise a serialization failure.
+Partial and deferred saves overlay only columns Django writes on the stored row.
+A queryset update writes captured keys in batches capped at `KEY_CHUNK` inside its
+owner transaction, gating all parts before any write. Actor batches also account
+for the key and each computed field's CASE parameters, plus fixed query parameters,
+within the database limit capped at SQLite's 32,766. Validation runs once
 after all batches, including the written rows and their unwritten children.
 A partial subtree rewrite rolls back. Instance updates also
 check surviving children inside the write transaction. An overlay equal to the
-stored lineage columns skips lineage locking and validation; ordinary full
+locked stored lineage columns skips parent locking and validation; ordinary full
 saves do not serialize sibling edits on the parent. Collector field updates
 validate the combined proposed parent and scope values; bulk inserts keep
 stored parents ahead of pending rows when conflicts are ignored. A database constraint
@@ -426,6 +430,12 @@ shape validation, attach `LineageBinding(...).path_validator()` to the path
 field's `validators`; the owned write still validates identity, parent and scope.
 Raw fixtures, historical migration models, raw SQL and pre-adoption data remain
 the application's responsibility.
+
+Locks are ordered by primary key within each read, not globally across reads.
+A write locks its row before its parent; a concurrent subtree move can lock the
+parent before that row and deadlock. PostgreSQL aborts one transaction, so the
+write fails closed. Callers must retry the whole transaction on deadlock or
+serialization errors.
 
 **Moves.** Every `update()` call must preserve the rule. Rewrite all subtree paths,
 any changed scope, and the moved root's parent in one `update()` call, within the
@@ -454,11 +464,13 @@ Assignments to primary-key or resource-identity columns are refused, including
 under bypass and disabled enforcement. An upsert of lineage columns is refused
 when the database cannot return the affected keys.
 `SET_NULL`, `SET_DEFAULT`, `SET()`, `DO_NOTHING` and database SET handlers
-on parent or scope foreign keys receive `rebac.W020`: deletes validate the
-combined proposed state and refuse inconsistent survivors. `DB_CASCADE` is
+on parent or scope foreign keys receive `rebac.W020`. Owned ORM value updates
+validate the combined proposed state and refuse inconsistent survivors;
+database-side scope changes do not run lineage validation. `DB_CASCADE` is
 collected and does not warn. `rebac.W021` applies only to explicit segments:
 add scope/path uniqueness with NULL-equal semantics on a vendor that enforces
-it. `unique_together` is honoured for nonnullable scopes; a UniqueConstraint
+it. Only aliases the router allows to migrate the model are checked.
+`unique_together` is honoured for nonnullable scopes; a UniqueConstraint
 may be unconditional or use `condition=~Q(path="")`. With a unique identity
 segment, canonical nonempty paths cannot duplicate. Explicit segments must
 come from trusted allocation, never actor-chosen future identities: even a
@@ -1675,8 +1687,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
 | `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
-| `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; inconsistent survivors are refused. CASCADE and DB_CASCADE do not warn. |
-| `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
+| `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; owned ORM updates refuse inconsistent survivors, but database-side scope changes are not validated. CASCADE and DB_CASCADE do not warn. |
+| `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness on an alias allowed by the migration router (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
 | `rebac.E011` | Error | `Meta.rebac_subject_relation` names a relation the model's effective schema definition does not declare. |
 | `rebac.E014` | Error (database) | The identity of a resource model, a field-backed target or a dynamic attribute container column cannot be compared with stored tuples: it has no canonical wire/column codec (supported: integer/auto, char/text/slug, UUID). Custom encoded field conversions that SQL cannot reproduce are refused. Fixed Boolean attribute anchors do not require a Boolean codec. |

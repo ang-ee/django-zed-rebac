@@ -531,8 +531,8 @@ def check_field_backed_relations(
                     continue
                 issues.append(
                     checks.Warning(
-                        f"{label}: deleting {field.name} targets validates the combined proposed lineage; inconsistent survivors are refused.",
-                        hint="Delete or rewrite affected rows through the owned ORM first when their proposed paths or scopes would disagree.",
+                        f"{label}: {field.name} uses a delete handler that can change or leave lineage references.",
+                        hint="Owned ORM value updates refuse inconsistent survivors. Database-side scope changes do not run lineage validation; review those handlers.",
                         id="rebac.W020",
                     )
                 )
@@ -543,6 +543,8 @@ def check_field_backed_relations(
             aliases = kwargs.get("databases") or [router.db_for_write(lineage.model)]
             unique = True
             for alias in aliases:
+                if not router.allow_migrate_model(alias, lineage.model):
+                    continue
                 features = connections[alias].features
                 covered = not nullable and any(
                     set(group) == fields for group in lineage.model._meta.unique_together
