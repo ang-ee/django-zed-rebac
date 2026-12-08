@@ -95,9 +95,11 @@ def _tuple_of(row: Mapping[str, Any]) -> RelationshipTuple:
 def _owned_instance_save(
     row: Relationship | RelationshipRegistry, save: Callable[[], None], using: str | None
 ) -> None:
+    from .._storage import guard_relationship_write
     from ..backends.local import mark_relationships_changed
 
     using = using or router.db_for_write(type(row), instance=row)
+    guard_relationship_write(using, type(row))
     with transaction.atomic(using=using):
         save()
     mark_relationships_changed()
@@ -1253,11 +1255,14 @@ def _owned_tuple_bulk_create[T: Relationship | RelationshipRegistry](
     update_fields: Collection[str] | None,
     unique_fields: Collection[str] | None,
 ) -> list[T]:
+    from .._storage import guard_relationship_write
     from ..backends.local import mark_relationships_changed
 
     candidates = list(objs)
     if not candidates:
         return []
+    cast(Any, rows)._for_write = True
+    guard_relationship_write(rows.db, rows.model)
     if update_conflicts:
         constraint = (
             {"resource_fk", "relation", "subject_fk", "optional_subject_relation"}
@@ -1330,6 +1335,9 @@ class RelationshipRegistryManager(models.Manager.from_queryset(RelationshipRegis
 
     def _translate_write_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Upsert ``RebacResource`` rows for any (type, id) pair in kwargs."""
+        from .._storage import guard_relationship_write
+
+        guard_relationship_write(self._db or router.db_for_write(self.model), self.model)
         from .resource import RebacResource
 
         rt = kwargs.pop("resource_type", None)
@@ -1449,8 +1457,8 @@ class RelationshipRegistry(_CaveatedRelationship):
                 name="rebac_reg_rel_capture_idx",
             ),
             # Forward / reverse / subject-set parallels of the denormalized
-            # indexes; integer-FK leading columns shrink the leaf-page
-            # footprint ~5-10x for the hot lookup paths.
+            # indexes. Smaller endpoint keys do not imply lower query costs;
+            # registry is deprecated and removed in 1.0.
             models.Index(
                 fields=["resource_fk", "relation"],
                 name="rebac_reg_rel_fwd_idx",

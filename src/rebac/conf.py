@@ -128,19 +128,12 @@ _DEFAULTS: dict[str, Any] = {
     # Enabled by default because the unsafe shape should be visible unless
     # a project has audited and accepted every occurrence.
     "REBAC_LINT_BARE_PREFETCH": True,
-    # LocalBackend storage shape. ``"denormalized"`` (the current and default
-    # 0.4 shape) stores ``resource_type / resource_id / subject_type /
-    # subject_id`` as wide ``CharField`` columns on every ``Relationship``
-    # row — the wire shape that mirrors ``authzed.api.v1.Relationship``.
-    # ``"registry"`` stores
-    # those four columns as integer FKs into a shared ``RebacResource``
-    # table, yielding a 5-10x index-density gain on the hot path and
-    # FK-CASCADE cleanup when the underlying Django row is deleted.
-    #
-    # Migration between the two is one-shot via
-    # ``python manage.py rebac migrate-storage --to registry``. The wire
-    # shape (``RelationshipTuple`` + string kwargs to the public manager)
-    # is unchanged in either mode.
+    # Denormalized is the default and recommended layout. Registry stores
+    # endpoints as FKs into RebacResource; it is deprecated and removed in 1.0.
+    # Freeze writes, copy with `rebac migrate-storage --to denormalized
+    # --database <alias>` (--replace for a non-empty destination), and keep
+    # writes stopped until every process uses the new setting. Both layouts
+    # expose the same wire shape and public relationship helpers.
     "REBAC_LOCAL_BACKEND_STORAGE": "denormalized",
     # Batch size for ``rebac migrate-storage`` when streaming rows between
     # the two shapes. Lower this on tight-memory hosts; raise it on big
@@ -441,6 +434,10 @@ class _AppSettings:
     def _on_changed(self, sender: Any, setting: str, value: Any, **kwargs: Any) -> None:
         if setting in _DEFAULTS:
             self._cache.pop(setting, None)
+        if setting in {"REBAC_LOCAL_BACKEND_STORAGE", "DATABASES"}:
+            from ._storage import reset_write_guard
+
+            reset_write_guard()
         if setting in {"REBAC_TRACKED_MODELS", "AUTH_USER_MODEL"}:
             from django.apps import apps
 

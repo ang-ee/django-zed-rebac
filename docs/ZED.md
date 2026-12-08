@@ -130,8 +130,8 @@ Names and path segments cannot be
 `definition`, `relation`, `permission`, `caveat`, `nil` or `with`.
 These are SpiceDB 1.57.1's rules. In 0.42.4, `rebac.W023` warns about each
 offending declaration or reference in installed sources or the stored schema,
-including the rule it breaks. `rebac check` and `rebac sync --check` also report
-the warning. SpiceDB will refuse these identifiers in an exported schema.
+including the rule it breaks. `rebac check`, `rebac sync --check` and `rebac build-zed` also report
+the warning, including through `call_command`. SpiceDB will refuse these identifiers in an exported schema.
 The parser retains 0.42.3's acceptance: existing names such as `hr/employee`
 continue to work locally. Plan an explicit schema and relationship-data migration
 to rename them before a future version refuses them; no names are rewritten.
@@ -454,10 +454,14 @@ relationship-shaped grants for unauthenticated readers, type the
 subject as the configured anonymous type (e.g. `viewer: auth/anonymous:*`)
 — see `REBAC_ANONYMOUS_TYPE` in the settings catalog.
 
-Relation-name collisions are validation errors, including runtime installation
-and loading a previously stored schema. Rename the relation and its tuples and
-review expressions using that name: the engine treats it as the built-in actor
-test, so it cannot safely be redefined as a relation.
+Relation-name collisions are errors in source validation, `set_schema` and ORM
+writes. In 0.42.4 an already-stored collision reports E029 at check time but stays
+loadable for runtime checks. Rename or delete the colliding row, migrate its
+tuples and review expressions using that name: the engine treats it as the
+built-in actor test. Plain sync may preserve the row. `rebac sync
+--force-overwrite --yes` repairs from corrected sources but overwrites admin-edited
+baseline rows and deletes every stale row in the selected packages, including
+unmanaged relations and permissions; review that scope first.
 
 **Operators**:
 

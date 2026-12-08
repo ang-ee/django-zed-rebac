@@ -1114,29 +1114,56 @@ permission read compilation and canonical subject-ID validation.
 
 ```bash
 python manage.py rebac migrate-storage --to denormalized [--from registry] \
-    [--batch 5000] [--dry-run]
+    [--database default] [--replace] [--batch 5000] [--dry-run]
 ```
 
-Both directions supported; `--dry-run` reports row counts without writes;
-re-runs are idempotent (the destination's unique constraint absorbs
-duplicates). Row-count parity is checked at the end. The source table is
-not dropped — flip `REBAC_LOCAL_BACKEND_STORAGE` once the copy completes.
-Keep the migrated schema tables; remove a stale source copy only after verifying
-the cutover and taking any required backup. `rebac.W005` warns when the setting
-is `"registry"` and recommends migration to `"denormalized"`.
+Stop relationship writes and deletes before copying and keep them stopped until
+all processes use the new setting. Copy before provisioning or loading grants
+under the new layout. Both directions are supported. The destination must be
+empty unless `--replace` explicitly authorizes deleting its rows. Replacement,
+the complete copy and exact `dst_after == src_count` verification share one
+transaction on `--database` (default: the active relationship model's write
+alias). A failure rolls back the whole copy, including destination deletion.
+`--dry-run` reports counts without writes; a non-empty destination still requires
+`--replace`. An empty source with `--replace` empties the destination too.
 
-Ordinary startup checks inspect every alias where the router allows the rebac
-app to migrate. `rebac.E031` refuses an empty configured relationship table when
-the other layout holds rows: pin the setting to the populated layout or run
-`rebac migrate-storage --to <configured>`. Each table gets one existence query,
-so counts in diagnostics are `0` or `at least 1`, not full table counts. Checks
-defer an alias while rebac migrations are pending, its tables are absent, or its
-database is unreachable. They perform no I/O in `AppConfig.ready()`.
-`rebac.W022` warns if both tables hold rows: the source may be an intentional
-backup or an interrupted copy, so this alone does not block startup. Only the
-configured table is read. Verify migration completion and the setting before
-removing stale rows. The storage-copy command defers these two diagnostics so
-it can repair a mismatch without disabling unrelated checks.
+The source table is retained. After verifying the cutover and taking any required
+backup, remove only its rows through the Django ORM: for registry to denormalized,
+`RelationshipRegistry.objects.using("default").all().delete()`; for the reverse,
+`Relationship.objects.using("default").all().delete()` (both imports are from
+`rebac.models`; use the actual alias). Keep the migrated tables. Do not delete
+`RebacResource` identities as a substitute for clearing the inactive tuple table.
+`rebac.W022` remains until the inactive table is empty.
+
+Storage checks honour Django's `databases` argument, including an empty list;
+when it is `None` they fall back to the relationship models' routed read/write
+aliases. Django 6.1 expands an omitted `run_checks` argument to every connection
+before invoking registered checks. Pass `databases=["default"]` or `check
+--database default` to limit that selection. REBAC commands explicitly pass their
+`--database` or routed write alias to Django's startup checks.
+An alias is inspected when the router permits the rebac app to migrate there or
+routes a relationship model there, matching the app-level rule used by E025 in
+0.42.3. `rebac.E031` refuses an empty configured relationship table beside a
+populated alternate; its hint names `--database <alias>`. Each table gets one
+existence query (`0` or `at least 1`, not a full count). Only a potential diagnostic
+consults the migration plan. Pending rebac migrations, missing tables and
+unavailable databases defer startup diagnostics. No I/O occurs in `ready()`.
+
+A shared write guard also checks the configured table before the first
+relationship write per process, layout and alias. It raises `ImproperlyConfigured`
+with E031's text and remedy before anything is written when only the alternate
+holds rows. Backend writes, public grants and owned model saves/bulk inserts all
+use it. A successful two-probe result is cached; failed probes are not. It does
+not depend on startup checks, so `migrate --skip-checks`, unchecked schema sync
+and then install-tier grant writes cannot hide a layout mismatch. Historical
+migration models and raw SQL remain outside these runtime owners.
+
+`rebac.W022` warns that two populated tables may contain different grants: the
+configured layout may be stale or partial. Only it is read. `rebac.W005` warns
+that registry is removed in 1.0. Both hints describe a frozen-write cutover and
+`--replace` for a stale destination. The storage-copy command brackets E031/W022
+and stored E029 together because copying does not require the policy; unrelated
+checks still run. Repair storage first, then repair policy with `rebac sync`.
 
 **A storage choice only.** This is purely a `LocalBackend` optimisation; the
 wire shape of relationships is unchanged.
@@ -1711,14 +1738,14 @@ System checks (in `rebac/checks.py`):
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
-| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals produce one error with an upgrade hint. `rebac sync` validates sources and defers the stored-schema check to repair the baseline without `--skip-checks`; other errors still block it. |
+| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
-| `rebac.E031` | Error | On a migratable alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or migrate to the configured one. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
+| `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
 | `rebac.W004` | Warning | A role definition (`<namespace>/role`) does not list the members of `REBAC_UNIVERSAL_ADMIN_ROLE` (`<role>#member`) among the subjects of its `member` relation, so a grant of that role does not reach it. Reported only when the setting names a role. |
-| `rebac.W005` | Warning | Registry storage is configured; 1.0 removes it. Run `rebac migrate-storage --to denormalized`, then set `REBAC_LOCAL_BACKEND_STORAGE = "denormalized"`. |
+| `rebac.W005` | Warning | Registry storage is configured; 1.0 removes it. Freeze writes, run `rebac migrate-storage --to denormalized` (`--replace` for a non-empty destination), then change the setting before resuming writes. |
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
@@ -1729,8 +1756,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
 | `rebac.W018` | Warning | An identified DRF URL lacks identity on an admitted permission branch. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. Dynamically hidden targets cannot be reported. |
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
-| `rebac.W022` | Warning | Both relationship tables hold rows on a migratable, fully migrated alias. Verify the configured layout and copy completion; a retained backup is allowed. |
-| `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check` and `rebac sync --check`. Rename schema and stored relationship references explicitly before future refusal. |
+| `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
+| `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -3293,7 +3320,7 @@ just because time passes.
 words already refused still raise `rebac.schema.ParseError`. One shared
 identifier-rule owner diagnoses declarations and references against the pinned
 SpiceDB grammar through `rebac.W023`, including installed sources and stored
-policy. `rebac check` and `rebac sync --check` surface this nonfatal warning too.
+policy. `rebac check`, `rebac sync --check` and `rebac build-zed` surface this warning too, including through `call_command`.
 Each diagnostic names the identifier and the broken rule and states that SpiceDB
 export will refuse it. Rename policy names and stored relationship references
 with an explicit migration before a future version refuses them. See
@@ -3311,8 +3338,15 @@ admits a wildcard. Use an arrow to a wildcard-bearing relation instead of a
 subject-set inclusion. The source system check reports these as `rebac.E029`.
 Relations named `anonymous` or `authenticated` collide with the engine's built-in
 subject references and are refused by schema validation, runtime installation
-and stored-schema loading. The shared `is_builtin_reference` predicate determines
-which relation names are reserved. Permission expressions may still use these
+and ORM writes. An already-stored collision remains loadable in 0.42.4 so runtime
+permission checks retain their previous behavior, but startup reports E029.
+Delete or rename the colliding `SchemaRelation` rows and migrate their tuples,
+or correct the sources and run `rebac sync --force-overwrite --yes` after reviewing
+its scope: it overwrites admin-edited baseline rows and deletes every stale row
+in the selected packages, including unmanaged relations and permissions. Plain
+sync may preserve these rows and is not sufficient. `migrate-storage` defers
+stored E029 so a simultaneous layout mismatch can be repaired first.
+The shared `is_builtin_reference` predicate determines which relation names are reserved. Permission expressions may still use these
 built-ins normally; a relation cannot redefine their meaning.
 
 #### Recursion
@@ -5614,8 +5648,9 @@ other. A mismatch shrinks to a counterexample and remains a failure.
     digit-leading caveat names and bare `use` definition/caveat names, which
     SpiceDB accepts;
   - relations colliding with built-in subject references (`anonymous` and
-    `authenticated`) are refused locally, even though SpiceDB has no such
-    built-ins and accepts those relation names;
+    `authenticated`) are refused on new admission, even though SpiceDB has no such
+    built-ins and accepts those relation names. Existing stored collisions report
+    E029 without changing runtime load behavior in 0.42.4;
   - the depth bound: a recursive permission other than stored subject-set
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises

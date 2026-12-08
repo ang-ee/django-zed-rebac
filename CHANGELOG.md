@@ -15,43 +15,87 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [0.42.4] — 2026-12-08
 
+### Security
+
+- **#106: exclusion could admit rows that point checks denied.** A flattened
+  self foreign key to a nullable unique `to_field` omitted the row's own base
+  when the target was NULL. Under `safe = viewer - blocked`, that omission
+  could remove a ban and widen list reads. The row now participates in its own
+  base, so unions and exclusions agree with point checks and SpiceDB, with or
+  without parents and evaluator scopes.
+- `rebac migrate-storage` refuses a non-empty destination unless `--replace`
+  is explicit. An old destination could retain revoked grants when copied back.
+  Replacement deletes destination rows and copies in one transaction, on the
+  selected `--database`, with exact `dst_after == src_count` verification. Any
+  failure rolls back the entire copy. Stop writes throughout the cutover.
+
 ### Fixed
 
-- Startup reports `rebac.E031` when the configured relationship table is empty
-  and the other layout holds rows, on each alias where rebac may migrate.
-  Diagnostics use one existence query per table (0 / at least 1 rows), defer
-  pending rebac migrations and unavailable stores, and give both remedies:
-  pin the populated layout or run `rebac migrate-storage --to <configured>`.
-  The copy command remains usable with startup checks enabled. Two populated
-  tables emit `rebac.W022`, allowing a source copy retained after migration.
-- `rebac.W005` now warns for registry storage, which is removed in 1.0.
-  Denormalized remains the default and recommended layout. Run
-  `rebac migrate-storage --to denormalized`, then change the setting. This
-  supersedes the older registry recommendations and index-density claims below.
-- A self foreign key to a nullable unique `to_field` retains the row's own
-  permission base when its target is NULL (#106). Scoped list reads agree with
-  point checks and SpiceDB for constant and direct grants, with and without
-  parents, both outside and inside an evaluator scope.
-- `rebac.W023` warns when installed or stored policy identifiers break SpiceDB
-  1.57.1's naming rules, naming each identifier and its broken rule. It also
-  appears in `rebac check` and `rebac sync --check`. The parser keeps accepting
-  names accepted in 0.42.3, including `hr/employee`; syntax and reserved words
-  already refused stay refused. Caveats retain their distinct naming rules.
-- Schema validation, runtime installation and stored-schema loading refuse
-  relation names that collide with built-in subject references (`anonymous`,
-  `authenticated`). Such a relation could change the meaning of a permission
-  expression; the validation error identifies the collision.
+- `rebac.E031` diagnoses an empty configured relationship table beside a
+  populated alternate, on explicitly selected or routed aliases. Startup probes
+  defer pending rebac migrations and unavailable stores. A write-path guard also
+  raises `ImproperlyConfigured` before the first relationship write per process,
+  layout and alias, so unchecked provisioning cannot turn E031 into a warning by
+  inserting install-tier grants. Successful two-query probes are cached.
+- `rebac.W005` now warns for registry storage, removed in 1.0. Denormalized is
+  the default and recommended layout. This supersedes older registry advice and
+  index-density claims. W022 warns that two populated tables can differ and the
+  configured one may be stale or partial. Hints describe `--replace` and cleanup.
+- The storage-copy command defers storage diagnostics and stored-policy E029
+  together, so simultaneous policy and layout problems can be repaired in order.
+  It preserves unrelated checks. `--database` targets the alias named by E031.
+- `rebac.skeleton.export` preserves backing columns in exported benchmark
+  stand-ins: inherited fields stay with their owning table, and primary-key,
+  generic-FK, subject-identity and lineage dependencies survive the round trip.
+  Its regression test now runs in `bench-smoke`, including the release CI job.
+- `rebac.W023` warns about identifiers SpiceDB 1.57.1 refuses, naming the broken
+  rule. `rebac check`, `rebac sync --check` and `rebac build-zed` also print it
+  through `call_command`. Parsing retains 0.42.3's acceptance, including
+  `hr/employee`; previously refused syntax and reserved-word positions stay refused.
+
+### Validation changes
+
+- Relations colliding with built-in subject references (`anonymous`,
+  `authenticated`) are refused by source validation, `set_schema` and ORM writes.
+  **Already-stored policies that previously loaded now produce E029 at check
+  time.** They remain loadable for runtime permission checks in this patch release,
+  preserving their prior behavior until repaired. Expressions still treat these
+  names as built-in actor tests; a relation cannot safely redefine them.
 
 ### Upgrading
 
-`rebac.W023` does not stop existing local policies or rename their data.
-SpiceDB will refuse these names in an exported schema. Before a future version
-refuses them, rename the declarations and references and migrate stored
-relationship type/relation names together, including subject references.
-For example, changing `hr/employee` to a conforming name requires a data
-migration, not just a policy-file edit. Resolve built-in relation-name collisions
-before upgrading: rename the relation and its tuples and review every expression
-that used the name, since it previously selected the built-in actor test.
+- Pin existing deployments to their populated layout before changing a framework
+  default, or copy first. Stop relationship writes and deletes **before** copying;
+  keep them stopped until every process uses the new setting. Run
+  `rebac migrate-storage --to denormalized --database <alias>` before provisioning
+  or grant loading. A non-empty destination requires `--replace`, which deletes
+  its rows; `--dry-run --replace` previews counts without writes.
+- E031 blocks `check`, `migrate`, `runserver`, `rebac sync` and other commands
+  that run Django checks. WSGI/ASGI startup does not run them, and `call_command`
+  normally skips them; the relationship write guard still applies. The repair
+  command `rebac migrate-storage` brackets E031/W022 and stored E029, so repair
+  storage first and then policy. Ordinary schema migrations can run with
+  `migrate --skip-checks`, but this does not authorize writing grants into the
+  wrong layout.
+- The old tuple table remains populated after copying, so W022 remains until
+  cleanup. After verifying and backing up a registry-to-denormalized cutover,
+  run `RelationshipRegistry.objects.using("<alias>").all().delete()` (import
+  from `rebac.models`); clear `Relationship` instead for the reverse direction.
+  Keep both managed tables and do not delete `RebacResource` identities instead.
+- W005 and W023 cause `check --fail-level WARNING` to fail, as does W022.
+  The 0.42.3 W005 hint suggested silencing that ID for denormalized deployments;
+  a retained silence now hides registry's deprecation. Review `SILENCED_SYSTEM_CHECKS`.
+- For stored built-in collisions, delete or rename the colliding `SchemaRelation`
+  rows, migrate their tuples and review expressions using the name. Alternatively,
+  correct the sources and use `rebac sync --force-overwrite --yes`: it overwrites
+  admin-edited baseline rows and deletes every stale row in the selected packages,
+  including unmanaged relations and permissions. Review that scope first. Plain
+  sync can preserve these edits and leave E029 unresolved.
+- W023 does not stop local policies or rename data. SpiceDB refuses those names
+  in exported schemas. Before a future release refuses them, migrate declarations,
+  references and stored relationship type/relation names together, including
+  subject references. Renaming `hr/employee` needs a data migration, not just a
+  policy-file edit.
 
 ## [0.42.2] — 2026-12-06
 
@@ -4485,7 +4529,8 @@ adapter for GraphQL-over-WebSocket subscriptions (proposal 0002).
   lets frameworks that replace Django's stock auth middleware tell
   rebac's `E003` / `E004` order checks which path to look for.
 - Parser accepted top-level keywords as relation and permission names.
-  Corrected in 0.42.4: `use` is legal, but SpiceDB reserves `relation`,
+  In 0.42.4 the parser remains unchanged; `rebac.W023` warns where SpiceDB
+  refuses these names. SpiceDB permits `use` but reserves `relation`,
   `permission`, `definition`, `caveat`, `nil` and `with`.
 
 ### Added — proposal 0001 (registry storage shape)

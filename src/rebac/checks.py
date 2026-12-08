@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from django.core import checks
 from django.db.utils import DatabaseError
 
+from ._storage import copying_storage, probe_layout
 from .conf import (
     _REMOVED,
     _closest_setting,
@@ -36,8 +37,6 @@ type _Check = Callable[..., list[checks.CheckMessage]]
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
 # Only sync may defer the stored-policy error; source validation still runs.
 _repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
-# The copy command must remain usable to repair a layout mismatch.
-_migrating_storage: ContextVar[bool] = ContextVar("rebac_migrating_storage", default=False)
 
 
 def _register(*tags: str, ids: tuple[str, ...]) -> Callable[[_Check], _Check]:
@@ -188,20 +187,41 @@ def check_unknown_settings(app_configs: Any = None, **kwargs: Any) -> list[check
 def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schema | None:
     """Load current schema, allowing Django to migrate an older stored format.
 
-    Runtime permission evaluation remains strict. Dependent checks defer a
-    refused schema; the E029 owner passes its issue list for one diagnostic.
+    Legacy built-in collisions are diagnosed here without breaking stored loads.
+    Other refused schemas remain strict; the E029 owner requests one diagnostic.
     Pending migrations still defer that diagnostic.
     """
     from django.db import DEFAULT_DB_ALIAS, connections
     from django.db.migrations.executor import MigrationExecutor
 
     from .backends import backend
+    from .schema.parser import builtin_relation_errors
 
     if app_settings.REBAC_BACKEND != "local":
         return None  # E001 owns invalid selection; schema checks need a backend.
     try:
         try:
-            return backend().schema()
+            schema = backend().schema()
+            if issues is not None and (errors := builtin_relation_errors(schema)):
+                executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
+                if not executor.migration_plan(executor.loader.graph.leaf_nodes("rebac")):
+                    issues.append(
+                        checks.Error(
+                            f"Stored REBAC schema: {'; '.join(errors)}",
+                            hint=(
+                                "Delete or rename the colliding SchemaRelation rows and migrate "
+                                "their tuples, or correct sources and run `python manage.py rebac "
+                                "sync --force-overwrite --yes`. This overwrites admin-edited "
+                                "baseline rows and deletes every stale row in the selected "
+                                "packages, including unmanaged relations and permissions. Plain "
+                                "sync may preserve them. Runtime reads keep their previous "
+                                "behavior in 0.42.4. If storage also needs repair, migrate-storage "
+                                "defers stored E029; repair storage first."
+                            ),
+                            id="rebac.E029",
+                        )
+                    )
+            return schema
         except SchemaError as error:
             executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
             targets = executor.loader.graph.leaf_nodes("rebac")
@@ -256,70 +276,63 @@ def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks
                     "removed in 1.0.",
                     id="rebac.W005",
                     hint=(
-                        "Run `python manage.py rebac migrate-storage --to denormalized`, "
-                        "then set REBAC_LOCAL_BACKEND_STORAGE='denormalized'."
+                        "Stop relationship writes and run `python manage.py rebac migrate-storage "
+                        "--to denormalized --database <alias>`; a non-empty destination requires "
+                        "--replace, which deletes its rows before copying. Keep writes stopped "
+                        "until all processes use REBAC_LOCAL_BACKEND_STORAGE='denormalized'."
                     ),
                 )
             )
-        if not _migrating_storage.get():
-            issues.extend(_check_storage_rows(layout))
+        if not copying_storage.get():
+            issues.extend(_check_storage_rows(layout, kwargs.get("databases")))
     return issues
 
 
-def _check_storage_rows(layout: str) -> list[checks.CheckMessage]:
+def _check_storage_rows(layout: str, databases: list[str] | None) -> list[checks.CheckMessage]:
     """Probe each migrated store, never count or join its relationship rows."""
     from django.db import connections, router
     from django.db.migrations.executor import MigrationExecutor
 
     from .models import Relationship, RelationshipRegistry
 
-    tables: dict[str, type[Relationship] | type[RelationshipRegistry]] = {
-        "denormalized": Relationship,
-        "registry": RelationshipRegistry,
+    routed = {
+        alias
+        for model in (Relationship, RelationshipRegistry)
+        for alias in (router.db_for_read(model), router.db_for_write(model))
     }
-    other = "registry" if layout == "denormalized" else "denormalized"
+    aliases = routed if databases is None else set(databases)
     issues: list[checks.CheckMessage] = []
-    for alias in sorted(connections):
-        if not router.allow_migrate(alias, "rebac"):
+    for alias in sorted(aliases):
+        # Match 0.42.3 E025: migrations use this app-level rule, without
+        # model hints; a routed store is still checked if migrations live elsewhere.
+        if not router.allow_migrate(alias, "rebac") and alias not in routed:
             continue
         try:
+            rows = probe_layout(layout, alias)
+            if not rows.alternate:
+                continue
             executor = MigrationExecutor(connections[alias])
             if executor.migration_plan(executor.loader.graph.leaf_nodes("rebac")):
                 continue
-            selected = tables[layout].objects.using(alias).exists()
-            alternate = tables[other].objects.using(alias).exists()
         except (DatabaseError, RuntimeError) as exc:
             logging.getLogger("rebac.checks").debug(
                 "Storage layout check skipped on %s: tables unavailable (%s)", alias, exc
             )
             continue
-        if not alternate:
-            continue
-        counts = (
-            f"Database {alias!r}: {layout} ({tables[layout]._meta.db_table}) has "
-            f"{'at least 1' if selected else '0'} relationship rows; "
-            f"{other} ({tables[other]._meta.db_table}) has at least 1 relationship rows."
-        )
-        if selected:
+        if rows.selected:
             issues.append(
                 checks.Warning(
-                    counts,
-                    hint=(
-                        "Both storage layouts hold data. Verify the configured layout and "
-                        "migration completion before removing a retained source copy; "
-                        "only the configured layout is read."
-                    ),
+                    rows.message + " The configured table may be a stale or partial copy; "
+                    "its grants can differ from the other layout. Only the configured table is read.",
+                    hint=rows.warning_hint,
                     id="rebac.W022",
                 )
             )
         else:
             issues.append(
                 checks.Error(
-                    counts,
-                    hint=(
-                        f"Pin REBAC_LOCAL_BACKEND_STORAGE={other!r} to use the stored data, "
-                        f"or run `python manage.py rebac migrate-storage --to {layout}`."
-                    ),
+                    rows.message,
+                    hint=rows.repair_hint,
                     id="rebac.E031",
                 )
             )

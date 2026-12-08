@@ -74,6 +74,7 @@ test-pg-scale: require-postgres
 	REBAC_TEST_POSTGRES_BINDING=client $(PYTEST) -c pyproject.toml --ds=tests.settings_postgres -m 'not schema_vendors' --timeout=900 -s tests/test_capture_plans.py tests/test_scope_plans.py tests/test_scope_scale_limits.py $(ARGS)
 
 bench-smoke:
+	REBAC_TEST_POSTGRES_URL= $(PYTEST) -c pyproject.toml tests/bench/test_skeleton.py
 	DJANGO_SETTINGS_MODULE=tests.settings_bench REBAC_TEST_POSTGRES_URL= uv run --no-sync python -m tests.bench.run smoke
 
 bench-cost:

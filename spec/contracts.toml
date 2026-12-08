@@ -3145,7 +3145,7 @@ priority = "P2"
 notes = "DOC-LAG: ARCH:514 still describes it as 'the subjects of one relation on one resource'."
 
 [WRITE.migrate-storage]
-statement = "`rebac migrate-storage --to <layout>` copies every tuple in either direction, is idempotent on re-run, checks row-count parity, writes nothing under --dry-run, and leaves the source table in place."
+statement = "`rebac migrate-storage --to <layout> [--database alias]` refuses a non-empty destination unless --replace. Destination deletion, every copied batch and exact dst_after == src_count verification share one transaction; failure rolls back all changes. --dry-run writes nothing. Source rows remain until explicitly cleaned after a frozen-write cutover."
 source = "docs/ARCHITECTURE.md § Storage modes (Migration command); README.md § Highlights"
 surfaces = ["command"]
 oracle = "documented"
@@ -4051,7 +4051,7 @@ priority = "P2"
 notes = "DOC-LAG: docs/ZED.md still says cycles between apps are rejected at build time."
 
 [SCHEMA.builtin-names]
-statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused with a clear validation error, including runtime installation and stored-schema loading."
+statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4."
 source = "docs/ZED.md § Schema language quick reference (built-in actor terms)"
 surfaces = ["schema_api", "relationship_api"]
 oracle = "documented"
@@ -5827,7 +5827,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.storage-layout-data]
-statement = "Every rebac-migratable alias reports E031 for an empty configured relationship table beside a populated alternate, or W022 if both are populated. Existence counts are 0/at least 1. Pending rebac migrations and unavailable databases/tables defer the check; migrate-storage can repair with checks enabled."
+statement = "Storage checks honour explicit databases (including []), otherwise routed relationship aliases, with the app-level migration/routing rule. E031 reports an empty configured table beside a populated alternate; W022 warns that a populated configured table may be stale or partial. Probe both tables before consulting migrations. Pending rebac migrations and unavailable tables/databases defer checks. The first relationship write per process/layout/alias refuses the E031 condition with ImproperlyConfigured before mutation; successful probes are cached. migrate-storage brackets storage and stored-policy diagnostics together for repair."
 source = "docs/ARCHITECTURE.md § Storage modes"
 surfaces = ["system_check", "command"]
 oracle = "documented"
@@ -5835,7 +5835,7 @@ dimensions = ["vendor", "layout", "database"]
 priority = "P1"
 
 [SCHEMA.identifier-grammar]
-statement = "Identifiers accepted by the 0.42.3 parser remain accepted. W023 diagnoses each declaration or reference rejected by the pinned SpiceDB naming grammar, including length, case, path segments and reserved words, and names its broken rule and SpiceDB export refusal. Caveats retain their distinct grammar. Syntax and reserved words already refused stay refused. Installed and stored schemas, rebac check and rebac sync --check surface the warning without renaming policy or relationship data."
+statement = "Identifiers accepted by the 0.42.3 parser remain accepted. W023 diagnoses each declaration or reference rejected by the pinned SpiceDB naming grammar, including length, case, path segments and reserved words, and names its broken rule and SpiceDB export refusal. Caveats retain their distinct grammar. Syntax and reserved words already refused stay refused. Installed and stored schemas, rebac check, rebac sync --check and rebac build-zed surface the warning without renaming policy or relationship data."
 source = "docs/ZED.md § Schema language quick reference"
 surfaces = ["schema_api"]
 oracle = "spicedb"

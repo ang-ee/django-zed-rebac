@@ -392,7 +392,6 @@ def test_next_write_observes_master_and_disabled_entry_is_not_consumed():
 
 @pytest.mark.contract("AUDIT.master-type")
 @pytest.mark.parametrize("malformed", ["False", 0, None])
-@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_malformed_master_is_on_and_reports_e028(malformed):
     with override_settings(REBAC_AUDIT_ENABLED=malformed):
         assert app_settings.REBAC_AUDIT_ENABLED is True
@@ -409,7 +408,6 @@ def test_malformed_master_is_on_and_reports_e028(malformed):
 @pytest.mark.parametrize(
     "bypasses,denials", [(False, False), (True, False), (False, True), (True, True)]
 )
-@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_specific_switch_warnings(enabled, bypasses, denials):
     with override_settings(
         REBAC_AUDIT_ENABLED=enabled, REBAC_AUDIT_BYPASSES=bypasses, REBAC_AUDIT_DENIALS=denials
@@ -433,7 +431,6 @@ def test_specific_switch_warnings(enabled, bypasses, denials):
 
 
 @pytest.mark.contract("SCHEMA.E030", "AUDIT.master-switch")
-@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_audit_routing_is_irrelevant_while_off():
     with (
         security_world(ZED),
@@ -595,7 +592,6 @@ def test_touch_keeps_one_audit_decision(enabled):
 @pytest.mark.contract("SCHEMA.W019", "SCHEMA.E028")
 @pytest.mark.parametrize("name", ["REBAC_AUDIT_BYPASSES", "REBAC_AUDIT_DENIALS"])
 @pytest.mark.parametrize("value", ["False", 0, None])
-@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_malformed_specific_switch_warning_describes_effective_value(name, value):
     with override_settings(REBAC_AUDIT_ENABLED=False, **{name: value}):
         issues = run_checks(tags=["rebac"], databases=["default"])

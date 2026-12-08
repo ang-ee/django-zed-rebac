@@ -36,6 +36,7 @@ def _stored_policy_errors(using: str) -> list[str] | None:
     from ..backends.local import LocalBackend
     from ..compile.program import CompileProgram
     from ..composition import compose_tagged, split_stale_overrides
+    from ..schema.parser import builtin_relation_errors
 
     try:
         loaded = LocalBackend()._load_schema_from_db(using)
@@ -44,7 +45,10 @@ def _stored_policy_errors(using: str) -> list[str] | None:
     baseline = getattr(loaded, "baseline", loaded[0])
     overrides, _stale = split_stale_overrides(baseline, list(getattr(loaded, "overrides", ())))
     try:
-        CompileProgram.build(compose_tagged(baseline, overrides).schema)
+        schema = compose_tagged(baseline, overrides).schema
+        if errors := builtin_relation_errors(schema):
+            return errors
+        CompileProgram.build(schema)
     except SchemaError as exc:
         return [str(exc)]
     return []

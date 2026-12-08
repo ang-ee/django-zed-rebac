@@ -18,7 +18,7 @@ from rebac.schema import ParseError, parse_zed
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [
-    pytest.mark.django_db(transaction=True, databases="__all__"),
+    pytest.mark.django_db(transaction=True),
     pytest.mark.spicedb,
     pytest.mark.contract("SCHEMA.identifier-grammar", "SCHEMA.spicedb-accepts-same"),
 ]
@@ -53,7 +53,9 @@ def agreement(oracle_channel, tmp_path, monkeypatch):
             with pytest.raises(ParseError):
                 parse_zed(text)
         warnings = [
-            issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W023"
+            issue
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+            if issue.id == "rebac.W023"
         ]
         assert bool(warnings) == (parseable and not accepted), warnings
         for warning in warnings:
@@ -206,9 +208,15 @@ definition hr/employee {
         resource = ObjectRef("hr/employee", "employee-1")
         actor = SubjectRef.of("person", "reader")
         write_relationships([RelationshipTuple(resource, "viewer", actor)])
-        for command in ("check", "sync"):
+        for command in ("check", "sync", "build-zed"):
             output = StringIO()
-            options = {"check": True} if command == "sync" else {}
+            options = (
+                {"check": True}
+                if command == "sync"
+                else {"out": str(tmp_path / "effective.zed")}
+                if command == "build-zed"
+                else {}
+            )
             call_command(
                 "rebac", command, skip_checks=skip_checks, stdout=output, stderr=output, **options
             )
@@ -220,13 +228,21 @@ definition hr/employee {
         # A deployment can use only stored policy: it must still get the warning.
         monkeypatch.delattr(apps.get_app_config("spec_app"), "rebac_schema")
         warnings = [
-            issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W023"
+            issue
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+            if issue.id == "rebac.W023"
         ]
         assert len(warnings) == 1
         assert "'hr/employee'" in warnings[0].msg
-        for command in ("check", "sync"):
+        for command in ("check", "sync", "build-zed"):
             output = StringIO()
-            options = {"check": True} if command == "sync" else {}
+            options = (
+                {"check": True}
+                if command == "sync"
+                else {"out": str(tmp_path / "effective.zed")}
+                if command == "build-zed"
+                else {}
+            )
             call_command(
                 "rebac", command, skip_checks=skip_checks, stdout=output, stderr=output, **options
             )

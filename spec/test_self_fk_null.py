@@ -32,8 +32,11 @@ definition spec/codedfolder {
     relation admin: spec/role // rebac:const=admin
     relation direct: auth/user
     relation viewer: auth/user
+    relation banned: auth/user
     permission view = (admin->member + direct) + parent->view
     permission read = view + viewer
+    permission blocked = banned + parent->blocked
+    permission safe = read - blocked
 }
 """
 # pk, nullable unique target, parent target: NULL roots, NULL children, and
@@ -54,11 +57,18 @@ FACTS = (
     edge("spec/codedfolder:2#direct@auth/user:2"),
     edge("spec/codedfolder:6#direct@auth/user:2"),
     edge("spec/codedfolder:5#viewer@auth/user:3"),
+    edge("spec/codedfolder:1#banned@auth/user:1"),
+    edge("spec/codedfolder:2#banned@auth/user:1"),
+    edge("spec/codedfolder:4#banned@auth/user:1"),
+    edge("spec/codedfolder:6#banned@auth/user:1"),
+    edge("spec/codedfolder:1#banned@auth/user:2"),
+    edge("spec/codedfolder:6#banned@auth/user:2"),
 )
 
 
 @pytest.mark.contract("SEM.flat-self-fk-null", "SURF.embedded-same-rows")
-def test_nullable_target_preserves_own_and_inherited_grants(oracle_channel):
+@pytest.mark.parametrize("action", ("read", "safe"))
+def test_nullable_target_preserves_own_and_inherited_grants(oracle_channel, action):
     targets = {code: pk for pk, code, _ in ROWS if code is not None}
     scenario = world(
         SCHEMA,
@@ -91,19 +101,20 @@ def test_nullable_target_preserves_own_and_inherited_grants(oracle_channel):
             for fact in FACTS
         )
         differences = []
-        for actor_id, expected in (
-            (1, {1, 2, 3, 4, 5, 6, 7}),
-            (2, {1, 2, 3, 4, 6}),
-            (3, {5}),
-            (4, set()),
+        for actor_id, granted, unblocked in (
+            (1, {1, 2, 3, 4, 5, 6, 7}, {5, 7}),
+            (2, {1, 2, 3, 4, 6}, {2, 3, 4}),
+            (3, {5}, {5}),
+            (4, set(), set()),
         ):
+            expected = granted if action == "read" else unblocked
             remote_actor = subject(f"auth/user:{actor_id}")
-            remote = oracle.resources(remote_actor, "read", "spec/codedfolder")
+            remote = oracle.resources(remote_actor, action, "spec/codedfolder")
             assert remote == {str(pk) for pk in expected}
             assert {
                 str(pk)
                 for pk, _, _ in ROWS
-                if oracle.check(remote_actor, "read", "spec/codedfolder", str(pk))
+                if oracle.check(remote_actor, action, "spec/codedfolder", str(pk))
             } == remote
             actor = SubjectRef.of("auth/user", str(actor_id))
             # Scope agreement is the regression's subject: an own witness used
@@ -111,28 +122,30 @@ def test_nullable_target_preserves_own_and_inherited_grants(oracle_channel):
             for scoped in (False, True):
                 with evaluator_scope() if scoped else nullcontext():
                     predicate = local.queryset_filter(
-                        model=CodedFolder, subject=actor, action="read", using="default"
+                        model=CodedFolder, subject=actor, action=action, using="default"
                     )
                     surfaces = {
                         "predicate": set(
                             CodedFolder._base_manager.filter(predicate).values_list("pk", flat=True)
                         ),
                         "queryset": set(
-                            CodedFolder.objects.with_actor(actor).values_list("pk", flat=True)
+                            CodedFolder.objects.with_actor(actor)
+                            .with_action(action)
+                            .values_list("pk", flat=True)
                         ),
                         "checks": {
                             pk
                             for pk, _, _ in ROWS
                             if local.check_access(
                                 subject=actor,
-                                action="read",
+                                action=action,
                                 resource=ObjectRef("spec/codedfolder", str(pk)),
                             ).allowed
                         },
                         "accessible": {
                             int(obj)
                             for obj in local.accessible(
-                                subject=actor, action="read", resource_type="spec/codedfolder"
+                                subject=actor, action=action, resource_type="spec/codedfolder"
                             )
                         },
                     }

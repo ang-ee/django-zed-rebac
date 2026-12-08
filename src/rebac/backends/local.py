@@ -97,7 +97,7 @@ class _LoadedSchema(tuple[Schema, datetime | None]):
     overrides: tuple[Any, ...]
 
 
-def _enforced_schema_errors(schema: Schema) -> list[str]:
+def _enforced_schema_errors(schema: Schema, *, stored: bool = False) -> list[str]:
     """Return contracts the local runtime must reject before evaluation."""
     from ..schema.parser import (
         _caveat_identifier_errors,
@@ -109,7 +109,7 @@ def _enforced_schema_errors(schema: Schema) -> list[str]:
 
     errors = (
         backing_errors(schema)
-        + builtin_relation_errors(schema)
+        + ([] if stored else builtin_relation_errors(schema))
         + subject_relation_errors(schema)
         + wildcard_arrow_errors(schema)
     )
@@ -621,7 +621,7 @@ class LocalBackend:
             default=None,
         )
         effective = compose(baseline, selected_overrides)
-        schema_errors = _enforced_schema_errors(effective)
+        schema_errors = _enforced_schema_errors(effective, stored=True)
         if schema_errors:
             raise SchemaError("; ".join(schema_errors))
         return _LoadedSchema(effective, expires_at, baseline, tuple(all_overrides))
@@ -977,6 +977,7 @@ class LocalBackend:
     ) -> Zookie:
         from django.db import connections, router, transaction
 
+        from .._storage import guard_relationship_write
         from ..models import active_relationship_model
         from ..models.relationship import RelationshipRegistry
         from ..models.resource import RebacResource
@@ -986,6 +987,8 @@ class LocalBackend:
 
         rows = sorted(writes, key=_identity_order)
         using = router.db_for_write(RelationshipModel)
+        if rows:
+            guard_relationship_write(using)
         max_xid = 0
         with transaction.atomic(using=using):
             schema = self._write_schema(using)

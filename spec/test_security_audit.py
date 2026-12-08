@@ -339,7 +339,7 @@ class SeparateAuditRouter:
         return "audit" if model is PermissionAuditEvent else "default"
 
 
-@pytest.mark.django_db(transaction=True, databases="__all__")
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("AUDIT.follows-transaction", "SCHEMA.checks-silenced")
 def test_audit_router_cannot_be_overridden_by_transaction_owner():
     from django.core.checks import run_checks

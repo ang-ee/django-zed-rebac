@@ -157,4 +157,4 @@ drop `with_actor` from `select_related`/`prefetch_related` workarounds.
     fail-closed actor resolution and sync/async tool support.
 
 - [x] Decide the LocalBackend registry-storage default: resolved by 1.0 step 5,
-  single storage. Registry mode stays opt-in until then and is not promoted.
+  single storage. Registry mode is deprecated in 0.42.4 and removed in 1.0; denormalized is the recommended layout.
