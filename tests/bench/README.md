@@ -194,6 +194,11 @@ Measurements are JSON in the required `--output` directory, never policy files:
   execution of each synthetic nested list for the reference-limit diagnostic.
   Cheap metadata/point-type preparation still executes. Report the SQLite
   version: 3.53 and 3.54 assemble these scopes differently.
+  `--execute-sqlite` instead executes the cold and warm public API reads for
+  every selected type and operation, recording their results and wall times.
+  This is opt-in because broad recursive policies can be expensive on SQLite;
+  narrow a run with `--types`. These timings are API wall times, not PostgreSQL's
+  steady SQL replay estimates.
 
 The matrix includes `synthetic` and the existing `angee` export. If
 `REBAC_BENCH_PRIVATE_POLICY=/absolute/export/directory` is set, it also measures

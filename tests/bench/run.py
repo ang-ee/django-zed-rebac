@@ -106,6 +106,11 @@ def main() -> None:
     )
     cost.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
     cost.add_argument("--save-sql", action="store_true")
+    cost.add_argument(
+        "--execute-sqlite",
+        action="store_true",
+        help="execute SQLite cold and warm API reads instead of stopping at compilation",
+    )
     cost.add_argument("--matrix", action="store_true", help="run both policies on existing servers")
     cost.add_argument("--pg16", help="PostgreSQL 16 server URL; creates only new bench_* databases")
     cost.add_argument("--pg18", help="PostgreSQL 18 server URL; creates only new bench_* databases")

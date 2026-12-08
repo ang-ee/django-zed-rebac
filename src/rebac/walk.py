@@ -78,6 +78,7 @@ from .schema.ast import (
     PermNil,
     PermRef,
     Relation,
+    is_builtin_reference,
 )
 from .structural import _union_arms
 from .types import SubjectRef
@@ -715,6 +716,10 @@ class _Walk:
             if not left:
                 break
             if isinstance(arm, PermRef):
+                if permission is not None and is_builtin_reference(arm.name):
+                    # Actor-state terms cannot prove a stored grant under a
+                    # namesake relation. The compiled statement decides them.
+                    continue
                 relation = relations.get(arm.name)
                 if relation is not None:
                     found |= self._relation(definition, relation, left)

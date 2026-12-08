@@ -153,8 +153,8 @@ relationship rows and not user-declared definitions. `anonymous`
 matches the canonical anonymous SubjectRef typed by `REBAC_ANONYMOUS_TYPE`
 (default `auth/anonymous:*`); `authenticated` matches any non-anonymous
 resolved subject. Inside an expression the two names are these terms
-even where a definition declares a permission under one of them; that
-permission is read only by a check of its name or an arrow to it. See "Anonymous
+even where a definition declares a relation or permission under one of them;
+that member is read only by a check of its name or an arrow to it. See "Anonymous
 subject — built-in" below for the typing rationale.
 
 The fundamental check operation: `check_access(subject, action, resource, context)` returns one of:
@@ -2436,11 +2436,31 @@ bounds select the same objects.
 
 #### Statement shape
 
+- **In a compiled scope, direct stored relations of one union share a lookup
+  when their shapes match.** The key is the resource type, the complete allowed-subject
+  shapes (including caveat names and wildcards), and `with_expiration`. Each relation's
+  actor-profile pruning runs first; only equal surviving shapes share
+  `relation__in=(...)`. Fully pruned relations contribute no lookup. This also
+  applies to a union inside an exclusion, with its existing bound and polarity.
+  Recursive stored components, tagged arms, reflexive subject-set seeds,
+  built-in names and permission aliases stay separate. Logical relation identities,
+  memo keys, caches, own witnesses, reach questions and introspection do not change:
+  `(a + b) & a` still denies an actor holding only `b`. Thirty same-shape
+  direct relations compile to one direct relationship lookup, plus any
+  recursive subject-set seed and step reads. This is SQL generation only;
+  the optional bounded walk keeps its own proof path. Row conditions (`REBAC_ROW_SCOPE`)
+  keep one `EXISTS` per relation instead of applying this grouping.
+- **PostgreSQL materializes id sets that project a converted tuple identity.**
+  The conversion guard is evaluated in that CTE, so an enclosing semi-join
+  compares its projected column without repeating the guard for each candidate
+  and tuple pair. This applies to both storage layouts, including a single
+  ungrouped relation. Wire-id sets and other vendors retain their existing form.
 - **A disjunction over a row is one `id IN (UNION of id sets)`.** Each arm is
   a queryset of the model's identities and the arms are united, so no `OR` is
   left above a subquery of the row's model. At an identity that is not a row
   (a tuple column, a parameter) the arms are joined with `OR`.
-- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm.
+- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
+  or eligible direct-relation group.
   `NOT IN` is never emitted.
 - **Membership is two-valued.** An `IN` arm is `ref IS NOT NULL AND ref IN
   (…)`, and the id set excludes `NULL`. Where `ref` is a point check's resource

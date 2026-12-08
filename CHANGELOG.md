@@ -5,6 +5,24 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Changed
+
+- In compiled scopes, direct stored relations with identical subject shapes and
+  expiration handling in one union share a relationship lookup, including inside
+  exclusions. Each relation retains its own profile pruning and logical identity; recursive
+  components, tagged arms, reflexive seeds, built-in names and permission aliases
+  stay separate. Row conditions (`REBAC_ROW_SCOPE`) keep one `EXISTS` per relation;
+  the optional bounded walk keeps its own proof path.
+- PostgreSQL materializes compiled id sets that project converted tuple resource
+  identities, preventing repeated conversion guards inside semi-joins. This
+  applies to both layouts and to ungrouped relations too.
+
+### Fixed
+
+- Built-in `anonymous` and `authenticated` references retain their actor-state
+  meaning when a stored relation has the same name, including in the bounded
+  walk's positive proofs.
+
 ### Known issues
 
 - **MySQL and MariaDB relationship writes are broken in 0.42.1 and 0.42.2.**

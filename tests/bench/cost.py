@@ -143,7 +143,9 @@ class Captured(BaseException):
     """End a SQLite compile-only call at its first permission statement."""
 
 
-def capture(bench: Any, label: str, name: str, who: str) -> tuple[dict[str, Any], list[Any]]:
+def capture(
+    bench: Any, label: str, name: str, who: str, *, execute_sqlite: bool = False
+) -> tuple[dict[str, Any], list[Any]]:
     from django.db import connections
 
     connection = connections[bench.using]
@@ -158,8 +160,10 @@ def capture(bench: Any, label: str, name: str, who: str) -> tuple[dict[str, Any]
         now = perf_counter()
         spans.append({"python_compile_dispatch_ms": (now - previous) * 1000})
         statements.append((sql, tuple(params or ())))
-        if connection.vendor == "sqlite" and (
-            "rebac_schemageneration" in sql or "rebac_relationship" in sql
+        if (
+            connection.vendor == "sqlite"
+            and not execute_sqlite
+            and ("rebac_schemageneration" in sql or "rebac_relationship" in sql)
         ):
             raise Captured
         started = perf_counter()
@@ -307,12 +311,16 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
         "operation": name,
     }
     try:
-        cold, statements = capture(bench, label, name, arguments.actor)
+        cold, statements = capture(
+            bench, label, name, arguments.actor, execute_sqlite=arguments.execute_sqlite
+        )
         row["cold"] = cold
         row["sql"] = [sql_metrics(sql, params) for sql, params in statements]
         write_json(path, row)
         if "error" not in cold:
-            warm, _ = capture(bench, label, name, arguments.actor)
+            warm, _ = capture(
+                bench, label, name, arguments.actor, execute_sqlite=arguments.execute_sqlite
+            )
             row["warm"] = warm
         row["database"] = []
         write_json(path, row)
@@ -402,7 +410,9 @@ def run(bench: Any, arguments: Any) -> None:
         "empty_held_timeout": arguments.empty_held_timeout,
         "statement_cache": CACHE_UNAVAILABLE,
         "compile_metric": "wall minus cursor.execute time; includes dispatch/fetch/decode; upper bound",
-        "sqlite": "compile only; first permission statement per call; nested list SQL also executed",
+        "sqlite": "cold and warm API calls executed"
+        if arguments.execute_sqlite
+        else "compile only; first permission statement per call; nested list SQL also executed",
         "command": sys.argv,
     }
     write_json(output / "metadata.json", metadata)

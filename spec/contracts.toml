@@ -533,7 +533,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
 [SEM.builtin-name-shadowing]
-statement = "Inside an expression `anonymous` and `authenticated` are the built-in terms even where the definition declares a permission of that name; that permission is reached only by a check of its name or an arrow to it."
+statement = "Inside an expression `anonymous` and `authenticated` are the built-in terms even where the definition declares a relation or permission of that name; that member is reached only by a check of its name or an arrow to it."
 source = "docs/ARCHITECTURE.md § Conceptual model"
 surfaces = ["check", "queryset"]
 oracle = "documented"
@@ -5463,6 +5463,23 @@ oracle = "documented"
 dimensions = ["vendor"]
 priority = "P3"
 notes = "Inside an evaluator scope, constant-arm witness and profile statements are documented extras."
+
+[COST.same-shape-union]
+statement = "In a compiled scope, thirty direct stored relations in one union with identical resource type, complete allowed-subject shapes and expiration handling compile to one relationship lookup with relation IN, plus the recursive subject-set seed and step reads. Grouping follows each relation's profile pruning, also inside exclusions; recursive components, tagged arms, reflexive seeds, built-in names and aliases stay separate, as do logical relation identities and caches. Row conditions (REBAC_ROW_SCOPE) keep one EXISTS per relation."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "check", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding", "scope"]
+priority = "P3"
+notes = "SQL shape applies only when the compiled scope is used; row scope and the optional bounded walk can answer through other paths. Semantic comparisons remain unconditional."
+
+[COST.converted-id-set]
+statement = "On PostgreSQL, a compiled id-set CTE that projects a converted tuple resource identity is materialized, so a semi-join uses the projected column instead of repeating its conversion guard per candidate and tuple pair. Both storage layouts and ungrouped relations follow the same rule."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
 
 [COST.check-statements]
 statement = "A check costs one lower-bound statement; a second (upper bound) only when a caveat or recursion is in reach and the lower bound fails; a third only when a recursion is in reach and the upper bound holds."
