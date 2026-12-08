@@ -27,6 +27,7 @@ from rebac import (
 )
 from rebac.models import PermissionAuditEvent
 from spec.app.models import Doc, Folder
+from spec.databases import close_worker_connections
 from spec.security import security_world
 from spec.security_views import PlainAPI
 
@@ -245,24 +246,22 @@ def request_get(client, asgi, route, **kwargs):
     from django.db import connections
     from django.db.backends.signals import connection_created
 
-    # Django runs ASGI handler500 in a non-thread-sensitive worker. Test SQLite
-    # deliberately ignores wrapper.close() for memory DBs. Retain those worker
-    # connections until the short-lived async client's executor has stopped, then
-    # close their public DB-API handles; the main fixture connection stays open.
+    # Django runs ASGI handler500 in a non-thread-sensitive worker. Retain its
+    # wrappers until the short-lived async client's executor has stopped, then
+    # close their current handles on every vendor.
     opened = []
     sender = type(connections["default"])
 
     def remember(sender, connection, **kwargs):
-        if current_thread() is not main_thread():
-            opened.append(connection.connection)
+        if current_thread() is not main_thread() and connection not in opened:
+            opened.append(connection)
 
     connection_created.connect(remember, sender=sender)
     try:
         return async_to_sync(client.get)(route, **kwargs)
     finally:
         connection_created.disconnect(remember, sender=sender)
-        for connection in opened:
-            connection.close()
+        close_worker_connections(opened)
 
 
 def handler500(request):

@@ -3,15 +3,52 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [Unreleased]
+## [0.42.3] — 2026-12-08
 
-### Known issues
+### Fixed
 
-- **MySQL and MariaDB relationship writes are broken in 0.42.1 and 0.42.2.**
-  Writing or deleting a relationship issues `pk IN ((SELECT … LIMIT 1), …)`,
-  which MySQL refuses with error 1235 ("LIMIT & IN/ALL/ANY/SOME subquery").
-  0.42.1 introduced this statement shape. Keep MySQL deployments on 0.42.0
-  until the fix ships.
+- MySQL and MariaDB relationship writes and exact deletes omit redundant
+  `LIMIT 1` on complete unique-key probes when Django reports sliced `IN`
+  subqueries unsupported, avoiding error 1235. Registry identity cleanup uses
+  the same probe owner. PostgreSQL and SQLite retain their statement shapes.
+- MariaDB captures use its supported binary collation and omit unsupported
+  `FOR UPDATE OF`, including lineage validation. MariaDB remains untested.
+- MySQL identity captures use complete unique-key equalities instead of
+  self-subquery membership scans. Wide permission scopes use the existing
+  bounded in-place assembly to avoid CTE expansion error 4169.
+- Inline permission scopes in MySQL UPDATE and DELETE select a distinct,
+  materialized id set, avoiding target-table self-reference error 1093.
+- MySQL recursive CTEs carry a statement-local `SET_VAR` hint so the server's
+  default 1,000-iteration cap cannot truncate the library's fixed-point or
+  depth-bounded walks (error 3636). No session or server setting changes.
+- MySQL identity columns use binary collation: case and accent variants no
+  longer alias in checks, TOUCH, exact delete or registry interning. Grants
+  for a different spelling produce their own tuple and audit event.
+
+### Added
+
+- MySQL 8.4 is a specification vendor, with same-vendor and SQLite second
+  databases. `make spec-mysql` runs it locally; nightly runs the whole suite
+  on both denormalized and registry layouts. PR lanes are unchanged.
+- `rebac.E025` refuses non-binary MySQL identity columns. Both `spec-mysql`
+  and `test-release` check the MySQL URL and driver before starting the suite.
+
+### Upgrading
+
+- The 0.42.1 sliced-subquery write limitation no longer applies. The binary
+  lock acquisition order and capture-index plan guarantees still apply only
+  to PostgreSQL. InnoDB locks in scan order; applications must retry a
+  transaction selected as a deadlock victim. MariaDB is untested.
+
+- Migration `0014_mysql_identity_collations` alters the wire type/id/relation
+  columns of both relationship layouts and `RebacResource` to `utf8mb4_bin`
+  on MySQL. Budget time for rebuilding their indexes on large stores. Other
+  vendors and migration state are unchanged; reversing it retains binary
+  collation. If the startup check refuses the old columns, run
+  `python manage.py migrate rebac --database default --skip-checks`, then
+  `python manage.py check --database default` and confirm `rebac.E025` is
+  absent. Repeat for each routed relationship database. If the migration
+  is already recorded, restore binary collation on the columns the error names.
 
 ## [0.42.2] — 2026-12-06
 

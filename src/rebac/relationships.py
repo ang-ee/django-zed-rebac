@@ -26,9 +26,12 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
 def _binary_order(using: str) -> tuple[Collate, ...]:
     from .models.relationship import WIRE_IDENTITY_FIELDS
 
+    connection = connections[using]
     collation = {"postgresql": "C", "sqlite": "BINARY", "mysql": "utf8mb4_0900_bin"}[
-        connections[using].vendor
+        connection.vendor
     ]
+    if connection.vendor == "mysql" and getattr(connection, "mysql_is_mariadb", False):
+        collation = "utf8mb4_bin"
     fields = (*WIRE_IDENTITY_FIELDS[:-1], "subject_relation")
     return tuple(Collate(field, collation) for field in fields)
 
@@ -39,7 +42,9 @@ def _capture(rows: QuerySet[Any], *, metadata: bool = True) -> list[Any]:
     projected = (
         cast(Any, rows).wire_projection(identity_probes=True).values("pk", *WIRE_PROJECTION_FIELDS)
     )
-    locked = projected.order_by(*_binary_order(rows.db)).select_for_update(of=("self",))
+    locked = projected.order_by(*_binary_order(rows.db)).select_for_update(
+        of=("self",) if connections[rows.db].features.has_select_for_update_of else ()
+    )
     if not metadata:
         return list(locked.values_list("pk", flat=True))
     return [(row["pk"], _tuple_of(row)) for row in locked]

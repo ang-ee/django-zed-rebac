@@ -442,6 +442,7 @@ def check_field_read_mode_setting(
         "rebac.E009",
         "rebac.E010",
         "rebac.E011",
+        "rebac.E025",
         "rebac.W009",
         "rebac.W016",
         "rebac.W020",
@@ -467,9 +468,10 @@ def check_field_backed_relations(
     )
     from .resources import model_resource_type
 
+    issues = _identity_collation_errors(kwargs.get("databases"))
     schema = _schema_for_checks()
     if schema is None:
-        return []
+        return issues
 
     def backing_errors(definition: Any, relation: Any) -> list[str]:
         return [
@@ -479,7 +481,6 @@ def check_field_backed_relations(
             *lineage_backing_model_errors(definition, relation),
         ]
 
-    issues: list[checks.CheckMessage] = []
     unresolved = {
         (definition.resource_type, relation.name): errors
         for definition in schema.definitions
@@ -706,6 +707,85 @@ def _behind_the_code(
         logging.getLogger("rebac.checks").debug("Managed records unavailable (%s)", exc)
         return {}
     return behind
+
+
+def _identity_collation_errors(databases: Any) -> list[checks.CheckMessage]:
+    """E025: owned MySQL identity columns must have an actual binary collation."""
+    from django.db import connections, models, router
+
+    from .models import RebacResource, Relationship, RelationshipRegistry
+
+    owned = (
+        (
+            Relationship,
+            (
+                "resource_type",
+                "resource_id",
+                "relation",
+                "subject_type",
+                "subject_id",
+                "optional_subject_relation",
+            ),
+        ),
+        (RelationshipRegistry, ("relation", "optional_subject_relation")),
+        (RebacResource, ("resource_type", "resource_id")),
+    )
+    aliases = databases if databases is not None else {router.db_for_write(m) for m, _ in owned}
+    issues: list[checks.CheckMessage] = []
+    for alias in sorted(aliases):
+        connection = connections[alias]
+        if connection.vendor != "mysql":
+            continue
+        hint = (
+            f"Run manage.py migrate rebac --database {alias} --skip-checks to apply "
+            "0014_mysql_identity_collations (budget for rebuilding the identity indexes). "
+            f"Then verify with manage.py check --database {alias}; rebac.E025 must be absent. "
+            "If 0014 is already applied, restore utf8mb4_bin on the named columns."
+        )
+        try:
+            tables = connection.introspection.table_names()
+            for model, columns in owned:
+                if model._meta.db_table not in tables:
+                    continue
+                # Django's MySQL introspection reports None for a column that
+                # inherits the table collation. Ask the database for the type's
+                # collation even on an empty table, without scanning any rows.
+                collations = (
+                    model._base_manager.using(alias)
+                    .filter(pk__isnull=True)
+                    .aggregate(
+                        **{
+                            name: models.Func(
+                                models.Max(name),
+                                function="COLLATION",
+                                output_field=models.CharField(),
+                            )
+                            for name in columns
+                        }
+                    )
+                )
+                for name, collation in collations.items():
+                    if isinstance(collation, str) and (
+                        collation == "binary" or collation.lower().endswith("_bin")
+                    ):
+                        continue
+                    issues.append(
+                        checks.Error(
+                            f"{alias}: {model._meta.db_table}.{name} uses non-binary collation "
+                            f"{collation!r}; distinct wire identities can alias.",
+                            hint=hint,
+                            id="rebac.E025",
+                        )
+                    )
+        except DatabaseError as exc:
+            issues.append(
+                checks.Error(
+                    f"{alias}: identity collations could not be checked: {exc}",
+                    hint=hint,
+                    id="rebac.E025",
+                )
+            )
+    return issues
 
 
 def _attribute_collation_warnings(schema: Any) -> list[checks.CheckMessage]:

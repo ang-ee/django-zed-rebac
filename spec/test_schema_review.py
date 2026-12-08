@@ -12,7 +12,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core import checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import connection
+from django.db import connection, models
 from django.db.migrations.state import ProjectState
 from django.db.models import Case, Exists, OuterRef, Value, When
 from django.utils import timezone
@@ -30,7 +30,7 @@ from rebac.backends import reset_backend
 from rebac.models import SchemaCaveat, SchemaOverride, SchemaPermission
 from rebac.schema import parse_zed, validate_schema
 from rebac.testing import install_schema
-from spec.app.models import Doc
+from spec.app.models import Doc, WriteDBPost
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import FUTURE, PAST, edge, subject, world
@@ -112,9 +112,13 @@ def test_wide_embedded_scopes_keep_policy_fences(oracle_channel, record_property
         record_property("vendor", connection.vendor)
         record_property("database_version", str(connection.get_database_version()))
         record_property("from_items", len(re.findall(r"\b(?:FROM|JOIN)\b", sql)))
-        record_property("fence_references", len(re.findall(r'FROM "_*rebac_fence_', sql)))
-        record_property("fence_definitions", len(re.findall(r'"_*rebac_fence_[0-9a-f]+" AS', sql)))
-        record_property("id_set_definitions", len(re.findall(r'"_*rebac_ids_[0-9a-f]+" AS', sql)))
+        record_property("fence_references", len(re.findall(r'FROM ["`]_*rebac_fence_', sql)))
+        record_property(
+            "fence_definitions", len(re.findall(r'["`]_*rebac_fence_[0-9a-f]+["`] AS', sql))
+        )
+        record_property(
+            "id_set_definitions", len(re.findall(r'["`]_*rebac_ids_[0-9a-f]+["`] AS', sql))
+        )
         if shape == "plain-count":
             result = rows.count()
             assert result == len(expected)
@@ -145,7 +149,9 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
         [Row("spec/doc", "1"), Row("spec/doc", "2")],
     )
     actor = SubjectRef.of("auth/user", "1")
-    plain_fences = connection.vendor == "sqlite" and connection.get_database_version() >= (3, 54)
+    plain_fences = connection.vendor == "mysql" or (
+        connection.vendor == "sqlite" and connection.get_database_version() >= (3, 54)
+    )
     with materialize(scenario):
         first = backend()
         closed = first.queryset_filter(model=Doc, subject=actor, action="read", using="default")
@@ -162,7 +168,7 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
         # Where fences share a definition, verify its name and binding before
         # invalidating one backend. SQLite 3.54 keeps its direct table reads.
         sql, _params = base().filter(opened & closed).query.sql_with_params()
-        names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
+        names = re.findall(r'["`](_*rebac_fence_[0-9a-f]+)["`] AS', sql)
         assert len(names) == (0 if plain_fences else 2 if root == "plain" else 1)
         assert len(set(names)) == (0 if plain_fences else 1)
         first.set_schema(parse_zed(scenario.zed + "\ndefinition spec/changed {}"))
@@ -187,7 +193,7 @@ def test_same_revision_backends_keep_distinct_fence_bindings(root):
             )
             assert sorted(rows.values_list("pk", "closed", "opened")) == expected
             sql, _params = rows.query.sql_with_params()
-            names = re.findall(r'"(_*rebac_fence_[0-9a-f]+)" AS', sql)
+            names = re.findall(r'["`](_*rebac_fence_[0-9a-f]+)["`] AS', sql)
             # If the closed annotation registers first, an actor root needs
             # passing definitions at both its annotation and WHERE boundaries.
             definitions = 2 + (root == "actor" and order[0][0] == "closed")
@@ -312,6 +318,13 @@ def test_embedded_policy_fences_keep_deadline_intervals(tmp_path, monkeypatch, r
 )
 @pytest.mark.django_db(transaction=True, databases="__all__")
 def test_stored_schema_check_and_repair(tmp_path, monkeypatch, oracle_channel):
+    if not connection.features.supports_on_delete_db_default:
+        # This unrelated model exists to test refusal of database SET_DEFAULT.
+        # Give the startup/repair fixture a supported declaration, keeping all
+        # system checks enabled; the write-gate case retains DB_SET_DEFAULT.
+        monkeypatch.setattr(
+            WriteDBPost._meta.get_field("defaulted").remote_field, "on_delete", models.DB_SET_NULL
+        )
     source = tmp_path / "permissions.zed"
     original = """// @rebac_package: spec.app
 // @rebac_package_version: 1.0.0

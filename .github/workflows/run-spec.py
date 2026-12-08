@@ -18,7 +18,7 @@ DURATIONS = Path(__file__).with_name("spec-durations.json")
 # example/volume counts (7-25 minutes per shard) and the six-hour ceiling.
 SHARDS = {"sqlite": 4, "postgres-server": 4, "postgres-registry": 4, "sqlite-3-54": 4}
 # Nightly-only configurations (each mechanism alone, mechanisms off) use their vendor's count.
-VENDOR_SHARDS = {"sqlite": 4, "postgresql": 4}
+VENDOR_SHARDS = {"sqlite": 4, "postgresql": 4, "mysql": 4}
 
 
 def shard_count(name, profile):
@@ -92,6 +92,17 @@ MECHANISMS = (
     "REBAC_ROW_SCOPE",
     "REBAC_BOUNDED_WALK",
 )
+for layout, second in (("denormalized", "same"), ("registry", "other")):
+    CONFIGURATIONS[f"mysql-{layout}"] = (
+        "mysql",
+        "client",
+        layout,
+        "default",
+        "request",
+        second,
+        "3.14.9",
+        "all",
+    )
 for mechanism in MECHANISMS:
     CONFIGURATIONS[mechanism] = (
         "postgresql",
@@ -126,6 +137,8 @@ def run(name, shard, profile, seed, extra=()):
     }
     if vendor == "postgresql" and not env.get("REBAC_TEST_POSTGRES_URL"):
         raise SystemExit("REBAC_TEST_POSTGRES_URL is required")
+    if vendor == "mysql" and not env.get("REBAC_TEST_MYSQL_URL"):
+        raise SystemExit("REBAC_TEST_MYSQL_URL is required")
     executable = sys.executable
     if python == "3.14.10" and sys.version_info[:3] != (3, 14, 10):
         # Reuse installed dependencies with the same-minor alternate interpreter.

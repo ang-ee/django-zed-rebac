@@ -8,6 +8,11 @@ readers and nested group members, bound independently caveated diamonds at 16
 and 22 levels, and observe DRF's HTTP 403 through its public object gate.
 
 Run `make spec` with the external pinned SpiceDB `serve-testing` server available.
+For MySQL 8.4, set `REBAC_TEST_MYSQL_URL` and run `make spec-mysql`; use
+`REBAC_SPEC_LAYOUT=registry` for the second storage layout. Both run nightly.
+Install `libmysqlclient` and `pkg-config`, then the Python driver with
+`uv sync --group mysql`. `spec-mysql` and `test-release` require the URL and
+`MySQLdb` import before starting any suite work.
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.
 The oracle and grammar import no library code. Ordinary worlds give both engines
@@ -18,10 +23,12 @@ implied by that world's rows. Built-ins use the explicit translation below.
 | --- | --- | --- |
 | `REBAC_TEST_SPICEDB_ENDPOINT` | `127.0.0.1:50051` | Running serve-testing endpoint |
 | `REBAC_TEST_POSTGRES_URL` | unset (SQLite) | PostgreSQL URL |
+| `REBAC_TEST_MYSQL_URL` | unset | MySQL URL, with permission to create test databases |
 | `REBAC_TEST_POSTGRES_BINDING` | `client` | `client`, `server` (prepare threshold 0) |
-| `REBAC_SPEC_VENDOR` | inferred from the PostgreSQL URL | `sqlite`, `postgresql`; select SQLite with a URL to put PostgreSQL second |
+| `REBAC_SPEC_VENDOR` | PostgreSQL if its URL is set, else MySQL if its URL is set, else SQLite | `sqlite`, `postgresql`, `mysql` |
 | `REBAC_SPEC_SECOND_DATABASE` | `none` | `none`, `same`, `other` |
 | `REBAC_SPEC_SECOND_POSTGRES_NAME` | first PostgreSQL database name + `_two` | Separate PostgreSQL database name |
+| `REBAC_SPEC_SECOND_MYSQL_NAME` | first MySQL database name + `_two` | Separate MySQL database name |
 | `REBAC_SPEC_LAYOUT` | `denormalized` | `denormalized`, `registry` |
 | `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, one switch name below |
 | `REBAC_SPEC_SCOPE` | `none` | `none`, `request` |
@@ -76,6 +83,8 @@ The database fixture allows autocommit. Materialization uses public
 `install_schema`, Django creates, `system_context` and `write_relationships` in a
 transaction that commits before observations. Each example then flushes its
 isolated worker database through Django's public command and resets the backend.
+Rows are inserted before their foreign keys are linked, so cycles and forward
+references also work with MySQL's immediate foreign-key checks.
 Every example and shrink has its own SpiceDB bearer token. Request observations
 use `evaluator_scope`, and checks route through `current_evaluator().check`.
 All actual oracle reads request full consistency; immutable per-world check
@@ -158,8 +167,8 @@ Sync publication is observed through the documented `SchemaGeneration.revision`
 model field; unchanged publication emits no policy-change audit row.
 
 The second-database dimension creates a real `second` alias, never a mirror.
-`same` uses two databases of the selected vendor; `other` uses PostgreSQL and
-SQLite together. PostgreSQL names here are `rebac_test_sec` and
+`same` uses two databases of the selected vendor; `other` uses SQLite beside
+PostgreSQL or MySQL, and PostgreSQL beside SQLite. PostgreSQL names here are `rebac_test_sec` and
 `rebac_test_sec_two` (pytest adds its isolated test prefix and worker suffix).
 For SQLite first and PostgreSQL second, set `REBAC_SPEC_VENDOR=sqlite` as well
 as the PostgreSQL URL. Without a URL that configuration is an error.

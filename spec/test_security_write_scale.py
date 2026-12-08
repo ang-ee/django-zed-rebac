@@ -7,7 +7,7 @@ from threading import Barrier, Event
 import pytest
 from django.apps import apps
 from django.core.management import call_command
-from django.db import connection, connections
+from django.db import OperationalError, connection, connections
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
@@ -49,13 +49,15 @@ def populate():
     model = active_relationship_model()
     if model is RelationshipRegistry:
         resource = RebacResource.objects.create(resource_type="spec/doc", resource_id="1")
-        subjects = RebacResource.objects.bulk_create(
+        RebacResource.objects.bulk_create(
             [
                 RebacResource(resource_type="spec/person", resource_id=f"s{i:05}")
                 for i in range(COUNT)
             ],
             batch_size=500,
         )
+        # Read generated keys back: bulk_create cannot return them on MySQL.
+        subjects = RebacResource.objects.filter(resource_type="spec/person").order_by("resource_id")
         rows = [
             model(resource_fk=resource, subject_fk=subject, relation="viewer")
             for subject in subjects
@@ -306,7 +308,10 @@ def test_overlapping_touch_batches_use_binary_collation(
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
 @pytest.mark.contract(
-    "WRITE.touch-lock-order", "WRITE.audited-delete-chunks", "AUDIT.master-switch"
+    "WRITE.touch-lock-order",
+    "WRITE.innodb-retry",
+    "WRITE.audited-delete-chunks",
+    "AUDIT.master-switch",
 )
 @pytest.mark.parametrize("audit_enabled", [False, True])
 @pytest.mark.parametrize("operation", ["cleanup", "filter-delete"])
@@ -381,12 +386,55 @@ def test_delete_racing_touch_keeps_identity_lock_order(operation, audit_enabled,
                 delete_finished.set()
                 db.close()
 
-        if connection.features.has_select_for_update:
+        revoke_rounds = 1
+        grant_before = True
+        if connection.vendor == "postgresql":
             with ThreadPoolExecutor(max_workers=2) as pool:
                 jobs = [pool.submit(touch), pool.submit(remove)]
                 for job in jobs:
                     job.result(timeout=30)
-            record_property("spec.delete_touch_overlap", "concurrent row locks")
+            record_property("spec.delete_touch_overlap", "PostgreSQL ordered row locks")
+        elif connection.vendor == "mysql":
+            victims = []
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = {"touch": pool.submit(touch), "delete": pool.submit(remove)}
+                for owner, job in jobs.items():
+                    try:
+                        job.result(timeout=30)
+                    except OperationalError as exc:
+                        assert exc.args[0] == 1213, exc
+                        victims.append(owner)
+            assert len(victims) <= 1
+            events = PermissionAuditEvent.objects
+            if victims:
+                victim = victims[0]
+                # Observe the committed winner before retrying: the victim
+                # leaves neither partial tuple changes nor partial audit rows.
+                deleted = victim == "touch"
+                assert model.objects.count() == (0 if deleted else 101)
+                assert Doc._base_manager.filter(pk=1).exists() == (
+                    not deleted or operation == "filter-delete"
+                )
+                assert events.filter(kind="rel.grant").count() == (
+                    101 if audit_enabled and not deleted else 0
+                )
+                assert events.filter(kind="rel.revoke").count() == (
+                    101 if audit_enabled and deleted else 0
+                )
+                if victim == "delete":
+                    remove()
+                else:
+                    write_relationships(tuples)
+                    assert model.objects.count() == 101
+                    # A retried TOUCH after the committed delete creates fresh
+                    # tuples. Retire them again: this is the serial history
+                    # DELETE, TOUCH, DELETE, with one audit per committed edge.
+                    delete_relationships(
+                        RelationshipFilter(resource_type="spec/doc", resource_id="1")
+                    )
+                    revoke_rounds = 2
+                    grant_before = False
+            record_property("spec.delete_touch_overlap", f"InnoDB victim/retry: {victims}")
         else:
             write_relationships(tuples)
             remove()
@@ -395,7 +443,21 @@ def test_delete_racing_touch_keeps_identity_lock_order(operation, audit_enabled,
         assert Doc._base_manager.filter(pk=1).exists() == (operation == "filter-delete")
         events = PermissionAuditEvent.objects
         assert events.filter(kind="rel.grant").count() == (101 if audit_enabled else 0)
-        assert events.filter(kind="rel.revoke").count() == (101 if audit_enabled else 0)
+        assert events.filter(kind="rel.grant", before__isnull=not grant_before).count() == (
+            101 if audit_enabled else 0
+        )
+        assert events.filter(kind="rel.revoke").count() == (
+            101 * revoke_rounds if audit_enabled else 0
+        )
+        if audit_enabled:
+            grants = events.filter(kind="rel.grant")
+            revokes = events.filter(kind="rel.revoke")
+            assert grants.values("target_repr").distinct().count() == 101
+            assert revokes.values("target_repr").distinct().count() == 101
+            assert all(
+                revokes.filter(target_repr=target).count() == revoke_rounds
+                for target in grants.values_list("target_repr", flat=True)
+            )
 
 
 @pytest.mark.django_db(transaction=True)
