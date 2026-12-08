@@ -4745,7 +4745,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.E025]
-statement = "E025 requires NO PAD binary collations, with padding read from information_schema.COLLATIONS, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table, changes no migration state, and is a no-op on other vendors. Both use the app-level allow_migrate rule. E025 defers pending 0014 on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements and the verification command."
+statement = "E025 requires NO PAD binary collations, with padding observed by comparing 'a' and 'a ' under each actual collation on the server, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table, changes no migration state, and is a no-op on other vendors. Both use the app-level allow_migrate rule. E025 defers pending 0014 on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements for only the unsafe columns, grouped once per affected table, and the verification command. Inspection failures give no repair DDL."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks; § Writes (Identity collations)"
 surfaces = ["system_check", "command"]
 oracle = "documented"

@@ -1,5 +1,6 @@
 """Wire identities remain distinct through reads, TOUCH, delete and upgrades."""
 
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 
@@ -7,9 +8,10 @@ import pytest
 from django.apps import apps
 from django.core.checks import run_checks
 from django.core.management import call_command
-from django.db import connection, models
+from django.db import DatabaseError, connection, models
 from django.db.migrations.executor import MigrationExecutor
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 from rebac import (
     ObjectRef,
@@ -175,6 +177,99 @@ def test_trailing_space_subjects_and_resources():
     exercise_padded_identities()
 
 
+def identity_errors(databases=("default",)):
+    return [
+        issue
+        for issue in run_checks(tags=["rebac"], databases=databases)
+        if issue.id == "rebac.E025"
+    ]
+
+
+@contextmanager
+def altered_identity_column(model_name, column, collation):
+    """Simulate an operator changing one column, then restore migration 0014."""
+    model = apps.get_model("rebac", model_name)
+    before = copy(model._meta.get_field(column))
+    before.db_collation = "utf8mb4_nopad_bin" if connection.mysql_is_mariadb else "utf8mb4_0900_bin"
+    after = copy(before)
+    after.db_collation = collation
+    with connection.schema_editor() as editor:
+        editor.alter_field(model, before, after)
+    try:
+        yield
+    finally:
+        with connection.schema_editor() as editor:
+            editor.alter_field(model, after, before)
+
+
+@pytest.mark.contract("SCHEMA.E025")
+def test_identity_collation_server_comparison():
+    if connection.vendor != "mysql":
+        with CaptureQueriesContext(connection) as queries:
+            assert not identity_errors()
+        assert not any("CONVERT('a'" in query["sql"] for query in queries)
+        return
+    binary = "utf8mb4_nopad_bin" if connection.mysql_is_mariadb else "utf8mb4_0900_bin"
+    cases = [
+        (binary, True, "NO PAD"),
+        ("binary", True, "NO PAD"),
+        ("utf8mb4_bin", False, "PAD SPACE"),
+        ("utf8mb4_unicode_ci", False, "PAD SPACE"),
+        ("utf8mb3_bin", False, "PAD SPACE"),
+        ("latin1_bin", False, "PAD SPACE"),
+        ("ascii_bin", False, "PAD SPACE"),
+    ]
+    if not connection.mysql_is_mariadb:
+        cases += [
+            ("utf8mb4_0900_ai_ci", False, "NO PAD"),
+            ("utf8mb4_0900_as_cs", False, "NO PAD"),
+        ]
+    for collation, accepted, padding in cases:
+        with altered_identity_column("RebacResource", "resource_id", collation):
+            with CaptureQueriesContext(connection) as queries:
+                issues = identity_errors()
+            comparisons = [
+                query["sql"] for query in queries if query["sql"].startswith("SELECT CONVERT('a'")
+            ]
+            assert len(comparisons) == len(set(comparisons)) == (1 if collation == binary else 2)
+            assert any(f"COLLATE `{collation}`" in query for query in comparisons)
+            assert not any("PAD_ATTRIBUTE" in query["sql"] for query in queries)
+            assert len(issues) == (0 if accepted else 1), (collation, issues)
+            if not accepted:
+                issue = issues[0]
+                assert f"({padding})" in issue.msg
+                assert issue.hint.count("ALTER TABLE") == issue.hint.count("MODIFY") == 1
+                assert "ALTER TABLE `rebac_rebacresource` MODIFY `resource_id`" in issue.hint
+                assert "`rebac_relationship`" not in issue.hint
+                assert "`rebac_relationshipregistry`" not in issue.hint
+    assert not identity_errors()
+
+
+@pytest.mark.contract("SCHEMA.E025")
+def test_identity_collation_inspection_failure_has_no_repair():
+    if connection.vendor != "mysql":
+        assert not identity_errors()
+        return
+    # A real damaged column must not produce repair DDL when inspection fails,
+    # including after the comparison for another collation has succeeded.
+    with altered_identity_column("RebacResource", "resource_id", "utf8mb4_bin"):
+        for failing_sql in ("information_schema.COLLATIONS", "COLLATE `utf8mb4_bin`"):
+
+            def refuse(execute, sql, params, many, context, *, needle=failing_sql):
+                if needle in sql:
+                    raise DatabaseError("collation inspection unavailable")
+                return execute(sql, params, many, context)
+
+            with connection.execute_wrapper(refuse):
+                issues = identity_errors()
+            assert len(issues) == 1
+            assert "identity collations could not be checked" in issues[0].msg
+            assert "collation inspection unavailable" in issues[0].msg
+            assert "ALTER TABLE" not in issues[0].hint
+            assert "retry" in issues[0].hint
+    assert not identity_errors()
+
+
 @pytest.mark.contract("SCHEMA.E025", "IDENT.case-sensitive", "SCHEMA.checks-pending-migrations")
 @pytest.mark.django_db(transaction=True, databases="__all__")
 @pytest.mark.parametrize("old_collation", ["utf8mb4_unicode_ci", "utf8mb4_bin"])
@@ -216,13 +311,6 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property, mo
 
         db_for_write = db_for_read
 
-    def errors(databases=("default",)):
-        return [
-            issue
-            for issue in run_checks(tags=["rebac"], databases=databases)
-            if issue.id == "rebac.E025"
-        ]
-
     ddl = []
     repair_pending = False
 
@@ -250,11 +338,11 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property, mo
                         old = copy(binary)
                         old.db_collation = old_collation
                         editor.alter_field(model, binary, old)
-            assert not errors()  # Pending 0014 can repair this alias.
+            assert not identity_errors()  # Pending 0014 can repair this alias.
             with override_settings(DATABASE_ROUTERS=[ExternalMigrations()]):
-                issues = errors()
+                issues = identity_errors()
                 assert len(issues) == 10
-                assert len(errors(None)) == 10  # Routed aliases without --database.
+                assert len(identity_errors(None)) == 10  # Routed aliases without --database.
                 assert all("NO PAD binary" in issue.msg for issue in issues)
                 assert all("Migrations cannot reach this alias" in issue.hint for issue in issues)
                 assert all(issue.hint.count("ALTER TABLE") == 3 for issue in issues)
@@ -264,18 +352,18 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property, mo
                 with connection.execute_wrapper(record):
                     MigrationExecutor(connection).migrate(after)
                 assert ddl == []
-                assert len(errors()) == 10
+                assert len(identity_errors()) == 10
             # An applied migration never excuses unsafe columns.
-            issues = errors()
+            issues = identity_errors()
             assert len(issues) == 10
             assert all("0014 is already recorded" in issue.hint for issue in issues)
             assert all(old_collation in issue.msg for issue in issues)
             with override_settings(DATABASE_ROUTERS=[UnrelatedDatabase()]):
-                assert not errors()  # Ignore stale tables on an unrelated alias.
+                assert not identity_errors()  # Ignore stale tables on an unrelated alias.
             MigrationExecutor(connection).migrate(before)
         # The app rule allows repair even when model-level rules deny it.
         with override_settings(DATABASE_ROUTERS=[AppMigrations()]):
-            assert not errors()
+            assert not identity_errors()
             with monkeypatch.context() as fixture:
                 if not connection.features.supports_on_delete_db_default:
                     # As in the schema-repair spec, give the unrelated negative
@@ -286,7 +374,7 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property, mo
                     call_command(
                         "migrate", "rebac", database="default", skip_checks=False, verbosity=0
                     )
-        assert not errors()
+        assert not identity_errors()
         repair_pending = False
         state = MigrationExecutor(connection).loader.project_state(after)
         assert state.models == state_before.models

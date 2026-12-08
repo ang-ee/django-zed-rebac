@@ -1395,11 +1395,13 @@ see the [0.42.3 upgrade instructions](../CHANGELOG.md#0423--2026-12-08) for the
 three statements, maintenance planning and applying them with an online
 schema-change tool.
 
-`rebac.E025` checks actual column collations and reads their pad attributes from
-`information_schema.COLLATIONS`, even without a stored policy. Only NO PAD
-binary collations pass. MariaDB is untested; its `PAD_ATTRIBUTE` metadata
-requires MariaDB 12.1 or later. Earlier MariaDB versions fail E025 because the
-padding semantics cannot be checked. Requested database aliases are checked
+`rebac.E025` checks actual column collations, even without a stored policy.
+It reads each distinct collation's character set from
+`information_schema.COLLATIONS`, then asks the server whether `'a'` equals
+`'a '` under that collation. Both strings are converted to its character set;
+character-set and collation identifiers are quoted. The same comparison is
+used on MySQL and MariaDB: inequality means NO PAD. Only NO PAD binary
+collations pass. MariaDB remains untested. Requested database aliases are checked
 only for models routed there for reads/writes or whose rebac app can migrate
 there. With no explicit aliases, the check selects the routed read/write
 aliases. Both E025 and 0014 use `router.allow_migrate(alias, "rebac")`, without
@@ -1407,8 +1409,11 @@ model hints. On a migratable alias E025 defers while 0014 is pending, so plain
 `manage.py migrate rebac --database <alias>` runs with startup checks enabled.
 Missing tables await their initial migration. Once 0014 is recorded, or on an
 alias migrations cannot reach, unsafe columns produce E025 with exact repair
-statements to apply where the schema is managed. Verify with
-`manage.py check --database <alias>`. Consumer-owned text columns still follow
+statements to apply where the schema is managed: one ALTER per affected table,
+covering only its unsafe identity columns. Inspection must finish before any
+repair statements are suggested; a database inspection error gives a retry
+hint without DDL. Verify with `manage.py check --database <alias>`.
+Consumer-owned text columns still follow
 the W009 collation rule.
 
 On PostgreSQL, the write owner first locks all existing tuples in binary wire-identity order,

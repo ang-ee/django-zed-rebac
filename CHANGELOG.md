@@ -81,9 +81,11 @@ tables have the required collations, run
 the pending migration and verifies the columns after it is recorded. If 0014
 was already recorded, repair with the statements above and run the check.
 For aliases where the router disallows rebac migrations, apply the statements
-where their schema is managed; E025 gives the exact DDL for that alias.
-MariaDB remains untested, and the check requires its `PAD_ATTRIBUTE` metadata,
-which is available from MariaDB 12.1; earlier versions fail E025.
+where their schema is managed; E025 gives one ALTER per affected table,
+covering only its unsafe identity columns. The check asks the server whether
+`'a'` equals `'a '` under each actual collation, using the same comparison on
+MySQL and MariaDB. If inspection fails, E025 reports that error without repair
+DDL. MariaDB remains untested.
 
 Migration 0014 cannot split identities already merged under the old collation
 or recover spellings discarded by a previous TOUCH. Stores accepting

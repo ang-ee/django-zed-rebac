@@ -714,7 +714,7 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
     from django.db import connections, models, router
     from django.db.migrations.recorder import MigrationRecorder
 
-    from ._identity_collation import binary_collation
+    from ._identity_collation import binary_collation, padding_by_collation
     from .models import RebacResource, Relationship, RelationshipRegistry
     from .models.relationship import WIRE_IDENTITY_FIELDS
 
@@ -741,11 +741,7 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
         }
         if not models_here:
             continue
-        hint = (
-            "Restore NO PAD binary identity collations. The check requires "
-            "information_schema.COLLATIONS.PAD_ATTRIBUTE (MySQL 8.4+, MariaDB 12.1+). "
-            f"Verify with manage.py check --database {alias}."
-        )
+        verification = f"Verify with manage.py check --database {alias}."
         try:
             if (
                 migratable
@@ -764,30 +760,7 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
             }
             if not present:
                 continue
-            qn = connection.ops.quote_name
-            collation = binary_collation(connection)
-            statements = []
-            for model, fields in present.items():
-                clauses = ", ".join(
-                    f"MODIFY {qn(cast(str, field.column))} {field.db_type(connection)} "
-                    f"NOT NULL COLLATE {collation}"
-                    for field in fields
-                )
-                statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
-            hint += (
-                " 0014 is already recorded; restore the columns: "
-                if migratable
-                else " Migrations cannot reach this alias; apply where its schema is managed: "
-            )
-            hint += " ".join(statements) + " These statements copy each table and block writes."
-            # Read padding semantics from server metadata, never infer them
-            # from a collation's name. Older MariaDB without PAD_ATTRIBUTE
-            # fails closed through the diagnostic below.
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT COLLATION_NAME, PAD_ATTRIBUTE FROM information_schema.COLLATIONS"
-                )
-                padding = dict(cursor.fetchall())
+            observed = {}
             for model, fields in present.items():
                 # Django's MySQL introspection omits inherited collations.
                 # This aggregate asks for each column's actual collation even
@@ -806,30 +779,66 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
                         }
                     )
                 )
-                for name, actual in collations.items():
-                    if (
-                        isinstance(actual, str)
-                        and (actual == "binary" or actual.endswith("_bin"))
-                        and padding.get(actual) == "NO PAD"
-                    ):
-                        continue
-                    issues.append(
-                        checks.Error(
-                            f"{alias}: {model._meta.db_table}.{name} uses collation "
-                            f"{actual!r} ({padding.get(actual, 'unknown padding')}); "
-                            "wire identities require NO PAD binary comparisons.",
-                            hint=hint,
-                            id="rebac.E025",
+                observed[model] = collations
+            actual_names = {actual for columns in observed.values() for actual in columns.values()}
+            if any(not isinstance(actual, str) for actual in actual_names):
+                raise DatabaseError("An identity column's collation could not be determined")
+            padding = padding_by_collation(connection, actual_names)
+            failing = {
+                model: [
+                    field
+                    for field in fields
+                    if not (
+                        (
+                            observed[model][field.name] == "binary"
+                            or observed[model][field.name].endswith("_bin")
                         )
+                        and padding[observed[model][field.name]] == "NO PAD"
                     )
+                ]
+                for model, fields in present.items()
+            }
+            # Only confirmed unsafe columns need repair. Finish inspection
+            # before constructing any DDL, so check failures never suggest it.
+            qn = connection.ops.quote_name
+            collation = binary_collation(connection)
+            statements = []
+            for model, bad_fields in failing.items():
+                if bad_fields:
+                    clauses = ", ".join(
+                        f"MODIFY {qn(cast(str, field.column))} {field.db_type(connection)} "
+                        f"NOT NULL COLLATE {collation}"
+                        for field in bad_fields
+                    )
+                    statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
+            hint = (
+                "0014 is already recorded; restore the columns: "
+                if migratable
+                else "Migrations cannot reach this alias; apply where its schema is managed: "
+            )
+            hint += " ".join(statements)
+            hint += f" These statements copy each affected table and block writes. {verification}"
+            alias_issues = [
+                checks.Error(
+                    f"{alias}: {model._meta.db_table}.{field.name} uses collation "
+                    f"{observed[model][field.name]!r} ({padding[observed[model][field.name]]}); "
+                    "wire identities require NO PAD binary comparisons.",
+                    hint=hint,
+                    id="rebac.E025",
+                )
+                for model, bad_fields in failing.items()
+                for field in bad_fields
+            ]
         except DatabaseError as exc:
             issues.append(
                 checks.Error(
                     f"{alias}: identity collations could not be checked: {exc}",
-                    hint=hint,
+                    hint=f"Resolve the database inspection error, then retry. {verification}",
                     id="rebac.E025",
                 )
             )
+        else:
+            issues.extend(alias_issues)
     return issues
 
 
