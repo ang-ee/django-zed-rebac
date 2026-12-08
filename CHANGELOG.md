@@ -3,6 +3,16 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Known issues
+
+- **MySQL and MariaDB relationship writes are broken in 0.42.1 and 0.42.2.**
+  Writing or deleting a relationship issues `pk IN ((SELECT … LIMIT 1), …)`,
+  which MySQL refuses with error 1235 ("LIMIT & IN/ALL/ANY/SOME subquery").
+  0.42.1 introduced this statement shape. Keep MySQL deployments on 0.42.0
+  until the fix ships.
+
 ## [0.42.2] — 2026-12-06
 
 ### Added
