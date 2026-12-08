@@ -1623,6 +1623,12 @@ class Command(BaseCommand):
                 f"migrate-storage {src} -> {dst} on {using}: "
                 f"src={src_count} dst_before={dst_count_before}"
             )
+            if src_count == 0 and dst_count_before:
+                raise CommandError(
+                    f"Source {src} on {using!r} is empty; refusing to empty the destination. "
+                    f"If intended, clear it with `{dst_model.__name__}.objects.using({using!r})"
+                    ".all().delete()` (import from rebac.models)."
+                )
             if dst_count_before and not options["replace"]:
                 raise CommandError(
                     f"Destination {dst} on {using!r} is non-empty. Stop relationship writes and "

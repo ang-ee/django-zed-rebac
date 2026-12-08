@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
@@ -29,13 +29,15 @@ from .schema.identifiers import identifier_warnings
 from .schema.sources import InstalledSources, declared_relations
 
 if TYPE_CHECKING:
+    from django.db.models import Model
+
     from .schema.ast import Schema
 
 type _Check = Callable[..., list[checks.CheckMessage]]
 
 # The ids each registered check reports, by function name.
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
-# Only sync may defer the stored-policy error; source validation still runs.
+# Sync and storage copying defer stored-policy errors; source validation still runs.
 _repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
 
 
@@ -288,25 +290,40 @@ def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks
     return issues
 
 
+def _rebac_stores(
+    models: Iterable[type[Model]], databases: Iterable[str] | None
+) -> list[tuple[str, bool, tuple[type[Model], ...]]]:
+    """Aliases, migration permission and models present in each checked store.
+
+    Candidates are the checked databases (Django supplies every connection when
+    none is named), else the models' read/write routes. A table is present where
+    the app-level migration rule allows it, as RunPython and 0014 require without
+    model hints, or where the model routes even if migrations run elsewhere.
+    """
+    from django.db import router
+
+    routed = {model: {router.db_for_read(model), router.db_for_write(model)} for model in models}
+    candidates = set().union(*routed.values()) if databases is None else set(databases)
+    stores = []
+    for alias in sorted(candidates):
+        migratable = router.allow_migrate(alias, "rebac")
+        present = tuple(
+            model for model, aliases in routed.items() if migratable or alias in aliases
+        )
+        if present:
+            stores.append((alias, migratable, present))
+    return stores
+
+
 def _check_storage_rows(layout: str, databases: list[str] | None) -> list[checks.CheckMessage]:
     """Probe each migrated store, never count or join its relationship rows."""
-    from django.db import connections, router
+    from django.db import connections
     from django.db.migrations.executor import MigrationExecutor
 
     from .models import Relationship, RelationshipRegistry
 
-    routed = {
-        alias
-        for model in (Relationship, RelationshipRegistry)
-        for alias in (router.db_for_read(model), router.db_for_write(model))
-    }
-    aliases = routed if databases is None else set(databases)
     issues: list[checks.CheckMessage] = []
-    for alias in sorted(aliases):
-        # Match 0.42.3 E025: migrations use this app-level rule, without
-        # model hints; a routed store is still checked if migrations live elsewhere.
-        if not router.allow_migrate(alias, "rebac") and alias not in routed:
-            continue
+    for alias, _, _ in _rebac_stores((Relationship, RelationshipRegistry), databases):
         try:
             rows = probe_layout(layout, alias)
             if not rows.alternate:
@@ -471,7 +488,8 @@ def check_policy_models(app_configs: Any = None, **kwargs: Any) -> list[checks.C
                         id="rebac.E018",
                     )
                 )
-        issues.extend(program_errors(schema))
+        if not _repairing_schema.get():
+            issues.extend(program_errors(schema))
     # Model/schema diagnostics may be identical on multiple explicitly checked aliases.
     unique: list[checks.CheckMessage] = []
     for issue in issues:
@@ -800,7 +818,7 @@ def _behind_the_code(
 @_register(ids=("rebac.E025",))
 def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     """E025: owned MySQL identities need binary comparisons with NO PAD."""
-    from django.db import connections, models, router
+    from django.db import connections, models
     from django.db.migrations.recorder import MigrationRecorder
 
     from ._identity_collation import binary_collation, padding_by_collation
@@ -815,21 +833,12 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
         )
         for model in (Relationship, RelationshipRegistry, RebacResource)
     }
-    routed = {model: {router.db_for_read(model), router.db_for_write(model)} for model in owned}
-    databases = kwargs.get("databases")
-    aliases = databases if databases is not None else set().union(*routed.values())
     issues: list[checks.CheckMessage] = []
-    for alias in sorted(aliases):
+    for alias, migratable, present_models in _rebac_stores(owned, kwargs.get("databases")):
         connection = connections[alias]
         if connection.vendor != "mysql":
             continue
-        # RunPython and 0014 use this same app-level rule, without model hints.
-        migratable = router.allow_migrate(alias, "rebac")
-        models_here = {
-            model: fields for model, fields in owned.items() if migratable or alias in routed[model]
-        }
-        if not models_here:
-            continue
+        models_here = {model: fields for model, fields in owned.items() if model in present_models}
         verification = f"Verify with manage.py check --database {alias}."
         try:
             if (

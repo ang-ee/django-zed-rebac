@@ -17,7 +17,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   is explicit. An old destination could retain revoked grants when copied back.
   Replacement deletes destination rows and copies in one transaction, on the
   selected `--database`, with exact `dst_after == src_count` verification. Any
-  failure rolls back the entire copy. Stop writes throughout the cutover.
+  failure rolls back the entire copy. An empty source cannot replace a populated
+  destination; the command refuses instead of deleting its grants. Stop writes
+  throughout the cutover.
 
 ### Fixed
 
@@ -31,7 +33,7 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   the default and recommended layout. This supersedes older registry advice and
   index-density claims. W022 warns that two populated tables can differ and the
   configured one may be stale or partial. Hints describe `--replace` and cleanup.
-- The storage-copy command defers storage diagnostics and stored-policy E029
+- The storage-copy command defers storage diagnostics and stored-policy E029/E016
   together, so simultaneous policy and layout problems can be repaired in order.
   It preserves unrelated checks. `--database` targets the alias named by E031.
 - `rebac.skeleton.export` preserves backing columns in exported benchmark
@@ -51,6 +53,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   time.** They remain loadable for runtime permission checks in this patch release,
   preserving their prior behavior until repaired. Expressions still treat these
   names as built-in actor tests; a relation cannot safely redefine them.
+  Existing collisions do not disable compile validation of subsequent ORM edits,
+  and edits cannot introduce additional built-in collisions.
 
 ### Upgrading
 
@@ -63,10 +67,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - E031 blocks `check`, `migrate`, `runserver`, `rebac sync` and other commands
   that run Django checks. WSGI/ASGI startup does not run them, and `call_command`
   normally skips them; the relationship write guard still applies. The repair
-  command `rebac migrate-storage` brackets E031/W022 and stored E029, so repair
+  command `rebac migrate-storage` brackets E031/W022 and stored E029/E016, so repair
   storage first and then policy. Ordinary schema migrations can run with
   `migrate --skip-checks`, but this does not authorize writing grants into the
   wrong layout.
+- `rebac` subcommands run database-tagged checks for their database alias, as
+  `migrate` does. `rebac sync --force-overwrite --yes` and `migrate-storage` defer
+  stored-policy E016 so repair remains possible; unrelated checks still run.
 - The old tuple table remains populated after copying, so W022 remains until
   cleanup. After verifying and backing up a registry-to-denormalized cutover,
   run `RelationshipRegistry.objects.using("<alias>").all().delete()` (import

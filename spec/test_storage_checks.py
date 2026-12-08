@@ -36,6 +36,7 @@ from spec.databases import route_to
 pytestmark = [
     pytest.mark.django_db(transaction=True, databases="__all__"),
     pytest.mark.contract("SCHEMA.storage-layout-data", "SCHEMA.W005"),
+    pytest.mark.usefixtures("supported_startup_models"),
 ]
 TABLES = {"denormalized": Relationship, "registry": RelationshipRegistry}
 
@@ -72,10 +73,13 @@ def diagnostics(databases=("default",)):
 
 
 def table_queries(captured):
+    quote = captured.connection.ops.quote_name
     return [
         query["sql"]
         for query in captured
-        if any(f'FROM "{model._meta.db_table}"' in query["sql"] for model in TABLES.values())
+        if any(f"FROM {quote(model._meta.db_table)}" in query["sql"] for model in TABLES.values())
+        # E025 separately inspects MySQL column collations over an empty queryset.
+        and "COLLATION(" not in query["sql"]
     ]
 
 
@@ -119,7 +123,10 @@ def test_storage_population_diagnostic(configured, population):
     assert len(probes) == 2
     assert all("LIMIT 1" in sql and "COUNT(" not in sql for sql in probes)
     if population in {"empty", "selected"}:
-        assert not any("django_migrations" in query["sql"] for query in queries)
+        # E025 reads the applied 0014 marker; storage adds no migration-loader I/O.
+        assert sum("django_migrations" in query["sql"] for query in queries) == (
+            1 if connection.vendor == "mysql" else 0
+        )
     if population == "both":
         assert "stale or partial" in warning.msg
         assert "--replace" in warning.hint and ".all().delete()" in warning.hint
@@ -310,7 +317,8 @@ def test_write_guard_is_once_per_process_and_alias():
             probes = [
                 sql
                 for sql in table_queries(queries)
-                if sql.startswith('SELECT 1 AS "a"') and "LIMIT 1" in sql
+                if sql.startswith(f"SELECT 1 AS {connections[alias].ops.quote_name('a')}")
+                and "LIMIT 1" in sql
             ]
             assert len(probes) == 2, probes
 
@@ -398,7 +406,7 @@ def test_copy_back_refuses_stale_grants_or_replaces_exactly():
 
 @pytest.mark.contract("WRITE.migrate-storage")
 @pytest.mark.second_database
-def test_copy_uses_explicit_alias_and_clears_stale_rows_from_empty_source():
+def test_copy_uses_explicit_alias_and_refuses_empty_source_over_grants():
     configured = app_settings.REBAC_LOCAL_BACKEND_STORAGE
     source = "registry" if configured == "denormalized" else "denormalized"
     seed(source, "second")
@@ -414,18 +422,30 @@ def test_copy_uses_explicit_alias_and_clears_stale_rows_from_empty_source():
     )
     assert contents(TABLES[configured], "second") == contents(TABLES[source], "second")
     assert not TABLES[configured].objects.exists()
+    before = contents(TABLES[configured], "second")
     TABLES[source].objects.using("second").all().delete()
-    call_command(
-        "rebac",
-        "migrate-storage",
-        "--to",
-        configured,
-        database="second",
-        replace=True,
-        stdout=StringIO(),
-        stderr=StringIO(),
-    )
-    assert not TABLES[configured].objects.using("second").exists()
+    for dry_run in (False, True):
+        with pytest.raises(
+            CommandError, match="is empty; refusing to empty the destination"
+        ) as error:
+            call_command(
+                "rebac",
+                "migrate-storage",
+                "--to",
+                configured,
+                database="second",
+                replace=True,
+                dry_run=dry_run,
+                skip_checks=False,
+                stdout=StringIO(),
+                stderr=StringIO(),
+            )
+        assert f"{TABLES[configured].__name__}.objects.using('second').all().delete()" in str(
+            error.value
+        )
+        assert contents(TABLES[configured], "second") == before
+        assert not TABLES[source].objects.using("second").exists()
+        assert not TABLES[configured].objects.exists()
 
 
 @pytest.mark.contract("WRITE.migrate-storage")

@@ -25,8 +25,8 @@ def schema_audit_decision(using: str) -> bool:
     return audit_enabled((_owners.get() or {}).get(using))
 
 
-def _stored_policy_errors(using: str) -> list[str] | None:
-    """What refuses the stored policy; ``None`` when it cannot be read as one.
+def _stored_policy_errors(using: str) -> tuple[list[str], list[str]] | None:
+    """Built-in collisions and compile errors; ``None`` when the policy cannot load.
 
     Only the policy's own rules are checked: its structure and the shape of
     its recursion.  Whether its backings resolve against the current models
@@ -44,14 +44,14 @@ def _stored_policy_errors(using: str) -> list[str] | None:
         return None
     baseline = getattr(loaded, "baseline", loaded[0])
     overrides, _stale = split_stale_overrides(baseline, list(getattr(loaded, "overrides", ())))
+    builtin_errors: list[str] = []
     try:
         schema = compose_tagged(baseline, overrides).schema
-        if errors := builtin_relation_errors(schema):
-            return errors
+        builtin_errors = builtin_relation_errors(schema)
         CompileProgram.build(schema)
     except SchemaError as exc:
-        return [str(exc)]
-    return []
+        return builtin_errors, [str(exc)]
+    return builtin_errors, []
 
 
 @contextmanager
@@ -63,8 +63,9 @@ def schema_index_write(
     Policy writers serialize on the generation row.  When the outermost owner
     exits, the composed policy is validated under that lock, so two changes
     that are each valid cannot combine into a refused one.  A policy that was
-    already refused when the owner started is being repaired and is not
-    validated again.
+    already unable to load or compile when the owner started is being repaired
+    and is not validated again. Legacy built-in collisions do not disable compile
+    validation, and a write cannot introduce another collision.
     """
     owners = _owners.get() or {}
     if using in owners:
@@ -75,20 +76,24 @@ def schema_index_write(
     with schema_write_atomic(using):
         SchemaGeneration.objects.lock(using)
         before = SchemaGeneration.objects.revision(using)
-        sound = _stored_policy_errors(using) == []
+        before_errors = _stored_policy_errors(using)
         token = _owners.set({**owners, using: auditing})
         try:
             yield auditing
         finally:
             _owners.reset(token)
-        if sound and SchemaGeneration.objects.revision(using) != before:
-            errors = _stored_policy_errors(using)
-            if errors is None:
+        if (
+            before_errors is not None
+            and not before_errors[1]
+            and SchemaGeneration.objects.revision(using) != before
+        ):
+            after_errors = _stored_policy_errors(using)
+            if after_errors is None:
                 # Raise the reader's own account of what is wrong.
                 from ..backends.local import LocalBackend
 
                 LocalBackend()._load_schema_from_db(using)
-            elif errors:
+            elif errors := after_errors[1] + sorted(set(after_errors[0]) - set(before_errors[0])):
                 raise SchemaError("; ".join(errors))
 
         changed = auditing and SchemaGeneration.objects.revision(using) != before

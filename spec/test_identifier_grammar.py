@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.django_db(transaction=True),
     pytest.mark.spicedb,
     pytest.mark.contract("SCHEMA.identifier-grammar", "SCHEMA.spicedb-accepts-same"),
+    pytest.mark.usefixtures("supported_startup_models"),
 ]
 KINDS = ("definition", "relation", "permission", "caveat")
 KEYWORDS = ("definition", "relation", "permission", "caveat", "nil", "with")

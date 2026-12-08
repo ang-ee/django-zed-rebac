@@ -12,7 +12,13 @@ from django.db.migrations.state import ProjectState
 
 from rebac import ObjectRef, SchemaError, SubjectRef, app_settings, backend
 from rebac.backends import reset_backend
-from rebac.models import Relationship, RelationshipRegistry, SchemaDefinition, SchemaRelation
+from rebac.models import (
+    Relationship,
+    RelationshipRegistry,
+    SchemaDefinition,
+    SchemaPermission,
+    SchemaRelation,
+)
 from rebac.schema import parse_zed, validate_schema
 from rebac.testing import install_schema
 from spec.surfaces.spicedb import SpiceDB
@@ -21,6 +27,7 @@ pytestmark = [
     pytest.mark.django_db(transaction=True),
     pytest.mark.spicedb,
     pytest.mark.contract("SCHEMA.builtin-names"),
+    pytest.mark.usefixtures("supported_startup_models"),
 ]
 
 
@@ -68,7 +75,7 @@ def test_builtin_relation_refused_at_every_admission(oracle_channel, tmp_path, m
 
 
 @pytest.mark.parametrize("name", ("anonymous", "authenticated"))
-@pytest.mark.contract("SCHEMA.storage-layout-data", "WRITE.migrate-storage")
+@pytest.mark.contract("SCHEMA.storage-layout-data", "WRITE.migrate-storage", "SCHEMA.E016")
 def test_stored_builtin_relation_reports_error_but_remains_loadable(tmp_path, monkeypatch, name):
     source = tmp_path / "permissions.zed"
     source.write_text(policy("viewer"))
@@ -105,6 +112,27 @@ def test_stored_builtin_relation_reports_error_but_remains_loadable(tmp_path, mo
             )
 
         assert decision() == (name == "authenticated")
+        # A legacy collision is not permission to publish an uncompileable edit.
+        permission = SchemaPermission.objects.get(definition=definition, name="read")
+        permission.expression = "viewer - read"
+        with pytest.raises(SchemaError, match=r"rebac\.E016"):
+            permission.save()
+        permission.refresh_from_db()
+        assert permission.expression == name
+        assert decision() == (name == "authenticated")
+        other_builtin = "authenticated" if name == "anonymous" else "anonymous"
+        with pytest.raises(SchemaError, match=f"relation '{other_builtin}' collides"):
+            SchemaRelation.objects.create(
+                definition=definition, name=other_builtin, allowed_subjects=[{"type": "person"}]
+            )
+        assert not SchemaRelation.objects.filter(name=other_builtin).exists()
+        # A sound edit remains possible without first deleting the legacy row.
+        permission.expression = f"{name} + viewer"
+        permission.save()
+        permission.refresh_from_db()
+        assert permission.expression == f"{name} + viewer"
+        permission.expression = name
+        permission.save()
         issues = checks.run_checks(tags=["rebac"], databases=["default"])
         [error] = [issue for issue in issues if issue.id == "rebac.E029" and reason in issue.msg]
         assert "sync --force-overwrite --yes" in error.hint
@@ -155,6 +183,74 @@ def test_stored_builtin_relation_reports_error_but_remains_loadable(tmp_path, mo
             for issue in checks.run_checks(tags=["rebac"], databases=["default"])
             if issue.id in {"rebac.E029", "rebac.E031"}
         ]
+    finally:
+        reset_backend()
+
+
+@pytest.mark.contract("SCHEMA.E016", "SCHEMA.database-only-checks", "WRITE.migrate-storage")
+def test_stored_compile_error_does_not_block_repair_commands(tmp_path, monkeypatch):
+    source = tmp_path / "permissions.zed"
+    source.write_text(policy("viewer"))
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    try:
+        call_command("rebac", "sync", skip_checks=False, stdout=StringIO(), stderr=StringIO())
+        historical = ProjectState.from_apps(apps).apps.get_model("rebac", "SchemaPermission")
+        historical.objects.filter(name="read").update(expression="viewer - read")
+        reset_backend()
+        with pytest.raises(SystemCheckError, match=r"rebac\.E016"):
+            call_command("rebac", "check", skip_checks=False, stdout=StringIO(), stderr=StringIO())
+
+        configured = app_settings.REBAC_LOCAL_BACKEND_STORAGE
+        destination, other = (
+            (Relationship, RelationshipRegistry)
+            if configured == "denormalized"
+            else (RelationshipRegistry, Relationship)
+        )
+        other.objects.create(
+            resource_type="document",
+            resource_id="one",
+            relation="viewer",
+            subject_type="person",
+            subject_id="reader",
+        )
+        call_command(
+            "rebac",
+            "migrate-storage",
+            "--to",
+            configured,
+            skip_checks=False,
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        assert destination.objects.count() == other.objects.count() == 1
+        # Copying defers E016 only for its own lifetime, without changing policy.
+        assert any(
+            issue.id == "rebac.E016"
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        )
+        call_command(
+            "rebac",
+            "sync",
+            "--force-overwrite",
+            "--yes",
+            skip_checks=False,
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        reset_backend()
+        assert not any(
+            issue.id == "rebac.E016"
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        )
+        assert (
+            backend()
+            .check_access(
+                subject=SubjectRef.of("person", "reader"),
+                action="read",
+                resource=ObjectRef("document", "one"),
+            )
+            .allowed
+        )
     finally:
         reset_backend()
 

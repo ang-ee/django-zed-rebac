@@ -3162,7 +3162,7 @@ priority = "P2"
 notes = "DOC-LAG: ARCH:514 still describes it as 'the subjects of one relation on one resource'."
 
 [WRITE.migrate-storage]
-statement = "`rebac migrate-storage --to <layout> [--database alias]` refuses a non-empty destination unless --replace. Destination deletion, every copied batch and exact dst_after == src_count verification share one transaction; failure rolls back all changes. --dry-run writes nothing. Source rows remain until explicitly cleaned after a frozen-write cutover."
+statement = "`rebac migrate-storage --to <layout> [--database alias]` refuses a non-empty destination unless --replace. An empty source cannot replace a populated destination, even with --replace. Destination deletion, every copied batch and exact dst_after == src_count verification share one transaction; failure rolls back all changes. --dry-run writes nothing. Source rows remain until explicitly cleaned after a frozen-write cutover."
 source = "docs/ARCHITECTURE.md § Storage modes (Migration command); README.md § Highlights"
 surfaces = ["command"]
 oracle = "documented"
@@ -4068,7 +4068,7 @@ priority = "P2"
 notes = "DOC-LAG: docs/ZED.md still says cycles between apps are rejected at build time."
 
 [SCHEMA.builtin-names]
-statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4."
+statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4. Subsequent ORM edits must still compile and cannot introduce new collisions."
 source = "docs/ZED.md § Schema language quick reference (built-in actor terms)"
 surfaces = ["schema_api", "relationship_api"]
 oracle = "documented"
@@ -4549,7 +4549,7 @@ dimensions = ["database"]
 priority = "P1"
 
 [SCHEMA.E016]
-statement = "rebac.E016 (database check) is reported for a recursive component the compiler refuses."
+statement = "rebac.E016 (database check) is reported for a recursive component the compiler refuses. Sync and migrate-storage defer the stored E016 diagnostic so repair can run; sync validates the policy it publishes."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -4736,7 +4736,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.database-only-checks]
-statement = "E014, E015, E016 and the backing-path form of E018 run only as database checks (`check --database <alias>` and the checks migrate runs)."
+statement = "E014, E015, E016 and the backing-path form of E018 run only as database checks (`check --database <alias>`, migrate, and rebac subcommands for their selected or routed write alias)."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"

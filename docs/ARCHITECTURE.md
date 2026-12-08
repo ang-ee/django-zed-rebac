@@ -1125,7 +1125,9 @@ the complete copy and exact `dst_after == src_count` verification share one
 transaction on `--database` (default: the active relationship model's write
 alias). A failure rolls back the whole copy, including destination deletion.
 `--dry-run` reports counts without writes; a non-empty destination still requires
-`--replace`. An empty source with `--replace` empties the destination too.
+`--replace`. An empty source cannot replace a populated destination: the command
+refuses rather than deleting its grants. Intentional clearing uses the destination
+model's explicit `.objects.using(alias).all().delete()` instead.
 
 The source table is retained. After verifying the cutover and taking any required
 backup, remove only its rows through the Django ORM: for registry to denormalized,
@@ -1140,7 +1142,8 @@ when it is `None` they fall back to the relationship models' routed read/write
 aliases. Django 6.1 expands an omitted `run_checks` argument to every connection
 before invoking registered checks. Pass `databases=["default"]` or `check
 --database default` to limit that selection. REBAC commands explicitly pass their
-`--database` or routed write alias to Django's startup checks.
+`--database` or routed write alias to Django's startup checks, including
+database-tagged checks, as `migrate` does.
 An alias is inspected when the router permits the rebac app to migrate there or
 routes a relationship model there, matching the app-level rule used by E025 in
 0.42.3. `rebac.E031` refuses an empty configured relationship table beside a
@@ -1162,7 +1165,7 @@ migration models and raw SQL remain outside these runtime owners.
 configured layout may be stale or partial. Only it is read. `rebac.W005` warns
 that registry is removed in 1.0. Both hints describe a frozen-write cutover and
 `--replace` for a stale destination. The storage-copy command brackets E031/W022
-and stored E029 together because copying does not require the policy; unrelated
+and stored E029/E016 together because copying does not require the policy; unrelated
 checks still run. Repair storage first, then repair policy with `rebac sync`.
 
 **A storage choice only.** This is purely a `LocalBackend` optimisation; the
@@ -1792,7 +1795,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables lack NO PAD binary collations, or could not be checked. Defers while 0014 is pending on a migratable alias; otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
-| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
+| `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E026` and `E027` are reserved.) |
 | `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
 | `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
@@ -3411,6 +3414,8 @@ Relations named `anonymous` or `authenticated` collide with the engine's built-i
 subject references and are refused by schema validation, runtime installation
 and ORM writes. An already-stored collision remains loadable in 0.42.4 so runtime
 permission checks retain their previous behavior, but startup reports E029.
+Existing collisions do not disable compile validation of later ORM policy edits:
+an edit must still compile and cannot introduce another built-in collision.
 Delete or rename the colliding `SchemaRelation` rows and migrate their tuples,
 or correct the sources and run `rebac sync --force-overwrite --yes` after reviewing
 its scope: it overwrites admin-edited baseline rows and deletes every stale row
@@ -3507,7 +3512,9 @@ A refused component raises `SchemaError`, whose message ends with
 `(rebac.E016)`: when a permission is evaluated, and at the exit of the policy
 write that would publish it (see [Writes](#writes)), so a policy written
 through the owners never holds one. `rebac.E016` reports it as a system
-check. `rebac.compile.program.program_errors(schema)` returns the same
+check. Schema sync and storage copying defer the stored E016 diagnostic so their
+repair commands can run; sync still validates the policy it publishes.
+`rebac.compile.program.program_errors(schema)` returns the same
 diagnosis for a parsed schema.
 
 Where recursion falls back to nested SQL, statement size grows linearly with
@@ -3777,8 +3784,9 @@ locks it, creating it when absent, before it reads or writes policy rows.
 Each write publishes a fresh revision. When the outermost owner exits, the
 composed policy is validated once under that lock, so two changes that are
 each valid cannot combine into a refused one; a refusal raises `SchemaError`
-and rolls the transaction back. A policy that was already refused when the
-owner started is being repaired and is not validated again. Whether the
+and rolls the transaction back. A policy that already failed to load or compile
+when the owner started is being repaired and is not validated again. Existing
+built-in collisions do not waive compilation or admit new collisions. Whether the
 policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
 repaired while it disagrees with the models.

@@ -8,7 +8,7 @@ import pytest
 from django.apps import apps
 from django.core.checks import run_checks
 from django.core.management import call_command
-from django.db import DatabaseError, connection, models
+from django.db import DatabaseError, connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -273,7 +273,8 @@ def test_identity_collation_inspection_failure_has_no_repair():
 @pytest.mark.contract("SCHEMA.E025", "IDENT.case-sensitive", "SCHEMA.checks-pending-migrations")
 @pytest.mark.django_db(transaction=True, databases="__all__")
 @pytest.mark.parametrize("old_collation", ["utf8mb4_unicode_ci", "utf8mb4_bin"])
-def test_identity_collation_upgrade_and_check(old_collation, record_property, monkeypatch):
+@pytest.mark.usefixtures("supported_startup_models")
+def test_identity_collation_upgrade_and_check(old_collation, record_property):
     """A checks-enabled upgrade repairs CI and PAD SPACE stores; no DDL elsewhere."""
     owned = {
         "Relationship": (
@@ -364,16 +365,8 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property, mo
         # The app rule allows repair even when model-level rules deny it.
         with override_settings(DATABASE_ROUTERS=[AppMigrations()]):
             assert not identity_errors()
-            with monkeypatch.context() as fixture:
-                if not connection.features.supports_on_delete_db_default:
-                    # As in the schema-repair spec, give the unrelated negative
-                    # write-gate fixture a valid declaration for startup checks.
-                    field = apps.get_model("spec_app", "WriteDBPost")._meta.get_field("defaulted")
-                    fixture.setattr(field.remote_field, "on_delete", models.DB_SET_NULL)
-                with connection.execute_wrapper(record):
-                    call_command(
-                        "migrate", "rebac", database="default", skip_checks=False, verbosity=0
-                    )
+            with connection.execute_wrapper(record):
+                call_command("migrate", "rebac", database="default", skip_checks=False, verbosity=0)
         assert not identity_errors()
         repair_pending = False
         state = MigrationExecutor(connection).loader.project_state(after)
