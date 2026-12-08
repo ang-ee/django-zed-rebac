@@ -24,6 +24,7 @@ from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
 from .schema.ast import Definition
+from .schema.identifiers import identifier_warnings
 from .schema.sources import InstalledSources, declared_relations
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ type _Check = Callable[..., list[checks.CheckMessage]]
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
 # Only sync may defer the stored-policy error; source validation still runs.
 _repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
+# The copy command must remain usable to repair a layout mismatch.
+_migrating_storage: ContextVar[bool] = ContextVar("rebac_migrating_storage", default=False)
 
 
 def _register(*tags: str, ids: tuple[str, ...]) -> Callable[[_Check], _Check]:
@@ -84,7 +87,7 @@ def _type_hint(entry: _WronglyTyped) -> str:
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
 
 
-@_register(ids=("rebac.E029",))
+@_register(ids=("rebac.E029", "rebac.W023"))
 def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     """E029: installed schema sources do not form a valid effective schema.
 
@@ -93,8 +96,9 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
     Stored policy is checked once here; dependent checks defer a refused schema.
     """
     issues: list[checks.CheckMessage] = []
+    installed = InstalledSources()
     try:
-        for refusal in InstalledSources().refusals():
+        for refusal in installed.refusals():
             messages = refusal.errors or (
                 str(refusal.cause)
                 if refusal.cause is not None
@@ -106,8 +110,23 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             )
     except OSError as error:
         issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
-    if not _repairing_schema.get():
-        _schema_for_checks(issues)
+    schemas = [source.schema for source in installed.sources]
+    # Sync may repair a refused stored schema, but compatible legacy names in
+    # stored policy should still warn, including a source-less sync --check.
+    stored = _schema_for_checks(None if _repairing_schema.get() else issues)
+    if stored is not None:
+        schemas.append(stored)
+    issues.extend(
+        checks.Warning(
+            message,
+            hint="Rename policy and stored relationship references together before a future "
+            "version refuses these names; 0.42.4 keeps accepting legacy identifiers.",
+            id="rebac.W023",
+        )
+        for message in sorted(
+            {message for schema in schemas for message in identifier_warnings(schema)}
+        )
+    )
     return issues
 
 
@@ -207,7 +226,7 @@ def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schem
         return None
 
 
-@_register(ids=("rebac.E001", "rebac.E006", "rebac.W005"))
+@_register(ids=("rebac.E001", "rebac.E006", "rebac.E031", "rebac.W005", "rebac.W022"))
 def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     issues: list[checks.CheckMessage] = []
     backend = app_settings.REBAC_BACKEND
@@ -228,25 +247,82 @@ def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks
                 id="rebac.E006",
             )
         )
-    elif backend == "local" and app_settings.REBAC_LOCAL_BACKEND_STORAGE == "denormalized":
-        issues.append(
-            checks.Warning(
-                "REBAC_LOCAL_BACKEND_STORAGE='denormalized' — the registry "
-                "shape ships a 5-10x index density gain and "
-                "FK-CASCADE cleanup for deleted Django rows. Consider migrating via "
-                "`python manage.py rebac migrate-storage --to registry`.",
-                id="rebac.W005",
-                hint=(
-                    "Run `python manage.py rebac migrate-storage --to "
-                    "registry --dry-run` first to see the row count, then "
-                    "without --dry-run to perform the copy. Flip "
-                    "REBAC_LOCAL_BACKEND_STORAGE='registry' once the copy "
-                    "completes. Set REBAC_LOCAL_BACKEND_STORAGE='registry' "
-                    "in this settings file (or silence this warning with "
-                    "SILENCED_SYSTEM_CHECKS = ['rebac.W005'])."
-                ),
+    elif backend == "local":
+        layout = app_settings.REBAC_LOCAL_BACKEND_STORAGE
+        if layout == "registry":
+            issues.append(
+                checks.Warning(
+                    "REBAC_LOCAL_BACKEND_STORAGE='registry' is deprecated and will be "
+                    "removed in 1.0.",
+                    id="rebac.W005",
+                    hint=(
+                        "Run `python manage.py rebac migrate-storage --to denormalized`, "
+                        "then set REBAC_LOCAL_BACKEND_STORAGE='denormalized'."
+                    ),
+                )
             )
+        if not _migrating_storage.get():
+            issues.extend(_check_storage_rows(layout))
+    return issues
+
+
+def _check_storage_rows(layout: str) -> list[checks.CheckMessage]:
+    """Probe each migrated store, never count or join its relationship rows."""
+    from django.db import connections, router
+    from django.db.migrations.executor import MigrationExecutor
+
+    from .models import Relationship, RelationshipRegistry
+
+    tables: dict[str, type[Relationship] | type[RelationshipRegistry]] = {
+        "denormalized": Relationship,
+        "registry": RelationshipRegistry,
+    }
+    other = "registry" if layout == "denormalized" else "denormalized"
+    issues: list[checks.CheckMessage] = []
+    for alias in sorted(connections):
+        if not router.allow_migrate(alias, "rebac"):
+            continue
+        try:
+            executor = MigrationExecutor(connections[alias])
+            if executor.migration_plan(executor.loader.graph.leaf_nodes("rebac")):
+                continue
+            selected = tables[layout].objects.using(alias).exists()
+            alternate = tables[other].objects.using(alias).exists()
+        except (DatabaseError, RuntimeError) as exc:
+            logging.getLogger("rebac.checks").debug(
+                "Storage layout check skipped on %s: tables unavailable (%s)", alias, exc
+            )
+            continue
+        if not alternate:
+            continue
+        counts = (
+            f"Database {alias!r}: {layout} ({tables[layout]._meta.db_table}) has "
+            f"{'at least 1' if selected else '0'} relationship rows; "
+            f"{other} ({tables[other]._meta.db_table}) has at least 1 relationship rows."
         )
+        if selected:
+            issues.append(
+                checks.Warning(
+                    counts,
+                    hint=(
+                        "Both storage layouts hold data. Verify the configured layout and "
+                        "migration completion before removing a retained source copy; "
+                        "only the configured layout is read."
+                    ),
+                    id="rebac.W022",
+                )
+            )
+        else:
+            issues.append(
+                checks.Error(
+                    counts,
+                    hint=(
+                        f"Pin REBAC_LOCAL_BACKEND_STORAGE={other!r} to use the stored data, "
+                        f"or run `python manage.py rebac migrate-storage --to {layout}`."
+                    ),
+                    id="rebac.E031",
+                )
+            )
     return issues
 
 

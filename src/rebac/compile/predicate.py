@@ -1229,6 +1229,11 @@ class Compiler:
             # the field name converts every list entry as a plain value and
             # refuses an expression.
             ancestors = Q(In(F(target), chain))
+            if parent.target_field.null:
+                # NULL never equals an entry in the ancestor IN list. Keep
+                # this row's base, keyed by identity, without matching other
+                # rows whose nullable target also happens to be NULL.
+                ancestors |= Q(**{identity: OuterRef(identity), f"{target}__isnull": True})
             inherits = Q(Exists(source.filter(ancestors).filter(base_row)))
         # A profile can erase every grant, but not the undecided frontier.
         if bound is Bound.UPPER and depth_possible:
@@ -1682,9 +1687,8 @@ class Compiler:
                                         == path.get(_HOPS, 0)
                                     )
                                 )
-                                # The ordinary compiler may flatten recursion
-                                # (_flat_self_fk) and deny a row the opened arm
-                                # admits. Opening it would break on <= off.
+                                # Keep recursive aliases at the ordinary bounded
+                                # compiler; reach selection does not open them.
                                 and key not in self.program.recursive
                                 and (named := self.schema.get_permission(*key)) is not None
                             ):

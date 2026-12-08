@@ -17,7 +17,7 @@ from spec.scenarios.examples import TRANSITIVE_WILDCARD
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [
-    pytest.mark.django_db(transaction=True),
+    pytest.mark.django_db(transaction=True, databases="__all__"),
     pytest.mark.spicedb,
     pytest.mark.contract("SCHEMA.spicedb-accepts-same", "SCHEMA.build-zed"),
 ]

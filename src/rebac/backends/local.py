@@ -102,12 +102,16 @@ def _enforced_schema_errors(schema: Schema) -> list[str]:
     from ..schema.parser import (
         _caveat_identifier_errors,
         backing_errors,
+        builtin_relation_errors,
         subject_relation_errors,
         wildcard_arrow_errors,
     )
 
     errors = (
-        backing_errors(schema) + subject_relation_errors(schema) + wildcard_arrow_errors(schema)
+        backing_errors(schema)
+        + builtin_relation_errors(schema)
+        + subject_relation_errors(schema)
+        + wildcard_arrow_errors(schema)
     )
     for caveat in schema.caveats:
         errors.extend(

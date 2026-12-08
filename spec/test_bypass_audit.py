@@ -288,6 +288,7 @@ def test_default_off_and_statement_counts(record_property):
 
 @pytest.mark.contract("AUDIT.bypass-setting-type")
 @pytest.mark.parametrize("malformed", ["False", 0, None])
+@pytest.mark.django_db(transaction=True, databases="__all__")
 def test_malformed_setting_reads_on_and_reports_e028(malformed):
     with override_settings(REBAC_AUDIT_BYPASSES=malformed), actor_context(ORIGIN):
         issues = run_checks(tags=["rebac"], databases=["default"])

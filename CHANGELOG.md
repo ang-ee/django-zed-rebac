@@ -13,6 +13,46 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   0.42.1 introduced this statement shape. Keep MySQL deployments on 0.42.0
   until the fix ships.
 
+## [0.42.4] — 2026-12-08
+
+### Fixed
+
+- Startup reports `rebac.E031` when the configured relationship table is empty
+  and the other layout holds rows, on each alias where rebac may migrate.
+  Diagnostics use one existence query per table (0 / at least 1 rows), defer
+  pending rebac migrations and unavailable stores, and give both remedies:
+  pin the populated layout or run `rebac migrate-storage --to <configured>`.
+  The copy command remains usable with startup checks enabled. Two populated
+  tables emit `rebac.W022`, allowing a source copy retained after migration.
+- `rebac.W005` now warns for registry storage, which is removed in 1.0.
+  Denormalized remains the default and recommended layout. Run
+  `rebac migrate-storage --to denormalized`, then change the setting. This
+  supersedes the older registry recommendations and index-density claims below.
+- A self foreign key to a nullable unique `to_field` retains the row's own
+  permission base when its target is NULL (#106). Scoped list reads agree with
+  point checks and SpiceDB for constant and direct grants, with and without
+  parents, both outside and inside an evaluator scope.
+- `rebac.W023` warns when installed or stored policy identifiers break SpiceDB
+  1.57.1's naming rules, naming each identifier and its broken rule. It also
+  appears in `rebac check` and `rebac sync --check`. The parser keeps accepting
+  names accepted in 0.42.3, including `hr/employee`; syntax and reserved words
+  already refused stay refused. Caveats retain their distinct naming rules.
+- Schema validation, runtime installation and stored-schema loading refuse
+  relation names that collide with built-in subject references (`anonymous`,
+  `authenticated`). Such a relation could change the meaning of a permission
+  expression; the validation error identifies the collision.
+
+### Upgrading
+
+`rebac.W023` does not stop existing local policies or rename their data.
+SpiceDB will refuse these names in an exported schema. Before a future version
+refuses them, rename the declarations and references and migrate stored
+relationship type/relation names together, including subject references.
+For example, changing `hr/employee` to a conforming name requires a data
+migration, not just a policy-file edit. Resolve built-in relation-name collisions
+before upgrading: rename the relation and its tuples and review every expression
+that used the name, since it previously selected the built-in actor test.
+
 ## [0.42.2] — 2026-12-06
 
 ### Added
@@ -683,8 +723,7 @@ denied is as in 0.39.0, and no message text changes.
   headers are optional and nothing reads them, where `docs/ZED.md` called them required; `AGENTS.md` no longer
   points at `swapper`. The `chain_resolvers` docstring said `ActorMiddleware` raises `NoActorResolvedError`;
   it installs no actor, and the first scoped read raises `MissingActorError`.
-- **The `rebac.W005` row names the roadmap's proposal** (one storage layout, the denormalized one) beside its
-  recommendation of the registry layout.
+- **The `rebac.W005` row named the roadmap's proposal** beside the then-current registry recommendation. Superseded by 0.42.4: registry is deprecated; migrate to denormalized.
 - **Deletes of third-party tracked models.** The writes section said they are not gated. The row's own
   delete is not; the delete is refused for what it reaches: each resource row deleted with it is checked for
   `delete`, and each row whose watched foreign key it sets to NULL is gated as a write of that column.
@@ -4445,34 +4484,35 @@ adapter for GraphQL-over-WebSocket subscriptions (proposal 0002).
   (default `"django.contrib.auth.middleware.AuthenticationMiddleware"`)
   lets frameworks that replace Django's stock auth middleware tell
   rebac's `E003` / `E004` order checks which path to look for.
-- Parser now accepts top-level keywords (`use`, `relation`,
-  `permission`, etc.) as relation and permission names — `permission
-  use = owner` parses cleanly, matching SpiceDB's own grammar.
+- Parser accepted top-level keywords as relation and permission names.
+  Corrected in 0.42.4: `use` is legal, but SpiceDB reserves `relation`,
+  `permission`, `definition`, `caveat`, `nil` and `with`.
 
 ### Added — proposal 0001 (registry storage shape)
 
 - **`REBAC_LOCAL_BACKEND_STORAGE = "denormalized" | "registry"`** —
   selects between the historical four-CharField shape (default in
   0.3.x) and a new `RelationshipRegistry` shape with two integer FKs
-  into a shared `RebacResource` table. ~5-10× index-density gain on
-  the hot path plus FK-CASCADE cleanup when the backing Django row
-  is deleted.
+  into a shared `RebacResource` table, with FK-CASCADE cleanup when the
+  backing Django row is deleted. The index-density rationale from this release
+  is superseded by 0.42.4: use denormalized storage.
 - New models `rebac.models.RebacResource`,
   `rebac.models.RelationshipRegistry`, manager
   `RelationshipRegistryManager` (string-kwarg translation), helper
   `rebac.models.active_relationship_model()`.
 - New management subcommand `python manage.py rebac migrate-storage
   --to registry [--from denormalized] [--batch N] [--dry-run]`.
-  Bidirectional, idempotent, parity-checked.
+  Bidirectional, idempotent, parity-checked. For current migration guidance,
+  use `--to denormalized` (0.42.4).
 - New settings: `REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE` (default
   `5000`).
 - New system checks: `rebac.E006` (invalid storage value),
-  `rebac.W005` (migrate-to-registry recommendation when on
+  `rebac.W005` (historically a migrate-to-registry recommendation, reversed in 0.42.4, when on
   `denormalized`).
 - Cascade signal handler `_rebac_cascade_resource` (registry mode
   only).
-- Registry storage remains opt-in in 0.7.0; any default flip or
-  denormalized-path removal is deferred to a future minor release.
+- Registry storage was opt-in in 0.7.0. The current roadmap retains
+  denormalized and removes registry in 1.0.
 
 ### Added — proposal 0002 (evaluator + Zookie freshness + Strawberry/Channels)
 

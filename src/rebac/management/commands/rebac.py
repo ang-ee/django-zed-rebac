@@ -7,7 +7,7 @@ python manage.py rebac sync --prune-stale --yes # retire removed package policy
 python manage.py rebac check                    # validate without writes
 python manage.py rebac build-zed                # emit effective.zed
 python manage.py rebac explain <type>.<perm>    # print compiled expression
-python manage.py rebac migrate-storage --to registry   # registry-storage cutover
+python manage.py rebac migrate-storage --to denormalized   # recommended storage cutover
 python manage.py rebac grant storage/role:viewer auth/user:42
 python manage.py rebac revoke storage/role:viewer auth/user:42
 python manage.py rebac relationships --resource storage/role:viewer
@@ -461,18 +461,28 @@ class Command(BaseCommand):
         if options.get("cmd") == "unset-ids":
             # The finder is for an upgrade in progress, which a check error can be part of.
             options["skip_checks"] = True
-        if options.get("cmd") == "sync":
-            from ...checks import _repairing_schema
+        if options.get("cmd") in {"sync", "migrate-storage"}:
+            from ...checks import _migrating_storage, _repairing_schema
 
-            token = _repairing_schema.set(True)
+            repairing = _repairing_schema if options["cmd"] == "sync" else _migrating_storage
+            token = repairing.set(True)
             try:
                 return super().execute(*args, **options)
             finally:
-                _repairing_schema.reset(token)
+                repairing.reset(token)
         return super().execute(*args, **options)
 
     def handle(self, *args: Any, **options: Any) -> None:
         cmd = options["cmd"]
+        if options.get("skip_checks") and (cmd == "check" or (cmd == "sync" and options["check"])):
+            # call_command skips startup checks by default. These inspection
+            # commands still report export compatibility, without reporting it
+            # twice when Django has already run the ordinary system checks.
+            from ...checks import check_schema_sources
+
+            for issue in check_schema_sources():
+                if issue.id == "rebac.W023" and not issue.is_silenced():
+                    self.stderr.write(self.style.WARNING(str(issue)))
         if cmd == "sync":
             self._handle_sync(options)
         elif cmd == "check":
