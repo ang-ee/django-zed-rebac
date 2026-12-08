@@ -1,7 +1,7 @@
-.PHONY: install-dev lint format-check typecheck quality check ci spec spec-ci \
+.PHONY: install-dev lint format-check typecheck quality check ci spec spec-ci spec-mysql \
 	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope bench-cost \
 	test-schema-vendors test-typing spicedb-up pg-up pg-down \
-	require-postgres require-docker require-vendor-drivers
+	require-postgres require-mysql require-docker require-vendor-drivers
 
 # The specification suite's root, in one place.
 SPEC_ROOT ?= spec/
@@ -45,6 +45,9 @@ spec:
 	@case "$(SPEC_WORKERS)" in 1|2|3|4) ;; *) echo "SPEC_WORKERS must be 1..4" >&2; exit 1;; esac
 	$(SPEC_PYTEST) -n $(SPEC_WORKERS) --dist worksteal --randomly-seed=$(SPEC_SEED) $(ARGS)
 
+spec-mysql: require-mysql
+	REBAC_SPEC_VENDOR=mysql $(MAKE) spec ARGS="$(ARGS)"
+
 # Reproduce one CI shard. Split input stays fixed across all shards.
 spec-ci:
 	uv run --no-sync python .github/workflows/run-spec.py run --config $(SPEC_CONFIG) --shard $(SPEC_SHARD) --profile $(SPEC_PROFILE) $(ARGS)
@@ -66,7 +69,7 @@ test-pg: require-postgres
 
 # Exactly the nightly configurations and retained suites, sequentially.
 # Requires an installed Python 3.14.10 (or SPEC_SQLITE354_PYTHON) for SQLite 3.54.
-test-release: require-postgres
+test-release: require-postgres require-mysql
 	uv run --no-sync python .github/workflows/run-spec.py release $(ARGS)
 
 # Scale includes the small plan cases and the limitation-manifest checks too.
@@ -146,6 +149,16 @@ require-postgres:
 	fi
 	@uv run --no-sync python -c 'import psycopg' 2>/dev/null || { \
 		echo "psycopg is not installed: uv sync --group postgres (keeps the dev group and extras)" >&2; \
+		exit 1; \
+	}
+
+require-mysql:
+	@if [ -z "$$REBAC_TEST_MYSQL_URL" ]; then \
+		echo "REBAC_TEST_MYSQL_URL is not set. Export the URL of a running MySQL 8.4 server." >&2; \
+		exit 1; \
+	fi
+	@uv run --no-sync python -c 'import MySQLdb' 2>/dev/null || { \
+		echo "mysqlclient is not installed: install libmysqlclient and pkg-config, then uv sync --group mysql" >&2; \
 		exit 1; \
 	}
 

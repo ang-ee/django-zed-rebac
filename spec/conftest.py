@@ -187,7 +187,7 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
         for database in settings.DATABASES.values():
-            if database["ENGINE"] == "django.db.backends.postgresql":
+            if database["ENGINE"] in {"django.db.backends.postgresql", "django.db.backends.mysql"}:
                 name = database["TEST"]["NAME"]
                 database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
 

@@ -846,7 +846,11 @@ def test_actor_move_with_three_expression_columns_fits_parameter_budget(policy, 
         if "spec_app_treenode" in sql:
             if sql.startswith("UPDATE"):
                 updates.append(len(params or ()))
-            elif updates and sql.startswith("SELECT") and '"parent_id" IN' in sql:
+            elif (
+                updates
+                and sql.startswith("SELECT")
+                and f"{connection.ops.quote_name('parent_id')} IN" in sql
+            ):
                 children.append(sql)
         return execute(sql, params, many, context)
 

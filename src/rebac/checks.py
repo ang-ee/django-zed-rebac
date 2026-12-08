@@ -6,7 +6,7 @@ import functools
 import logging
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from django.core import checks
 from django.db.utils import DatabaseError
@@ -556,9 +556,10 @@ def check_field_backed_relations(
     )
     from .resources import model_resource_type
 
+    issues: list[checks.CheckMessage] = []
     schema = _schema_for_checks()
     if schema is None:
-        return []
+        return issues
 
     def backing_errors(definition: Any, relation: Any) -> list[str]:
         return [
@@ -568,7 +569,6 @@ def check_field_backed_relations(
             *lineage_backing_model_errors(definition, relation),
         ]
 
-    issues: list[checks.CheckMessage] = []
     unresolved = {
         (definition.resource_type, relation.name): errors
         for definition in schema.definitions
@@ -795,6 +795,140 @@ def _behind_the_code(
         logging.getLogger("rebac.checks").debug("Managed records unavailable (%s)", exc)
         return {}
     return behind
+
+
+@_register(ids=("rebac.E025",))
+def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """E025: owned MySQL identities need binary comparisons with NO PAD."""
+    from django.db import connections, models, router
+    from django.db.migrations.recorder import MigrationRecorder
+
+    from ._identity_collation import binary_collation, padding_by_collation
+    from .models import RebacResource, Relationship, RelationshipRegistry
+    from .models.relationship import WIRE_IDENTITY_FIELDS
+
+    if app_settings.REBAC_BACKEND != "local":
+        return []  # E001 owns invalid backend selection.
+    owned = {
+        model: tuple(
+            field for field in model._meta.local_fields if field.name in WIRE_IDENTITY_FIELDS
+        )
+        for model in (Relationship, RelationshipRegistry, RebacResource)
+    }
+    routed = {model: {router.db_for_read(model), router.db_for_write(model)} for model in owned}
+    databases = kwargs.get("databases")
+    aliases = databases if databases is not None else set().union(*routed.values())
+    issues: list[checks.CheckMessage] = []
+    for alias in sorted(aliases):
+        connection = connections[alias]
+        if connection.vendor != "mysql":
+            continue
+        # RunPython and 0014 use this same app-level rule, without model hints.
+        migratable = router.allow_migrate(alias, "rebac")
+        models_here = {
+            model: fields for model, fields in owned.items() if migratable or alias in routed[model]
+        }
+        if not models_here:
+            continue
+        verification = f"Verify with manage.py check --database {alias}."
+        try:
+            if (
+                migratable
+                and ("rebac", "0014_mysql_identity_collations")
+                not in MigrationRecorder(connection).applied_migrations()
+            ):
+                logging.getLogger("rebac.checks").debug(
+                    "%s: E025 deferred until REBAC migration 0014 is applied", alias
+                )
+                continue
+            tables = connection.introspection.table_names()
+            present = {
+                model: fields
+                for model, fields in models_here.items()
+                if model._meta.db_table in tables
+            }
+            if not present:
+                continue
+            observed = {}
+            for model, fields in present.items():
+                # Django's MySQL introspection omits inherited collations.
+                # This aggregate asks for each column's actual collation even
+                # on an empty table, without scanning any relationship rows.
+                collations = (
+                    model._base_manager.using(alias)
+                    .filter(pk__isnull=True)
+                    .aggregate(
+                        **{
+                            field.name: models.Func(
+                                models.Max(field.name),
+                                function="COLLATION",
+                                output_field=models.CharField(),
+                            )
+                            for field in fields
+                        }
+                    )
+                )
+                observed[model] = collations
+            actual_names = {actual for columns in observed.values() for actual in columns.values()}
+            if any(not isinstance(actual, str) for actual in actual_names):
+                raise DatabaseError("An identity column's collation could not be determined")
+            padding = padding_by_collation(connection, actual_names)
+            failing = {
+                model: [
+                    field
+                    for field in fields
+                    if not (
+                        (
+                            observed[model][field.name] == "binary"
+                            or observed[model][field.name].endswith("_bin")
+                        )
+                        and padding[observed[model][field.name]] == "NO PAD"
+                    )
+                ]
+                for model, fields in present.items()
+            }
+            # Only confirmed unsafe columns need repair. Finish inspection
+            # before constructing any DDL, so check failures never suggest it.
+            qn = connection.ops.quote_name
+            collation = binary_collation(connection)
+            statements = []
+            for model, bad_fields in failing.items():
+                if bad_fields:
+                    clauses = ", ".join(
+                        f"MODIFY {qn(cast(str, field.column))} {field.db_type(connection)} "
+                        f"NOT NULL COLLATE {collation}"
+                        for field in bad_fields
+                    )
+                    statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
+            hint = (
+                "0014 is already recorded; restore the columns: "
+                if migratable
+                else "Migrations cannot reach this alias; apply where its schema is managed: "
+            )
+            hint += " ".join(statements)
+            hint += f" These statements copy each affected table and block writes. {verification}"
+            alias_issues = [
+                checks.Error(
+                    f"{alias}: {model._meta.db_table}.{field.name} uses collation "
+                    f"{observed[model][field.name]!r} ({padding[observed[model][field.name]]}); "
+                    "wire identities require NO PAD binary comparisons.",
+                    hint=hint,
+                    id="rebac.E025",
+                )
+                for model, bad_fields in failing.items()
+                for field in bad_fields
+            ]
+        except DatabaseError as exc:
+            issues.append(
+                checks.Error(
+                    f"{alias}: identity collations could not be checked: {exc}",
+                    hint=f"Resolve the database inspection error, then retry. {verification}",
+                    id="rebac.E025",
+                )
+            )
+        else:
+            issues.extend(alias_issues)
+    return issues
 
 
 def _attribute_collation_warnings(schema: Any) -> list[checks.CheckMessage]:

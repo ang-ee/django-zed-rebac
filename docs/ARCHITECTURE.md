@@ -1420,7 +1420,42 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-The write owner first locks all existing tuples in binary wire-identity order,
+**Identity collations.** Wire type, id and relation spellings are sensitive to
+case, accents and trailing spaces in both layouts: `CaseX`, `casex` and
+`CaseX ` identify different resources and subjects. Migration 0014 changes the
+six wire identity columns on `Relationship`, `relation` and
+`optional_subject_relation` on `RelationshipRegistry`, and `resource_type` and
+`resource_id` on `RebacResource` to `utf8mb4_0900_bin` on MySQL or
+`utf8mb4_nopad_bin` on MariaDB. These are NO PAD binary collations. It issues
+one combined `ALTER TABLE` per table, using historical field types, and changes
+no model/migration state. Other vendors are unchanged; reversing it retains
+the collations. Each MySQL collation change copies the table and blocks writes;
+see the [0.42.3 upgrade instructions](../CHANGELOG.md#0423--2026-12-08) for the
+three statements, maintenance planning and applying them with an online
+schema-change tool.
+
+`rebac.E025` checks actual column collations, even without a stored policy.
+It reads each distinct collation's character set from
+`information_schema.COLLATIONS`, then asks the server whether `'a'` equals
+`'a '` under that collation. Both strings are converted to its character set;
+character-set and collation identifiers are quoted. The same comparison is
+used on MySQL and MariaDB: inequality means NO PAD. Only NO PAD binary
+collations pass. MariaDB remains untested. Requested database aliases are checked
+only for models routed there for reads/writes or whose rebac app can migrate
+there. With no explicit aliases, the check selects the routed read/write
+aliases. Both E025 and 0014 use `router.allow_migrate(alias, "rebac")`, without
+model hints. On a migratable alias E025 defers while 0014 is pending, so plain
+`manage.py migrate rebac --database <alias>` runs with startup checks enabled.
+Missing tables await their initial migration. Once 0014 is recorded, or on an
+alias migrations cannot reach, unsafe columns produce E025 with exact repair
+statements to apply where the schema is managed: one ALTER per affected table,
+covering only its unsafe identity columns. Inspection must finish before any
+repair statements are suggested; a database inspection error gives a retry
+hint without DDL. Verify with `manage.py check --database <alias>`.
+Consumer-owned text columns still follow
+the W009 collation rule.
+
+On PostgreSQL, the write owner first locks all existing tuples in binary wire-identity order,
 in batches of at most 100, before any insert or registry upsert. Each batch
 selects bounded native rows through complete-key probes and orders their stored
 wire identities under the same binary collation as cleanup and revoke. On
@@ -1429,7 +1464,17 @@ primary-key row locks; the limit prevents locking projections from moving below
 the sort. A flat primary-key membership selection can still scan the entire
 outer relationship table at zero estimates, so it cannot own this lock pass. This
 serializes overlapping batches even when a new tuple sorts before their shared
-existing row. SQLite has no row locks and omits this lock-only pass.
+existing row. SQLite has no row locks and omits this lock-only pass. MySQL and
+MariaDB use the same ordered capture, but InnoDB locks in scan order before a
+possible filesort: binary lock acquisition order is guaranteed only on PostgreSQL.
+Applications on InnoDB must retry transactions chosen as deadlock victims.
+With InnoDB deadlock detection enabled (the default), a two-writer
+TOUCH/delete race selects at most one transaction as a deadlock
+victim (error 1213); its relationship and audit writes roll back together.
+Retry the unit of work against current state. A final delete converges to no
+relationships and one revoke per removed tuple, without duplicate victim audits.
+Django's default READ COMMITTED avoids gap locks; REPEATABLE READ can also lock
+gaps for absent identities.
 After registry upserts, the per-tuple read runs again: it must see tuples another
 writer committed while the initial pass waited. Stored before-values come from
 this read. For an already locked tuple, its transaction-local primary key gives
@@ -1443,7 +1488,16 @@ comparison but excludes partial read/FK index ranges. `LIMIT 1` is load-bearing:
 PostgreSQL estimates row-range selectivity from the length prefix, so the limit
 makes the complete capture index attractive over a broad bitmap walk.
 Migration 0013 adds the capture indexes while retaining existing uniqueness and
-read/FK indexes. SQLite uses complete unique-key equalities instead.
+read/FK indexes. SQLite uses complete unique-key equalities instead. On databases
+where Django's `allow_sliced_subqueries_with_in` is false (MySQL and MariaDB),
+complete unique-key probes used in `IN` omit the redundant limit; this also
+applies to registry endpoint membership probes. Scalar equality probes retain
+their slice, which MySQL permits in scalar comparisons. This avoids error 1235
+without changing PostgreSQL or SQLite statements. MariaDB uses its binary collation and omits unsupported
+`FOR UPDATE OF`; it is not tested in CI.
+MySQL identity captures select disjunctions of complete native unique keys;
+point probes use those same equalities. This avoids self-subquery scans of
+unrelated relationship rows, without promising binary lock acquisition order.
 The owner prepares the resolved columns, bounds and ordering once per operation
 or batch, then binds fresh keys. It retains transaction-local identity keys,
 never row metadata or compiled SQL.
@@ -1737,6 +1791,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
+| `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables lack NO PAD binary collations, or could not be checked. Defers while 0014 is pending on a migratable alias; otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E025` to `E027` are reserved.) |
 | `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
@@ -1760,7 +1815,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
 | `rebac.W101` | Retired | Not reused. |
 
-`rebac.E025` to `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
+`rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
 
 `rebac.E014`, `rebac.E015`, `rebac.E016` and the backing-path form of
 `rebac.E018` read the stored schema, so they run only as database checks:
@@ -2573,6 +2628,13 @@ REBAC queryset serialization still strips authority as described under the
 manager surface. Django's Query-class swaps for `update()`/`delete()` drop the
 sharing opt-in; write statements retain nested definitions.
 
+On databases without `update_can_self_select`, an inline permission scope
+inside UPDATE or DELETE selects from a distinct id-set CTE. Django compiles
+both the projection and its selection; DISTINCT prevents MySQL from merging
+the target-table read into the write (error 1093). The same boundary remains
+when wide statements write their id sets in place. PostgreSQL and SQLite
+retain their existing scope statements.
+
 Execution ownership covers plain `Query` roots and django-cte JIT mixtures of
 them. It does not rebase arbitrary custom Query subclasses, or detect a custom
 plain manager that embeds only a `queryset_filter()` predicate. If consumer code
@@ -2601,7 +2663,15 @@ set; its recursive helper stays inside that definition. Correlated recursive
 helpers stay at their original boundary. Existing application CTEs follow the
 collected id sets in the outer prefix, with positional parameters in that order.
 
-**Id sets written in place on SQLite 3.54 and later.** SQLite 3.54 copies a CTE
+**Id sets written in place on SQLite 3.54 and later, and MySQL.** MySQL 8.4.13
+also refuses wide CTE expansions (error 4169). The same bounded assembly owner
+writes their Django-compiled bodies in place, with MySQL's identifier quoting;
+policy fences read the generation table directly. PostgreSQL and older SQLite
+keep their existing statements.
+The 900/8,000-cursor and 2 MB thresholds below are calibrated for SQLite;
+their use on MySQL is verified by the specification, not a measurement of
+MySQL's expansion ceiling.
+SQLite 3.54 copies a CTE
 at every FROM item that names it, and refuses a statement (`VIEWs and/or
 subqueries nested too deep`) when the cursors it has allocated reach
 `SQLITE_LIMIT_EXPR_DEPTH` as it resolves a CTE's name: 1,000 on a standard
@@ -2620,9 +2690,10 @@ statement's root, or alone the scope of a write and each scope under a root
 that does not share id sets. A second binding of sets the statement already
 names (another actor's scope in the same statement) is written in place at any
 size, because the statement around it cannot be rewritten once a nested `WITH`
-defines its names again. A statement under 900, every statement on an older
-SQLite and every statement on another database keep their text. The statement
-stays as it is written, for SQLite to refuse, past 8,000 cursors or 2,000,000
+defines its names again. A statement under 900 keeps its CTEs unless it is a
+second binding. Older SQLite and databases other than MySQL retain their
+existing assembly. The statement stays as it is written, for the database to
+refuse, past 8,000 cursors or 2,000,000
 characters in place: each copy of a set repeats its cursors and its text, and
 SQLite takes seconds and half a gigabyte to prepare 12,000 cursors written this
 way. A recursive helper keeps its name in either form. Compiling opens no
@@ -3366,6 +3437,11 @@ table expressions built with `django-cte` where the columns allow it: a
 finite CTE that carries its depth for a lower-bound path or tuple closure, and
 a fixed-point CTE for stored subject sets. The CTEs are Django querysets; no
 SQL is written by hand.
+On MySQL (excluding MariaDB), their construction owner adds the optimizer hint
+`/*+ SET_VAR(cte_max_recursion_depth = 4294967295) */` to the compiled SELECT.
+This statement-local cap permits the library's fixed-point and depth-column
+termination rules to decide when recursion ends; it changes no session or server
+setting. PostgreSQL and SQLite keep byte-identical SQL.
 
 A cycle of permissions that refer to each other at the same object, without
 an arrow or a subject set, is not recursion in this sense. It is resolved
@@ -5456,7 +5532,7 @@ The supported runtime remains Python 3.14 × Django 6.1 (`pyproject.toml`).
 
 | Dimension | Values |
 |---|---|
-| Vendor | SQLite, PostgreSQL 16 |
+| Vendor | SQLite, PostgreSQL 16, MySQL 8.4 |
 | PostgreSQL binding | client; server with `prepare_threshold=0` |
 | Relationship layout | denormalized, registry |
 | Read mechanisms | library defaults; all on; all off; each of the seven switches alone |
@@ -5514,8 +5590,9 @@ alone, without other workers competing for its planning and memory budgets.
 |---|---|---|
 | Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
 | Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
+| Local MySQL verification | `make spec-mysql`, `dev` | The entire specification on MySQL 8.4. Requires `REBAC_TEST_MYSQL_URL`; layout, scope and second database may be set in the environment. |
 | Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
-| Nightly / release | `make test-release`, `nightly` | The same four configurations, plus mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
+| Nightly / release | `make test-release`, `nightly` | The same four configurations, plus MySQL 8.4 on both relationship layouts, mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
 Pull-request configurations, also reused by the nightly (which retains twelve
 registry shards for its larger example and volume counts):
@@ -5526,6 +5603,13 @@ registry shards for its larger example and volume counts):
 | PostgreSQL 16, server binding | 4 | denormalized | on | request | other (SQLite) |
 | PostgreSQL 16, client binding | 4 | registry | default | none | same (PostgreSQL) |
 | Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
+
+Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
+a same-vendor second database, and registry with SQLite second. Both use the
+default mechanisms and a request scope. The PR configurations stay unchanged.
+MySQL exercises atomic rollback and retry for InnoDB deadlock victims; the
+binary lock-order assertion is PostgreSQL-only. Stored membership closure is
+checked unchanged at 3,000 tuples with its statement-local recursion hint.
 
 The SQLite 3.54 semantic modules are explicitly listed in
 `.github/workflows/run-spec.py`: `test_semantics.py`, `test_semantics_fixes.py`,

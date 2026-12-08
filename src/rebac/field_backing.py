@@ -939,7 +939,9 @@ class ResolvedLineageBacking:
         )
         written_batches = (
             list(
-                rows.select_for_update(of=("self",))
+                rows.select_for_update(
+                    of=("self",) if connections[using].features.has_select_for_update_of else ()
+                )
                 .filter(Q(pk__in=part) | Q(**{f"{self.parent.name}__pk__in": part}))
                 .order_by("pk")
                 .values(*value_columns)

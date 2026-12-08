@@ -31,6 +31,7 @@ from django.db.models.lookups import (
     IsNull,
     LessThan,
 )
+from django.db.models.sql.compiler import SQLDeleteCompiler, SQLUpdateCompiler
 from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 from django_cte import CTE, with_cte
@@ -369,7 +370,7 @@ def _fence(
         rows = rows.filter(LessThan(now, at) if ahead else GreaterThanOrEqual(now, at))
     if ctes.counts_cte_copies(connections[using]):
         # Plain roots and writes assemble each scope alone. Even a small fence
-        # can follow an expanded scope past SQLite's cursor limit, so use the
+        # can follow a scope past the vendor's CTE expansion limit, so use the
         # table directly at every size, independently of id-set expansion.
         return rows
     # The name identifies the policy fence, not its actor or permission. Its
@@ -760,7 +761,7 @@ def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[K
             )
             return cast(models.QuerySet[Any], seed.union(step))
 
-        return CTE.recursive(body, name=safe_name("rebac_profile_sets", tables))
+        return ctes.recursive(body, name=safe_name("rebac_profile_sets", tables), using=using)
 
     # Its own statements: not definitions of the one being compiled around them.
     with ctes.isolated():
@@ -1750,6 +1751,7 @@ def _scope_statement(
     carrying_aliases: set[str] | None = None,
     allow_keep: bool = True,
     even_exclusion_facts: bool = False,
+    writing: bool = False,
 ) -> _Kept | bool:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -1773,6 +1775,7 @@ def _scope_statement(
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower
     fold = key if witness is False else None
+    materialize = writing and not connections[operation.using].features.update_can_self_select
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         compiler = operation.compiler(
@@ -1809,13 +1812,19 @@ def _scope_statement(
                 for index, alias in enumerate(sorted(local & carrying_aliases))
             }
             selected.query.change_aliases(aliases)
+        if materialize:
+            # MySQL must not merge the resource-table read into its UPDATE or
+            # DELETE target. DISTINCT keeps this id set materialized, including
+            # when the assembler writes a wide CTE's body in place.
+            selected = compiler._ids(selected.distinct())
         return compiler.statement(selected), False
 
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     return operation.statement(
         ("scope", label, key, fold is not None, inherited, slots)
         + ((answer_key,) if answer_key else ())
-        + (("even_exclusion_facts",) if even_exclusion_facts else ()),
+        + (("even_exclusion_facts",) if even_exclusion_facts else ())
+        + (("materialized",) if materialize else ()),
         verdicts,
         build,
         allow_keep=allow_keep,
@@ -1969,6 +1978,7 @@ class _Scope(Expression):
             answers=self.answers,
             even_exclusion_facts=self.even_exclusion_facts,
             allow_keep=self.operation is None,
+            writing=isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler)),
         )
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
@@ -2126,6 +2136,7 @@ class _CorrelatedScope(Expression):
             actor_identity=operand,
             carrying_aliases=occupied,
             allow_keep=False,
+            writing=isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler)),
         )
         if isinstance(compiled, bool):
             return "(1 = 0)", ()
