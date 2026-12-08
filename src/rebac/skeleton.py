@@ -4,8 +4,8 @@ A permission's cost depends on the policy and on how much data there is, not
 on what the data says. So a project's policy can be measured without its data:
 this module writes the effective policy (``policy.zed``) and, for every model
 the policy touches, only what the policy reads of it (``skeleton.json``): its
-table and key, its relations to the other such models, and the columns a
-backing's filters name. No row is read.
+table and key, its relations to the other such models, and every column a
+backing or its filters read. No row is read.
 
 From the two files a benchmark rebuilds stand-in models, generates rows to any
 size and runs the real policy over them (the library's own ``tests/bench``).
@@ -98,7 +98,13 @@ def skeleton(schema: Schema) -> dict[str, Any]:
         assert concrete is not None
         names = wanted.setdefault(concrete, set())
         if field_name:
-            names.add(field_name)
+            field = model._meta.get_field(field_name)
+            owner = field.model
+            if owner is not concrete and not owner._meta.proxy:
+                # Inherited columns are emitted with the table that owns them.
+                want(owner, field.name)
+            else:
+                names.add(field.name)
 
     def walk(model: type[models.Model], lookup: str) -> None:
         """Mark every field a lookup path touches."""
@@ -107,13 +113,15 @@ def skeleton(schema: Schema) -> dict[str, Any]:
             if current is None:
                 return
             try:
-                field: Any = current._meta.get_field(part)
+                field: Any = current._meta.pk if part == "pk" else current._meta.get_field(part)
             except FieldDoesNotExist:
                 return  # a lookup suffix or a key inside a JSON column
+            if field is None:
+                return
             want(current, getattr(field, "name", part))
             if isinstance(field, GenericForeignKey):
-                want(current, field.ct_field)
-                want(current, field.fk_field)
+                walk(current, field.ct_field)
+                walk(current, field.fk_field)
                 return
             related = getattr(field, "related_model", None)
             if not isinstance(related, type):
@@ -133,9 +141,13 @@ def skeleton(schema: Schema) -> dict[str, Any]:
         if model is None:
             subject = model_for_subject_type(definition.resource_type)
             model = subject[0] if subject else None
-        if model is None:
-            continue
-        want(model)
+            if subject:
+                walk(subject[0], subject[1])
+        if model is not None:
+            want(model)
+            walk(model, resource_id_attr(model))
+        # Attribute containers can be virtual: their columns belong to the
+        # subject model, so there need not be a declaring model to export.
         for relation in definition.relations:
             backing = relation.backing
             where = f"{definition.resource_type}#{relation.name}"
@@ -147,6 +159,7 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                         continue
                     walk(resolved.source_model, backing.path)
                     want(resolved.target_model)
+                    walk(resolved.target_model, resolved.target_id_attr)
                     for lookup in resolved.filters:
                         walk(resolved.source_model, lookup)
                 elif isinstance(backing, ConstBinding):
@@ -162,6 +175,7 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                         notes.append(f"{where}: attribute backing unresolved")
                         continue
                     want(attribute.target_model, attribute.field.name)
+                    walk(attribute.target_model, attribute.target_id_attr)
                     for lookup in attribute.filters:
                         walk(attribute.target_model, lookup)
                 elif isinstance(backing, LineageBinding):
@@ -170,7 +184,7 @@ def skeleton(schema: Schema) -> dict[str, Any]:
                         notes.append(f"{where}: lineage backing unresolved")
                         continue
                     for watched in lineage.columns():
-                        want(lineage.model, watched.name)
+                        walk(lineage.model, watched.name)
             except Exception as error:
                 # Broad on purpose: the export describes what it can. A backing it
                 # cannot describe is noted with the error's type, and the other

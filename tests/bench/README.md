@@ -8,7 +8,7 @@ and in execution only shows against millions.
 
 1. **Export.** Inside the project, `rebac.skeleton.export("out")` writes `policy.zed` (the effective policy) and
    `skeleton.json`: for every model the policy touches, its table and key, its relations to the other such models
-   and the columns a backing's filters read. No row is read.
+   and every column a backing or its filters read. No row is read.
 2. **Stand-ins.** `tests.benchapp` rebuilds one model per skeleton entry, with the original's table and relation
    names, so the policy resolves against them exactly as against the originals.
 3. **Data.** `tests.bench.data` fills every table with one `INSERT … SELECT` from the row number, and writes
@@ -148,6 +148,13 @@ Fixture loading has a separate 120-second statement limit.
 public-policy cell, restricts medium to generic-16/24, same-shape-30, nested and control
 synthetics on PostgreSQL 18 with sparse/full data, and restricts private-policy
 cells to PostgreSQL 18, small, sparse/full. It also keeps SQLite at small size.
+
+Supply only `--pg18` or `--pg16` to use one existing server. `--postgres-only`
+omits the SQLite sweep. `--bindings client` and `--bindings server` select a
+matrix binding; run the focused medium client matrix first when time is limited,
+then the server matrix with the same output directory. Each invocation rebuilds
+the deterministic fixture in a new disposable database. Add `--resume` when
+repeating an invocation to retain its completed cells.
 
 `policies/synthetic/` generates its skeleton and Zed in memory, deterministically:
 

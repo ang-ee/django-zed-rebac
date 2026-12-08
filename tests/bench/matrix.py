@@ -31,9 +31,14 @@ def run(arguments: object) -> None:
     private = os.environ.get("REBAC_BENCH_PRIVATE_POLICY")
     if private:
         policies.append(("private", str(Path(private).resolve())))
-    servers = [("pg16", arguments.pg16), ("pg18", arguments.pg18)]
-    if not all(url for _, url in servers):
-        raise ValueError("--matrix requires --pg16 and --pg18 (URLs of existing servers)")
+    servers = [
+        (name, url) for name, url in (("pg16", arguments.pg16), ("pg18", arguments.pg18)) if url
+    ]
+    if not servers:
+        raise ValueError("--matrix requires --pg16 and/or --pg18 (URLs of existing servers)")
+    bindings = arguments.bindings.split(",")
+    if not bindings or set(bindings) - {"client", "server"} or len(set(bindings)) != len(bindings):
+        raise ValueError("--bindings must contain client and/or server, without duplicates")
     started = perf_counter()
 
     def complete(destination: Path) -> bool:
@@ -95,7 +100,7 @@ def run(arguments: object) -> None:
                     continue
             root = Path("/tmp/rebac-050/private") if public_name == "private" else output
             cell = f"{server}/{public_name}/{size}/{layout}/{presence}"
-            if all(complete(root / cell / binding) for binding in ("client", "server")):
+            if all(complete(root / cell / binding) for binding in bindings):
                 continue
             digest = hashlib.sha256(str(output).encode()).hexdigest()[:8]
             database = f"bench_c0_{digest}_" + cell.replace("/", "_")
@@ -103,7 +108,7 @@ def run(arguments: object) -> None:
                 connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
             try:
                 built = False
-                for binding in ("client", "server"):
+                for binding in bindings:
                     destination = root / cell / binding
                     if complete(destination):
                         continue
@@ -149,7 +154,10 @@ def run(arguments: object) -> None:
                         sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database))
                     )
     for (public_name, policy), size, layout, presence in product(
-        policies, sizes, ("denormalized", "registry"), ("empty", "sparse", "full")
+        policies,
+        [] if arguments.postgres_only else sizes,
+        ("denormalized", "registry"),
+        ("empty", "sparse", "full"),
     ):
         if arguments.focused_medium and (size != "small" or public_name == "private"):
             continue
