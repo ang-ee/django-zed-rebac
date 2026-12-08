@@ -45,6 +45,18 @@ from ..errors import SchemaError
 
 type SQL = tuple[str, tuple[Any, ...]]
 
+# These recursive walks stop at a UNION fixed point or their own depth column.
+# MySQL's default 1,000 iterations must not impose an additional semantic bound.
+_RECURSION_HINT = "/*+ SET_VAR(cte_max_recursion_depth = 4294967295) */"
+
+
+def _recursion_hint(sql: str) -> str:
+    # Frozen fragments can carry the same hint more than once. Keep one at
+    # the first SELECT of the assembled statement, without changing its body
+    # or parameters. MySQL accepts SET_VAR in nested SELECTs too.
+    sql = sql.replace(f" {_RECURSION_HINT}", "")
+    return re.sub(r"\bSELECT\b", f"SELECT {_RECURSION_HINT}", sql, count=1)
+
 
 class Marker:
     __slots__ = ("label",)
@@ -175,6 +187,8 @@ def assemble(
         budget = 0 if second else _CURSOR_BUDGET
         body, definitions = _in_place(body, definitions, connection.ops.quote_name, budget)
     if not definitions and not explain:
+        if _RECURSION_HINT in body[0]:
+            return _recursion_hint(body[0]), body[1]
         return body
     sql = _assembled_sql(
         connection.alias,
@@ -183,6 +197,8 @@ def assemble(
         tuple((item.name, item.sql, item.materialized) for item in definitions),
         _encode(explain) if explain else None,
     )
+    if _RECURSION_HINT in sql:
+        sql = _recursion_hint(sql)
     return sql, (*chain.from_iterable(item.params for item in definitions), *body[1])
 
 
@@ -216,7 +232,9 @@ type _Piece = tuple[str, tuple[int, ...], tuple[str, int, str] | None]
 
 
 def counts_cte_copies(connection: Any) -> bool:
-    """Whether SQLite counts every CTE copy against its cursor limit."""
+    """Whether expanding CTE references can hit a vendor's implementation limit."""
+    if connection.vendor == "mysql":
+        return True
     # Asked of SQLite alone: its version is the linked library's, read without a connection.
     return connection.vendor == "sqlite" and bool(
         connection.get_database_version() >= _SQLITE_COUNTS_CTE_COPIES
@@ -281,7 +299,7 @@ def _references(texts: tuple[_Text, ...]) -> tuple[re.Pattern[str], dict[str, in
     names = "|".join(map(re.escape, sets))
     return (
         re.compile(
-            rf'%%|%s|\b(FROM|JOIN)\s+({names})(?!\.)(?:\s+(?:AS\s+)?("[^"]*"))?|({names})(\.)?'
+            rf'%%|%s|\b(FROM|JOIN)\s+({names})(?!\.)(?:\s+(?:AS\s+)?("[^"]*"|`[^`]*`))?|({names})(\.)?'
         ),
         sets,
     )
@@ -586,6 +604,52 @@ def _render(compiler: Any, body_method: Callable[[], Any], own: tuple[Definition
 
 class CompilerMixin(JITMixin):  # type: ignore[misc]  # django-cte is untyped
     """Package seam for compiler mixins; JIT construction stays in this adapter."""
+
+
+class _RecursiveCompiler(CompilerMixin):
+    _jit_mixin_prefix = "RebacRecursionHint"
+
+    def as_sql(self, *args: Any, **kwargs: Any) -> SQL:
+        sql, params = cast(Any, super()).as_sql(*args, **kwargs)
+        connection = cast(Any, self).connection
+        if (
+            connection.vendor == "mysql"
+            and not connection.mysql_is_mariadb
+            and (cast(Any, self).query._rebac_force_recursion_hint or _RECURSION_HINT in sql)
+        ):
+            sql = _recursion_hint(sql)
+        return sql, tuple(params)
+
+
+class _RecursiveQuery(JITMixin):  # type: ignore[misc]  # django-cte is untyped
+    _jit_mixin_prefix = "RebacRecursive"
+    _rebac_force_recursion_hint = True
+
+    def get_compiler(self, *args: Any, **kwargs: Any) -> Any:
+        compiler = cast(Any, super()).get_compiler(*args, **kwargs)
+        return jit_mixin(compiler, _RecursiveCompiler)
+
+
+class _ContainedRecursionQuery(_RecursiveQuery):
+    _jit_mixin_prefix = "RebacContainedRecursion"
+    _rebac_force_recursion_hint = False
+
+
+def coalesce_recursion_hints[T: QuerySet[Any]](queryset: T) -> T:
+    """Keep one existing hint when an owner nests independently bound queries."""
+    connection = connections[queryset.db]
+    if connection.vendor == "mysql" and not getattr(connection, "mysql_is_mariadb", False):
+        jit_mixin(queryset.query, _ContainedRecursionQuery)
+    return queryset
+
+
+def recursive(make: Callable[[CTE], QuerySet[Any]], *, name: str, using: str) -> CTE:
+    """One construction owner for the library's bounded/fixed-point recursion."""
+    cte = CTE.recursive(make, name=name)
+    connection = connections[using]
+    if connection.vendor == "mysql" and not getattr(connection, "mysql_is_mariadb", False):
+        jit_mixin(cte.query, _RecursiveQuery)
+    return cte
 
 
 class _StatementCompiler(CompilerMixin):

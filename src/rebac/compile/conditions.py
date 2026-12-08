@@ -30,7 +30,7 @@ from rebac.schema.ast import (
 )
 from rebac.types import SubjectRef
 
-from .ctes import isolated, statement_now
+from .ctes import coalesce_recursion_hints, isolated, statement_now
 from .predicate import At, Bound, Compiler
 from .program import CompileProgram
 
@@ -283,7 +283,9 @@ class CaveatVerdicts:
         # This read can run during another statement's compilation. The plain
         # outer SELECT leaves each actor's nested WITH independent of the others.
         with isolated():
-            for name, pinned, stored_key in rows.iterator(chunk_size=1000):
+            for name, pinned, stored_key in coalesce_recursion_hints(rows).iterator(
+                chunk_size=1000
+            ):
                 formula = conditions.leaf(name, pinned)
                 # PostgreSQL JSONB may render a stored JSON number differently
                 # from the caller's original serialization. The write owner

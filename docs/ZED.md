@@ -674,7 +674,11 @@ arm such as `drive->read` can stay outside the arrow. There is no self-referenci
 CTE or permission depth bound. Every comparison uses an indexed decimal range
 plus exact prefix residuals. Add `models.Index(fields=["drive", "path"], name=...)`
 and measure plans on your data; budget MySQL's 3,072-byte InnoDB key limit.
-Numeric collations are refused by `check --database=<alias>`.
+Numeric collations are refused by `check --database=<alias>`. MySQL 8.4 reads
+and writes run nightly through the specification in both relationship layouts;
+MariaDB is untested. InnoDB can acquire locks in scan order, so applications
+must retry transactions selected as deadlock victims (see
+[relationship locking](ARCHITECTURE.md#permissionauditevent--append-only-audit)).
 
 Every owned write validates the path, segment, parent and scope, including
 sudo, system context and disabled enforcement. Each `update()` call must leave

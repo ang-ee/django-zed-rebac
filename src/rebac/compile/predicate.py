@@ -948,7 +948,7 @@ class Compiler:
             )
             return cast(QuerySet[Any], first.union(step))
 
-        cte = CTE.recursive(body, name=self._cte_name("rebac_closure"))
+        cte = ctes.recursive(body, name=self._cte_name("rebac_closure"), using=self.using)
         return cast(
             QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte).values("resource_id"))
         )
@@ -975,7 +975,7 @@ class Compiler:
             # it needs to carry alongside the wire type/id/relation.
             return seed.values(*rows.frontier_fields(upper_bound=bound is Bound.UPPER)).union(step)
 
-        cte = CTE.recursive(body, name=self._cte_name(name))
+        cte = ctes.recursive(body, name=self._cte_name(name), using=self.using)
         return cast(QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte)))
 
     def _not_converged(self, edges: Any, closure: QuerySet[Any], known: Q) -> Q:
@@ -1336,7 +1336,7 @@ class Compiler:
                 # query; a CTE body carries none.
                 return cast(QuerySet[Any], first.union(step).order_by())
 
-            cte = CTE.recursive(path_rows, name=self._cte_name("rebac_path"))
+            cte = ctes.recursive(path_rows, name=self._cte_name("rebac_path"), using=self.using)
             reached = self._cte_queryset(cte).values("pk")
             # ``reached`` reads the CTE of the query it is nested in.
             members = with_cte(cte, select=source.filter(pk__in=reached))
@@ -1531,7 +1531,9 @@ class Compiler:
                     )
                     return cast(QuerySet[Any], first.union(step))
 
-                cte = CTE.recursive(reached_rows, name=self._cte_name("rebac_reached"))
+                cte = ctes.recursive(
+                    reached_rows, name=self._cte_name("rebac_reached"), using=self.using
+                )
                 # The complete closure starts at a statement constant; only
                 # its recursive step reads the local CTE. Share the enclosing
                 # id set, keeping that helper inside its definition.
