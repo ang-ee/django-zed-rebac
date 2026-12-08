@@ -308,8 +308,13 @@ def test_overlapping_touch_batches_use_binary_collation(
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.slow
 @pytest.mark.contract(
-    "WRITE.touch-lock-order",
-    "WRITE.innodb-retry",
+    *(
+        ("WRITE.touch-lock-order",)
+        if connection.vendor == "postgresql"
+        else ("WRITE.innodb-retry",)
+        if connection.vendor == "mysql"
+        else ()
+    ),
     "WRITE.audited-delete-chunks",
     "AUDIT.master-switch",
 )
@@ -395,6 +400,8 @@ def test_delete_racing_touch_keeps_identity_lock_order(operation, audit_enabled,
                     job.result(timeout=30)
             record_property("spec.delete_touch_overlap", "PostgreSQL ordered row locks")
         elif connection.vendor == "mysql":
+            # Requires innodb_deadlock_detect=ON (the default). With it off,
+            # InnoDB reports a lock-wait timeout (1205), not a victim (1213).
             victims = []
             with ThreadPoolExecutor(max_workers=2) as pool:
                 jobs = {"touch": pool.submit(touch), "delete": pool.submit(remove)}

@@ -6,7 +6,7 @@ import functools
 import logging
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from django.core import checks
 from django.db.utils import DatabaseError
@@ -442,7 +442,6 @@ def check_field_read_mode_setting(
         "rebac.E009",
         "rebac.E010",
         "rebac.E011",
-        "rebac.E025",
         "rebac.W009",
         "rebac.W016",
         "rebac.W020",
@@ -468,7 +467,7 @@ def check_field_backed_relations(
     )
     from .resources import model_resource_type
 
-    issues = _identity_collation_errors(kwargs.get("databases"))
+    issues: list[checks.CheckMessage] = []
     schema = _schema_for_checks()
     if schema is None:
         return issues
@@ -709,70 +708,116 @@ def _behind_the_code(
     return behind
 
 
-def _identity_collation_errors(databases: Any) -> list[checks.CheckMessage]:
-    """E025: owned MySQL identity columns must have an actual binary collation."""
+@_register(ids=("rebac.E025",))
+def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """E025: owned MySQL identities need binary comparisons with NO PAD."""
     from django.db import connections, models, router
+    from django.db.migrations.recorder import MigrationRecorder
 
+    from ._identity_collation import binary_collation
     from .models import RebacResource, Relationship, RelationshipRegistry
+    from .models.relationship import WIRE_IDENTITY_FIELDS
 
-    owned = (
-        (
-            Relationship,
-            (
-                "resource_type",
-                "resource_id",
-                "relation",
-                "subject_type",
-                "subject_id",
-                "optional_subject_relation",
-            ),
-        ),
-        (RelationshipRegistry, ("relation", "optional_subject_relation")),
-        (RebacResource, ("resource_type", "resource_id")),
-    )
-    aliases = databases if databases is not None else {router.db_for_write(m) for m, _ in owned}
+    if app_settings.REBAC_BACKEND != "local":
+        return []  # E001 owns invalid backend selection.
+    owned = {
+        model: tuple(
+            field for field in model._meta.local_fields if field.name in WIRE_IDENTITY_FIELDS
+        )
+        for model in (Relationship, RelationshipRegistry, RebacResource)
+    }
+    routed = {model: {router.db_for_read(model), router.db_for_write(model)} for model in owned}
+    databases = kwargs.get("databases")
+    aliases = databases if databases is not None else set().union(*routed.values())
     issues: list[checks.CheckMessage] = []
     for alias in sorted(aliases):
         connection = connections[alias]
         if connection.vendor != "mysql":
             continue
+        # RunPython and 0014 use this same app-level rule, without model hints.
+        migratable = router.allow_migrate(alias, "rebac")
+        models_here = {
+            model: fields for model, fields in owned.items() if migratable or alias in routed[model]
+        }
+        if not models_here:
+            continue
         hint = (
-            f"Run manage.py migrate rebac --database {alias} --skip-checks to apply "
-            "0014_mysql_identity_collations (budget for rebuilding the identity indexes). "
-            f"Then verify with manage.py check --database {alias}; rebac.E025 must be absent. "
-            "If 0014 is already applied, restore utf8mb4_bin on the named columns."
+            "Restore NO PAD binary identity collations. The check requires "
+            "information_schema.COLLATIONS.PAD_ATTRIBUTE (MySQL 8.4+, MariaDB 12.1+). "
+            f"Verify with manage.py check --database {alias}."
         )
         try:
+            if (
+                migratable
+                and ("rebac", "0014_mysql_identity_collations")
+                not in MigrationRecorder(connection).applied_migrations()
+            ):
+                logging.getLogger("rebac.checks").debug(
+                    "%s: E025 deferred until REBAC migration 0014 is applied", alias
+                )
+                continue
             tables = connection.introspection.table_names()
-            for model, columns in owned:
-                if model._meta.db_table not in tables:
-                    continue
-                # Django's MySQL introspection reports None for a column that
-                # inherits the table collation. Ask the database for the type's
-                # collation even on an empty table, without scanning any rows.
+            present = {
+                model: fields
+                for model, fields in models_here.items()
+                if model._meta.db_table in tables
+            }
+            if not present:
+                continue
+            qn = connection.ops.quote_name
+            collation = binary_collation(connection)
+            statements = []
+            for model, fields in present.items():
+                clauses = ", ".join(
+                    f"MODIFY {qn(cast(str, field.column))} {field.db_type(connection)} "
+                    f"NOT NULL COLLATE {collation}"
+                    for field in fields
+                )
+                statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
+            hint += (
+                " 0014 is already recorded; restore the columns: "
+                if migratable
+                else " Migrations cannot reach this alias; apply where its schema is managed: "
+            )
+            hint += " ".join(statements) + " These statements copy each table and block writes."
+            # Read padding semantics from server metadata, never infer them
+            # from a collation's name. Older MariaDB without PAD_ATTRIBUTE
+            # fails closed through the diagnostic below.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COLLATION_NAME, PAD_ATTRIBUTE FROM information_schema.COLLATIONS"
+                )
+                padding = dict(cursor.fetchall())
+            for model, fields in present.items():
+                # Django's MySQL introspection omits inherited collations.
+                # This aggregate asks for each column's actual collation even
+                # on an empty table, without scanning any relationship rows.
                 collations = (
                     model._base_manager.using(alias)
                     .filter(pk__isnull=True)
                     .aggregate(
                         **{
-                            name: models.Func(
-                                models.Max(name),
+                            field.name: models.Func(
+                                models.Max(field.name),
                                 function="COLLATION",
                                 output_field=models.CharField(),
                             )
-                            for name in columns
+                            for field in fields
                         }
                     )
                 )
-                for name, collation in collations.items():
-                    if isinstance(collation, str) and (
-                        collation == "binary" or collation.lower().endswith("_bin")
+                for name, actual in collations.items():
+                    if (
+                        isinstance(actual, str)
+                        and (actual == "binary" or actual.endswith("_bin"))
+                        and padding.get(actual) == "NO PAD"
                     ):
                         continue
                     issues.append(
                         checks.Error(
-                            f"{alias}: {model._meta.db_table}.{name} uses non-binary collation "
-                            f"{collation!r}; distinct wire identities can alias.",
+                            f"{alias}: {model._meta.db_table}.{name} uses collation "
+                            f"{actual!r} ({padding.get(actual, 'unknown padding')}); "
+                            "wire identities require NO PAD binary comparisons.",
                             hint=hint,
                             id="rebac.E025",
                         )

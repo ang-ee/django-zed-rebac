@@ -1381,21 +1381,35 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-**Identity collations.** Wire type, id and relation spellings are case- and
-accent-sensitive, in both layouts: `CaseX` and `casex` are different resource
-and subject ids. Migration 0014 changes the six wire identity columns on
-`Relationship`, `relation` and `optional_subject_relation` on
-`RelationshipRegistry`, and `resource_type` and `resource_id` on `RebacResource`
-to `utf8mb4_bin` on MySQL. It uses the schema editor, changes no model/migration
-state and is a no-op on other vendors. Reversing it retains binary collation.
-Budget time for rebuilding the MySQL identity indexes. `rebac.E025` checks the
-actual columns even without a stored schema, on the requested database aliases
-or the routed write aliases when none are supplied; absent tables await their
-initial migration. It refuses non-binary columns and gives the repair command:
-`manage.py migrate rebac --database <alias> --skip-checks`, followed by
-`manage.py check --database <alias>` to verify that E025 is absent. A database
-whose migration is already recorded must restore binary collation on the named
-columns. Consumer-owned text columns still follow the W009 collation rule.
+**Identity collations.** Wire type, id and relation spellings are sensitive to
+case, accents and trailing spaces in both layouts: `CaseX`, `casex` and
+`CaseX ` identify different resources and subjects. Migration 0014 changes the
+six wire identity columns on `Relationship`, `relation` and
+`optional_subject_relation` on `RelationshipRegistry`, and `resource_type` and
+`resource_id` on `RebacResource` to `utf8mb4_0900_bin` on MySQL or
+`utf8mb4_nopad_bin` on MariaDB. These are NO PAD binary collations. It issues
+one combined `ALTER TABLE` per table, using historical field types, and changes
+no model/migration state. Other vendors are unchanged; reversing it retains
+the collations. Each MySQL collation change copies the table and blocks writes;
+see the [0.42.3 upgrade instructions](../CHANGELOG.md#0423--2026-12-08) for the
+three statements, maintenance planning and applying them with an online
+schema-change tool.
+
+`rebac.E025` checks actual column collations and reads their pad attributes from
+`information_schema.COLLATIONS`, even without a stored policy. Only NO PAD
+binary collations pass. MariaDB is untested; its `PAD_ATTRIBUTE` metadata
+requires MariaDB 12.1 or later. Earlier MariaDB versions fail E025 because the
+padding semantics cannot be checked. Requested database aliases are checked
+only for models routed there for reads/writes or whose rebac app can migrate
+there. With no explicit aliases, the check selects the routed read/write
+aliases. Both E025 and 0014 use `router.allow_migrate(alias, "rebac")`, without
+model hints. On a migratable alias E025 defers while 0014 is pending, so plain
+`manage.py migrate rebac --database <alias>` runs with startup checks enabled.
+Missing tables await their initial migration. Once 0014 is recorded, or on an
+alias migrations cannot reach, unsafe columns produce E025 with exact repair
+statements to apply where the schema is managed. Verify with
+`manage.py check --database <alias>`. Consumer-owned text columns still follow
+the W009 collation rule.
 
 On PostgreSQL, the write owner first locks all existing tuples in binary wire-identity order,
 in batches of at most 100, before any insert or registry upsert. Each batch
@@ -1410,7 +1424,8 @@ existing row. SQLite has no row locks and omits this lock-only pass. MySQL and
 MariaDB use the same ordered capture, but InnoDB locks in scan order before a
 possible filesort: binary lock acquisition order is guaranteed only on PostgreSQL.
 Applications on InnoDB must retry transactions chosen as deadlock victims.
-For a two-writer TOUCH/delete race, at most one transaction is a deadlock
+With InnoDB deadlock detection enabled (the default), a two-writer
+TOUCH/delete race selects at most one transaction as a deadlock
 victim (error 1213); its relationship and audit writes roll back together.
 Retry the unit of work against current state. A final delete converges to no
 relationships and one revoke per removed tuple, without duplicate victim audits.
@@ -1732,7 +1747,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
-| `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables have a non-binary collation, or could not be checked. Apply migration 0014 and verify with `check --database <alias>`; see [Identity collations](#writes). |
+| `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables lack NO PAD binary collations, or could not be checked. Defers while 0014 is pending on a migratable alias; otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E026` and `E027` are reserved.) |
 | `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals produce one error with an upgrade hint. `rebac sync` validates sources and defers the stored-schema check to repair the baseline without `--skip-checks`; other errors still block it. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |

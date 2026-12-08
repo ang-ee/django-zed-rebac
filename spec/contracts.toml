@@ -1308,12 +1308,13 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [IDENT.case-sensitive]
-statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case or accents. Reads, TOUCH and exact delete preserve that distinction in both layouts; MySQL owns binary identity column collations."
+statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case, accents or trailing spaces. Reads, TOUCH and exact delete preserve that distinction in both layouts; MySQL owns NO PAD binary identity column collations."
 source = "docs/ARCHITECTURE.md § Writes (Identity collations)"
 surfaces = ["check", "lookup_resources", "lookup_subjects", "relationship_api", "audit_rows"]
-oracle = "spicedb"
+oracle = "documented"
 dimensions = ["vendor", "binding", "layout"]
 priority = "P1"
+notes = "Case variants are also compared with SpiceDB. Trailing-space ids are outside SpiceDB syntax and follow the local string-identity contract."
 
 [IDENT.id-attr-scalar]
 statement = "An identity attribute must be scalar: `pk` (including an MTI parent-link pk) and a relation's attname are accepted; a relation descriptor returning a model object is rejected."
@@ -2997,7 +2998,7 @@ priority = "P1"
 notes = "Concurrency; observable only on PostgreSQL with a deterministic concurrent writer."
 
 [WRITE.innodb-retry]
-statement = "On MySQL a two-writer TOUCH/delete race may select at most one deadlock victim (1213). Its tuples and audit rows roll back atomically. Retrying against the committed state and finally deleting converges to no tuples, with exactly the audits of that committed serial history and none from the victim."
+statement = "On MySQL, with InnoDB deadlock detection enabled (the default), a two-writer TOUCH/delete race may select at most one deadlock victim (1213). Its tuples and audit rows roll back atomically. Retrying against the committed state and finally deleting converges to no tuples, with exactly the audits of that committed serial history and none from the victim."
 source = "docs/ARCHITECTURE.md § Writes (InnoDB lock acquisition)"
 surfaces = ["relationship_api", "audit_rows"]
 oracle = "documented"
@@ -4744,7 +4745,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.E025]
-statement = "E025 refuses non-binary collations on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_bin, changes no migration state, and is a no-op on other vendors. The check gives the migration and verification commands and tolerates not-yet-created tables."
+statement = "E025 requires NO PAD binary collations, with padding read from information_schema.COLLATIONS, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table, changes no migration state, and is a no-op on other vendors. Both use the app-level allow_migrate rule. E025 defers pending 0014 on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements and the verification command."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks; § Writes (Identity collations)"
 surfaces = ["system_check", "command"]
 oracle = "documented"

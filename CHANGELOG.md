@@ -21,8 +21,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - MySQL recursive CTEs carry a statement-local `SET_VAR` hint so the server's
   default 1,000-iteration cap cannot truncate the library's fixed-point or
   depth-bounded walks (error 3636). No session or server setting changes.
-- MySQL identity columns use binary collation: case and accent variants no
-  longer alias in checks, TOUCH, exact delete or registry interning. Grants
+- MySQL identity columns use NO PAD binary collation: case, accent and
+  trailing-space variants no longer alias in checks, TOUCH, exact delete or registry interning. Grants
   for a different spelling produce their own tuple and audit event.
 
 ### Added
@@ -30,7 +30,7 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - MySQL 8.4 is a specification vendor, with same-vendor and SQLite second
   databases. `make spec-mysql` runs it locally; nightly runs the whole suite
   on both denormalized and registry layouts. PR lanes are unchanged.
-- `rebac.E025` refuses non-binary MySQL identity columns. Both `spec-mysql`
+- `rebac.E025` requires NO PAD binary MySQL identity columns. Both `spec-mysql`
   and `test-release` check the MySQL URL and driver before starting the suite.
 
 ### Upgrading
@@ -39,16 +39,59 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   lock acquisition order and capture-index plan guarantees still apply only
   to PostgreSQL. InnoDB locks in scan order; applications must retry a
   transaction selected as a deadlock victim. MariaDB is untested.
+- Migration `0014_mysql_identity_collations` changes the wire type/id/relation
+  columns of both relationship layouts and `RebacResource` to
+  `utf8mb4_0900_bin` on MySQL, or `utf8mb4_nopad_bin` on MariaDB. Other vendors
+  and migration state are unchanged; reversing it retains these collations.
+  **Each of its three ALTER statements copies that table and blocks writes
+  while it runs.** Plan a maintenance window for large stores.
+- MySQL's default collations are always unsuitable for wire identities.
+  E025 defers while 0014 is pending on an alias the rebac app can migrate, so
+  run `python manage.py migrate rebac --database default` with checks enabled.
+  Then run `python manage.py check --database default` and confirm E025 is
+  absent. Repeat for each routed relationship database. After the migration
+  is recorded, E025 always refuses columns left with a default collation;
+  PAD SPACE binary collations such as `utf8mb4_bin` are refused too.
 
-- Migration `0014_mysql_identity_collations` alters the wire type/id/relation
-  columns of both relationship layouts and `RebacResource` to `utf8mb4_bin`
-  on MySQL. Budget time for rebuilding their indexes on large stores. Other
-  vendors and migration state are unchanged; reversing it retains binary
-  collation. If the startup check refuses the old columns, run
-  `python manage.py migrate rebac --database default --skip-checks`, then
-  `python manage.py check --database default` and confirm `rebac.E025` is
-  absent. Repeat for each routed relationship database. If the migration
-  is already recorded, restore binary collation on the columns the error names.
+The migration executes these statements on MySQL (on MariaDB, replace every
+`utf8mb4_0900_bin` with `utf8mb4_nopad_bin`):
+
+```sql
+ALTER TABLE `rebac_relationship`
+  MODIFY `resource_type` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `resource_id` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `relation` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `subject_type` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `subject_id` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `optional_subject_relation` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin;
+ALTER TABLE `rebac_relationshipregistry`
+  MODIFY `relation` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `optional_subject_relation` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin;
+ALTER TABLE `rebac_rebacresource`
+  MODIFY `resource_type` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin,
+  MODIFY `resource_id` varchar(64) NOT NULL COLLATE utf8mb4_0900_bin;
+```
+
+Operators who prefer an online schema-change tool can apply these column
+changes with that tool **before** running Django's migration, using its
+procedure for these tables and their indexes and foreign keys. Once all three
+tables have the required collations, run
+`python manage.py migrate rebac 0014 --database default --fake`, then
+`python manage.py check --database default`. Keep checks enabled: E025 defers
+the pending migration and verifies the columns after it is recorded. If 0014
+was already recorded, repair with the statements above and run the check.
+For aliases where the router disallows rebac migrations, apply the statements
+where their schema is managed; E025 gives the exact DDL for that alias.
+MariaDB remains untested, and the check requires its `PAD_ATTRIBUTE` metadata,
+which is available from MariaDB 12.1; earlier versions fail E025.
+
+Migration 0014 cannot split identities already merged under the old collation
+or recover spellings discarded by a previous TOUCH. Stores accepting
+user-supplied ids should compare their stored grants, byte for byte, with the
+authoritative application identity and grant inventory, using audit history
+where available to reconstruct intended grants. The surviving relationship
+rows alone cannot reveal every lost spelling; restore those grants from their
+source after migrating.
 
 ## [0.42.2] — 2026-12-06
 

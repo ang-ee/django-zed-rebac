@@ -1,15 +1,18 @@
-"""Keep wire identities case/accent-sensitive without vendor-specific state."""
+"""Keep case, accent and trailing-space identities distinct on MySQL."""
 
-from copy import copy
 from typing import Any
 
 from django.db import migrations, router
 
 
 def binary_identities(apps: Any, schema_editor: Any) -> None:
-    if schema_editor.connection.vendor != "mysql":
+    connection = schema_editor.connection
+    if connection.vendor != "mysql" or not router.allow_migrate(connection.alias, "rebac"):
         return
-    for name, columns in (
+    # Frozen here; runtime captures and check hints have their own shared owner.
+    collation = "utf8mb4_nopad_bin" if connection.mysql_is_mariadb else "utf8mb4_0900_bin"
+    qn = schema_editor.quote_name
+    for model_name, columns in (
         (
             "Relationship",
             (
@@ -24,14 +27,15 @@ def binary_identities(apps: Any, schema_editor: Any) -> None:
         ("RelationshipRegistry", ("relation", "optional_subject_relation")),
         ("RebacResource", ("resource_type", "resource_id")),
     ):
-        model = apps.get_model("rebac", name)
-        if not router.allow_migrate_model(schema_editor.connection.alias, model):
-            continue
-        for name in columns:
-            before = model._meta.get_field(name)
-            after = copy(before)
-            after.db_collation = "utf8mb4_bin"
-            schema_editor.alter_field(model, before, after)
+        model = apps.get_model("rebac", model_name)
+        fields = [model._meta.get_field(column) for column in columns]
+        # A collation change copies the table and blocks writes. Copy each
+        # table only once, retaining the historical types and NOT NULL flags.
+        clauses = ", ".join(
+            f"MODIFY {qn(field.column)} {field.db_type(connection)} NOT NULL COLLATE {collation}"
+            for field in fields
+        )
+        schema_editor.execute(f"ALTER TABLE {qn(model._meta.db_table)} {clauses}")
 
 
 class Migration(migrations.Migration):

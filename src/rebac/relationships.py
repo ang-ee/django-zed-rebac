@@ -10,6 +10,7 @@ from django.db import connections, models, router
 from django.db.models import QuerySet
 from django.db.models.functions import Collate
 
+from ._identity_collation import binary_collation
 from .resources import model_for_subject_type, stores_rows
 from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
 
@@ -27,11 +28,7 @@ def _binary_order(using: str) -> tuple[Collate, ...]:
     from .models.relationship import WIRE_IDENTITY_FIELDS
 
     connection = connections[using]
-    collation = {"postgresql": "C", "sqlite": "BINARY", "mysql": "utf8mb4_0900_bin"}[
-        connection.vendor
-    ]
-    if connection.vendor == "mysql" and getattr(connection, "mysql_is_mariadb", False):
-        collation = "utf8mb4_bin"
+    collation = binary_collation(connection)
     fields = (*WIRE_IDENTITY_FIELDS[:-1], "subject_relation")
     return tuple(Collate(field, collation) for field in fields)
 

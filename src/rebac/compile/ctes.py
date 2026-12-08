@@ -187,6 +187,8 @@ def assemble(
         budget = 0 if second else _CURSOR_BUDGET
         body, definitions = _in_place(body, definitions, connection.ops.quote_name, budget)
     if not definitions and not explain:
+        if _RECURSION_HINT in body[0]:
+            return _recursion_hint(body[0]), body[1]
         return body
     sql = _assembled_sql(
         connection.alias,
@@ -610,17 +612,35 @@ class _RecursiveCompiler(CompilerMixin):
     def as_sql(self, *args: Any, **kwargs: Any) -> SQL:
         sql, params = cast(Any, super()).as_sql(*args, **kwargs)
         connection = cast(Any, self).connection
-        if connection.vendor == "mysql" and not connection.mysql_is_mariadb:
+        if (
+            connection.vendor == "mysql"
+            and not connection.mysql_is_mariadb
+            and (cast(Any, self).query._rebac_force_recursion_hint or _RECURSION_HINT in sql)
+        ):
             sql = _recursion_hint(sql)
         return sql, tuple(params)
 
 
 class _RecursiveQuery(JITMixin):  # type: ignore[misc]  # django-cte is untyped
     _jit_mixin_prefix = "RebacRecursive"
+    _rebac_force_recursion_hint = True
 
     def get_compiler(self, *args: Any, **kwargs: Any) -> Any:
         compiler = cast(Any, super()).get_compiler(*args, **kwargs)
         return jit_mixin(compiler, _RecursiveCompiler)
+
+
+class _ContainedRecursionQuery(_RecursiveQuery):
+    _jit_mixin_prefix = "RebacContainedRecursion"
+    _rebac_force_recursion_hint = False
+
+
+def coalesce_recursion_hints[T: QuerySet[Any]](queryset: T) -> T:
+    """Keep one existing hint when an owner nests independently bound queries."""
+    connection = connections[queryset.db]
+    if connection.vendor == "mysql" and not getattr(connection, "mysql_is_mariadb", False):
+        jit_mixin(queryset.query, _ContainedRecursionQuery)
+    return queryset
 
 
 def recursive(make: Callable[[CTE], QuerySet[Any]], *, name: str, using: str) -> CTE:
