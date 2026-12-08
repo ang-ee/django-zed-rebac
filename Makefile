@@ -1,5 +1,5 @@
 .PHONY: install-dev lint format-check typecheck quality check ci spec spec-ci \
-	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope \
+	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope bench-cost \
 	test-schema-vendors test-typing spicedb-up pg-up pg-down \
 	require-postgres require-docker require-vendor-drivers
 
@@ -75,6 +75,9 @@ test-pg-scale: require-postgres
 
 bench-smoke:
 	DJANGO_SETTINGS_MODULE=tests.settings_bench REBAC_TEST_POSTGRES_URL= uv run --no-sync python -m tests.bench.run smoke
+
+bench-cost:
+	DJANGO_SETTINGS_MODULE=tests.settings_bench uv run --no-sync python -m tests.bench.run cost $(ARGS)
 
 bench-scope:
 	$(PYTEST) -c pyproject.toml -s tests/benchmark_scope.py $(ARGS)

@@ -22,6 +22,10 @@ CONTENT_TYPE = "contenttypes.ContentType"
 
 def load(name: str) -> tuple[dict[str, Any], str]:
     """``(skeleton, policy text)`` of the exported policy ``name``."""
+    if name == "synthetic":
+        from tests.bench.policies.synthetic import generate
+
+        return generate()
     directory = POLICIES / name
     return json.loads((directory / "skeleton.json").read_text()), (
         directory / "policy.zed"
@@ -135,9 +139,11 @@ def build(
                     )
                 elif kind == "many_to_many":
                     options = reverse(field, model_name, False)
-                    if field["through"]:
+                    if field["through"] and field["through"] in described:
                         options["through"] = reference(field["through"], label)
                     else:
+                        # Exports may name an implicit through model without
+                        # exporting it. Let Django recreate that join table.
                         options["db_table"] = field["db_table"]
                     attrs[name] = models.ManyToManyField(reference(field["to"], label), **options)
                 else:

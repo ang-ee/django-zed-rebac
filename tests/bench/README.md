@@ -106,3 +106,100 @@ Export it, put the two files under `policies/<name>/` with an empty `__init__.py
 them: `ROWS` (rows per unit for the models that matter), the names the generator needs (`MAIN_TYPES`,
 `ONE_PER_ROW`, `TEXTS`, `COMMONLY_TRUE`, `INERT`, `FOREIGN_KEYS` for locality) and `SCENARIOS`. Then
 `REBAC_BENCH_POLICY=<name>`.
+
+## Compiled-read cost
+
+`cost` uses these same stand-ins and data generator. It measures every managed
+type declaring `read`, with the `light` actor by default, outside an evaluator
+scope: the base manager filtered by `queryset_filter(read)` (ordered identities,
+LIMIT 20), its `count()`, `held_many(actions=("read",))` over exactly 50 distinct
+ids, and a point check on the first id. Missing ids are intentional when a
+table has fewer than 50 rows; the public API's fallback statements are captured
+too. `--types` and `--operations` narrow a diagnostic or a failed-cell rerun.
+Cost datasets default to `--minimum-read-rows 50` for each populated guarded
+type; the empty setting still removes generic children. A separate `build`
+must receive the same option, or use `cost --minimum-read-rows 0` for a legacy
+dataset. The floor does not affect the synthetic guarded types (already larger).
+
+```sh
+REBAC_BENCH_POLICY=synthetic REBAC_BENCH_STORAGE=denormalized \
+  make bench-cost ARGS='--build --size small --presence sparse --output /tmp/cost-small'
+
+# Existing PostgreSQL servers; every created database is new and named bench_*.
+# Supply URLs of servers you have permission to create benchmark databases on.
+make bench-cost ARGS='--matrix --pg16 postgresql://user@host16/postgres --pg18 postgresql://user@host18/postgres --sizes small,medium --output /tmp/cost-matrix'
+```
+
+`--build` requires an empty database. SQLite is in-memory and therefore needs
+`--build` on each invocation. The matrix builds each dataset once, measures
+client then server binding against unchanged data, and drops only its own
+databases. It neither starts servers nor installs dependencies. Failures and
+timeouts remain observations, with planning-only EXPLAIN attempted when an
+execution fails. A cell's exit code, command, environment and log are retained.
+The default per-operation bound is 60 seconds; `--operation-timeout` changes
+it, and `REBAC_BENCH_TIMEOUT` bounds each PostgreSQL statement. `--jobs` defaults
+to 1 (uncontended); 2–4 bounds a larger sweep, with contention explicitly
+recorded in the metadata. Do not compare different concurrency settings as if
+they were the same experiment.
+The 50-missing-id fallback in empty tables has its own
+`--empty-held-timeout` (8 seconds), reported as a censored observation when hit.
+Fixture loading has a separate 120-second statement limit.
+`--resume` skips completed matrix cells. `--focused-medium` keeps every small
+public-policy cell, restricts medium to generic-16/24, same-shape-30, nested and control
+synthetics on PostgreSQL 18 with sparse/full data, and restricts private-policy
+cells to PostgreSQL 18, small, sparse/full. It also keeps SQLite at small size.
+
+`policies/synthetic/` generates its skeleton and Zed in memory, deterministically:
+
+- `cost/generic_4`, `_8`, `_16`, `_24`: one GFK, a direct viewer arm and an
+  arrow per declared target. Each target has five one/two-hop arms through its
+  own team's relations; only the recursive group-membership set is shared.
+- `cost/nested_N`: follows that child and a recursive two-hop ancestor path.
+- `cost/same_shape_30`: 30 stored relations, each `auth/user | auth/group#member`.
+- `cost/control`: a direct viewer permission, with zero generic/arrow arms.
+
+The synthetic `small` size has 800 child rows per width and 400 rows per target;
+`medium` has 40,000 and 20,000. `--presence empty|sparse|full` applies to `build`
+and `cost`: empty removes GFK-owner rows (and required dependants), sparse uses
+the first two populated target types, full uses every populated target type.
+Sparse/full populate optional generic columns on every child row. Target
+tables remain populated in empty mode. Existing `build`/`read` behaviour is
+unchanged when the knob is omitted. Actual row plans and content-type counts
+are recorded in `metadata.json`, so an export with missing target rows is not
+mislabelled as all declared types present.
+
+Measurements are JSON in the required `--output` directory, never policy files:
+
+- Each cold operation runs in a fresh fork of the setup-only parent; no
+  permission read runs in that parent. The warm call reuses that child's
+  process caches. Python time is wall time minus `cursor.execute` time,
+  including dispatch and result decoding: an explicit upper bound on compile
+  time, also split at each statement boundary. Connection startup is excluded.
+- Statement-cache hits/misses are **null**, with a reason. The documented REBAC
+  API has no counter surface, and this command does not import private compiler
+  names. Cold/warm timing is evidence of reuse, not an invented hit count.
+- Per SQL statement: characters, SELECT tokens, conversion CASE spans and their
+  character share, correlated registry scalar spans and their share, relationship
+  scans, and a hash. Shares overlap when a scalar probe is inside a guard;
+  emitted SELECTs are not SQLite's expanded reference count. `--save-sql` retains
+  the bound-parameter SQL text for diagnostics.
+- PostgreSQL: a first execution on a new connection, three steady executions
+  after ten executions for server binding, and medians of three EXPLAIN ANALYZE
+  SUMMARY samples. Client binding uses one first and three steady executions.
+  Client binding uses raw EXPLAIN; server binding uses EXPLAIN EXECUTE of the
+  actual prepared statement. `pg_prepared_statements` custom/generic counters after
+  executions 1, 10 and 13 show the real plan choice; preparing does not imply a
+  generic plan. Replay keeps the original SQL and parameters.
+- SQLite: compile metrics up to the first permission statement, plus actual
+  execution of each synthetic nested list for the reference-limit diagnostic.
+  Cheap metadata/point-type preparation still executes. Report the SQLite
+  version: 3.53 and 3.54 assemble these scopes differently.
+
+The matrix includes `synthetic` and the existing `angee` export. If
+`REBAC_BENCH_PRIVATE_POLICY=/absolute/export/directory` is set, it also measures
+that skeleton. Its commands, logs and results are confined to
+`/tmp/rebac-050/private/`; no export is copied into the repository. An optional
+`profile.py` beside the skeleton supplies distributions; otherwise the existing
+generator uses one row per size unit, per model, with the standard cast. For a
+single private cell set `REBAC_BENCH_POLICY` to the same absolute directory and
+choose an output directory under `/tmp/rebac-050/private/`.
