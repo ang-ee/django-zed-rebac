@@ -11,9 +11,15 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   type while relationships of that type still existed. Those relationships could
   silently stop counting, widening access through exclusions or restrictions.
   The policy-write owner now refuses, as SpiceDB does, naming the relation,
-  subject shape and count. Plain types, subject sets, wildcards and caveat bindings
-  are checked. No confirmation flag bypasses this rule; delete or move the
-  matching relationships first. Pre-existing undeclared shapes do not block.
+  subject shape and count. Stored plain types, subject sets (including fixed ids), wildcards,
+  caveat bindings and removal of expiration while any expiring tuple remains are
+  checked (including expired tuples, intentionally stricter than SpiceDB);
+  tuples still covered by another declared shape do not block. GenericForeignKey
+  type removal counts declaring rows with the old filters, matching content type
+  and a non-NULL object id, including dangling targets. Other live backing kinds
+  are not counted by the type-removal guard. Adding any backing also refuses while
+  stored tuples remain. No confirmation flag bypasses these rules; remove or move
+  the affected tuples/pointers first. Pre-existing undeclared shapes do not block.
 
 - In 0.36.0 through 0.42.4, the experimental bounded walk (off by default) in
   `"prove"` mode could over-grant `held` / `held_many` through a union containing
@@ -47,14 +53,16 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - The loader ignores overrides only for a missing target row or local expression
   name (`rebac.W010`). Partial arrows keep restricting on subject types where
   their targets resolve; other arms are empty. Creating an active override or
-  re-activating an unapplicable one now refuses with `SchemaError`.
+  re-activating an unapplicable one now refuses with `SchemaError`. Expired
+  overrides defer applicability validation until reactivation; malformed syntax
+  can still be refused during policy inspection.
 - The shared policy-write owner guards `tighten`, `disable` and `recaveat`
   reach through the composed policy, using the shared dispatch graph and memoized
   per-name closures. Losing reach refuses even when a name remains stored, keyed
   by override/type/name. Expired restrictive overrides are guarded too; already
   missing names do not become new losses. Delete an expired row or confirm.
   Adding an arrow subject type without the target is safe.
-  The loader owns the backing-free snapshot and stored-subject decoder. Corrupt
+  The loader owns the shared snapshot, backing and stored-subject decoders. Corrupt
   subjects raise SchemaError, and explicit confirmation permits a repair.
 - Sync maps `--allow-stale-overrides` to the owner keyword also exposed by
   `schema_changes(allow_stale_overrides=True)`, replacing its command-local
@@ -70,7 +78,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   primary and apply's privileges. Owned ORM writes and `schema_changes()` share
   the guard; raw SQL, historical/unowned queryset deletion and fixture paths
   bypassing the owner, including historical data migrations, are outside it.
-  Deleting or expiring an override alone is always permitted.
+  Deleting or expiring an override alone is always permitted. Editing its kind,
+  target or expression releases the old arm and validates the new one; other
+  unchanged restrictions remain guarded. Target identity survives the release
+  shortcut, so deleting and recreating a target in one owner still refuses.
 - Package moves under `--force-overwrite` preserve and transfer permission and
   caveat rows, as `--prune-stale` does, retaining override targets.
 - W023 and W024 share one installed-source traversal. W024's object prefix and
@@ -79,10 +90,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   wider silence for every target through that relation; the global ID still works.
 - `permission_sources()` reports one relation/arrow after replacing per-type
   relations. Review overrides naming retired per-type relations before syncing.
-- 0.42.x and earlier refuse any stored `"generic"` key, including single-type
-  declarations: the entire schema load and every read fail. Upgrade every
-  process before publishing a marker. Generic edges still cannot be retargeted
-  under an actor: delete and recreate them. No runtime tuple exporter is added.
+- Generic edges still cannot be retargeted under an actor: delete and recreate
+  them. No runtime tuple exporter is added.
 
 - In compiled scopes, direct stored relations with identical subject shapes and
   expiration handling in one union share a relationship lookup, including inside
@@ -128,11 +137,32 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Upgrade notes
 
-- Sync refuses to remove an allowed subject shape while matching relationships
-  exist, matching SpiceDB. Delete or move those relationships first; no flag
-  bypasses this refusal.
+- Upgrade every process before publishing a `"generic"` marker. 0.42.x and
+  earlier refuse any stored `"generic"` key, including single-type declarations:
+  the entire schema load and every read fail.
+- Sync refuses removal of a stored subject shape unless every affected tuple
+  remains covered by another shape. Dropping `with expiration` refuses while
+  any expiring tuples exist, expired or not. The refusal reports total and
+  already-expired counts; delete them or use `--prune-stale --yes` to retire them.
+  This is intentionally stricter than SpiceDB, which accepts expired-only tuples
+  and then treats them as live. Deletion before migration prevents different
+  access decisions. Non-expiring tuples are preserved by expiration retirement.
+- Removing a multi-type generic arm or changing a single-type GFK's subject
+  refuses while filtered declaring rows still point at that type. Clear or move
+  the pointers first; no flag bypasses this protection.
+- Adding a backing to a stored relation requires deleting its tuples first, or
+  using `--prune-stale --yes` to retire them in the same transaction. Check trials
+  roll these deletions back.
+- `--force-overwrite` no longer deletes a relation or definition whose tuples
+  remain. Use `--prune-stale` or delete those tuples first.
+- Editing an override's kind, target or expression intentionally replaces its
+  restriction, like deletion plus creation; active replacements must be applicable.
+  Admin form and queryset edits retain the row's provenance.
 - `rebac sync --check` now needs a writable primary connection and apply's
   privileges: it performs the real write in a savepoint and rolls it back.
+  `Schema*` model signals still fire for writes that emit them; defer external
+  side effects with `transaction.on_commit()`. Final-validation errors from
+  check and apply are reported as `CommandError`.
 - Review restrictive overrides before retiring names. Confirm an intentional
   loss with `--allow-stale-overrides` or the outermost
   `schema_changes(allow_stale_overrides=True)` block.

@@ -43,10 +43,10 @@ effective values, including other read settings, the runtime SQLite version and
 the declared SpiceDB pin. Display fields and trusted IDs retain their defaults:
 they change delivery or malformed-identity behavior. PostgreSQL JIT is disabled
 through connection options, as row scope requires for practical costs.
-Test database creation temporarily disables automatic preparation: Django migration
-DDL can contain several commands in one statement. Before any test runs, server
-binding retains its server cursor and restores `prepare_threshold=0` on existing
-and future connections; permission statements are always tested with preparation.
+Only the spec app's migrations temporarily disable automatic preparation: its
+Django FK AddField DDL contains several commands in one statement. Contrib and
+rebac migrations keep `prepare_threshold=0` in the server-binding suite, as do
+all permission statements; the threshold is restored after each spec migration.
 
 Profiles and per-test timeouts have one definition in `conftest.py`: dev uses
 8 examples / 900 seconds, pr 64 / 1,800 seconds, nightly 512 / 14,400 seconds.

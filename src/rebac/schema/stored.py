@@ -57,7 +57,7 @@ def decode_subjects(value: object) -> tuple[AllowedSubject, ...]:
 
 
 def load_stored_schema(using: str, *, for_policy_write: bool = False) -> StoredSchema:
-    """Inspect without backings for writes; keep every decode failure explicit.
+    """Decode one baseline for readers and writers; keep write-inspection errors explicit.
 
     The owner can authorize a repair or removal of the affected override after
     seeing the resulting state. Normal readers always reject malformed rows.
@@ -93,11 +93,13 @@ def load_stored_schema(using: str, *, for_policy_write: bool = False) -> StoredS
                 result.errors[key] = str(exc)
                 allowed = ()
             try:
-                backing = None if for_policy_write else backing_from_dict(r.backing)
+                backing = backing_from_dict(r.backing)
             except (TypeError, ValueError, KeyError) as exc:
-                raise SchemaError(
-                    f"{d.resource_type}#{r.name}: invalid relation backing: {exc}"
-                ) from exc
+                message = f"invalid relation backing: {exc}"
+                if not for_policy_write:
+                    raise SchemaError(f"{d.resource_type}#{r.name}: {message}") from exc
+                result.errors[key] = message
+                backing = None
             relations.append(Relation(r.name, allowed, r.with_expiration, backing))
         permissions: list[Permission] = []
         for p in d.permissions.all():
