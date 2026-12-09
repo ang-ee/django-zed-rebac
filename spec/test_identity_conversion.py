@@ -186,6 +186,10 @@ def test_resource_conversion_reads_joined_wire_column_once(oracle_channel):
         with CaptureQueriesContext(connection) as captured:
             found = library.resources(USER, "read", "spec/doc")
         assert found == oracle.resources(USER, "read", "spec/doc") == {"1"}
+        with CaptureQueriesContext(connection) as point_queries:
+            assert library.decision(USER, "read", "spec/doc", "1") == oracle.decision(
+                USER, "read", "spec/doc", "1"
+            )
         if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
             sql = captured[-1]["sql"]
             assert sql.count("CASE WHEN") == 1  # One guard, no duplicate NULL test.
@@ -195,3 +199,10 @@ def test_resource_conversion_reads_joined_wire_column_once(oracle_channel):
                 r'FROM "rebac_rebacresource"',
                 sql,
             )
+            if (
+                app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry"
+                and not app_settings.REBAC_BOUNDED_WALK
+            ):
+                # The point's resource endpoint has a complete typed key probe;
+                # only its subject needs an endpoint join in this projection.
+                assert point_queries[-1]["sql"].count('JOIN "rebac_rebacresource"') == 1

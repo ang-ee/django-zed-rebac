@@ -896,16 +896,26 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         return wire
 
     def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
-        # Ordinary id sets materialize their converted resource identity on
-        # PostgreSQL. Join each endpoint once so its guard reads columns, not
-        # a scalar PK probe at every reference. Recursive steps and caveat
-        # candidates request their bounded identity probes separately.
-        rows = self.wire_projection()
+        # Join each unknown endpoint once. A positive typed point probe already
+        # establishes its endpoint: projecting those values avoids a redundant
+        # join and its planning cost. Recursive steps and caveat candidates
+        # request their bounded identity probes separately.
+        identities: dict[str, BaseExpression | F] = {}
         if condition is not None:
-            return rows.filter(self._native_endpoints(condition))
-        return rows
+            condition = self._native_endpoints(
+                condition,
+                identities=identities if connections[self.db].vendor == "postgresql" else None,
+            )
+        rows = self._wire_projection(**identities).values(*WIRE_PROJECTION_FIELDS)
+        return rows.filter(condition) if condition is not None else rows
 
-    def _native_endpoints(self, condition: Q, *, recheck: bool = False) -> Q:
+    def _native_endpoints(
+        self,
+        condition: Q,
+        *,
+        recheck: bool = False,
+        identities: dict[str, BaseExpression | F] | None = None,
+    ) -> Q:
         """Replace constant wire endpoints with complete typed identity probes.
 
         Each probe's WHERE implies both wire equalities: they compare the same
@@ -918,7 +928,9 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         recheck = recheck or condition.negated or condition.connector != Q.AND
         result = condition.copy()
         result.children = [
-            self._native_endpoints(child, recheck=recheck) if isinstance(child, Q) else child
+            self._native_endpoints(child, recheck=recheck, identities=identities)
+            if isinstance(child, Q)
+            else child
             for child in condition.children
         ]
         if condition.negated or condition.connector != Q.AND:
@@ -950,6 +962,11 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
                         for child in result.children
                         if not (isinstance(child, tuple) and child[0] in names)
                     ]
+                    if identities is not None:
+                        identities[f"{prefix}_type"] = models.Value(type_)
+                        identities[f"{prefix}_id"] = (
+                            models.Value(id_) if isinstance(id_, str) else cast(BaseExpression, id_)
+                        )
                 result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
         return result
 

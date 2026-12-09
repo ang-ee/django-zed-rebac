@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import replace
 from io import StringIO
 
 import pytest
@@ -9,11 +10,20 @@ from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.db import connection
+from django.db.migrations.state import ProjectState
 from django.test.utils import CaptureQueriesContext
 
-from rebac import ObjectRef, SubjectRef, app_settings, backend, evaluator_scope
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    SubjectRef,
+    app_settings,
+    backend,
+    evaluator_scope,
+    write_relationships,
+)
 from rebac.backends import reset_backend
-from rebac.models import SchemaOverride, SchemaPermission
+from rebac.models import SchemaDefinition, SchemaOverride, SchemaPermission
 from spec.app.models import Doc
 from spec.scenarios.builtins import ANONYMOUS
 from spec.scenarios.data import Definition, Relation, Row, Scenario
@@ -113,7 +123,8 @@ def test_grouped_algebra_keeps_logical_relations(oracle_channel):
         assert library.decision(USER, "both", "spec/doc", "3") == ("NO_PERMISSION", ())
         assert library.decision(USER, "alpha", "spec/doc", "3") == ("NO_PERMISSION", ())
         if not app_settings.REBAC_ROW_SCOPE:
-            assert relation_groups(observed_rows("read")[1]) == [("alpha", "beta")]
+            # These relations occur in several unions and keep shared id sets.
+            assert relation_groups(observed_rows("read")[1]) == []
             assert relation_groups(observed_rows("ungrouped")[1]) == []
 
 
@@ -178,6 +189,59 @@ def test_thirty_relations_share_one_direct_lookup(oracle_channel, record_propert
                 continue
             assert statements
             assert all(tuple_selects(statement) == 3 for statement in statements)
+
+
+@pytest.mark.contract("COST.same-shape-union", "SEM.union", "SEM.arrow-to-relation")
+def test_shared_union_relations_and_arrow_targets_keep_one_id_set(oracle_channel):
+    scenario = Scenario(
+        definitions=(
+            Definition("auth/user"),
+            Definition(
+                "spec/folder",
+                (Relation("editor", ("auth/user",)), Relation("reader", ("auth/user",))),
+                (("read", "(editor + reader)"),),
+            ),
+            Definition(
+                "spec/doc",
+                (
+                    Relation("editor", ("auth/user",)),
+                    Relation("reader", ("auth/user",)),
+                    Relation("owner", ("auth/user",)),
+                    Relation("folder", ("spec/folder",), field="folder"),
+                ),
+                (
+                    ("read", "(editor + reader)"),
+                    ("write", "(editor + owner)"),
+                    ("both", "(read + write)"),
+                    ("inherited", "(folder->read + folder->editor)"),
+                ),
+            ),
+        ),
+        rows=(
+            Row("spec/folder", "1"),
+            Row("spec/doc", "1", folder="1"),
+            Row("spec/doc", "2", folder="1"),
+            Row("spec/doc", "3"),
+        ),
+        facts=(
+            edge("spec/doc:1#editor@auth/user:1"),
+            edge("spec/doc:2#reader@auth/user:1"),
+            edge("spec/doc:3#owner@auth/user:1"),
+            edge("spec/folder:1#editor@auth/user:1"),
+            edge("spec/folder:1#reader@auth/user:1"),
+        ),
+        universe=(("auth/user", ("1",)), ("spec/folder", ("1",)), ("spec/doc", ("1", "2", "3"))),
+        actors=(USER,),
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        for permission in ("read", "write", "both", "inherited"):
+            actual, sql = observed_rows(permission)
+            assert actual == oracle.resources(USER, permission, "spec/doc")
+            if not app_settings.REBAC_ROW_SCOPE:
+                assert relation_groups(sql) == []
+                assert len(re.findall(r""""relation"\s*=\s*'editor'""", sql)) == 1
 
 
 @pytest.mark.contract("COST.same-shape-union", "SEM.exclusion")
@@ -549,7 +613,14 @@ def test_tagged_union_retains_its_deadline(oracle_channel, tmp_path, monkeypatch
     "COST.same-shape-union",
 )
 @pytest.mark.parametrize("builtin", ["anonymous", "authenticated"])
-def test_builtin_relation_names_never_become_stored_union_members(oracle_channel, builtin):
+@pytest.mark.parametrize("walk", [False, "prove", "decide"])
+@pytest.mark.usefixtures("supported_startup_models")
+def test_builtin_relation_names_never_become_stored_union_members(
+    oracle_channel, builtin, walk, settings, tmp_path, monkeypatch
+):
+    # The walk is this regression's dimension; all other mechanisms retain
+    # their run-level configuration, including the row scope.
+    settings.REBAC_BOUNDED_WALK = walk
     # The existing test-owned translation gives SpiceDB concrete/wildcard
     # relations for the actor-state terms, independently of stored namesakes.
     scenario = Scenario(
@@ -580,7 +651,47 @@ def test_builtin_relation_names_never_become_stored_union_members(oracle_channel
     )
     oracle = BuiltinSpiceDB(oracle_channel)
     oracle.materialize(scenario)
-    with materialize(scenario), library.observation_scope():
+    clean = replace(
+        scenario,
+        definitions=(
+            *scenario.definitions[:2],
+            Definition(
+                "spec/doc",
+                (Relation("viewer", ("auth/user",)),),
+                (
+                    ("alias_viewer", ref("viewer")),
+                    ("read", ref("viewer")),
+                    ("split", ref("alias_viewer")),
+                ),
+            ),
+        ),
+        facts=scenario.facts[:1],
+    )
+    source = tmp_path / "permissions.zed"
+    source.write_text(
+        clean.zed.replace("// @rebac_package: spec\n", "// @rebac_package: spec.app\n")
+    )
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    with materialize(clean):
+        call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
+        definition = SchemaDefinition.objects.get(resource_type="spec/doc")
+        # Only historical model state can reproduce pre-0.42.4 stored rows;
+        # current schema admission and ordinary ORM writes refuse this name.
+        historical = ProjectState.from_apps(apps).apps
+        historical.get_model("rebac", "SchemaRelation").objects.create(
+            definition_id=definition.pk, name=builtin, allowed_subjects=[{"type": "auth/user"}]
+        )
+        for name, other in (("read", "viewer"), ("split", "alias_viewer")):
+            historical.get_model("rebac", "SchemaPermission").objects.filter(
+                definition_id=definition.pk, name=name
+            ).update(expression=f"({builtin} + {other})")
+        reset_backend()
+        write_relationships([RelationshipTuple(ObjectRef("spec/doc", "2"), builtin, ACTOR)])
+        _assert_builtin_reads(scenario, oracle, builtin)
+
+
+def _assert_builtin_reads(scenario, oracle, builtin):
+    with library.observation_scope():
         for actor in scenario.actors:
             expected = oracle.resources(actor, "read", "spec/doc")
             state_holds = (actor == ANONYMOUS) == (builtin == "anonymous")
@@ -594,6 +705,12 @@ def test_builtin_relation_names_never_become_stored_union_members(oracle_channel
                         actor, permission, "spec/doc", id_
                     )
             ref_actor = SubjectRef.of(actor.type, actor.id)
+            assert (
+                backend().held(
+                    subject=ref_actor, action="read", resource_type="spec/doc", ids=("1", "2", "3")
+                )
+                == expected
+            )
             assert backend().held_many(
                 subject=ref_actor,
                 actions=("read", "split"),
@@ -664,17 +781,36 @@ def test_partial_profile_pruning_under_even_exclusion(
 
 
 @pytest.mark.contract("COST.converted-id-set", "SEM.direct-relation")
-def test_ungrouped_converted_id_set_is_materialized_on_postgres(oracle_channel):
-    scenario = world(
-        """
-        definition auth/user {}
-        definition spec/doc {
-            relation viewer: auth/user
-            permission read = viewer
-        }
-        """,
-        [edge(f"spec/doc:{i}#viewer@auth/user:1") for i in range(1, 51, 2)],
-        [Row("spec/doc", str(i)) for i in range(1, 51)],
+@pytest.mark.parametrize("nested", [False, True])
+def test_only_candidate_converted_id_set_is_materialized_on_postgres(oracle_channel, nested):
+    scenario = Scenario(
+        definitions=(
+            Definition("auth/user"),
+            Definition("spec/folder", (Relation("viewer", ("auth/user",)),), (("read", "viewer"),)),
+            Definition(
+                "spec/doc",
+                (
+                    Relation("viewer", ("auth/user",)),
+                    Relation("folder", ("spec/folder",), field="folder"),
+                ),
+                (("read", "(viewer & folder->read)" if nested else "viewer"),),
+            ),
+        ),
+        facts=(
+            *(edge(f"spec/doc:{i}#viewer@auth/user:1") for i in range(1, 51, 2)),
+            edge("spec/folder:1#viewer@auth/user:1"),
+        ),
+        rows=(
+            Row("spec/folder", "1"),
+            Row("spec/folder", "2"),
+            *(Row("spec/doc", str(i), folder="1" if i % 4 < 2 else "2") for i in range(1, 51)),
+        ),
+        universe=(
+            ("auth/user", ("1",)),
+            ("spec/folder", ("1", "2")),
+            ("spec/doc", tuple(map(str, range(1, 51)))),
+        ),
+        actors=(USER,),
     )
     oracle = SpiceDB(oracle_channel)
     oracle.materialize(scenario)
@@ -696,6 +832,11 @@ def test_ungrouped_converted_id_set_is_materialized_on_postgres(oracle_channel):
             for statement in statements:
                 assert relation_groups(statement) == []
                 assert "NOT MATERIALIZED" not in statement
-                assert bool(re.search(r'"rebac_ids_[^"]+" AS MATERIALIZED \(', statement)) == (
-                    connection.vendor == "postgresql"
+                assert len(re.findall(r'"rebac_ids_[^"]+" AS MATERIALIZED \(', statement)) == (
+                    1 if connection.vendor == "postgresql" else 0
                 )
+                if connection.vendor == "postgresql" and not app_settings.REBAC_TRUSTED_IDS:
+                    # The nested target is not fenced, but its guard must not
+                    # also be copied into a projected-column NULL filter.
+                    # held_many also has a Boolean CASE, whose ELSE is False.
+                    assert statement.count("ELSE NULL END") == (2 if nested else 1)

@@ -94,12 +94,15 @@ class At:
     ``key`` is the scalar field whose value ``ref`` carries.  It can differ
     from this resource type's REBAC identity (a foreign key with ``to_field``).
     ``None`` means a canonical wire ID in a tuple or literal.
+    Only the statement's model candidates request a conversion fence;
+    row-shaped arrow targets are not candidates of that statement.
     """
 
     resource_type: str
     ref: Expression | F | OuterRef
     key: models.Field[Any, Any] | None
     row: bool
+    candidates: bool = False
 
 
 class CaveatVerdicts(Protocol):
@@ -550,6 +553,8 @@ class Compiler:
             True if materialized and connections[self.using].vendor == "postgresql" else None
         )
         # Materialization is part of the definition, not a relation's identity.
+        # The rare set reached both as candidates and as a nested operand has
+        # separate fenced and unfenced definitions; neither dictates the other.
         key = signature(sql, (tuple(params), materialize))
         cte = self._id_set_names.get(key)
         if cte is None:
@@ -575,17 +580,23 @@ class Compiler:
         rows: QuerySet[Any],
         *,
         materialized: bool = False,
+        converted: bool = False,
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
         if connections[self.using].vendor != "postgresql":
             return _and(_not_null(expr), Q(In(expr, self._ids(rows, materialized=materialized))))
         ids = self._ids(rows, materialized=materialized)
-        # Equality inside EXISTS rejects NULL on either side, including a
-        # failed conversion. The guard occurs once, rather than again in
-        # an IS NOT NULL test, and stays two-valued under negation too.
         selected = ids.query.selected
         assert selected is not None and len(selected) == 1
         column = next(iter(selected))
+        if isinstance(expr, (F, Col)) and (not converted or materialized):
+            # Plain columns need no conversion guard. Keep IN's hashable set
+            # and avoid pulling every nested endpoint join into the planner's
+            # join search. Reject NULL at the projected column, after any
+            # candidate conversion has been materialized once.
+            return _and(_not_null(expr), Q(In(expr, ids.filter(**{f"{column}__isnull": False}))))
+        # Equality rejects NULL on either side, including a failed conversion.
+        # Its guard occurs once and membership stays two-valued under negation.
         return Q(Exists(ids.filter(Exact(F(column), _one_level_out(expr)))))
 
     # ---------- The actor's id, as a value or as a placeholder ----------
@@ -1885,6 +1896,7 @@ class Compiler:
             if (
                 not isinstance(relation, Relation)
                 or relation.backing is not None
+                or key not in self.program.single_union_uses
                 or key in self.program.recursive
                 or key in self.witnessed
                 or visits.get(key, 0)
@@ -2623,13 +2635,13 @@ class Compiler:
             selected = selected.filter(live)
         if point:
             return Q(Exists(selected.filter(last) if last is not None else selected))
-        ids = self._tuple_identity_rows(at, selected, last)
-        return self._in(at.ref, ids, materialized="_rebac_native_id" in ids.query.annotation_select)
+        ids, converted = self._tuple_identity_rows(at, selected, last)
+        return self._in(at.ref, ids, materialized=at.candidates and converted, converted=converted)
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None
-    ) -> QuerySet[Any]:
-        """The resource ids of tuple rows, in the domain of ``at``.
+    ) -> tuple[QuerySet[Any], bool]:
+        """The resource ids in ``at``'s domain, and whether conversion was needed.
 
         ``last`` is applied after every other condition.  SQLite measures an
         expression's depth through its subqueries, and a chain of ANDs is
@@ -2646,7 +2658,7 @@ class Compiler:
                 rows = rows.exclude(resource_id__isnull=True)
             if last is not None:
                 rows = rows.filter(last)
-            return rows.order_by().values("resource_id")
+            return rows.order_by().values("resource_id"), False
         assert identity is not None
         _, identity_field = model_identity_fields(model, identity)
         converted = rows.annotate(
@@ -2657,15 +2669,11 @@ class Compiler:
         if last is not None:
             converted = converted.filter(last)
         if at.key is identity_field:
-            return cast(QuerySet[Any], converted.order_by().values("_rebac_native_id"))
+            return cast(QuerySet[Any], converted.order_by().values("_rebac_native_id")), True
         bridge = model._base_manager.using(self.using).filter(
-            **{
-                f"{identity}__in": self._ids(
-                    converted.order_by().values("_rebac_native_id"), materialized=True
-                )
-            }
+            **{f"{identity}__in": self._ids(converted.order_by().values("_rebac_native_id"))}
         )
-        return cast(QuerySet[Any], bridge.order_by().values(at.key.name))
+        return cast(QuerySet[Any], bridge.order_by().values(at.key.name)), True
 
     def point_witness(self, at: At) -> Q:
         """The point row still has the content types its arms were chosen by."""

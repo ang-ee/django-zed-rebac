@@ -152,9 +152,10 @@ directly in permission expressions. They are schema-level grants, not
 relationship rows and not user-declared definitions. `anonymous`
 matches the canonical anonymous SubjectRef typed by `REBAC_ANONYMOUS_TYPE`
 (default `auth/anonymous:*`); `authenticated` matches any non-anonymous
-resolved subject. Inside an expression the two names are these terms
-even where a definition declares a relation or permission under one of them;
-that member is read only by a check of its name or an arrow to it. See "Anonymous
+resolved subject. New relations under either name are refused by schema admission
+and ORM writes. Legacy stored namesakes still load, with E029 reporting them;
+inside an expression the names retain their built-in meaning. A stored member
+is read only by a check of its name or an arrow to it. See "Anonymous
 subject — built-in" below for the typing rationale.
 
 The fundamental check operation: `check_access(subject, action, resource, context)` returns one of:
@@ -2540,7 +2541,10 @@ bounds select the same objects.
   when their shapes match.** The key is the resource type, the complete allowed-subject
   shapes (including caveat names and wildcards), and `with_expiration`. Each relation's
   actor-profile pruning runs first; only equal surviving shapes share
-  `relation__in=(...)`. Fully pruned relations contribute no lookup. This also
+  `relation__in=(...)`. A relation is eligible only when exactly one union arm
+  in the program names it, counting arrow targets too. Relations shared by
+  different unions retain their own shared id sets. This eligibility is computed
+  once for the program. Fully pruned relations contribute no lookup. This also
   applies to a union inside an exclusion, with its existing bound and polarity.
   Recursive stored components, tagged arms, reflexive subject-set seeds,
   built-in names and permission aliases stay separate. Logical relation identities,
@@ -2550,15 +2554,20 @@ bounds select the same objects.
   recursive subject-set seed and step reads. This is SQL generation only;
   the optional bounded walk keeps its own proof path. Row conditions (`REBAC_ROW_SCOPE`)
   keep one `EXISTS` per relation instead of applying this grouping.
-- **PostgreSQL materializes id sets that project a converted tuple identity.**
+- **PostgreSQL materializes the candidate id set when it converts tuple identities.**
   The conversion guard is evaluated in that CTE, so an enclosing semi-join
   compares its projected column without repeating the guard for each candidate
   and tuple pair. This applies to both storage layouts, including a single
-  ungrouped relation. Wire-id sets and other vendors retain their existing form.
+  ungrouped relation. Only the statement's model candidates request this fence;
+  nested arrow targets and identity bridges keep the planner's default. Wire-id
+  sets and other vendors retain their existing form.
 - **PostgreSQL reads each ordinary registry endpoint through one join.**
   The wire type and id share that endpoint's `RebacResource` row, so the
   canonical conversion guard reads a column rather than repeating scalar
-  primary-key probes. Recursive entering edges and candidate-caveat reads keep
+  primary-key probes. A positive typed point lookup already establishes its
+  endpoint; that endpoint is projected from the known values without another
+  join. Endpoints constrained only under disjunction or negation still join.
+  Recursive entering edges and candidate-caveat reads keep
   their bounded probe plans. Conversion still belongs to the identity codec;
   malformed and out-of-range stored ids never name a native model row.
 - **A disjunction over a row is one semi-join against a union of id sets.** Each arm is
@@ -2568,12 +2577,14 @@ bounds select the same objects.
 - **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
   or eligible direct-relation group.
   `NOT IN` is never emitted.
-- **Membership is two-valued.** PostgreSQL uses an `EXISTS` semi-join against
-  the id set's projected column: equality rejects NULL on either side without
-  separately evaluating a conversion to test it for NULL. Converted id sets
-  therefore retain their NULL results, computed once inside their materialized
-  CTE. Other vendors keep `ref IS NOT NULL AND ref IN (…)`, with NULL excluded
-  from the id set. Where `ref` is a point check's resource
+- **Membership is two-valued.** PostgreSQL uses an `EXISTS` semi-join for
+  converted references and unfenced converted id sets: equality rejects NULL
+  without separately evaluating the conversion to test it for NULL. Other plain column references keep
+  `ref IS NOT NULL AND ref IN (…)`, with NULL rejected at the id set's projected
+  column. Candidate conversion is therefore computed once inside its materialized
+  CTE. Keeping plain membership as `IN` also preserves hashed subplans without
+  expanding nested endpoint joins into the planner's join search. Other vendors
+  keep their existing NULL exclusions and membership form. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.

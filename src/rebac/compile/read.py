@@ -847,7 +847,7 @@ def _model_at(model: type[models.Model]) -> At:
     resource_type = model_resource_type(model)
     if resource_type is None:
         raise ValueError(f"{model.__name__} has no REBAC resource type")
-    return At(resource_type, F(identity), identity_field, True)
+    return At(resource_type, F(identity), identity_field, True, candidates=True)
 
 
 # ---------- Constant arms ----------
