@@ -2633,8 +2633,9 @@ bounds select the same objects.
   the planner's repeated copying of expanded dependencies through CTE chains.
   Shared sets, explicit materialization choices, application CTEs and policy
   fences keep their definitions. This changes neither grouping eligibility nor
-  the candidate-only conversion fence. The placement adapter retains its size
-  and nesting limits and falls back to named definitions when placement is refused.
+  the candidate-only conversion fence. Single-use placement does not multiply
+  text, so SQLite's cursor and text-copy limits do not restrict it. The adapter
+  still refuses forward/self references, ambiguous parameters and redefined names.
 - **PostgreSQL reads each ordinary registry endpoint through one join.**
   The wire type and id share that endpoint's `RebacResource` row, so the
   canonical conversion guard reads a column rather than repeating scalar
@@ -2660,7 +2661,8 @@ bounds select the same objects.
   column. Candidate conversion is therefore computed once inside its materialized
   CTE. Keeping plain membership as `IN` also preserves hashed subplans without
   expanding nested endpoint joins into the planner's join search. Other vendors
-  keep their existing NULL exclusions and membership form. Where `ref` is a point check's resource
+  use the same membership owner to reject NULL at the projected set column;
+  constructing a tuple identity set does not decide NULL membership. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
@@ -4328,13 +4330,19 @@ Embedded in another statement, in any position (a `filter()` or `exclude()`
 condition, an annotation or `alias()`, an aggregate's `filter=`, `order_by()`, a
 `Case`/`When`, a `Window`, a `FilteredRelation` condition, an operand of a set
 combination, `values()` over an annotation, the right of an `In` lookup, as a
-`Subquery()`, an `Exists()`, a lookup on the queryset or on its `query`, or a deep
+`Subquery()`, an `Exists()`, a django-cte body, a lookup on the queryset or on its `query`, or a deep
 copy), a queryset that pins nothing of its own (no `scoped()`, `with_actor()` or
 `sudo()` on it) is decided by each statement that compiles it, by the same rule.
 Where that statement decides as the scope it carries was decided, the scope is
 compiled as it is; otherwise it is resolved again into the statement, as Django
 resolves a condition again when it compiles, its scope built for the statement's
 decision and checked for the gated fields it reads with that decision's actor.
+The native `QuerySet.query` property applies Django's deferred filters and
+captures the queryset owner's pins. Consuming that query through its compiler,
+including direct `sql_with_params()` or a CTE that bypasses expression resolution,
+applies the same decision or refuses. Merely constructing a queryset requires no
+actor. A REBAC set-operation root owns all its operands; a REBAC operand of a
+plain queryset retains its own scope. This needs no third-party CTE patch.
 It is resolved from copies of its conditions (the lookups of its `where`, and those
 inside its annotations): Django assigns a lookup's sides in place when it resolves
 a where tree, on lookups a clone shares with the query it was cloned from, and the
@@ -4342,8 +4350,7 @@ copies keep the statement the queryset is embedded in as it was, whoever compile
 it. The router is asked once for each embedded queryset where the statement
 compiles; the field check before the statement compiles compares only the actor
 and the bypass, to know whether to leave the check to the compile. A statement
-with nothing embedded does no more work: the decisions are compared only where an
-embedded queryset renders. One object embedded two ways, or read and embedded,
+whose root is already decided reuses that scope at compilation. One object embedded two ways, or read and embedded,
 reads the same rows, whatever the enclosing queryset's own decision, and a
 statement decided again sends, byte for byte, the statement built under its
 reader. With no actor and no bypass in force, strict mode refuses the statement

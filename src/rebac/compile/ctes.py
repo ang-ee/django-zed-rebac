@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -188,7 +188,13 @@ def assemble(
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
         budget = 0 if second else _CURSOR_BUDGET
-        body, definitions = _in_place(body, definitions, connection.ops.quote_name, budget)
+        body, definitions = _in_place(
+            body,
+            definitions,
+            connection.ops.quote_name,
+            keep=frozenset(item.name for item in definitions if not item.template),
+            budget=budget,
+        )
     if not definitions and not explain:
         if _RECURSION_HINT in body[0]:
             return _recursion_hint(body[0]), body[1]
@@ -245,9 +251,14 @@ def counts_cte_copies(connection: Any) -> bool:
 
 
 def _in_place(
-    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str], budget: int
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    quote: Callable[[str], str],
+    *,
+    keep: frozenset[str],
+    budget: int | None = None,
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """Write id sets and fences in place from ``budget`` cursors.
+    """Place definitions outside ``keep``; optionally bound SQLite's copied text.
 
     Returns the body and the definitions that keep their names: all of them for
     a statement that stays as it is, application CTEs otherwise. Values
@@ -255,9 +266,8 @@ def _in_place(
     """
     texts: tuple[_Text, ...] = (
         *(
-            # Only application CTEs keep their names.
             (
-                quote(item.name) if item.template else None,
+                None if item.name in keep else quote(item.name),
                 item.sql,
                 len(item.params),
             )
@@ -269,7 +279,7 @@ def _in_place(
     if unfolded is None:
         return body, definitions
     cursors, size = unfolded
-    if not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE:
+    if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
         return body, definitions
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
     *applications, (sql, order) = _placed(texts)
@@ -283,7 +293,7 @@ def _in_place(
             item.independent,
         )
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if not item.template),
+            (item for item in definitions if item.name in keep),
             applications,
             strict=True,
         )
@@ -334,20 +344,15 @@ def _single_use(
             (None, body[0], len(body[1])),
         )
     )
-    # _in_place keeps definitions with no template. Mark the retained ones
-    # for this assembly only, then restore their real template identities.
-    marked = tuple(
-        item
-        if item.template
-        and not item.independent
-        and item.materialized is None
-        and quote(item.name) in singles
-        else replace(item, template=b"")
+    keep = frozenset(
+        item.name
         for item in definitions
+        if not item.template
+        or item.independent
+        or item.materialized is not None
+        or quote(item.name) not in singles
     )
-    originals = {item.name: item.template for item in definitions}
-    body, kept = _in_place(body, marked, quote, 0)
-    return body, tuple(replace(item, template=originals[item.name]) for item in kept)
+    return _in_place(body, definitions, quote, keep=keep)
 
 
 @lru_cache(maxsize=512)

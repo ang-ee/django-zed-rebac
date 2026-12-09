@@ -195,7 +195,7 @@ def test_resource_conversion_reads_joined_wire_column_once(oracle_channel):
             assert sql.count("CASE WHEN") == 1  # One guard, no duplicate NULL test.
             assert re.search(r'"rebac_ids_[^"]+" AS MATERIALIZED \(', sql)
             assert not re.search(
-                r'\(SELECT \w+\."resource_(?:id|type)"(?: AS "[^"]+")? '
+                r'\(SELECT "?\w+"?\."resource_(?:id|type)"(?: AS "[^"]+")? '
                 r'FROM "rebac_rebacresource"',
                 sql,
             )
@@ -203,6 +203,13 @@ def test_resource_conversion_reads_joined_wire_column_once(oracle_channel):
                 app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry"
                 and not app_settings.REBAC_BOUNDED_WALK
             ):
-                # The point's resource endpoint has a complete typed key probe;
-                # only its subject needs an endpoint join in this projection.
-                assert point_queries[-1]["sql"].count('JOIN "rebac_rebacresource"') == 1
+                # A typed resource point bounds its tuple rows first. Unknown
+                # subject metadata uses scalar PK probes, avoiding an endpoint
+                # index scan even when PostgreSQL has zero table statistics.
+                point_sql = point_queries[-1]["sql"]
+                assert point_sql.count('JOIN "rebac_rebacresource"') == 0
+                assert re.search(
+                    r'SELECT "?\w+"?\."resource_(?:id|type)"(?: AS "[^"]+")? '
+                    r'FROM "rebac_rebacresource" "?\w+"? WHERE "?\w+"?\."id" = ',
+                    point_sql,
+                )

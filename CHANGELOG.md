@@ -7,6 +7,15 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Security
 
+- Lazy queryset scoping, present since the initial 0.1.0a0 implementation
+  (including the first tagged release, 0.1.3), could be bypassed through
+  `.query` in releases through 0.42.4 and the 0.50 release candidate. A
+  django-cte body, direct SQL compilation, or a REBAC right operand of a plain
+  queryset's SQL set operation could return rows outside its actor's scope.
+  The query owner now applies scope when its SQL is compiled, including these
+  paths, and raises `MissingActorError` without an actor in strict mode.
+  Queryset construction remains lazy; django-cte needs no patch or workaround.
+
 - Every release before 0.50 allowed a schema change to remove a declared subject
   type while relationships of that type still existed. Those relationships could
   silently stop counting, widening access through exclusions or restrictions.
@@ -102,13 +111,14 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   to both layouts and to ungrouped relations too.
 - PostgreSQL ordinary registry reads join each endpoint once, so identity
   conversion guards read columns instead of repeated scalar probes. Positive
-  typed point lookups project their known endpoints without another join. Semi-joins
+  typed resource points project their known endpoints without another join and
+  read unknown subject metadata through bounded scalar primary-key probes. Semi-joins
   reject converted references and unfenced converted sets through equality without
   a second conversion for a NULL test; other plain columns keep `IN` membership
   and reject NULL at the projected
   id set. Materialized candidate sets retain the single guarded projection. Canonical
-  validation and the opt-in `REBAC_TRUSTED_IDS` setting are unchanged. SQLite
-  and MySQL retain their SQL shapes.
+  validation and the opt-in `REBAC_TRUSTED_IDS` setting are unchanged. Membership
+  owns NULL rejection on every vendor.
 
 - **#117: exact generic read pruning.** Queryset scopes omit positive generic
   arms excluded by mandatory literal content-type filters, using already known
