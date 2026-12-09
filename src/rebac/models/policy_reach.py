@@ -1,34 +1,21 @@
-"""Stored names needed by the policy owner's restriction guard, without backings."""
+"""Restriction reach through the loader-built, composed policy at a write boundary."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
 
-from django.db.models import Q
-
-from ..composition import _group_overrides, split_stale_overrides
+from ..composition import compose, group_overrides, split_stale_overrides
 from ..errors import SchemaError
-from ..schema.ast import (
-    BUILTIN_ACTOR_TYPES,
-    Caveat,
-    Definition,
-    PermArrow,
-    PermBinOp,
-    PermExpr,
-    Permission,
-    PermNil,
-    PermRef,
-    Relation,
-    Schema,
-)
+from ..schema.ast import PermExpr
+from ..schema.graph import Key, dependency_closures
 from ..schema.parser import parse_permission_expression
+from ..schema.stored import StoredSchema, load_stored_schema
 from .overrides import SchemaOverride
-from .schema import SchemaCaveat, SchemaDefinition, SchemaPermission, SchemaRelation
 
-type Name = tuple[str, str]
-RESTRICTIVE = frozenset({"tighten", "disable", "recaveat"})
+RESTRICTIVE = frozenset(
+    {SchemaOverride.KIND_TIGHTEN, SchemaOverride.KIND_DISABLE, SchemaOverride.KIND_RECAVEAT}
+)
 
 
 @dataclass
@@ -36,149 +23,110 @@ class PolicyWriteReport:
     before_stale: int | None = None
     newly_stale: list[SchemaOverride] = field(default_factory=list)
     lost: list[tuple[int, str, str]] = field(default_factory=list)
+    uninspectable: list[str] = field(default_factory=list)
 
 
 @dataclass
 class PolicyState:
-    overrides: list[SchemaOverride] = field(default_factory=list)
+    stored: StoredSchema
+    overrides: list[SchemaOverride]
+    at: datetime
     stale: list[SchemaOverride] = field(default_factory=list)
-    names: set[Name] = field(default_factory=set)
-    targets: dict[int, Name] = field(default_factory=dict)
-    expressions: dict[Name, list[str]] = field(default_factory=dict)
-    subjects: dict[Name, Any] = field(default_factory=dict)
+    targets: dict[int, Key] = field(default_factory=dict)
+    reached: set[tuple[int, str, str]] = field(default_factory=set)
+    errors: dict[int, str] = field(default_factory=dict)
 
     @classmethod
     def read(cls, using: str, *, at: datetime) -> PolicyState:
-        state = cls(
-            overrides=list(
-                SchemaOverride.objects.using(using)
-                .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=at))
-                .select_related("target_ct")
-                .order_by("pk")
-            )
+        stored = load_stored_schema(using, for_policy_write=True)
+        rows = list(SchemaOverride.objects.using(using).select_related("target_ct").order_by("pk"))
+        state = cls(stored, rows, at)
+        groups = group_overrides(
+            rows, permission_targets=stored.permission_targets, caveat_targets=stored.caveat_targets
         )
-        if not state.overrides:
-            return state
-        relations: dict[int, list[Relation]] = {}
-        permissions: dict[int, list[Permission]] = {}
-        for relation in (
-            SchemaRelation.objects.using(using).select_related("definition").order_by("pk")
-        ):
-            key = (relation.definition.resource_type, relation.name)
-            state.names.add(key)
-            state.subjects[key] = relation.allowed_subjects
-            relations.setdefault(relation.definition.pk, []).append(Relation(relation.name, ()))
-        for permission in (
-            SchemaPermission.objects.using(using).select_related("definition").order_by("pk")
-        ):
-            key = (permission.definition.resource_type, permission.name)
-            state.names.add(key)
-            state.expressions[key] = [permission.expression]
-            permissions.setdefault(permission.definition.pk, []).append(
-                Permission(permission.name, PermNil())
+        for (_, type_, name), grouped in groups[0].items():
+            state.targets.update((row.pk, (type_, name)) for row in grouped)
+        for name, grouped in groups[1].items():
+            state.targets.update((row.pk, ("caveat", name)) for row in grouped)
+        try:
+            applicable, state.stale = split_stale_overrides(stored.schema, rows, groups=groups)
+            selected = [row for row in applicable if row.kind in RESTRICTIVE or state.active(row)]
+            selected_groups = group_overrides(
+                selected,
+                permission_targets=stored.permission_targets,
+                caveat_targets=stored.caveat_targets,
             )
-        caveats = list(SchemaCaveat.objects.using(using).order_by("pk"))
-        state.names.update(("caveat", row.name) for row in caveats)
-        # Applicability needs names only. Parse expressions lazily along actual
-        # reach, so corrupt unrelated expressions/backings cannot erase "before".
-        baseline = Schema(
-            definitions=[
-                Definition(
-                    row.resource_type,
-                    tuple(relations.get(row.pk, ())),
-                    tuple(permissions.get(row.pk, ())),
+            effective = compose(stored.schema, selected, groups=selected_groups)
+            roots: dict[Key, PermExpr] = {
+                (state.targets[row.pk][0], f"override:{row.pk}"): parse_permission_expression(
+                    row.expression
                 )
-                for row in SchemaDefinition.objects.using(using).order_by("pk")
-            ],
-            caveats=[Caveat(row.name, (), "") for row in caveats],
-        )
-        applicable, state.stale = split_stale_overrides(baseline, state.overrides)
-        valid_ids = {row.pk for row in applicable}
-        groups, caveat_groups = _group_overrides(state.overrides)
-        for (_, type_, name), rows in groups.items():
-            for override in rows:
-                state.targets[override.pk] = (type_, name)
-                if override.pk in valid_ids:
-                    state.expressions[type_, name].append(override.expression)
-        for name, rows in caveat_groups.items():
-            for override in rows:
-                state.targets[override.pk] = ("caveat", name)
+                for row in applicable
+                if row.kind in RESTRICTIVE and row.kind != SchemaOverride.KIND_RECAVEAT
+            }
+            closures = dependency_closures(effective, expressions=roots) if roots else {}
+            for row in rows:
+                target = state.targets.get(row.pk)
+                if row.kind not in RESTRICTIVE or target is None:
+                    continue
+                root = (target[0], f"override:{row.pk}")
+                reached = (closures.get(root, frozenset()) - {root}) | {target}
+                state.reached.update((row.pk, *key) for key in sorted(reached))
+                errors = [
+                    f"{t}#{n}: {stored.errors[t, n]}"
+                    for t, n in sorted(reached)
+                    if (t, n) in stored.errors
+                ]
+                if errors:
+                    state.errors[row.pk] = "; ".join(errors)
+        except SchemaError as exc:
+            # Keep an explicit unknown, never an empty-before authorization.
+            state.errors = {row.pk: str(exc) for row in rows if row.kind in RESTRICTIVE}
         return state
 
+    def active(self, row: SchemaOverride) -> bool:
+        return row.expires_at is None or row.expires_at > self.at
+
     def reach(self) -> set[tuple[int, str, str]]:
-        """Present names reached by each restriction, including its target row.
+        return self.reached
 
-        Traverse even unapplicable arms: an already missing local name must not
-        hide a later loss of another, previously present name in that same arm.
-        """
-        result: set[tuple[int, str, str]] = set()
-        for row in self.overrides:
-            target = self.targets.get(row.pk)
-            if row.kind not in RESTRICTIVE or target is None:
-                continue
-            result.update((row.pk, type_, name) for type_, name in sorted(self._reach(row, target)))
-        return result
+    def only_releases(self, after: PolicyState) -> bool:
+        """Deleting/expiring overrides alone is an intentional policy edit."""
+        if self.stored.schema != after.stored.schema or self.stored.errors != after.stored.errors:
+            return False
+        before = {row.pk: row for row in self.overrides}
+        for row in after.overrides:
+            old = before.get(row.pk)
+            if old is None or any(
+                getattr(old, key) != getattr(row, key)
+                for key in ("kind", "target_ct_id", "target_pk", "expression")
+            ):
+                return False
+            if old.expires_at != row.expires_at and after.active(row):
+                return False
+        return True
 
-    def _reach(self, row: SchemaOverride, target: Name) -> set[Name]:
-        found = {target}
-        pending: list[tuple[str, PermExpr]] = []
-        if row.kind != "recaveat":
-            pending.append((target[0], parse_permission_expression(row.expression)))
-        visited: set[Name] = set()
-
-        def visit(key: Name) -> None:
-            if key in visited or key not in self.names:
-                return
-            visited.add(key)
-            found.add(key)
-            for expression in self.expressions.get(key, ()):
-                pending.append((key[0], parse_permission_expression(expression)))
-            for subject in self._subjects(key):
-                if suffix := subject.get("relation"):
-                    pending.append((subject["type"], PermRef(suffix)))
-
-        while pending:
-            type_, expr = pending.pop()
-            match expr:
-                case PermRef(name) if name not in BUILTIN_ACTOR_TYPES:
-                    visit((type_, name))
-                case PermArrow(via, name):
-                    key = (type_, via)
-                    if key in self.subjects:
-                        found.add(key)
-                        # Arrows ignore the subject-set suffix.
-                        for subject in self._subjects(key):
-                            visit((subject["type"], name))
-                case PermBinOp(_, left, right):
-                    pending.extend(((type_, left), (type_, right)))
-        return found
-
-    def _subjects(self, key: Name) -> list[dict[str, Any]]:
-        values = self.subjects.get(key, [])
-        if not isinstance(values, list) or any(
-            not isinstance(value, dict)
-            or not isinstance(value.get("type"), str)
-            or not isinstance(value.get("relation", ""), str)
-            for value in values
-        ):
-            raise SchemaError(f"Cannot inspect restriction reach through {key[0]}#{key[1]}.")
-        return values
-
-    def compare(
-        self, after: PolicyState, before_reach: set[tuple[int, str, str]], report: PolicyWriteReport
-    ) -> None:
-        active = {row.pk for row in after.overrides if row.kind in RESTRICTIVE}
+    def compare(self, after: PolicyState, report: PolicyWriteReport) -> None:
+        if self.only_releases(after):
+            return
+        retained = {row.pk for row in after.overrides if row.kind in RESTRICTIVE}
+        report.uninspectable = [
+            f"Override {pk}: {error}" for pk, error in sorted(self.errors.items()) if pk in retained
+        ]
+        report.lost = sorted(loss for loss in self.reached - after.reached if loss[0] in retained)
+        # A replacement row with the same name cannot rescue a dangling GFK.
         report.lost = sorted(
-            (pk, type_, name)
-            for pk, type_, name in before_reach
-            if pk in active
-            and (
-                (type_, name) not in after.names
-                or (self.targets.get(pk) == (type_, name) and pk not in after.targets)
-            )
+            set(report.lost)
+            | {
+                (pk, *key)
+                for pk, key in self.targets.items()
+                if pk in retained and pk not in after.targets
+            }
         )
         stale_before = {row.pk for row in self.stale}
         newly_lost = {pk for pk, _, _ in report.lost}
         report.newly_stale = [
-            row for row in after.stale if row.pk not in stale_before or row.pk in newly_lost
+            row
+            for row in after.stale
+            if after.active(row) and (row.pk not in stale_before or row.pk in newly_lost)
         ]

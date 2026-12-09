@@ -5,7 +5,9 @@ from datetime import UTC, datetime
 from io import StringIO
 from threading import Event
 
+import grpc
 import pytest
+from authzed.api import v1
 from django.apps import apps
 from django.core import checks
 from django.core.management import call_command
@@ -17,6 +19,7 @@ from rebac import (
     RelationshipTuple,
     SubjectRef,
     backend,
+    delete_relationships,
     schema_changes,
     write_relationships,
 )
@@ -29,6 +32,9 @@ from rebac.models import (
     SchemaPermission,
     SchemaRelation,
 )
+from rebac.types import RelationshipFilter
+from spec.scenarios.data import Fact, Subject
+from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -153,6 +159,7 @@ def test_force_package_move_preserves_override_targets(monkeypatch, tmp_path):
     with pytest.raises(CommandError, match="Schema drift"):
         sync(check=True, force_overwrite=True)
     assert stored_state() == before
+
     out = sync(force_overwrite=True, yes=True)
     assert "rebac.W010: Override" not in out
     assert_move_preserved(*rows)
@@ -258,37 +265,18 @@ def test_deleted_targets_and_expiration(monkeypatch, tmp_path, kind, expired):
     before = stored_state()
     for check in (True, False):
         out = StringIO()
-        if not expired:
-            with pytest.raises(CommandError, match="newly strand restrictive"):
-                call_command(
-                    "rebac",
-                    "sync",
-                    check=check,
-                    force_overwrite=True,
-                    yes=True,
-                    stdout=out,
-                    stderr=out,
-                )
-            assert str(override.pk) in out.getvalue()
-            assert stored_state() == before
-        elif check:
-            with pytest.raises(CommandError, match="Schema drift"):
-                call_command(
-                    "rebac", "sync", check=True, force_overwrite=True, stdout=out, stderr=out
-                )
-            assert stored_state() == before
-        else:
-            call_command("rebac", "sync", force_overwrite=True, yes=True, stdout=out, stderr=out)
+        with pytest.raises(CommandError, match="newly strand restrictive"):
+            call_command(
+                "rebac", "sync", check=check, force_overwrite=True, yes=True, stdout=out, stderr=out
+            )
+        assert str(override.pk) in out.getvalue() or expired
+        assert stored_state() == before
         if expired:
             assert "rebac.W010: Override" not in out.getvalue()
-    if not expired:
-        sync(force_overwrite=True, yes=True, allow_stale_overrides=True)
-        assert any(
-            str(override.pk) in issue.msg
-            for issue in checks.run_checks(tags=["rebac"])
-            if issue.id == "rebac.W010"
-        )
-        sync(prune_stale=True, yes=True)
+    sync(force_overwrite=True, yes=True, allow_stale_overrides=True)
+    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    assert bool(warnings) == (not expired)
+    sync(prune_stale=True, yes=True)
 
 
 def test_missing_generation_row_is_created_before_trial_and_rolled_back(monkeypatch, tmp_path):
@@ -636,7 +624,7 @@ def test_override_activation_uses_loader_applicability(monkeypatch, tmp_path, mi
         else "    relation blocked: auth/user\n"
     )
     paths["spec_app"].write_text(text.replace(remove, ""))
-    sync()
+    sync(allow_stale_overrides=True)
     before = stored_state()
     with pytest.raises(SchemaError, match=r"missing target row|undefined"):
         if writer == "create":
@@ -656,3 +644,249 @@ def test_override_activation_uses_loader_applicability(monkeypatch, tmp_path, mi
             else:
                 expired.save()
     assert stored_state() == before
+
+
+@pytest.mark.parametrize("change", ["rename", "remove", "redefine"])
+def test_policy_reach_loss_even_when_old_rows_remain(monkeypatch, tmp_path, change):
+    text = """definition auth/user {}
+    definition spec/doc {
+        relation viewer: auth/user
+        relation blocked: auth/user
+        permission read = viewer
+        permission ok_viewer = viewer - blocked
+    }"""
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    target = SchemaPermission.objects.get(name="read")
+    kind = "disable" if change == "redefine" else "tighten"
+    expression = "blocked" if change == "redefine" else "ok_viewer"
+    if change == "redefine":
+        text = text.replace("viewer - blocked", "blocked")
+        paths["spec_app"].write_text(text)
+        sync()
+        expression = "ok_viewer"
+    override = SchemaOverride.objects.create(
+        kind=kind, target=target, expression=expression, reason="deny"
+    )
+    write_relationships(
+        [RelationshipTuple(ObjectRef("spec/doc", "1"), r, U) for r in ("viewer", "blocked")]
+    )
+    assert not allowed()
+    if change == "rename":
+        updated = text.replace("blocked", "blocked_v2")
+    elif change == "remove":
+        updated = text.replace("relation blocked: auth/user", "").replace(
+            "viewer - blocked", "viewer"
+        )
+    else:
+        updated = text.replace("ok_viewer = blocked", "ok_viewer = nil")
+    paths["spec_app"].write_text(updated)
+    before = stored_state()
+    for options in ({"check": True}, {}):
+        with pytest.raises(CommandError, match=f"{override.pk}: spec/doc#blocked") as exc:
+            sync(**options)
+        assert "--allow-stale-overrides" in str(exc.value)
+        assert "schema_changes(" not in str(exc.value)
+        assert stored_state() == before
+        assert not allowed()
+    sync(allow_stale_overrides=True)
+    assert SchemaRelation.objects.filter(name="blocked").exists()
+    assert allowed()
+
+
+def test_expired_restriction_keeps_its_policy_reach(monkeypatch, tmp_path):
+    text = arrow_policy(named=True)
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    override = restrict_parent(named=True)
+    override.expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+    override.save()
+    paths["spec_app"].write_text(text.replace("permission is_blocked", "permission blocked_now"))
+    before = stored_state()
+    with pytest.raises(CommandError, match=f"{override.pk}: spec/folder#is_blocked"):
+        sync()
+    assert stored_state() == before
+    override.expires_at = None
+    override.save()
+    assert not allowed()
+    override.delete()
+    sync()
+
+
+def test_schema_changes_confirmation_and_composed_dependencies(monkeypatch, tmp_path):
+    sources(monkeypatch, tmp_path, spec_app=arrow_policy(named=True))
+    sync()
+    target = SchemaPermission.objects.get(
+        definition__resource_type="spec/doc", name="parent_blocked"
+    )
+    extension = SchemaOverride.objects.create(
+        kind="extend", target=target, expression="viewer", reason="dependency"
+    )
+    restrict_parent(named=True)
+    before = stored_state()
+    # The dependency is introduced by composition, not the baseline expression.
+    with pytest.raises(SchemaError, match=r"schema_changes\(allow_stale_overrides=True\)") as exc:
+        extension.expression = "nil"
+        extension.save()
+    assert "--allow-stale-overrides" not in str(exc.value)
+    assert stored_state() == before
+    with schema_changes(allow_stale_overrides=True):
+        extension.save()
+
+
+@pytest.mark.parametrize("operation", ["delete", "expire", "repair"])
+def test_corrupt_subjects_allow_override_release_or_confirmed_repair(
+    monkeypatch, tmp_path, operation
+):
+    sources(monkeypatch, tmp_path, spec_app=arrow_policy(named=True))
+    sync()
+    override = restrict_parent(named=True)
+    models.QuerySet(model=SchemaRelation, using="default").filter(name="parent").update(
+        allowed_subjects="bogus"
+    )
+    with pytest.raises(SchemaError, match="invalid stored allowed_subjects"):
+        allowed()
+    if operation == "delete":
+        override.delete()
+    elif operation == "expire":
+        override.expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+        override.save()
+    else:
+        before = stored_state()
+        with pytest.raises(CommandError, match="Cannot inspect restriction reach"):
+            sync(force_overwrite=True, yes=True)
+        assert stored_state() == before
+        out = sync(force_overwrite=True, yes=True, allow_stale_overrides=True)
+        assert "Confirmed uninspectable reach" in out
+        assert not allowed()
+
+
+@pytest.mark.contract("SCHEMA.subject-type-removal")
+@pytest.mark.parametrize("form", ["plain", "set", "wildcard", "caveat"])
+@pytest.mark.parametrize("override", [False, True])
+def test_subject_shape_removal_matches_spicedb(
+    monkeypatch, tmp_path, oracle_channel, form, override
+):
+    if form == "plain":
+        text = arrow_policy(named=True)
+        old = "relation parent: spec/folder | spec/project"
+        new = "relation parent: spec/project"
+        relation, shape, subject = "parent", "spec/folder", Subject("spec/folder", "1")
+        expression = "parent_blocked"
+        fact = Fact("spec/doc", "1", relation, subject)
+        extra = [Fact("spec/folder", "1", "blocked", Subject("auth/user", "1"))]
+    else:
+        shape, subject = {
+            "set": ("spec/team#member", Subject("spec/team", "1", "member")),
+            "wildcard": ("auth/user:*", Subject("auth/user", "*")),
+            "caveat": ("auth/user with gate", Subject("auth/user", "1")),
+        }[form]
+        relation = expression = "blocked"
+        old = f"relation blocked: auth/user | {shape}"
+        new = "relation blocked: auth/user"
+        text = f"""definition auth/user {{}}
+        definition spec/team {{ relation member: auth/user }}
+        caveat gate(flag bool) {{ flag }}
+        definition spec/doc {{ relation viewer: auth/user {old} permission read = viewer }}"""
+        fact = Fact(
+            "spec/doc",
+            "1",
+            relation,
+            subject,
+            "gate" if form == "caveat" else "",
+            (("flag", True),) if form == "caveat" else (),
+        )
+        extra = (
+            [Fact("spec/team", "1", "member", Subject("auth/user", "1"))] if form == "set" else []
+        )
+    # SpiceDB requires statement boundaries even where the local parser accepts
+    # adjacent declarations. This is test-authored text shared by both engines.
+    text = text.replace("}", "\n}").replace("{", "{\n")
+    text = text.replace(" permission ", "\npermission ").replace(" relation ", "\nrelation ")
+    oracle_text = text.replace(
+        "permission read = viewer", f"permission read = viewer - {expression}"
+    )
+    source_text = text if override else oracle_text
+    paths = sources(monkeypatch, tmp_path, spec_app=source_text)
+    sync()
+    if override:
+        target = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="read")
+        SchemaOverride.objects.create(
+            kind="disable", target=target, expression=expression, reason="deny"
+        )
+    facts = [Fact("spec/doc", "1", "viewer", Subject("auth/user", "1")), fact, *extra]
+    oracle = SpiceDB(oracle_channel)
+    oracle.schema.WriteSchema(v1.WriteSchemaRequest(schema=oracle_text), **oracle.rpc)
+    oracle.write(facts)
+    write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef(f.type, f.id),
+                f.relation,
+                SubjectRef.of(f.subject.type, f.subject.id, f.subject.relation),
+                caveat_name=f.caveat,
+                caveat_context=dict(f.context),
+            )
+            for f in facts
+        ]
+    )
+    assert not allowed()
+    assert not oracle.check(Subject("auth/user", "1"), "read", "spec/doc", "1")
+    changed = oracle_text.replace(old, new)
+    with pytest.raises(grpc.RpcError) as exc:
+        oracle.schema.WriteSchema(v1.WriteSchemaRequest(schema=changed), **oracle.rpc)
+    assert exc.value.code() in {
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.FAILED_PRECONDITION,
+    }
+    assert "cannot remove allowed type" in exc.value.details()
+    paths["spec_app"].write_text(source_text.replace(old, new))
+    before = stored_state()
+    for options in (
+        {"check": True},
+        {},
+        {"allow_stale_overrides": True},
+        {"force_overwrite": True, "yes": True, "allow_stale_overrides": True},
+    ):
+        with pytest.raises(CommandError, match="Cannot remove allowed type") as exc:
+            sync(**options)
+        message = str(exc.value)
+        assert f"spec/doc#{relation}" in message and shape in message
+        assert "1 relationship(s) remain" in message
+        assert "--allow-stale-overrides" not in message
+        assert stored_state() == before
+        assert not allowed()
+    delete_relationships(
+        RelationshipFilter(
+            resource_type="spec/doc",
+            relation=relation,
+            subject_type=subject.type,
+            subject_id=subject.id,
+        )
+    )
+    oracle.write([fact], operation="DELETE")
+    oracle.schema.WriteSchema(v1.WriteSchemaRequest(schema=changed), **oracle.rpc)
+    sync(allow_stale_overrides=True)
+    assert allowed()
+
+
+@pytest.mark.contract("SCHEMA.subject-type-removal")
+def test_subject_removal_owner_and_preexisting_mismatch(monkeypatch, tmp_path):
+    text = arrow_policy()
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    restrict_parent()
+    parent = SchemaRelation.objects.get(name="parent")
+    before = stored_state()
+    with pytest.raises(SchemaError, match="Cannot remove allowed type"):
+        with schema_changes(allow_stale_overrides=True):
+            SchemaRelation.objects.filter(pk=parent.pk).update(
+                allowed_subjects=[{"type": "spec/project"}]
+            )
+    assert stored_state() == before
+    # Historical, unowned policy data never declared folder; only new removals count.
+    models.QuerySet(model=SchemaRelation, using="default").filter(pk=parent.pk).update(
+        allowed_subjects=[{"type": "spec/project"}]
+    )
+    paths["spec_app"].write_text(text.replace("spec/folder | spec/project", "spec/project"))
+    sync(force_overwrite=True, yes=True)

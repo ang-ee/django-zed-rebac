@@ -835,13 +835,18 @@ relation and arrow. Stored overrides naming retired relations stop narrowing
 (`rebac.W010`); `rebac sync --check` lists overrides the pending source policy
 newly strands, then rolls its writes back. It requires a writable primary.
 The shared policy-write owner refuses removal of previously present names reached
-by active `tighten`, `disable` or `recaveat` overrides, following named permissions
+by `tighten`, `disable` or `recaveat` overrides, including expired rows, following named permissions
 and arrows transitively. `--allow-stale-overrides` explicitly confirms that loss.
-Already missing names and expired overrides do not block. Creating an active override or reactivating
+Already missing names do not become new losses. Expired restrictions remain
+guarded; delete them or confirm to retire their reach. Creating an active override or reactivating
 one requires its target row and all local names to exist. Missing arrow
 targets contribute nothing on those types; the other arms keep restricting and
 do not produce W010. Adding a subject type without the target is allowed.
-The guard also covers `schema_changes()` and owned ORM writes. Raw SQL,
+The guard also covers owned ORM writes; `schema_changes(allow_stale_overrides=True)`
+provides the same confirmation. Reach is compared through the composed policy,
+even if a removed dependency still has a stored row. Removing a declared subject
+type with existing relationships always refuses, including with that flag: delete
+or move those relationships first. Raw SQL,
 historical/unowned queryset deletion and fixture paths bypassing the owner are
 outside it; see the policy-write contract in ARCHITECTURE.
 Review and replace them before retiring names. Upgrade all processes before

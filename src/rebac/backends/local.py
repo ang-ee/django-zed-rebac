@@ -28,7 +28,6 @@ from ..field_backing import (
     resolve_field_backing,
 )
 from ..schema.ast import (
-    AllowedSubject,
     AttributeBinding,
     ConstBinding,
     Definition,
@@ -518,78 +517,14 @@ class LocalBackend:
     def _load_schema_from_db(
         self, using: str, *, overrides: Iterable[Any] | None = None
     ) -> tuple[Schema, datetime | None]:
-        from django.db.models import Prefetch
         from django.utils import timezone
 
-        from ..composition import compose
-        from ..models import (
-            SchemaCaveat,
-            SchemaDefinition,
-            SchemaOverride,
-            SchemaPermission,
-            SchemaRelation,
-        )
-        from ..schema.ast import (
-            Caveat,
-            CaveatParam,
-            Definition,
-            Permission,
-            Relation,
-            Schema,
-            backing_from_dict,
-        )
-        from ..schema.parser import parse_permission_expression
+        from ..composition import compose, group_overrides
+        from ..models import SchemaOverride
+        from ..schema.stored import load_stored_schema
 
-        # Bake the per-relation order_by into Prefetch so the prefetch cache
-        # is reused; a bare `d.relations.all().order_by(...)` per definition
-        # is N+1 on schema load.
-        defs: list[Definition] = []
-        defs_qs = (
-            SchemaDefinition.objects.using(using)
-            .prefetch_related(
-                Prefetch(
-                    "relations", queryset=SchemaRelation.objects.using(using).order_by("name")
-                ),
-            )
-            .prefetch_related(
-                Prefetch(
-                    "permissions", queryset=SchemaPermission.objects.using(using).order_by("name")
-                ),
-            )
-            .order_by("resource_type")
-        )
-        for d in defs_qs:
-            relations = []
-            for r in d.relations.all():
-                allowed = tuple(
-                    AllowedSubject(
-                        type=item["type"],
-                        relation=item.get("relation", ""),
-                        wildcard=item.get("wildcard", False),
-                        with_caveat=item.get("with_caveat", ""),
-                        id=item.get("id", ""),
-                    )
-                    for item in (r.allowed_subjects or [])
-                )
-                try:
-                    backing = backing_from_dict(r.backing)
-                except (TypeError, ValueError, KeyError) as exc:
-                    raise SchemaError(
-                        f"{d.resource_type}#{r.name}: invalid relation backing: {exc}"
-                    ) from exc
-                relations.append(Relation(r.name, allowed, r.with_expiration, backing))
-            permissions: list[Permission] = []
-            for p in d.permissions.all():
-                expr = parse_permission_expression(p.expression)
-                permissions.append(Permission(p.name, expr, p.expression))
-            defs.append(Definition(d.resource_type, tuple(relations), tuple(permissions)))
-
-        caveats = []
-        for c in SchemaCaveat.objects.using(using).order_by("name"):
-            params = tuple(CaveatParam(p["name"], p["type"]) for p in (c.params or []))
-            caveats.append(Caveat(c.name, params, c.expression))
-
-        baseline = Schema(definitions=defs, caveats=caveats)
+        stored = load_stored_schema(using)
+        baseline = stored.schema
 
         # Tier-2: apply SchemaOverride composition. `compose()` is the
         # single source of determinism (it re-sorts disables by
@@ -615,12 +550,24 @@ class LocalBackend:
         ]
         from ..composition import split_stale_overrides
 
-        selected_overrides, _stale = split_stale_overrides(baseline, selected_overrides)
+        groups = group_overrides(
+            selected_overrides,
+            permission_targets=stored.permission_targets,
+            caveat_targets=stored.caveat_targets,
+        )
+        selected_overrides, _stale = split_stale_overrides(
+            baseline, selected_overrides, groups=groups
+        )
+        groups = group_overrides(
+            selected_overrides,
+            permission_targets=stored.permission_targets,
+            caveat_targets=stored.caveat_targets,
+        )
         expires_at = min(
             (row.expires_at for row in selected_overrides if row.expires_at is not None),
             default=None,
         )
-        effective = compose(baseline, selected_overrides)
+        effective = compose(baseline, selected_overrides, groups=groups)
         schema_errors = _enforced_schema_errors(effective, stored=True)
         if schema_errors:
             raise SchemaError("; ".join(schema_errors))

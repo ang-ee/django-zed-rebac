@@ -25,18 +25,32 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   fit and refuses multi-hop generic paths. Unmarked multi-type backings remain
   refused by schema validation and `rebac sync`.
 
+### Security
+
+- Every release before 0.50 allowed a schema change to remove a declared subject
+  type while relationships of that type still existed. Those relationships could
+  silently stop counting, widening access through exclusions or restrictions.
+  The policy-write owner now refuses, as SpiceDB does, naming the relation,
+  subject shape and count. Plain types, subject sets, wildcards and caveat bindings
+  are checked. No confirmation flag bypasses this rule; delete or move the
+  matching relationships first. Pre-existing undeclared shapes do not block.
+
 ### Changed
 
 - The loader ignores overrides only for a missing target row or local expression
   name (`rebac.W010`). Partial arrows keep restricting on subject types where
   their targets resolve; other arms are empty. Creating an active override or
   re-activating an unapplicable one now refuses with `SchemaError`.
-- The shared policy-write owner guards active `tighten`, `disable` and `recaveat`
-  reach through named permissions and arrows. Removing a previously present name
-  refuses, keyed by override/type/name; already missing names and expired rows
-  do not block repairs. Adding an arrow subject type without the target is safe.
-  Reach uses stored metadata even if an unrelated backing cannot load.
-- Sync passes `--allow-stale-overrides` to that owner, replacing its command-local
+- The shared policy-write owner guards `tighten`, `disable` and `recaveat`
+  reach through the composed policy, using the shared dispatch graph and memoized
+  per-name closures. Losing reach refuses even when a name remains stored, keyed
+  by override/type/name. Expired restrictive overrides are guarded too; already
+  missing names do not become new losses. Delete an expired row or confirm.
+  Adding an arrow subject type without the target is safe.
+  The loader owns the backing-free snapshot and stored-subject decoder. Corrupt
+  subjects raise SchemaError, and explicit confirmation permits a repair.
+- Sync maps `--allow-stale-overrides` to the owner keyword also exposed by
+  `schema_changes(allow_stale_overrides=True)`, replacing its command-local
   comparison. Check and apply have the same refusal, naming each lost reach name.
   W010 lines identify only newly unapplicable rows; stdout still counts
   `Already-stale overrides before sync: N.`. Check prints real apply row messages,
@@ -48,7 +62,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   transactions retain earlier writes and remain usable. Check requires a writable
   primary and apply's privileges. Owned ORM writes and `schema_changes()` share
   the guard; raw SQL, historical/unowned queryset deletion and fixture paths
-  bypassing the owner are outside it.
+  bypassing the owner, including historical data migrations, are outside it.
+  Deleting or expiring an override alone is always permitted.
 - Package moves under `--force-overwrite` preserve and transfer permission and
   caveat rows, as `--prune-stale` does, retaining override targets.
 - W023 and W024 share one installed-source traversal. W024's object prefix and

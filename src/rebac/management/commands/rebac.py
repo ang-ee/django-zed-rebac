@@ -840,7 +840,7 @@ class Command(BaseCommand):
         from ...models import SchemaDefinition
         from ...models.generation import SchemaGeneration, schema_write_atomic
         from ...models.policy_reach import PolicyWriteReport
-        from ...models.schema_write import schema_index_write
+        from ...models.schema_write import PolicyWriteRefused, schema_index_write
 
         check_only = options["check"]
         force = options["force_overwrite"]
@@ -913,10 +913,12 @@ class Command(BaseCommand):
                 if check_only:
                     # Include a missing lock row's creation in check's rollback.
                     transaction.set_rollback(True, using=alias)
-        except SchemaError as exc:
-            if report.lost:
-                raise CommandError(str(exc)) from exc
-            raise
+        except PolicyWriteRefused as exc:
+            raise CommandError(
+                str(exc).replace(
+                    "schema_changes(allow_stale_overrides=True)", "--allow-stale-overrides"
+                )
+            ) from exc
         finally:
             if report.before_stale is not None:
                 self.stdout.write(f"Already-stale overrides before sync: {report.before_stale}.")
@@ -927,6 +929,9 @@ class Command(BaseCommand):
                         "or a local expression reference."
                     )
                 )
+            if options["allow_stale_overrides"]:
+                for issue in report.uninspectable:
+                    self.stderr.write(self.style.WARNING(f"Confirmed uninspectable reach: {issue}"))
             reset_backend()  # A trial write may have invalidated/read process caches.
         if check_only:
             if drift:

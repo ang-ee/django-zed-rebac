@@ -5900,9 +5900,17 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.sync-override-preflight]
-statement = "The shared policy-write owner guards present reach of active restrictive overrides through named permissions and arrows, keyed by override/type/name. Removal refuses without confirmation; previously missing reach and expired rows do not block. Sync passes --allow-stale-overrides to the owner and reports new unapplicable rows as W010 plus a stale count. Check and refusals roll back only owned changes and leave caller transactions usable. Reach survives unrelated corrupt backings. Forced package moves preserve target rows."
+statement = "The shared policy-write owner compares restrictive override reach through the composed policy before and after, including expired restrictions, keyed by override/type/name. Losing reach refuses without confirmation even if rows remain stored; previously missing reach does not become a fresh loss. Sync passes --allow-stale-overrides to the owner and reports new unapplicable rows as W010 plus a stale count. Check and refusals roll back only owned changes and leave caller transactions usable. Reach survives unrelated corrupt backings. Forced package moves preserve target rows."
 source = "docs/ARCHITECTURE.md § sync lifecycle"
 priority = "P1"
 surfaces = ["sync", "system_check"]
 oracle = "documented"
+dimensions = ["vendor", "layout"]
+
+[SCHEMA.subject-type-removal]
+statement = "The policy-write owner refuses removing a declared subject shape while matching relationships remain, naming relation, shape and count, as SpiceDB does. Plain types, subject sets, wildcards and caveat bindings are distinct. No override confirmation bypasses this rule. Previously undeclared shapes do not block."
+source = "docs/ARCHITECTURE.md § SchemaOverride"
+priority = "P1"
+surfaces = ["sync", "schema_api"]
+oracle = "spicedb"
 dimensions = ["vendor", "layout"]

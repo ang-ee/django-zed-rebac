@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 _owners: ContextVar[dict[str, bool] | None] = ContextVar("rebac_schema_owners", default=None)
 
 
+class PolicyWriteRefused(SchemaError):
+    """An owned write failed a before/after policy protection."""
+
+
 def schema_audit_decision(using: str) -> bool:
     """Use the policy owner's decision when a collector prepares an override audit."""
     return audit_enabled((_owners.get() or {}).get(using))
@@ -82,6 +86,7 @@ def schema_index_write(
     from django.utils import timezone
 
     from .policy_reach import PolicyState, PolicyWriteReport
+    from .policy_subjects import removed_subject_errors
 
     auditing = audit_enabled(auditing)
     report = report if report is not None else PolicyWriteReport()
@@ -90,21 +95,29 @@ def schema_index_write(
         before = SchemaGeneration.objects.revision(using)
         at = timezone.now()
         restrictions = PolicyState.read(using, at=at)
-        before_reach = restrictions.reach()
-        report.before_stale = len(restrictions.stale)
+        report.before_stale = sum(restrictions.active(row) for row in restrictions.stale)
         before_errors = _stored_policy_errors(using)
         token = _owners.set({**owners, using: auditing})
         try:
             yield auditing
         finally:
             _owners.reset(token)
-        restrictions.compare(PolicyState.read(using, at=at), before_reach, report)
+        resulting = PolicyState.read(using, at=at)
+        if errors := removed_subject_errors(restrictions.stored, resulting.stored, using):
+            raise PolicyWriteRefused("; ".join(errors))
+        restrictions.compare(resulting, report)
+        if report.uninspectable and not allow_stale_overrides:
+            raise PolicyWriteRefused(
+                "Cannot inspect restriction reach: "
+                + "; ".join(report.uninspectable)
+                + ". Confirm repair with schema_changes(allow_stale_overrides=True)."
+            )
         if report.lost and not allow_stale_overrides:
             losses = ", ".join(f"{pk}: {type_}#{name}" for pk, type_, name in report.lost)
-            raise SchemaError(
+            raise PolicyWriteRefused(
                 f"Policy write would newly strand restrictive override(s) {losses}; "
                 "all changes rolled back. Update them first or explicitly confirm "
-                "with --allow-stale-overrides when syncing."
+                "with schema_changes(allow_stale_overrides=True)."
             )
         if (
             before_errors is not None
@@ -144,7 +157,9 @@ def schema_index_write(
 
 
 @contextmanager
-def schema_changes(using: str | None = None) -> Iterator[None]:
+def schema_changes(
+    using: str | None = None, *, allow_stale_overrides: bool = False
+) -> Iterator[None]:
     """Group stored-schema writes into one transaction and one validation.
 
     The block is one transaction on ``using`` (the relationship write alias by
@@ -155,7 +170,7 @@ def schema_changes(using: str | None = None) -> Iterator[None]:
     from . import active_relationship_model
 
     alias = using or router.db_for_write(active_relationship_model())
-    with schema_index_write(alias):
+    with schema_index_write(alias, allow_stale_overrides=allow_stale_overrides):
         yield
 
 

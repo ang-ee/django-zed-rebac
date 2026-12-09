@@ -801,15 +801,16 @@ the expected and the actual answer (a check's `PermissionResult`, so a
 conditional answer reads as one). Tables are Python data; there is no file
 format.
 
-`rebac.schema_changes(using=None)` groups writes to stored schema rows
+`rebac.schema_changes(using=None, *, allow_stale_overrides=False)` groups writes to stored schema rows
 (`SchemaDefinition`, `SchemaRelation`, `SchemaPermission`, `SchemaCaveat`,
 `SchemaOverride`). Each such write on its own locks the policy, publishes a
 revision and validates the composed policy. Inside the block the writes share
 one transaction on `using` (the relationship write alias by default) and the
 policy lock is held until the block exits; the composed policy is validated
 once, at the exit of the outermost block, and an exception rolls the writes
-back. Blocks nest: an inner one joins the outer one. It applies to the stored
-schema of `LocalBackend`.
+back. Blocks nest: an inner one joins the outer one. Set reach-loss confirmation
+on the outermost block; nested blocks share its decision. It applies to the
+stored schema of `LocalBackend`.
 
 `rebac.memberships` owns direct `member`-tuple creation, exact identity
 revocation and enumeration for any container type. `rebac.roles` composes it
@@ -1313,24 +1314,40 @@ them. An arrow target missing on some or all subject types does **not** make an
 override unapplicable: each missing arm contributes nothing, as in SpiceDB.
 Partial restrictions keep applying on the types where their arrows resolve.
 
-The policy-write owner separately protects active `tighten`, `disable` and
-`recaveat` restrictions. Under the generation lock it records each override's
-present target and the names its expression reaches, transitively through named
-permissions and arrows on every subject type. Removing a previously present
-name refuses with `SchemaError`, keyed by `(override id, type, name)`. Already
-missing names and expired restrictions do not block repairs; adding a subject
-type without an arrow target does not lose an existing name. Reach is read from
-stored name/expression metadata, independently of backing validation, so an
-unrelated corrupt backing cannot erase the before-state.
+The policy-write owner protects `tighten`, `disable` and `recaveat` restrictions,
+including expired rows: expiry suspends enforcement, but an administrator can
+reactivate the row. Under the generation lock, the owner compares each override's
+reach through the composed policy before and after the write. A lost
+`(override id, type, name)` refuses with `SchemaError`, even when that name's row
+remains stored. Named permissions, arrow targets and arrow sources use the shared
+dispatch graph; per-name closures are memoized within each snapshot. The target's
+identity is protected too. Already missing names do not become fresh losses;
+an already-stale row's target can still be newly removed. Adding a subject type
+without an arrow target does not remove existing reach.
 
-This guard covers `schema_changes()` and the model and queryset writers that
-enter the policy owner, including shell and data-migration calls. Sync passes
-`--allow-stale-overrides` as explicit confirmation to that same owner. Other
-callers can update the restriction before changing the baseline, or remove it
-in their grouped write. Writes bypassing the owner remain outside this guarantee: raw SQL, `QuerySet.delete()`
-on historical/unowned schema querysets, and `loaddata` paths that bypass the
-owner. Ordinary schema-model queryset deletion does enter the owner and is
-guarded. Fixture loads still require a valid effective policy before serving.
+`schema_changes(allow_stale_overrides=True)` explicitly confirms reach loss;
+`rebac sync --allow-stale-overrides` maps to this same owner keyword. Deleting an
+override or expiring it alone is always permitted. An expired row remains guarded
+against later policy changes: delete it or confirm before retiring its reach.
+The loader owns stored-subject decoding and the backing-free policy snapshot.
+Malformed subjects raise `SchemaError` on reads. An uninspectable restriction
+requires explicit confirmation for repair; it never silently becomes an empty
+before-state. A forced repair sync can use the confirmation flag. Removing or
+expiring an override remains possible even with corrupt reached subjects.
+
+The same owner enforces SpiceDB's subject-type removal rule independently of
+overrides: a declared subject shape cannot be removed while matching stored
+relationships remain. Plain types, subject sets, wildcards and caveat bindings
+are distinct shapes. The refusal names the relation, shape and count. No flag
+bypasses it: delete or move the relationships first, including within the same
+owned transaction. Pre-existing relationships of an undeclared shape do not
+block a write that removes no matching declaration.
+
+These guards cover ordinary schema-model and queryset writers, `schema_changes()`
+and shell calls through those owners. Historical data-migration models, raw SQL,
+plain unowned querysets and `loaddata` bypass the owner and are outside these
+guarantees. Ordinary schema-model queryset deletion does enter the owner.
+Fixture loads still require a valid effective policy before serving.
 
 #### Effective schema loading and generation
 
@@ -3839,10 +3856,12 @@ built-in collisions do not waive compilation or admit new collisions. Whether th
 policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
 repaired while it disagrees with the models. The separate restriction-reach guard
-always runs, even during such repairs: previously present names reached by active
-restrictive overrides cannot disappear without confirmation (see SchemaOverride).
+always runs, even during such repairs: policy reach of restrictive overrides,
+including expired rows, cannot disappear without confirmation (see SchemaOverride).
 A refusal rolls back the owner's savepoint and leaves a caller's outer transaction
 usable.
+With manual autocommit disabled on SQLite, the caller must start a physical
+transaction before calling the relationship writer.
 
 **What a gate locks, and what it does not.** One gate takes a lock: the gate
 on a column the policy reads locks the rows whose stored values it compares
@@ -5430,13 +5449,13 @@ before and after that write; sync has no separate prediction or stranding rule.
 Each newly unapplicable override is reported on stderr as
 `rebac.W010: Override N (kind) would lose its target or a local expression reference.`
 One stdout summary, `Already-stale overrides before sync: N.`, counts existing
-unapplicable rows. Removing a previously present name reached by an active
-`tighten`, `disable` or `recaveat` requires `--allow-stale-overrides`; neither
+unapplicable rows. Losing policy reach of a `tighten`, `disable` or `recaveat`,
+including an expired one, requires `--allow-stale-overrides`; neither
 `--yes` nor `--force-overwrite` confirms that loss. The refusal names each override
 and lost `type#name`, including names behind named permissions. Arrow-target loss
 alone is not W010: the override remains applicable, with the missing arm empty.
 The flag acknowledges that loss; it does not delete the override. Later syncs
-that remove no further reached names, including `--prune-stale --yes`, succeed
+that lose no further policy reach, including `--prune-stale --yes`, succeed
 without repeating the flag. An already-stale override can still lose another
 previously present name, which requires fresh confirmation.
 

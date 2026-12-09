@@ -128,6 +128,8 @@ def _arrow_vias(type_: str, expr: PermExpr) -> list[Key]:
 
 def dispatch_graph(
     schema: Schema,
+    *,
+    expressions: Mapping[Key, PermExpr] | None = None,
 ) -> tuple[dict[Key, tuple[Dependency, ...]], dict[Key, tuple[Key, ...]]]:
     """What the compiler evaluates to decide each relation and permission.
 
@@ -156,7 +158,38 @@ def dispatch_graph(
             via_dependencies[(type_, permission.name)] = tuple(
                 _arrow_vias(type_, permission.expression)
             )
+    for key, expression in (expressions or {}).items():
+        dependencies[key] = tuple(_expr_dependencies(schema, key[0], expression))
+        via_dependencies[key] = tuple(_arrow_vias(key[0], expression))
     return dependencies, via_dependencies
+
+
+def dependency_closures(
+    schema: Schema, *, expressions: Mapping[Key, PermExpr] | None = None
+) -> dict[Key, frozenset[Key]]:
+    """Present dispatch reach, memoized per name and shared across cyclic components.
+
+    Additional expression roots let callers inspect an arm in its declaring
+    type without replacing the composed permission it may itself reference.
+    Missing arrow targets terminate edges, as they do in the compiler.
+    """
+    dependencies, vias = dispatch_graph(schema, expressions=expressions)
+    edges = {
+        key: {dep.target for dep in deps if dep.target in dependencies}
+        | {via for via in vias.get(key, ()) if via in dependencies}
+        for key, deps in dependencies.items()
+    }
+    closures: dict[Key, frozenset[Key]] = {}
+    for component in strongly_connected_components(edges):
+        reached = set(component)
+        for key in component:
+            for child in sorted(edges[key]):
+                if child in closures:
+                    reached.update(closures[child])
+        closure = frozenset(reached)
+        for key in component:
+            closures[key] = closure
+    return closures
 
 
 def live_types(schema: Schema) -> frozenset[str]:
