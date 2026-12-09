@@ -567,8 +567,7 @@ class Compiler:
             True if materialized and connections[self.using].vendor == "postgresql" else None
         )
         # Materialization is part of the definition, not a relation's identity.
-        # The rare set reached both as candidates and as a nested operand has
-        # separate fenced and unfenced definitions; neither dictates the other.
+        # At.candidates distinguishes fenced conversion sets from nested operands.
         key = signature(sql, (tuple(params), materialize))
         cte = self._id_set_names.get(key)
         if cte is None:
@@ -2385,6 +2384,34 @@ class Compiler:
             target_key = (allowed.type, name)
             fixed = At(allowed.type, Value(resolved.target_id), None, False)
             target_q = self._holds(target_key, fixed, bound, visits, depth_possible=depth_possible)
+            if (
+                connections[self.using].vendor == "postgresql"
+                and self.actor_identity is None
+                and target_key not in self.program.recursive
+                and target_key not in self.program.alias_cycles
+                and all(target_q is not q for q in (_TRUE, _FALSE, _BOUND))
+            ):
+                # A fixed target is a Boolean question of no outer row. Reuse
+                # an EXISTS body's own constant projection where possible;
+                # a compound predicate uses the already-required policy singleton.
+                # schema.sources imports this package during app loading; a
+                # top-level model import would precede Django's ready registry.
+                from ..models.generation import SchemaGeneration
+
+                child = target_q.children[0] if len(target_q.children) == 1 else None
+                singleton: QuerySet[Any]
+                if not target_q.negated and isinstance(child, Exists):
+                    singleton = QuerySet(
+                        model=child.query.model, query=child.query, using=self.using
+                    )
+                else:
+                    singleton = (
+                        SchemaGeneration.objects.using(self.using)
+                        .filter(pk=1)
+                        .filter(target_q)
+                        .values("pk")
+                    )
+                target_q = Q(Exists(self._ids(singleton)))
             if target_q is _FALSE and self._left_out(
                 target_key, fixed, at, bound, visits, depth_possible
             ):

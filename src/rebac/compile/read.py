@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from itertools import batched
 from threading import RLock
@@ -139,16 +139,7 @@ class _Kept:
         offset = 0
         for item in self.definitions:
             stop = offset + len(item.params)
-            definitions.append(
-                ctes.Definition(
-                    item.name,
-                    item.sql,
-                    values[offset:stop],
-                    item.template,
-                    item.materialized,
-                    item.independent,
-                )
-            )
+            definitions.append(replace(item, params=values[offset:stop]))
             offset = stop
         return tuple(definitions), (self.body, values[offset:])
 
