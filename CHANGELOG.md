@@ -11,10 +11,17 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   `// rebac:field={"path":"parent","generic":true}`. Each type must resolve to
   a distinct canonical model with a compatible primary key. Shared local
   filters and target-existence checks apply to every arm; unknown content
-  types hold nothing. SQL matches the complete union of the per-type arrows.
+  types hold nothing. Compiled scope, point, constant, accessible and
+  `held`/`held_many` statements match the complete per-type union in declaration
+  order for untagged arrows. `lookup_subjects` may reorder the same statements;
+  override-tagged arrows and bare relation references promise equal answers,
+  not SQL identity.
 - `rebac.W024` warns when an arrow target is absent on some or all subject
   types, for every relation kind. Such types contribute nothing, as in
-  SpiceDB; the policy remains valid. E009 checks the generic marker's model
+  SpiceDB; the policy remains valid. Composed installed sources and stored policy
+  are checked together, once per relation/target, listing affected permissions.
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation"]` silences one
+  relation. E009 checks the generic marker's model
   fit and refuses multi-hop generic paths. Unmarked multi-type backings remain
   refused by schema validation and `rebac sync`.
 
@@ -22,9 +29,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 - `permission_sources()` reports one relation/arrow after replacing per-type
   relations. Stored overrides naming retired relations stop narrowing (W010);
-  `rebac sync --check` lists them. Review those overrides before retiring names.
-- A 0.49 or earlier process refuses a stored multi-type policy. Upgrade every
-  process before publishing it. Generic edges still cannot be retargeted
+  `rebac sync --check` lists every override the pending source policy would
+  strand, before any write. Applying sync refuses to strand a `tighten` or
+  `disable` override unless `--allow-stale-overrides` explicitly confirms that
+  loss. Review those overrides before retiring names.
+- A 0.42 process refuses any stored `"generic"` key, including single-type
+  declarations: the entire schema load and every read fail. Upgrade every
+  process before publishing a marker. Generic edges still cannot be retargeted
   under an actor: delete and recreate them. No runtime tuple exporter is added.
 
 ## [0.42.4] — 2026-12-08

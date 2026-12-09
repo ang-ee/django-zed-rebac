@@ -1,6 +1,7 @@
 """Generic arms have the same answers and SQL as the explicit per-type union."""
 
 import json
+from collections import Counter
 from dataclasses import replace
 from io import StringIO
 
@@ -12,6 +13,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
 from django.db.models import F
+from django.test import override_settings
 
 from rebac import (
     ObjectRef,
@@ -106,7 +108,7 @@ def capture_sql(function):
     statements = []
 
     def capture(execute, sql, params, many, context):
-        statements.append(sql)
+        statements.append((sql, tuple(params or ())))
         return execute(sql, params, many, context)
 
     with connection.execute_wrapper(capture):
@@ -146,6 +148,19 @@ def test_union_sql_and_oracle_identity(oracle_channel, filtered, expression):
             "accessible": lambda name: list(
                 backend().accessible(subject=A, action=name, resource_type="spec/doc")
             ),
+            "held": lambda name: backend().held(
+                subject=A, action=name, resource_type="spec/doc", ids=[str(i) for i in range(1, 7)]
+            ),
+            "held_many": lambda name: list(
+                backend()
+                .held_many(
+                    subject=A,
+                    actions=[name],
+                    resource_type="spec/doc",
+                    ids=[str(i) for i in range(1, 7)],
+                )
+                .values()
+            ),
         }
         for surface, operation in operations.items():
             operation("per_type")
@@ -165,6 +180,43 @@ def test_union_sql_and_oracle_identity(oracle_channel, filtered, expression):
             ) == oracle.resources(ACTOR, name, "spec/doc")
             assert library.subjects(name, "spec/doc", "2", "auth/user") == oracle.subjects(
                 name, "spec/doc", "2", "auth/user"
+            )
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("SEM.gfk-sql-identity", "SEM.arrow-stored")
+def test_doc_subject_traversal_statement_multiset(oracle_channel):
+    case = scenario()
+    chain = (("1", "spec/folder", "1"), ("2", "spec/doc", "1"), ("3", "spec/doc", "2"))
+    rows = [Row("spec/folder", "1")]
+    projected = []
+    for id_, type_, target in chain:
+        rows.append(Row("spec/doc", id_, generic_parent=Subject(type_, target)))
+        single = "parent__1" if type_ == "spec/doc" else "parent__2"
+        projected.extend(
+            edge(f"spec/doc:{id_}#{relation}@{type_}:{target}") for relation in (single, "parent")
+        )
+    case = world(case.zed, case.facts, rows, projected=projected)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+
+        def subjects(name):
+            return list(
+                backend().lookup_subjects(
+                    resource=ObjectRef("spec/doc", "3"), action=name, subject_type="auth/user"
+                )
+            )
+
+        subjects("per_type")
+        subjects("multi")
+        left, left_sql = capture_sql(lambda: subjects("per_type"))
+        right, right_sql = capture_sql(lambda: subjects("multi"))
+        assert left == right
+        assert left_sql and Counter(left_sql) == Counter(right_sql)
+        for name in ("per_type", "multi"):
+            assert library.subjects(name, "spec/doc", "3", "auth/user") == oracle.subjects(
+                name, "spec/doc", "3", "auth/user"
             )
 
 
@@ -236,13 +288,14 @@ def test_multitype_requires_marker(marker, tmp_path, monkeypatch):
         ("folder", "spec/doc | spec/folder", "GenericForeignKey"),
         ("parent__generic_parent", "spec/doc | spec/folder", "GenericForeignKey"),
         ("generic_parent", "spec/doc | unknown/type", "concrete Django model"),
-        ("generic_parent", "spec/doc | alias/doc", "distinct canonical"),
+        ("generic_parent", "generic/target | alias/generic_target", "distinct canonical"),
         ("generic_parent", "spec/doc | tree/child", "canonical model"),
     ],
 )
 def test_all_arms_validate_atomically(path, types, reason):
     text = f"""definition auth/user {{}}
-    definition alias/doc {{}}
+    definition alias/generic_target {{}}
+    definition generic/target {{}}
     definition unknown/type {{}}
     definition tree/child {{}}
     definition spec/folder {{}}
@@ -387,8 +440,11 @@ def test_lineage_arrow_target_warning():
     assert len(warnings) == 1 and "lineage->missing" in warnings[0].msg
 
 
-@pytest.mark.contract("WRITE.override-stale", "SCHEMA.sync-applies-declaration")
-def test_retired_per_type_override_is_reported(tmp_path, monkeypatch):
+@pytest.mark.contract(
+    "WRITE.override-stale", "SCHEMA.sync-applies-declaration", "SCHEMA.sync-override-preflight"
+)
+@pytest.mark.parametrize("kind", ["tighten", "disable"])
+def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
     from rebac.models import SchemaOverride, SchemaPermission
 
     source = tmp_path / "permissions.zed"
@@ -398,10 +454,13 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch):
     call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
     permission = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="multi")
     override = SchemaOverride.objects.create(
-        kind="tighten",
+        kind=kind,
         target=permission,
         expression="parent__1->base",
         reason="restrict to one former parent type",
+    )
+    other = SchemaOverride.objects.create(
+        kind="extend", target=permission, expression="parent__2->base", reason="other parent"
     )
     # Retire both old relations and their diagnostic comparison permissions.
     new_text = "\n".join(
@@ -413,7 +472,23 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch):
         )
     )
     source.write_text(new_text)
-    call_command("rebac", "sync", prune_stale=True, yes=True, stdout=StringIO(), stderr=StringIO())
+    for options in ({"check": True}, {"check": True, "prune_stale": True}, {}, {"yes": True}):
+        output = StringIO()
+
+        def refuse(options=options, output=output):
+            with pytest.raises(CommandError):
+                call_command("rebac", "sync", stdout=output, stderr=output, **options)
+
+        _, statements = capture_sql(refuse)
+        assert not any(
+            sql.lstrip().split()[0] in {"INSERT", "UPDATE", "DELETE"} for sql, _ in statements
+        )
+        for row in (override, other):
+            assert f"rebac.W010: Override {row.pk} ({row.kind})" in output.getvalue()
+        assert SchemaRelation.objects.filter(
+            definition__resource_type="spec/doc", name="parent__1"
+        ).exists()
+    call_command("rebac", "sync", allow_stale_overrides=True, stdout=StringIO(), stderr=StringIO())
     reset_backend()
     warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
     assert any(str(override.pk) in issue.msg for issue in warnings)
@@ -423,3 +498,85 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch):
     output = StringIO()
     call_command("rebac", "sync", check=True, stdout=output, stderr=output)
     assert "rebac.W010" in output.getvalue() or str(override.pk) in output.getvalue()
+
+
+@pytest.mark.contract("SCHEMA.arrow-target-warning", "SCHEMA.checks-silenced")
+def test_arrow_warning_composes_sources_deduplicates_and_silences(tmp_path, monkeypatch):
+    sources = {
+        "auth": """definition auth/user {}
+        definition spec/folder {
+          relation viewer: auth/user
+        }""",
+        "spec_app": f"""definition spec/doc {{
+          relation parent: spec/doc | spec/folder // rebac:field={MARKER}
+          permission read = parent->viewer
+          permission write = parent->viewer
+          permission delete = parent->missing
+        }}""",
+    }
+    for label, text in sources.items():
+        path = tmp_path / f"{label}.zed"
+        path.write_text(text)
+        monkeypatch.setattr(apps.get_app_config(label), "rebac_schema", str(path), raising=False)
+    install_schema("definition auth/user {}")
+
+    def warnings():
+        return [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+
+    before = warnings()
+    assert len(before) == 2
+    viewer = next(issue for issue in before if "parent->viewer" in issue.msg)
+    assert "read, write" in viewer.msg and "spec/folder" not in viewer.msg
+    output = StringIO()
+    with pytest.raises(CommandError):
+        call_command("rebac", "sync", check=True, stdout=output, stderr=output)
+    assert output.getvalue().count("rebac.W024") == 2
+    install_schema("\n".join(sources.values()))
+    assert [str(issue) for issue in warnings()] == [str(issue) for issue in before]
+    with override_settings(SILENCED_SYSTEM_CHECKS=["rebac.W024:spec/doc#parent"]):
+        assert all(issue.is_silenced() for issue in warnings())
+        output = StringIO()
+        call_command(
+            "rebac", "build-zed", out=str(tmp_path / "effective.zed"), stdout=output, stderr=output
+        )
+        assert "rebac.W024" not in output.getvalue()
+
+
+@pytest.mark.contract("SCHEMA.sync-override-preflight", "SCHEMA.sync-keeps-edit")
+def test_sync_preflight_preserves_kept_override_references(tmp_path, monkeypatch):
+    from rebac.models import SchemaOverride, SchemaPermission
+
+    source = tmp_path / "permissions.zed"
+    source.write_text(scenario().zed)
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
+    permission = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="multi")
+    override = SchemaOverride.objects.create(
+        kind="tighten", target=permission, expression="parent__1->base", reason="keep one type"
+    )
+    relation = SchemaRelation.objects.get(definition__resource_type="spec/doc", name="parent__1")
+    relation.backing = {"kind": "fk", "path": "generic_parent", "filters": {"label": "doc-2"}}
+    relation.save()
+    source.write_text(
+        "\n".join(
+            line
+            for line in scenario().zed.splitlines()
+            if not any(
+                term in line
+                for term in (
+                    "relation parent__",
+                    "permission per_type",
+                    "permission constant_per_type",
+                )
+            )
+        )
+    )
+    output = StringIO()
+    call_command("rebac", "sync", stdout=output, stderr=output)
+    assert f"Override {override.pk} (" not in output.getvalue()
+    assert SchemaRelation.objects.filter(pk=relation.pk).exists()
+    # No source and an unselected package also preserve the stored restriction.
+    for options in ({"package": "django.contrib.auth"},):
+        call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO(), **options)
+    source.unlink()
+    call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())

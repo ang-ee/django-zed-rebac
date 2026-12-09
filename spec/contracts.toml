@@ -5876,7 +5876,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
 priority = "P1"
 
 [SEM.gfk-sql-identity]
-statement = "A generic multi-type arrow compiles to byte-identical SQL to the complete union of the same per-type arrows for scope, point, constant, subjects and accessible statements."
+statement = "An untagged generic multi-type arrow compiles to byte-identical SQL and parameters to the complete per-type union in declaration order for scope, point, constant, accessible and held/held_many statements. lookup_subjects has equal answers and the same statement multiset, possibly reordered. Override-tagged arrows and bare relation references promise equal answers, not byte identity."
 source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
 surfaces = ["check", "queryset", "lookup_resources", "lookup_subjects"]
 oracle = "documented"
@@ -5892,9 +5892,17 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.arrow-target-warning]
-statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind. Missing targets contribute nothing, and do not refuse the policy."
+statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind, in composed installed sources and stored policy. One warning per relation/target lists the permissions and deduplicates both schemas; SILENCED_SYSTEM_CHECKS may silence rebac.W024:namespace/type#relation. Missing targets contribute nothing and do not refuse the policy."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check", "check"]
 oracle = "spicedb"
 dimensions = ["vendor", "layout"]
 priority = "P1"
+
+[SCHEMA.sync-override-preflight]
+statement = "Before any write, sync compares stored overrides with the pending composed source policy. --check lists every stranded override by id as W010. Apply refuses to strand tighten/disable overrides without --allow-stale-overrides; --yes alone does not acknowledge losing a restriction."
+source = "docs/ARCHITECTURE.md § sync lifecycle"
+priority = "P1"
+surfaces = ["sync", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]

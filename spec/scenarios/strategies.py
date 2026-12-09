@@ -55,6 +55,17 @@ def scenarios(draw, grammar: Grammar):
     )
     ids = dict(universe)
     rules = grammar.rules()
+    generic = {"generic_arrow", "multi_generic_arrow"}.intersection(grammar.constructs)
+    missing_base = bool(generic) and draw(st.booleans())
+    recursive_generic = bool(generic) and draw(st.booleans())
+    generic_label = draw(st.sampled_from((None, "doc-1", "doc-2"))) if generic else None
+    filters = (("label", generic_label),) if generic_label is not None else ()
+    rules = tuple(
+        replace(rule, declaration=replace(rule.declaration, filters=filters))
+        if rule.declaration.field == "generic_parent"
+        else rule
+        for rule in rules
+    )
     facts = set()
     for rule in rules:
         if rule.kind == "field":
@@ -89,9 +100,7 @@ def scenarios(draw, grammar: Grammar):
             ):
                 folder = "1"
             generic_parent = None
-            if type_ == "spec/doc" and {"generic_arrow", "multi_generic_arrow"}.intersection(
-                grammar.constructs
-            ):
+            if type_ == "spec/doc" and generic:
                 generic_parent = draw(
                     st.sampled_from(
                         (
@@ -118,12 +127,36 @@ def scenarios(draw, grammar: Grammar):
         "auth/user": (),
         "spec/group": (("read", ref("member")),),
         "spec/org": (("read", ref("member")),),
-        "spec/folder": (("base", ref("reader")), ("read", ref("base"))),
+        "spec/folder": (
+            (("read", ref("reader")),)
+            if missing_base
+            else (("base", ref("reader")), ("read", ref("base")))
+        ),
     }
     extra = ()
     if any(rule.owner == "spec/doc" and rule.declaration.field == "parent" for rule in rules):
         extra = (arrow("parent", "base"),)
         permissions["spec/folder"] += (("inherited", arrow("parent", "base")),)
+    for name in sorted(generic):
+        production = PRODUCTIONS[name]
+        extra += (production.expression,)
+        if recursive_generic:
+            via = (
+                arrow("generic_parent", production.name)
+                if name == "multi_generic_arrow"
+                else binary(
+                    "union",
+                    arrow("generic_folder", production.name),
+                    arrow("generic_doc", production.name),
+                )
+            )
+            selected = tuple(
+                replace(p, expression=binary("union", ref("base"), via))
+                if p.name == production.name
+                else p
+                for p in selected
+            )
+            permissions["spec/folder"] += ((production.name, ref("reader")),)
     read = draw(expressions((*grammar.references(vertices, 100), *extra)))
     inspect = draw(expressions((*grammar.references(vertices, 101), *extra)))
     permissions["spec/doc"] = (
@@ -144,7 +177,18 @@ def scenarios(draw, grammar: Grammar):
             Probe(
                 name,
                 tuple(
-                    (type_, "1", permission, USER, expected)
+                    (
+                        type_,
+                        "1",
+                        permission,
+                        USER,
+                        (
+                            recursive_generic
+                            or (not missing_base and generic_label in (None, "doc-1"))
+                            if name in generic and type_ == "spec/doc"
+                            else expected
+                        ),
+                    )
                     for type_, permission, expected in PRODUCTIONS[name].observations
                 ),
             )

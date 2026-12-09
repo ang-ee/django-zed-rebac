@@ -544,14 +544,35 @@ def check_field_read_mode_setting(
     return issues
 
 
+class _ArrowTargetWarning(checks.Warning):
+    def is_silenced(self) -> bool:
+        from django.conf import settings
+
+        return super().is_silenced() or f"{self.id}:{self.obj}" in settings.SILENCED_SYSTEM_CHECKS
+
+
 @_register(ids=("rebac.W024",))
 def check_arrow_targets(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
-    """Missing arrow targets are empty arms, for every relation kind."""
-    from .schema.ast import PermArrow, PermBinOp, PermExpr, Relation, member
+    """Missing arrow targets in composed sources and stored policy are empty arms."""
+    from .schema.ast import PermArrow, PermBinOp, PermExpr, Schema, member
 
-    schema = _schema_for_checks()
-    if schema is None:
-        return []
+    schemas = []
+    installed = InstalledSources()
+    try:
+        if not list(installed.refusals()):
+            schemas.append(
+                Schema(
+                    definitions=[
+                        d for source in installed.sources for d in source.schema.definitions
+                    ],
+                    caveats=[c for source in installed.sources for c in source.schema.caveats],
+                )
+            )
+    except OSError:
+        pass  # E029 reports refused or unreadable sources.
+    stored = _schema_for_checks()
+    if stored is not None:
+        schemas.append(stored)
 
     def arrows(expr: PermExpr) -> Iterable[tuple[str, str]]:
         if isinstance(expr, PermArrow):
@@ -560,36 +581,37 @@ def check_arrow_targets(app_configs: Any = None, **kwargs: Any) -> list[checks.C
             yield from arrows(expr.left)
             yield from arrows(expr.right)
 
-    def missing_types(schema: Schema, relation: Relation, target: str) -> list[str]:
-        return sorted(
-            {
-                allowed.type
-                for allowed in relation.allowed_subjects
-                if (definition := schema.get_definition(allowed.type)) is None
-                or member(definition, target) is None
-            }
-        )
-
-    issues: list[checks.CheckMessage] = []
-    for definition in sorted(schema.definitions, key=lambda item: item.resource_type):
-        relations = {relation.name: relation for relation in definition.relations}
-        for permission in sorted(definition.permissions, key=lambda item: item.name):
-            for via, target in sorted(set(arrows(permission.expression))):
-                relation = relations.get(via)
-                if relation is None:
-                    continue  # Undefined left sides have their own validation error.
-                missing = missing_types(schema, relation, target)
-                if missing:
-                    issues.append(
-                        checks.Warning(
-                            f"{definition.resource_type}#{permission.name}: {via}->{target} has no target on "
-                            + ", ".join(missing)
-                            + ".",
-                            hint="These subject types contribute nothing through this arrow (SpiceDB semantics).",
-                            id="rebac.W024",
+    found: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
+    for schema in schemas:
+        for definition in schema.definitions:
+            relations = {relation.name: relation for relation in definition.relations}
+            for permission in definition.permissions:
+                for via, target in sorted(set(arrows(permission.expression))):
+                    relation = relations.get(via)
+                    if relation is None:
+                        continue  # Undefined left sides have their own validation error.
+                    missing = {
+                        allowed.type
+                        for allowed in relation.allowed_subjects
+                        if (subject := schema.get_definition(allowed.type)) is None
+                        or member(subject, target) is None
+                    }
+                    if missing:
+                        types, permissions = found.setdefault(
+                            (definition.resource_type, via, target), (set(), set())
                         )
-                    )
-    return issues
+                        types.update(missing)
+                        permissions.add(permission.name)
+    return [
+        _ArrowTargetWarning(
+            f"{via}->{target} has no target on {', '.join(sorted(types))}; "
+            f"used by permissions {', '.join(sorted(permissions))}.",
+            obj=f"{resource_type}#{via}",
+            hint="These subject types contribute nothing through this arrow (SpiceDB semantics).",
+            id="rebac.W024",
+        )
+        for (resource_type, via, target), (types, permissions) in sorted(found.items())
+    ]
 
 
 @_register(

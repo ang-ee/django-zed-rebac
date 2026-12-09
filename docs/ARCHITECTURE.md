@@ -317,12 +317,20 @@ definition tags/tag_assignment {
   model are refused. Without the marker, parsing and `rebac sync` refuse
   multiple subject types, including on plain FK backings.
 - **Arrows.** `parent->p` is the union of the same arrow over separate
-  per-type relations with identical paths and filters, with byte-identical
-  compiled SQL for scope, point, constant, subject lookup and accessible
-  statements. As in SpiceDB, a type
+  per-type relations with identical paths and filters. Untagged arrows compile
+  to byte-identical SQL and parameters for scope, point, constant, accessible
+  and bounded `held`/`held_many` statements when the per-type arms follow the
+  multi relation's declaration order. `lookup_subjects` has equal answers and
+  the same statement multiset, but its residual traversal may reorder queries.
+  Override-tagged arrows and bare relation references take a nested union path;
+  their answers agree, but byte identity is not promised. As in SpiceDB, a type
   with no relation or permission named `p` contributes nothing. `rebac.W024`
   warns when the target is missing on some or all subject types, for every
-  relation kind; it does not refuse the policy. An unknown content type also
+  relation kind, across composed installed sources and stored policy. It emits
+  one warning per relation/target, listing the affected permissions; it does not
+  refuse the policy. Silence an intentional partial relation with
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:tags/tag_assignment#parent"]` (or use
+  `"rebac.W024"` for the whole check). An unknown content type also
   contributes nothing. Keep per-type relations when targets, filters or
   selected subsets differ.
 - **Reads.** At an edge row the relation over `T` is the content type of `T`'s
@@ -355,9 +363,12 @@ definition tags/tag_assignment {
 **Upgrading to the multi-type form.** `permission_sources()` reports the one
 relation and its arrow, instead of the retired per-type names. Stored overrides
 naming those retired relations stop narrowing: `rebac.W010` warns and
-`rebac sync --check` lists stale references. Review and replace them explicitly
-before retiring the names. A 0.49 or earlier process refuses the stored
-multi-type policy; upgrade every reader before publishing it. This is a
+`rebac sync --check` lists every override the pending source policy would strand,
+before any write. Applying sync refuses to strand a `tighten` or `disable`
+override unless `--allow-stale-overrides` explicitly acknowledges that loss.
+Review and replace them before retiring the names. A 0.42 process refuses any
+stored `"generic"` key, even on a single-type relation, and fails the entire
+schema load and every read; upgrade every reader before publishing a marker. This is a
 schema change, with no runtime backing-to-tuples exporter.
 
 #### Backings are `LocalBackend`-only until the projector ships
@@ -1835,7 +1846,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
 | `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
-| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. |
+| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation in composed installed sources or stored policy. One warning per relation/target lists affected permissions, deduplicated across both schemas. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. Silence one relation with `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation"]`. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -5395,6 +5406,14 @@ that still need a decision. `--check` writes nothing. It reports a pending
 change as drift too, a changed declaration as `(declaration changed; sync
 applies)` and a prunable child as `(no longer declared; sync prunes)`, beside
 the admin edits, and exits non-zero for either.
+
+Before applying or checking sync, compare stored overrides with the composed
+source schema under the policy lock. `--check` reports each override that would
+lose its target or an expression reference as `rebac.W010`, without writing.
+An apply that would strand a `tighten` or `disable` override refuses before
+writing unless `--allow-stale-overrides` is given. Neither `--yes` nor
+`--force-overwrite` alone confirms this loss of a restriction. The explicit flag
+leaves such overrides stored but ineffective; update or delete them separately.
 
 An ordinary sync never prunes a definition or a caveat the source no longer
 declares, edited or not. Deleting a definition cascades to every relation and

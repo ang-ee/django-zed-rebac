@@ -42,6 +42,7 @@ class Relation:
     field: str = ""
     constant: str = ""
     generic: bool = False
+    filters: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,10 +126,13 @@ class Scenario:
             lines.append(f"definition {definition.name} {{")
             for relation in sorted(definition.relations, key=lambda r: r.name):
                 backing = f" // rebac:field={relation.field}" if relation.field else ""
-                if relation.generic:
-                    backing = " // rebac:field=" + json.dumps(
-                        {"path": relation.field, "generic": True}, sort_keys=True
-                    )
+                if relation.generic or relation.filters:
+                    options = {"path": relation.field}
+                    if relation.generic:
+                        options["generic"] = True
+                    if relation.filters:
+                        options["filters"] = dict(relation.filters)
+                    backing = " // rebac:field=" + json.dumps(options, sort_keys=True)
                 if relation.constant:
                     backing = f" // rebac:const={relation.constant}"
                 lines.append(
@@ -193,6 +197,10 @@ class Scenario:
                             target is not None
                             and target.type in relation.subjects
                             and (target.type, target.id) in rows
+                            and all(
+                                name == "label" and value == f"doc-{id_}"
+                                for name, value in relation.filters
+                            )
                         ):
                             projected.append(Fact(definition.name, id_, relation.name, target))
                         continue

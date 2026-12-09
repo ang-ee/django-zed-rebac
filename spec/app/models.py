@@ -79,7 +79,6 @@ class CodedFolder(RebacMixin, models.Model):
         rebac_resource_type = "spec/codedfolder"
 
 
-@rebac_subject(type="alias/doc", id_attr="pk")
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
@@ -90,6 +89,14 @@ class Doc(RebacMixin, models.Model):
 
     class Meta:
         rebac_resource_type = "spec/doc"
+
+
+@rebac_subject(type="alias/generic_target", id_attr="pk")
+class GenericAliasTarget(RebacMixin):
+    """Only the generic model-fit case needs two namespaces for one model."""
+
+    class Meta:
+        rebac_resource_type = "generic/target"
 
 
 @rebac_subject(type="spec/key", id_attr="pk")

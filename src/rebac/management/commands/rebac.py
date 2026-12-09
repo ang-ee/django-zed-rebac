@@ -364,6 +364,11 @@ class Command(BaseCommand):
             help="Retire stale package-owned policy without overwriting live edits.",
         )
         p_sync.add_argument("--package", help="Limit to one package")
+        p_sync.add_argument(
+            "--allow-stale-overrides",
+            action="store_true",
+            help="Confirm loss of tighten/disable overrides stranded by the source policy.",
+        )
         p_sync.add_argument("--yes", action="store_true", help="Skip confirmation")
         p_sync.add_argument("--database", default=None, choices=tuple(connections))
 
@@ -507,15 +512,9 @@ class Command(BaseCommand):
             # call_command skips startup checks by default. These inspection
             # commands still report export compatibility, without reporting it
             # twice when Django has already run the ordinary system checks.
-            from ...checks import (
-                check_arrow_targets,
-                check_schema_sources,
-                check_stale_override_references,
-            )
+            from ...checks import check_arrow_targets, check_schema_sources
 
             diagnostics = [*check_schema_sources(), *check_arrow_targets()]
-            if cmd == "sync":
-                diagnostics.extend(check_stale_override_references())
             for issue in diagnostics:
                 if (
                     issue.id in {"rebac.W010", "rebac.W023", "rebac.W024"}
@@ -835,8 +834,9 @@ class Command(BaseCommand):
     def _handle_sync(self, options: dict[str, Any]) -> None:
         from django.db import router
 
-        from ...models import SchemaDefinition
-        from ...models.generation import schema_write_atomic
+        from ...composition import split_stale_overrides
+        from ...models import SchemaDefinition, SchemaOverride
+        from ...models.generation import SchemaGeneration, schema_write_atomic
 
         check_only = options["check"]
         force = options["force_overwrite"]
@@ -879,8 +879,38 @@ class Command(BaseCommand):
             }
 
         alias = options.get("database") or router.db_for_write(SchemaDefinition)
-        if check_only:
-            with schema_write_atomic(alias):
+        with schema_write_atomic(alias):
+            # Serialize the preflight with policy writers, without creating a
+            # generation row (or writing anything else) for --check or refusal.
+            SchemaGeneration.objects.using(alias).select_for_update().filter(pk=1).first()
+            overrides = list(
+                SchemaOverride.objects.using(alias).select_related("target_ct").order_by("pk")
+            )
+            pending = (
+                self._pending_sync_schema(
+                    sources, using=alias, force=force, retire=prune_stale, only_package=only_package
+                )
+                if overrides
+                else Schema()
+            )
+            _, stranded = split_stale_overrides(pending, overrides)
+            for row in stranded:
+                self.stderr.write(
+                    self.style.WARNING(
+                        f"rebac.W010: Override {row.pk} ({row.kind}) would lose its target "
+                        "or an expression reference in the pending source policy."
+                    )
+                )
+            restrictive = [
+                row for row in stranded if row.kind in (row.KIND_TIGHTEN, row.KIND_DISABLE)
+            ]
+            if restrictive and not check_only and not options["allow_stale_overrides"]:
+                ids = ", ".join(str(row.pk) for row in restrictive)
+                raise CommandError(
+                    f"Sync would strand restrictive override(s) {ids}; no changes made. "
+                    "Update them first or explicitly confirm with --allow-stale-overrides."
+                )
+            if check_only:
                 self._apply_schema_sources(
                     sources,
                     check_only=True,
@@ -890,21 +920,122 @@ class Command(BaseCommand):
                     only_package=only_package,
                     source_owners=source_owners,
                 )
-        else:
-            from ...models.schema_write import schema_index_write
+            else:
+                from ...models.schema_write import schema_index_write
 
-            # One owner: the policy lock is held and the composed policy is
-            # validated once, when every package's rows are written.
-            with schema_index_write(alias, audit_target="rebac sync", publish=True):
-                self._apply_schema_sources(
-                    sources,
-                    check_only=False,
-                    force=force,
-                    using=alias,
-                    prune_stale=prune_stale,
-                    only_package=only_package,
-                    source_owners=source_owners,
+                # Keep the preflight's lock until every package is written.
+                with schema_index_write(alias, audit_target="rebac sync", publish=True):
+                    self._apply_schema_sources(
+                        sources,
+                        check_only=False,
+                        force=force,
+                        using=alias,
+                        prune_stale=prune_stale,
+                        only_package=only_package,
+                        source_owners=source_owners,
+                    )
+
+    def _pending_sync_schema(
+        self,
+        sources: list[SchemaSource],
+        *,
+        using: str,
+        force: bool,
+        retire: bool,
+        only_package: str | None,
+    ) -> Schema:
+        """Compose the source names with rows the sync's existing keep rules preserve.
+
+        Read only, under the caller's policy lock. Reuse the child-pruning
+        decisions so an admin edit, live tuple or unselected package does not
+        spuriously strand an override in the preflight.
+        """
+        from django.contrib.contenttypes.models import ContentType
+
+        from ...backends.local import LocalBackend
+        from ...models import PackageManagedRecord, SchemaPermission, SchemaRelation
+        from ...schema.ast import Definition
+
+        try:
+            stored, _ = LocalBackend()._load_schema_from_db(using, overrides=())
+        except SchemaError:
+            stored = Schema()  # A refused old schema is being repaired from source.
+        definitions = {d.resource_type: d for d in stored.definitions}
+        caveats = {c.name: c for c in stored.caveats}
+        if force or retire:
+            records = PackageManagedRecord.objects.using(using).all()
+            if only_package:
+                records = records.filter(package=only_package)
+            elif not retire:
+                records = records.filter(package__in=[s.app_config.name for s in sources])
+            for external_id in records.values_list("external_id", flat=True):
+                kind, _, name = external_id.partition(":")
+                if kind == "definition":
+                    definitions.pop(name, None)
+                elif kind == "caveat":
+                    caveats.pop(name, None)
+        cts = {
+            model: ct
+            for ct in ContentType.objects.using(using).filter(
+                app_label="rebac", model__in=("schemapermission", "schemarelation")
+            )
+            for model in (SchemaPermission, SchemaRelation)
+            if ct.model == model._meta.model_name
+        }
+        for source in sources:
+            batch = _SyncBatch(source.schema, package=source.app_config.name, using=using)
+            stale: dict[Any, list[Any]] = {SchemaRelation: [], SchemaPermission: []}
+            preserved = []
+            for definition in source.schema.definitions:
+                for model, kind, declared in (
+                    (SchemaRelation, "relation", definition.relations),
+                    (SchemaPermission, "permission", definition.permissions),
+                ):
+                    names = {item.name for item in declared}
+                    for (type_, name), row in batch.rows[model].items():
+                        if type_ != definition.resource_type:
+                            continue
+                        if name not in names:
+                            stale[model].append(row)
+                            continue
+                        record = batch.records.get(_external_id(kind, type_, name))
+                        if (
+                            record is not None
+                            and record.no_update
+                            and not force
+                            and (self._row_hash(row) != record.content_hash)
+                        ):
+                            batch.kept.append(row)
+                            preserved.append(row)
+            if not force and any(stale.values()):
+                kept = self._kept_children(batch, stale, cts, check_only=False, retire=retire)
+                preserved.extend(
+                    row for row, reason in kept.items() if reason != "retired by --prune-stale"
                 )
+            for definition in source.schema.definitions:
+                relations = {r.name: r for r in definition.relations}
+                permissions = {p.name: p for p in definition.permissions}
+                previous = stored.get_definition(definition.resource_type)
+                if previous is not None:
+                    for row in preserved:
+                        if row.definition.resource_type != definition.resource_type:
+                            continue
+                        if isinstance(row, SchemaRelation):
+                            relations.update(
+                                (r.name, r) for r in previous.relations if r.name == row.name
+                            )
+                        else:
+                            permissions.update(
+                                (p.name, p) for p in previous.permissions if p.name == row.name
+                            )
+                definitions[definition.resource_type] = Definition(
+                    definition.resource_type, tuple(relations.values()), tuple(permissions.values())
+                )
+            caveats.update((c.name, c) for c in source.schema.caveats)
+        return Schema(
+            definitions=[definitions[key] for key in sorted(definitions)],
+            caveats=[caveats[key] for key in sorted(caveats)],
+        )
 
     def _apply_schema_sources(
         self,

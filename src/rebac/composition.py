@@ -157,11 +157,12 @@ def split_stale_overrides(
     baseline: Schema, overrides: list[SchemaOverride]
 ) -> tuple[list[SchemaOverride], list[SchemaOverride]]:
     """Ignore stored arms whose names disappeared from the current baseline."""
-    groups, _caveats = _group_overrides(overrides)
+    groups, caveats = _group_overrides(overrides)
     stale: set[int] = set()
     for (_kind, resource_type, permission_name), rows in groups.items():
         definition = baseline.get_definition(resource_type)
-        if definition is None:
+        if definition is None or baseline.get_permission(resource_type, permission_name) is None:
+            stale.update(id(row) for row in rows)
             continue
         for row in rows:
             expression = parse_permission_expression(row.expression)
@@ -180,6 +181,9 @@ def split_stale_overrides(
             after = Counter(reference_issues(Schema(definitions=[candidate])))
             if after - before:
                 stale.add(id(row))
+    for name, rows in caveats.items():
+        if baseline.get_caveat(name) is None:
+            stale.update(id(row) for row in rows)
     return (
         [row for row in overrides if id(row) not in stale],
         [row for row in overrides if id(row) in stale],

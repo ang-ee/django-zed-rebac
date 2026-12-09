@@ -255,8 +255,11 @@ probe. SQLite records serial execution because it has no row locks.
 
 W1 generic worlds contain single-type and marked multi-type relations on the
 declaring model's GenericForeignKey. The test-side projector emits an edge only
-when the generated content type is declared and its target row exists. Public
-SQL captures compare the exact per-type and multi-type statements for scopes,
-points, constants, subjects and accessible resources; no compiler imports or
-SQL normalization participate. Explicit cases cover filters, unknown/empty
+when the generated content type is declared and its target row exists.
+Generated generic arrows also appear directly in compound expressions, with shared
+filters, missing targets and optional recursion over acyclic GFK rows.
+SQL captures compare the exact per-type and multi-type compiled statements for scopes,
+points, constants, bounded checks and accessible resources; subject traversal
+compares statement multisets because query order may differ. No compiler imports
+or SQL normalization participate. Explicit cases cover filters, unknown/empty
 candidates, missing arrow targets, residual caveats and retargeting refusal.

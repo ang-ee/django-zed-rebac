@@ -125,7 +125,7 @@ PRODUCTIONS = {
     "generic_arrow": Production(
         "read_generic",
         binary("union", arrow("generic_folder", "base"), arrow("generic_doc", "base")),
-        (("spec/folder", "base", True), ("spec/doc", "read_generic", True)),
+        (("spec/folder", "read", True), ("spec/doc", "read_generic", True)),
         (
             RelationRule(
                 "spec/doc",
@@ -140,7 +140,7 @@ PRODUCTIONS = {
     "multi_generic_arrow": Production(
         "read_generic_multi",
         arrow("generic_parent", "base"),
-        (("spec/folder", "base", True), ("spec/doc", "read_generic_multi", True)),
+        (("spec/folder", "read", True), ("spec/doc", "read_generic_multi", True)),
         (
             RelationRule(
                 "spec/doc",

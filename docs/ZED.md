@@ -823,15 +823,21 @@ definition storage/file_attachment {
   the parser and `rebac sync` require one subject type per backing.
 - An unknown content type or missing target row contributes nothing. A type
   missing the arrow target also contributes nothing, following SpiceDB;
-  `rebac.W024` warns for some or all missing targets on every relation kind.
+  `rebac.W024` checks composed installed sources and stored policy for missing
+  targets on every relation kind, once per relation/target, listing permissions.
+  Silence an intentional partial relation with
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:storage/file_attachment#parent"]`.
   Keep separate per-type relations for different targets, filters or subsets.
 - An edge is not moved under an actor: delete it and create a new one.
 
 When replacing per-type relations, `permission_sources()` reports the single
 relation and arrow. Stored overrides naming retired relations stop narrowing
-(`rebac.W010`); `rebac sync --check` lists stale references. Review and replace
-them before retiring names. Upgrade all processes before publishing: a 0.49
-or earlier process refuses the stored multi-type policy. Backing projection
+(`rebac.W010`); `rebac sync --check` lists overrides the pending source policy
+would strand before writing anything. Plain sync refuses to strand a `tighten`
+or `disable` override; `--allow-stale-overrides` explicitly confirms that loss.
+Review and replace them before retiring names. Upgrade all processes before
+publishing a marker: a 0.42 process refuses any stored `"generic"` key, even on
+a single-type relation, failing the whole schema load and every read. Backing projection
 for the SpiceDB oracle is test-side only; there is no runtime tuple exporter.
 
 ### Time-bound access
