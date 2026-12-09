@@ -84,6 +84,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   process before publishing a marker. Generic edges still cannot be retargeted
   under an actor: delete and recreate them. No runtime tuple exporter is added.
 
+- PostgreSQL shares repeated, row-independent permission target sets and
+  fixed-target checks through the existing id-set CTEs. Bounds, actor bindings,
+  recursion context and override guards retain their decisions. SQLite and MySQL
+  keep their existing SQL.
 - In compiled scopes, direct stored relations with identical subject shapes and
   expiration handling in one union share a relationship lookup, including inside
   exclusions. Only relations named by one union arm across the program, counting
@@ -93,13 +97,12 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   stay separate. Row conditions (`REBAC_ROW_SCOPE`) keep one `EXISTS` per relation;
   the optional bounded walk keeps its own proof path.
 - PostgreSQL places single-use compiled id sets at their reference, reducing
-  planning work from repeated CTE expansion. Shared sets, candidate conversion
-  fences, policy fences and application CTEs keep their definitions. SQLite and
-  MySQL keep their existing statement assembly.
-- PostgreSQL materializes a compiled candidate id set that converts tuple resource
-  identities, preventing repeated conversion guards inside semi-joins. Nested
-  arrow targets and identity bridges retain the planner's default. This applies
-  to both layouts and to ungrouped relations too.
+  planning work from repeated CTE expansion. The same assembly rule materializes
+  shared permission targets and retains candidate identity-conversion fences,
+  policy fences and application CTEs. Nested conversions and identity bridges
+  gain no fence merely for converting identities; other shared sets retain the
+  planner's default. Candidate conversion stays fenced in both layouts and for
+  ungrouped relations. SQLite and MySQL keep their existing statement assembly.
 - PostgreSQL ordinary registry reads join each endpoint once, so identity
   conversion guards read columns instead of repeated scalar probes. Positive
   typed point lookups project their known endpoints without another join. Semi-joins

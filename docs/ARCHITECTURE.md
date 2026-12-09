@@ -2603,6 +2603,26 @@ bounds select the same objects.
 
 #### Statement shape
 
+- **PostgreSQL shares row-independent permission subscopes.** Nonrecursive
+  field-arrow target sets and fixed-target checks use the existing id-set
+  definitions, with placement and materialization decided below. Fixed-target checks
+  reuse an `EXISTS` body's constant projection, or select the policy singleton
+  for a compound predicate, never a universe of resource rows. The key retains
+  the permission, bound, relevant recursion path, polarity and convergence.
+  That context qualifies the compiled, grouped and profile-pruned body together
+  with its candidate-conversion fence choice; it does not change grouping eligibility.
+  Wildcard constraints are applied
+  by the predicate memo before registration; equal compiled bodies can share
+  across intersection sides. Target tags, deadlines and actor bindings retain
+  their ordinary SQL and parameter identity. Candidate metadata also binds
+  the actor explicitly, including wildcard bodies with no actor parameter.
+  An incompatible second binding keeps its nested definitions; its compiled
+  body stays opaque to the outer placer, so each binding counts only its own
+  references.
+  Source filters and override guards stay at each use. Correlated actor
+  projections and recursive components retain their existing shapes. The
+  predicate memo, witnesses, profiles, reach choices and policy fences keep
+  their existing decisions. SQLite and MySQL retain their SQL unchanged.
 - **In a compiled scope, direct stored relations of one union share a lookup
   when their shapes match.** The key is the resource type, the complete allowed-subject
   shapes (including caveat names and wildcards), and `with_expiration`. Each relation's
@@ -2621,20 +2641,22 @@ bounds select the same objects.
   recursive subject-set seed and step reads. This is SQL generation only;
   the optional bounded walk keeps its own proof path. Row conditions (`REBAC_ROW_SCOPE`)
   keep one `EXISTS` per relation instead of applying this grouping.
-- **PostgreSQL materializes the candidate id set when it converts tuple identities.**
-  The conversion guard is evaluated in that CTE, so an enclosing semi-join
-  compares its projected column without repeating the guard for each candidate
-  and tuple pair. This applies to both storage layouts, including a single
-  ungrouped relation. Only the statement's model candidates request this fence;
-  nested arrow targets and identity bridges keep the planner's default. Wire-id
-  sets and other vendors retain their existing form.
-- **PostgreSQL single-use id sets are placed at their reference.** The statement
-  assembler uses the frozen Django SQL and its parameter positions, avoiding
-  the planner's repeated copying of expanded dependencies through CTE chains.
-  Shared sets, explicit materialization choices, application CTEs and policy
-  fences keep their definitions. This changes neither grouping eligibility nor
-  the candidate-only conversion fence. The placement adapter retains its size
-  and nesting limits and falls back to named definitions when placement is refused.
+- **One PostgreSQL assembly rule owns placement and materialization.** A tuple
+  identity conversion requests `MATERIALIZED` only for the statement's model
+  candidates (`At.candidates`), in either layout and for ungrouped relations too.
+  Its projected column avoids repeating the guard in the enclosing semi-join.
+  The assembler counts references in the whole statement, separately for each
+  actor binding. A row-independent permission target referenced more than once
+  also keeps one `MATERIALIZED` definition. Other shared sets keep the planner's
+  default. Singly referenced ordinary id sets are written at their reference
+  using their frozen Django SQL and parameter positions. Explicit materialization
+  choices, application CTEs and policy fences retain their definitions through
+  an explicit keep-set. Nested conversions and identity bridges acquire no
+  fence merely for converting identities: single-use chains are placed before
+  planning, avoiding repeated expansion without reinstating a fence at every
+  arrow depth. PostgreSQL placement does not multiply text and is not subject
+  to SQLite's copy-size limits; ambiguous bindings or dependencies retain their
+  named definitions. Other vendors keep their existing assembly rules.
 - **PostgreSQL reads each ordinary registry endpoint through one join.**
   The wire type and id share that endpoint's `RebacResource` row, so the
   canonical conversion guard reads a column rather than repeating scalar

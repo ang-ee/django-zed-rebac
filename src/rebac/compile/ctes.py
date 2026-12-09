@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import pickle
 import re
-from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,6 +42,7 @@ from django_cte.query import CTECompiler, _ignore_with_col_aliases
 
 from .. import clock as application_clock
 from ..errors import SchemaError
+from ..types import SubjectRef
 
 type SQL = tuple[str, tuple[Any, ...]]
 
@@ -147,6 +147,10 @@ class Definition:
     template: bytes
     materialized: bool | None = None
     independent: bool = False
+    shared: bool = False
+    # Wildcard bodies can omit the actor from their SQL parameters entirely.
+    # Keep that binding explicit without changing the reusable SQL template.
+    actor: SubjectRef | None = None
 
 
 class _CompiledQuery(Query):
@@ -183,12 +187,24 @@ def assemble(
     if not body[0]:
         return body
     if definitions and connection.vendor == "postgresql":
-        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
+        statement = _current.get()
+        body, definitions = _single_use(
+            body,
+            definitions,
+            connection.ops.quote_name,
+            statement.local_bindings if statement is not None else {},
+        )
     if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
         budget = 0 if second else _CURSOR_BUDGET
-        body, definitions = _in_place(body, definitions, connection.ops.quote_name, budget)
+        body, definitions = _in_place(
+            body,
+            definitions,
+            connection.ops.quote_name,
+            keep=frozenset(item.name for item in definitions if not item.template),
+            budget=budget,
+        )
     if not definitions and not explain:
         if _RECURSION_HINT in body[0]:
             return _recursion_hint(body[0]), body[1]
@@ -245,19 +261,23 @@ def counts_cte_copies(connection: Any) -> bool:
 
 
 def _in_place(
-    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str], budget: int
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    quote: Callable[[str], str],
+    *,
+    keep: frozenset[str],
+    budget: int | None = None,
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """Write id sets and fences in place from ``budget`` cursors.
+    """Place definitions outside ``keep``; optionally bound SQLite's copied text.
 
     Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, application CTEs otherwise. Values
+    a statement that stays as it is, the explicit keep-set otherwise. Values
     follow the text: a set written at several places binds its values at each.
     """
     texts: tuple[_Text, ...] = (
         *(
-            # Only application CTEs keep their names.
             (
-                quote(item.name) if item.template else None,
+                None if item.name in keep else quote(item.name),
                 item.sql,
                 len(item.params),
             )
@@ -269,21 +289,14 @@ def _in_place(
     if unfolded is None:
         return body, definitions
     cursors, size = unfolded
-    if not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE:
+    if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
         return body, definitions
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
     *applications, (sql, order) = _placed(texts)
     kept = tuple(
-        Definition(
-            item.name,
-            placed_sql,
-            tuple(pool[position] for position in placed_order),
-            item.template,
-            item.materialized,
-            item.independent,
-        )
+        replace(item, sql=placed_sql, params=tuple(pool[position] for position in placed_order))
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if not item.template),
+            (item for item in definitions if item.name in keep),
             applications,
             strict=True,
         )
@@ -309,45 +322,76 @@ def _references(texts: tuple[_Text, ...]) -> tuple[re.Pattern[str], dict[str, in
 
 
 @lru_cache(maxsize=512)
-def _single_references(texts: tuple[_Text, ...]) -> frozenset[str]:
-    token, _sets = _references(texts)
-    counts = Counter(
-        match[2] for _name, sql, _count in texts for match in token.finditer(sql) if match[2]
-    )
-    return frozenset(name for name, count in counts.items() if count == 1)
+def _reference_counts(texts: tuple[_Text, ...]) -> tuple[int, ...] | None:
+    token, sets = _references(texts)
+    counts = [0] * len(texts)
+    for _name, sql, _count in texts:
+        for match in token.finditer(sql):
+            if match[2]:
+                counts[sets[match[2]]] += 1
+            elif match[4] and not match[5]:
+                # An unprotected nested WITH owns another binding of this name.
+                return None
+    return tuple(counts)
 
 
 def _single_use(
-    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    quote: Callable[[str], str],
+    local_bindings: Mapping[str, int],
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """Place PostgreSQL's single-use id sets before its planner expands their graph.
+    """One PostgreSQL placement and materialization decision per assembled statement.
 
-    The bodies are already frozen Django SQL. Keeping every intermediate CTE
-    makes PostgreSQL repeatedly copy its expanded dependencies while inlining
-    a chain. A set named once needs no definition of its own. Shared sets,
-    explicit materialization choices, application CTEs and policy fences keep
-    their names; the planner still owns their materialization.
+    Only model-candidate conversion sets request a fence during compilation.
+    Here a row-independent permission target gets one only when referenced
+    more than once. Nested conversions stay unfenced: their single-use chains
+    are placed before planning, without adding a fence at every arrow depth.
+    Other shared sets keep the planner's default. Application CTEs, policy
+    fences and explicit materialization choices always retain their names.
     """
-    singles = _single_references(
+    protected = {}
+    for index, (local, count) in enumerate(
+        sorted(local_bindings.items(), key=lambda item: (-len(item[0]), item[0]))
+    ):
+        # A refused binding owns its nested WITH. Hide its references from the
+        # outer count and placement, retaining the positions of its parameters.
+        marker = f"\0rebac_binding_{index}\0" + "%s" * count + "\0"
+        protected[marker] = local
+
+    def mask(sql: str) -> str:
+        for marker, local in protected.items():
+            sql = sql.replace(local, marker)
+        return sql
+
+    def restore(sql: str) -> str:
+        for marker, local in protected.items():
+            sql = sql.replace(marker, local)
+        return sql
+
+    masked = tuple(replace(item, sql=mask(item.sql)) for item in definitions)
+    masked_body = (mask(body[0]), body[1])
+    counts = _reference_counts(
         (
-            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
-            (None, body[0], len(body[1])),
+            *((quote(item.name), item.sql, len(item.params)) for item in masked),
+            (None, masked_body[0], len(body[1])),
         )
     )
-    # _in_place keeps definitions with no template. Mark the retained ones
-    # for this assembly only, then restore their real template identities.
-    marked = tuple(
-        item
-        if item.template
-        and not item.independent
-        and item.materialized is None
-        and quote(item.name) in singles
-        else replace(item, template=b"")
-        for item in definitions
+    if counts is None:
+        return body, definitions
+    masked = tuple(
+        replace(item, materialized=True) if item.shared and count > 1 else item
+        for item, count in zip(masked, counts[:-1], strict=True)
     )
-    originals = {item.name: item.template for item in definitions}
-    body, kept = _in_place(body, marked, quote, 0)
-    return body, tuple(replace(item, template=originals[item.name]) for item in kept)
+    keep = frozenset(
+        item.name
+        for item, count in zip(masked, counts[:-1], strict=True)
+        if not item.template or item.independent or item.materialized is not None or count != 1
+    )
+    placed, kept = _in_place(masked_body, masked, quote, keep=keep)
+    return (restore(placed[0]), placed[1]), tuple(
+        replace(item, sql=restore(item.sql)) for item in kept
+    )
 
 
 @lru_cache(maxsize=512)
@@ -512,6 +556,7 @@ def _same_value(left: Any, right: Any) -> bool:
 class _Statement:
     now: datetime
     definitions: dict[str, Definition] = field(default_factory=dict)
+    local_bindings: dict[str, int] = field(default_factory=dict)
 
     def add(self, definitions: tuple[Definition, ...]) -> bool:
         """Atomically accept one binding, or keep its whole nested WITH.
@@ -526,7 +571,7 @@ class _Statement:
             if previous is not None:
                 if previous.template != item.template:
                     raise SchemaError("Conflicting REBAC id-set CTE definitions")
-                if not _same_params(item.params, previous.params):
+                if item.actor != previous.actor or not _same_params(item.params, previous.params):
                     compatible = False
             seen[item.name] = item
         if compatible:
@@ -583,6 +628,14 @@ def embedded() -> bool:
     return _current.get() is not None
 
 
+def preserve_binding(body: SQL, connection: Any) -> SQL:
+    """A refused nested binding keeps its own definitions and parameter order."""
+    statement = _current.get()
+    if connection.vendor == "postgresql" and statement is not None and body[0]:
+        statement.local_bindings[body[0]] = len(body[1])
+    return body
+
+
 def _compile(compiler: Any, method: Callable[[], Any], body: Callable[[], Any]) -> Any:
     query = compiler.query
     own = getattr(query, "_rebac_id_sets", ())
@@ -607,7 +660,8 @@ def _render(compiler: Any, body_method: Callable[[], Any], own: tuple[Definition
     attached = getattr(query, "_with_ctes", ())
     explain = query.explain_info
     # Rendered inside a collecting statement only for a binding that statement refused.
-    second = embedded()
+    parent = _current.get()
+    second = parent is not None
     # Exactly the metadata bracket used by django-cte. It is restored even
     # on failure; no query graph or compiler.query substitution is involved.
     query.explain_info = None
@@ -636,13 +690,16 @@ def _render(compiler: Any, body_method: Callable[[], Any], own: tuple[Definition
                 return result
             if any(item.name in statement.definitions for item in application):
                 raise SchemaError("An application CTE conflicts with a REBAC id-set name")
-            return assemble(
+            rendered = assemble(
                 (result[0], tuple(result[1])),
                 (*statement.definitions.values(), *application),
                 compiler.connection,
                 explain,
                 second=second,
             )
+            if parent is not None and compiler.connection.vendor == "postgresql":
+                parent.local_bindings[rendered[0]] = len(rendered[1])
+            return rendered
     finally:
         query.explain_info = explain
 

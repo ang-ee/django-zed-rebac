@@ -540,7 +540,13 @@ class Compiler:
             return rows
         return ctes.attach(rows, tuple(self._id_sets))
 
-    def _ids(self, rows: QuerySet[Any], *, materialized: bool = False) -> QuerySet[Any]:
+    def _ids(
+        self,
+        rows: QuerySet[Any],
+        *,
+        materialized: bool = False,
+        scope: tuple[Any, ...] | None = None,
+    ) -> QuerySet[Any]:
         """An uncorrelated id set, selected from the CTE that defines it.
 
         A policy reaches the same id set from many arms: a permission referred
@@ -567,9 +573,11 @@ class Compiler:
             True if materialized and connections[self.using].vendor == "postgresql" else None
         )
         # Materialization is part of the definition, not a relation's identity.
-        # The rare set reached both as candidates and as a nested operand has
-        # separate fenced and unfenced definitions; neither dictates the other.
-        key = signature(sql, (tuple(params), materialize))
+        # At.candidates distinguishes fenced conversion sets from nested operands.
+        # The permission context further qualifies the already grouped/pruned
+        # body; it never bypasses the program's single-union-use eligibility.
+        inputs = (tuple(params), materialize)
+        key = signature(sql, inputs if scope is None else (*inputs, scope))
         cte = self._id_set_names.get(key)
         if cte is None:
             # Enumeration binds its values while building each separate root.
@@ -579,7 +587,15 @@ class Compiler:
                 QuerySet(model=rows.model, query=body, using=self.using),
                 name=self._cte_name(id_name(name_key)),
             )
-            definition = ctes.Definition(cte.name, sql, tuple(params), key, materialize)
+            definition = ctes.Definition(
+                cte.name,
+                sql,
+                tuple(params),
+                key,
+                materialize,
+                shared=scope is not None,
+                actor=self.actor if scope is not None else None,
+            )
             # Check the full signature, even when the short name collides.
             if any(item.name == cte.name and item.template != key for item in self._id_sets):
                 raise SchemaError("Conflicting REBAC id-set CTE definitions")
@@ -587,6 +603,32 @@ class Compiler:
             self._id_set_names[key] = cte
         # A selection of ids has no order, the model's default one included.
         return self._cte_queryset(cte).order_by()
+
+    def _subscope(
+        self, key: Key, bound: Bound, visits: Mapping[Key, int], depth_possible: bool
+    ) -> tuple[Any, ...] | None:
+        """The context of an uncorrelated target, without changing the holds memo.
+
+        The memo applies wildcard constraints before the body reaches _ids.
+        Identical SQL and parameters can share across intersection sides;
+        retaining the constraint flag here would duplicate their dependency trees.
+        """
+        if (
+            connections[self.using].vendor != "postgresql"
+            or self.actor_identity is not None
+            or key in self.program.recursive
+            or key in self.program.alias_cycles
+        ):
+            return None
+        return (
+            key,
+            bound,
+            self._path(key, visits),
+            depth_possible,
+            self._negated > 0,
+            self._converging > 0,
+            self.fence,
+        )
 
     def _in(
         self,
@@ -2312,7 +2354,18 @@ class Compiler:
                     or self.witnessed.intersection(self.program.inherited_targets(key))
                 )
             )
-            source_q = Q(**{f"{target_path}__in": target_ids if inline else self._ids(target_ids)})
+            scope = (
+                self._subscope(key, bound, visits, depth_possible)
+                if self.schema.get_permission(*key) is not None
+                else None
+            )
+            source_q = Q(
+                **{
+                    f"{target_path}__in": target_ids
+                    if inline
+                    else self._ids(target_ids, scope=scope)
+                }
+            )
         # A GenericForeignKey backing holds the rows of one content type.
         generic = resolved.generic_q(self.using, exists=not through_rows)
         source_q = Q(**resolved.filters) & generic & source_q
@@ -2400,6 +2453,27 @@ class Compiler:
             target_key = (allowed.type, name)
             fixed = At(allowed.type, Value(resolved.target_id), None, False)
             target_q = self._holds(target_key, fixed, bound, visits, depth_possible=depth_possible)
+            scope = self._subscope(target_key, bound, visits, depth_possible)
+            if scope is not None and all(target_q is not q for q in (_TRUE, _FALSE, _BOUND)):
+                # A fixed target is a Boolean question of no outer row. Reuse
+                # an EXISTS body's own constant projection where possible;
+                # a compound predicate uses the already-required policy singleton.
+                from ..models.generation import SchemaGeneration
+
+                child = target_q.children[0] if len(target_q.children) == 1 else None
+                singleton: QuerySet[Any]
+                if not target_q.negated and isinstance(child, Exists):
+                    singleton = QuerySet(
+                        model=child.query.model, query=child.query, using=self.using
+                    )
+                else:
+                    singleton = (
+                        SchemaGeneration.objects.using(self.using)
+                        .filter(pk=1)
+                        .filter(target_q)
+                        .values("pk")
+                    )
+                target_q = Q(Exists(self._ids(singleton, scope=(*scope, resolved.target_id))))
             if target_q is _FALSE and self._left_out(
                 target_key, fixed, at, bound, visits, depth_possible
             ):
