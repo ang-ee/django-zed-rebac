@@ -127,7 +127,9 @@ class _Kept:
     def sql(self) -> str:
         return self._alone(*self._bind(self.params))[0]
 
-    def _bind(self, values: tuple[Any, ...]) -> tuple[tuple[ctes.Definition, ...], ctes.SQL]:
+    def _bind(
+        self, values: tuple[Any, ...], actor: SubjectRef | None = None
+    ) -> tuple[tuple[ctes.Definition, ...], ctes.SQL]:
         """The definitions and the body, each with its own of ``values``."""
         definitions = []
         offset = 0
@@ -141,6 +143,8 @@ class _Kept:
                     item.template,
                     item.materialized,
                     item.independent,
+                    item.shared,
+                    actor if item.shared and actor is not None else item.actor,
                 )
             )
             offset = stop
@@ -155,10 +159,11 @@ class _Kept:
         name binds its values there, not ahead of the statement.
         """
         sql, params = ctes.assemble(body, definitions, connections[self.using], second=second)
-        return f"({sql})", params
+        rendered = (f"({sql})", params)
+        return ctes.preserve_binding(rendered, connections[self.using]) if second else rendered
 
-    def render(self, bound: Iterable[Any]) -> ctes.SQL:
-        definitions, body = self._bind(tuple(bound))
+    def render(self, bound: Iterable[Any], *, actor: SubjectRef) -> ctes.SQL:
+        definitions, body = self._bind(tuple(bound), actor)
         if definitions and ctes.register(definitions):
             return f"({body[0]})", body[1]
         # Nothing collects id sets here, or what does names these for another binding.
@@ -393,7 +398,9 @@ class _Sql(Expression):
         self.resource_id = resource_id
 
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
-        sql, params = self.kept.render(self.operation.bound(self.kept.params, self.resource_id))
+        sql, params = self.kept.render(
+            self.operation.bound(self.kept.params, self.resource_id), actor=self.operation.actor
+        )
         return f"EXISTS {sql}", params
 
 
@@ -1973,7 +1980,9 @@ class _Scope(Expression):
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
             return "(1 = 0)", ()
-        sql, params = compiled.render(operation.bound(compiled.params, candidates=identities or ()))
+        sql, params = compiled.render(
+            operation.bound(compiled.params, candidates=identities or ()), actor=operation.actor
+        )
         if compiled.every:
             return f"EXISTS {sql}", params
         lhs_sql, lhs_params = compiler.compile(self.lhs)

@@ -2436,6 +2436,26 @@ bounds select the same objects.
 
 #### Statement shape
 
+- **PostgreSQL shares row-independent permission subscopes.** Nonrecursive
+  field-arrow target sets and fixed-target checks use the existing id-set
+  definitions. After the whole statement is assembled, a candidate referenced
+  more than once is one `MATERIALIZED` CTE; a candidate referenced once is
+  written in place by the existing compiled-body placer. Fixed-target checks
+  reuse an `EXISTS` body's constant projection, or select the policy singleton
+  for a compound predicate, never a universe of resource rows. The key retains
+  the permission, bound, relevant recursion path, polarity and convergence.
+  Wildcard constraints are applied
+  by the predicate memo before registration; equal compiled bodies can share
+  across intersection sides. Target tags, deadlines and actor bindings retain
+  their ordinary SQL and parameter identity. Candidate metadata also binds
+  the actor explicitly, including wildcard bodies with no actor parameter.
+  An incompatible second binding keeps its nested definitions; its compiled
+  body stays opaque to the outer placer, so each binding counts only its own
+  references.
+  Source filters and override guards stay at each use. Correlated actor
+  projections and recursive components retain their existing shapes. The
+  predicate memo, witnesses, profiles, reach choices and policy fences keep
+  their existing decisions. SQLite and MySQL retain their SQL unchanged.
 - **In a compiled scope, direct stored relations of one union share a lookup
   when their shapes match.** The key is the resource type, the complete allowed-subject
   shapes (including caveat names and wildcards), and `with_expiration`. Each relation's

@@ -7,6 +7,11 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Changed
 
+- PostgreSQL shares repeated, row-independent permission target sets and
+  fixed-target checks through the existing id-set CTEs. Shared candidates are
+  materialized; single-use candidates are written inline. Bounds, actor bindings,
+  recursion context and override guards retain their decisions. SQLite and MySQL
+  keep their existing SQL.
 - In compiled scopes, direct stored relations with identical subject shapes and
   expiration handling in one union share a relationship lookup, including inside
   exclusions. Each relation retains its own profile pruning and logical identity; recursive

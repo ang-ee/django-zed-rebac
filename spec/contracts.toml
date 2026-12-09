@@ -5537,6 +5537,14 @@ oracle = "documented"
 dimensions = ["vendor"]
 priority = "P3"
 
+[COST.shared-subscopes]
+statement = "On PostgreSQL, a row-independent nonrecursive permission target or fixed-target check referenced more than once in one compiled statement has one MATERIALIZED id-set definition; single-use candidates remain inline. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding", "mechanisms"]
+priority = "P3"
+
 [COST.profile-one-statement]
 statement = "Inside an evaluator scope an actor's grant profile costs one statement per scope, actor and database (two past 1,000 rows), and is reread after a library relationship write."
 source = "docs/ARCHITECTURE.md § Actor grant profiles"
