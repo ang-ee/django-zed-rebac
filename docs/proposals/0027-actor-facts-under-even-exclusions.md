@@ -566,9 +566,6 @@ tests and benchmark fixtures dominate the build. These are estimates, not a budg
 - The exact relation between nested anti-join plans and the planner marker remains unmeasured. Removing
   a bare marker from a correlated negation follows the existing `_not` algebra; no claim about outer
   estimates, join choices or planner memory follows from its presence in another id set.
-- The pre-existing `_flat_self_fk` nullable unique target-column defect remains. An ordinary recursive
-  read can deny a row with a NULL target column while an own witness admits it. Keep the 0026 refusal to
-  open recursive aliases; the larger ideal result is not the baseline, and this pass does not repair it.
 - Every other 0026 yes guard remains: tagged/recursive aliases, filtered or caveated candidates, entered
   target paths, inherited-choice reach, shape-TRUE unions and unsupported source deadlines retain their
   unions. The whole-union TRUE proof still costs compilation.

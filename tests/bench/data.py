@@ -83,6 +83,8 @@ class Bench:
     profile: ModuleType
     unit: int
     using: str = "default"
+    presence: str | None = None
+    minimum_read_rows: int = 0
     cast: Cast = field(default_factory=Cast)
     rows: dict[str, int] = field(default_factory=dict)
     offsets: dict[str, int] = field(default_factory=dict)
@@ -103,6 +105,28 @@ class Bench:
         self.optional_default: int = getattr(self.profile, "DEFAULT_OPTIONAL", 15)
         self._size()
         self.filter_values, self.generic_targets = self._read_policy()
+        if self.presence not in (None, "empty", "sparse", "full"):
+            raise ValueError("presence must be empty, sparse or full")
+        if self.presence == "empty":
+            # Empty the GFK owners and required dependants, preserving foreign keys.
+            empty = {label for label, _ in self.generic_targets}
+            while True:
+                dependants = {
+                    label
+                    for label, entry in self.entries.items()
+                    if any(parent in empty for parent in entry["parents"])
+                    or any(
+                        field["kind"] in ("foreign_key", "one_to_one")
+                        and not field["null"]
+                        and field["to"] in empty
+                        for field in entry["fields"]
+                    )
+                }
+                if dependants <= empty:
+                    break
+                empty |= dependants
+            for label in sorted(empty):
+                self.rows[label] = 0
 
     # ---------- Sizes ----------
 
@@ -111,8 +135,14 @@ class Bench:
         default: float = getattr(self.profile, "DEFAULT_ROWS", 0.02)
         for label in self.models:
             managed = self.entries[label]["managed"]
+            floor = (
+                max(3, self.minimum_read_rows)
+                if self.schema.get_permission(self.entries[label]["resource_type"] or "", "read")
+                is not None
+                else 3
+            )
             self.rows[label] = (
-                max(3, int(weights.get(label, default) * self.unit)) if managed else 0
+                max(floor, int(weights.get(label, default) * self.unit)) if managed else 0
             )
         self.rows[self.user] = max(self.rows[self.user], self.cast.background + 10)
         children: dict[str, list[str]] = {}
@@ -246,9 +276,6 @@ class Bench:
 
     def foreign_key(self, label: str, name: str, index: str = "g") -> str | None:
         """The value of foreign key ``name`` on the ``index``-th row of ``label``; ``None`` for NULL."""
-        override = getattr(self.profile, "FOREIGN_KEYS", {}).get((label, name))
-        if override is not None:
-            return override(self, index)
         model = self.models[label]
         found: Any = model._meta.get_field(name)
         target_model = found.related_model
@@ -261,6 +288,9 @@ class Bench:
             if not found.null:
                 raise ValueError(f"{label}.{name} cannot be NULL and {target} has no rows")
             return None
+        override = getattr(self.profile, "FOREIGN_KEYS", {}).get((label, name))
+        if override is not None:
+            return override(self, index)
         if found.unique or found.one_to_one:
             value = self._target_value(found, target, index)
             return f"CASE WHEN {index} <= {count} THEN {value} END" if found.null else value
@@ -353,6 +383,8 @@ class Bench:
                 for target in self.generic_targets.get((label, private.name), [])
                 if self.rows.get(target)
             ]
+            if self.presence == "sparse":
+                targets = sorted(targets)[:2]
             textual = object_id.get_internal_type() in ("CharField", "TextField")
             if not targets:
                 if not content_type.null:
@@ -379,6 +411,8 @@ class Bench:
             if content_type.null:
                 # An optional generic key is set on a share of the rows.
                 share = self.optional.get((label, private.name), self.optional_default)
+                if self.presence in ("sparse", "full"):
+                    share = 100
                 some = f"{self.percent('g', self.salt(label, private.name, 'set'))} < {share}"
                 absent = "NULL" if object_id.null else ("''" if textual else "0")
                 kind = f"CASE WHEN {some} THEN {kind} END"
@@ -667,13 +701,40 @@ class Bench:
                                            f"g % {stride} = 1")  # fmt: skip
 
 
-def load(name: str, size: str | int, *, using: str = "default") -> Bench:
+def load(
+    name: str,
+    size: str | int,
+    *,
+    using: str = "default",
+    presence: str | None = None,
+    minimum_read_rows: int = 0,
+) -> Bench:
     """The bench for exported policy ``name`` at ``size`` (a name in ``SIZES`` or a unit count)."""
     import importlib
+    import importlib.util
+    from pathlib import Path
 
     from tests.benchapp import models as standins
 
-    profile = importlib.import_module(f"tests.bench.policies.{name}.profile")
+    if Path(name).is_absolute():
+        path = Path(name) / "profile.py"
+        if path.exists():
+            spec = importlib.util.spec_from_file_location("bench_private_profile", path)
+            assert spec is not None and spec.loader is not None
+            profile = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(profile)
+        else:
+            profile = ModuleType("bench_default_profile")
+            profile.DEFAULT_ROWS = 1
+            profile.MAIN_TYPES = tuple(
+                sorted(
+                    entry["resource_type"]
+                    for entry in standins.SKELETON["models"].values()
+                    if entry["resource_type"]
+                )
+            )
+    else:
+        profile = importlib.import_module(f"tests.bench.policies.{name}.profile")
     unit = SIZES[size] if isinstance(size, str) and size in SIZES else int(size)
     return Bench(
         skeleton=standins.SKELETON,
@@ -682,6 +743,8 @@ def load(name: str, size: str | int, *, using: str = "default") -> Bench:
         profile=profile,
         unit=unit,
         using=using,
+        presence=presence,
+        minimum_read_rows=minimum_read_rows,
     )
 
 

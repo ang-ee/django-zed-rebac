@@ -1,4 +1,4 @@
-"""Build a bench database and read it: ``python -m tests.bench.run build|read|census|smoke``.
+"""Build and observe a policy: ``python -m tests.bench.run build|read|census|cost|smoke``.
 
     export DJANGO_SETTINGS_MODULE=tests.settings_bench
     export REBAC_TEST_POSTGRES_URL=postgresql://…/bench        # an empty database
@@ -64,6 +64,8 @@ def main() -> None:
     build = commands.add_parser("build")
     build.add_argument("--size", default="small")
     build.add_argument("--echo", action="store_true")
+    build.add_argument("--presence", choices=("empty", "sparse", "full"))
+    build.add_argument("--minimum-read-rows", type=int, default=0)
     read = commands.add_parser("read")
     read.add_argument("--size", default="small", help="the size the database was built at")
     read.add_argument("--scenario", default="")
@@ -84,7 +86,45 @@ def main() -> None:
     census.add_argument("--size", default="small")
     census.add_argument("--actor", default="light")
     census.add_argument("--json", default="")
+    cost = commands.add_parser("cost", help="fresh-process and warm costs of every guarded type")
+    cost.add_argument("--size", default="small")
+    cost.add_argument("--presence", choices=("empty", "sparse", "full"), default="full")
+    cost.add_argument("--minimum-read-rows", type=int, default=50)
+    cost.add_argument("--build", action="store_true", help="populate a new, empty database first")
+    cost.add_argument("--actor", default="light", choices=("light", "heavy", "admin", "outsider"))
+    cost.add_argument(
+        "--types", default="", help="comma-separated type names; default all read types"
+    )
+    cost.add_argument("--operations", default="list,count,held_many,point")
+    cost.add_argument("--output", required=True)
+    cost.add_argument("--operation-timeout", type=float, default=60)
+    cost.add_argument(
+        "--empty-held-timeout",
+        type=float,
+        default=8,
+        help="bound the 50-missing-id fallback on empty tables",
+    )
+    cost.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
+    cost.add_argument("--save-sql", action="store_true")
+    cost.add_argument("--matrix", action="store_true", help="run both policies on existing servers")
+    cost.add_argument("--pg16", help="PostgreSQL 16 server URL; creates only new bench_* databases")
+    cost.add_argument("--pg18", help="PostgreSQL 18 server URL; creates only new bench_* databases")
+    cost.add_argument("--bindings", default="client,server", help="matrix bindings, in order")
+    cost.add_argument("--postgres-only", action="store_true", help="omit the SQLite matrix")
+    cost.add_argument("--sizes", default="small,medium", help="sizes for --matrix")
+    cost.add_argument("--resume", action="store_true", help="skip complete matrix cells")
+    cost.add_argument(
+        "--focused-medium",
+        action="store_true",
+        help="small everywhere; selected medium and private cells on PG18",
+    )
     arguments = parser.parse_args()
+
+    if arguments.command == "cost" and arguments.matrix:
+        from tests.bench import matrix
+
+        matrix.run(arguments)
+        return
 
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.settings_bench")
     import django
@@ -97,10 +137,30 @@ def main() -> None:
     from tests.bench import data
     from tests.benchapp import models as standins
 
+    if arguments.command == "cost":
+        # DEBUG's rendered query log adapts the giant SQL a second time.
+        settings.DEBUG = False
+    from django.db import connection
+
+    connection_options = None
+    if arguments.command == "cost" and connection.vendor == "postgresql":
+        connection_options = connection.settings_dict["OPTIONS"].get("options", "")
+        # The read deadline must not cancel fixture loading or migrations.
+        connection.settings_dict["OPTIONS"]["options"] = (
+            connection_options + " -c statement_timeout=120s"
+        )
+    connection.ensure_connection()
+    threshold = None
+    if connection.vendor == "postgresql":
+        threshold = connection.connection.prepare_threshold
+        # Django migrations can send multiple commands in one execute.
+        connection.connection.prepare_threshold = None
     # The stand-ins have no migrations and refer to content types: those tables come first.
     for app in ("contenttypes", "auth", "rebac"):
         call_command("migrate", app, verbosity=0)
     call_command("migrate", run_syncdb=True, verbosity=0)
+    if connection.vendor == "postgresql":
+        connection.connection.prepare_threshold = threshold
     install_schema(standins.POLICY)
     if arguments.command == "smoke":
         bench = data.load(settings.REBAC_BENCH_POLICY, "tiny")
@@ -115,7 +175,22 @@ def main() -> None:
         )
         failed = [row for row in reads(bench, everything) if "error" in row or row["same"] is False]
         sys.exit(f"{len(failed)} read(s) failed or differed" if failed else 0)
-    bench = data.load(settings.REBAC_BENCH_POLICY, arguments.size)
+    bench = data.load(
+        settings.REBAC_BENCH_POLICY,
+        arguments.size,
+        presence=getattr(arguments, "presence", None),
+        minimum_read_rows=getattr(arguments, "minimum_read_rows", 0),
+    )
+    if arguments.command == "cost":
+        from tests.bench import cost
+
+        if arguments.build:
+            data.build(bench)
+        if connection_options is not None:
+            connection.close()
+            connection.settings_dict["OPTIONS"]["options"] = connection_options
+        cost.run(bench, arguments)
+        return
     if arguments.command == "build":
         started = perf_counter()
         written = data.build(bench, echo=arguments.echo)

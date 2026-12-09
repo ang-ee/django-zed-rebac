@@ -31,6 +31,7 @@ from .ast import (
     Schema,
     backing_from_dict,
     backing_to_dict,
+    is_builtin_reference,
 )
 
 _HEADER_RE = re.compile(r"^//\s*@(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<value>.+?)\s*$")
@@ -666,6 +667,7 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
     errors = subject_relation_errors(schema, allow_undefined_types=allow_undefined_types)
     errors.extend(wildcard_arrow_errors(schema))
     errors.extend(backing_errors(schema))
+    errors.extend(builtin_relation_errors(schema))
     caveat_names = {c.name for c in schema.caveats}
     for caveat in schema.caveats:
         declared = {param.name for param in caveat.params}
@@ -685,11 +687,6 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
             errors.append(f"{definition.resource_type}: duplicate permission name")
 
         for relation in definition.relations:
-            if relation.name in BUILTIN_ACTOR_TYPES:
-                errors.append(
-                    f"{definition.resource_type}#{relation.name}: "
-                    "reserved built-in actors cannot be declared as relations"
-                )
             for sub in relation.allowed_subjects:
                 if sub.type in BUILTIN_ACTOR_TYPES:
                     errors.append(
@@ -723,6 +720,17 @@ def validate_schema(schema: Schema, *, allow_undefined_types: bool = False) -> l
             )
 
     return errors
+
+
+def builtin_relation_errors(schema: Schema) -> list[str]:
+    """Refuse declarations that expression resolution treats as actor tests."""
+    return [
+        f"{definition.resource_type}#{relation.name}: relation {relation.name!r} "
+        "collides with a reserved built-in subject reference; rename the relation"
+        for definition in schema.definitions
+        for relation in definition.relations
+        if is_builtin_reference(relation.name)
+    ]
 
 
 def backing_errors(schema: Schema) -> list[str]:

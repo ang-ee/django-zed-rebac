@@ -4,11 +4,10 @@ Adds ``RebacResource`` (one row per ``(resource_type, resource_id)`` pair)
 and ``RelationshipRegistry`` (FK-shaped relationship table). Both tables
 ship on disk; the active one is selected by ``REBAC_LOCAL_BACKEND_STORAGE``.
 
-This migration is additive — the existing ``Relationship`` table is
-unchanged. Operators flip ``REBAC_LOCAL_BACKEND_STORAGE = 'registry'``
-after running ``python manage.py rebac migrate-storage --to registry`` to
-copy existing rows. The default remains denormalized in 0.7.0; any default
-flip or denormalized-table removal is deferred to a future release.
+This historical migration is additive; the default remains denormalized.
+As of 0.42.4 registry is deprecated and removed in 1.0. Freeze writes and copy
+with `rebac migrate-storage --to denormalized --database <alias>` before changing
+the setting; use --replace for a non-empty destination. Keep both managed tables.
 """
 
 from __future__ import annotations

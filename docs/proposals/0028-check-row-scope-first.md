@@ -80,9 +80,8 @@ identity conversions and policy fences are checked by the executing statement.
 
 This is a tested cross-surface contract, not implication by construction between two point
 predicates. `spec/test_read_surfaces.py` compares these public surfaces;
-`held`, `held_many` and queryset writes already authorize from the row scope. The known nullable
-`Compiler._flat_self_fk` discrepancy is in the safe direction: the scope can be narrower than the
-point. It is not repaired here, and a miss recovers through the point. New differential tests exercise
+`held`, `held_many` and queryset writes already authorize from the row scope. A miss recovers
+through the point. New differential tests exercise
 arbitrary fixed-target answers and eligible inherited choices on this same implication. A discovered
 widening blocks this mechanism for the affected case; recovery cannot repair a false positive.
 

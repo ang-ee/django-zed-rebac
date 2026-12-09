@@ -717,7 +717,7 @@ from rebac.field_visibility import omitted_fields, redacted_fields        # fiel
 
 from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
-from rebac.schema import parse_zed, validate_schema   # for tooling
+from rebac.schema import ParseError, parse_zed, validate_schema   # for tooling
 from rebac.schema import Backing, LineageBinding   # backing kinds and path_validator()
 from rebac.errors import LineageValidationError  # Django ValidationError and RebacError
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
@@ -1046,8 +1046,8 @@ active one is selected by `REBAC_LOCAL_BACKEND_STORAGE`:
 
 | Mode | Backing model | Hot index width per entry | When to use |
 |---|---|---|---|
-| `"denormalized"` *(current default)* | `Relationship` (the table above) | ~192 bytes (4 x CharField + relation) | Existing deployments; smallest change footprint. |
-| `"registry"` *(opt-in)* | `RelationshipRegistry` + `RebacResource` | ~16 bytes (two integer FKs + relation) | Large relationship tables (>100k rows); deployments that want FK-CASCADE cleanup. |
+| `"denormalized"` *(default, recommended)* | `Relationship` (the table above) | Four string columns plus relation | New and existing deployments; the layout retained in 1.0. |
+| `"registry"` *(deprecated)* | `RelationshipRegistry` + `RebacResource` | Two integer FKs plus relation | Existing deployments migrating to denormalized; removed in 1.0. |
 
 Both tables ship in migration `0002_rebac_resource.py` so an operator can
 flip the setting without further schema changes. `rebac.models.active_relationship_model()`
@@ -1095,11 +1095,11 @@ registered Django model; unknown types and missing rows are omitted.
 `@rebac_subject` model registration also supplies model/identity mapping for
 permission read compilation and canonical subject-ID validation.
 
-**Why registry shape exists.**
+**Registry compatibility until 1.0.**
 
-- Index density: with integer FKs the hot `(resource_fk, relation)` index
-  fits ~500+ entries per Postgres leaf page vs ~40 in denormalized form.
-  Every permission statement that reads tuples uses these indexes.
+- Integer FKs make the endpoint keys smaller, but require identity lookups.
+  Smaller indexes do not establish lower permission-query costs; use the
+  denormalized layout. The [roadmap](./ROADMAP.md) removes registry in 1.0.
 - FK cascade: when a Django row backed by `RebacMixin` is deleted, the
   `post_delete` signal handler drops the matching `RebacResource` row,
   and the FK CASCADE on `RelationshipRegistry` sweeps every tuple that
@@ -1113,24 +1113,66 @@ permission read compilation and canonical subject-ID validation.
 **Migration command.**
 
 ```bash
-python manage.py rebac migrate-storage --to registry [--from denormalized] \
-    [--batch 5000] [--dry-run]
+python manage.py rebac migrate-storage --to denormalized [--from registry] \
+    [--database default] [--replace] [--batch 5000] [--dry-run]
 ```
 
-Both directions supported; `--dry-run` reports row counts without writes;
-re-runs are idempotent (the destination's unique constraint absorbs
-duplicates). Row-count parity is checked at the end. The source table is
-not dropped — flip `REBAC_LOCAL_BACKEND_STORAGE` once the copy completes,
-then drop manually. `rebac.W005` surfaces the recommendation at startup
-when the setting is `"denormalized"`.
+Stop relationship writes and deletes before copying and keep them stopped until
+all processes use the new setting. Copy before provisioning or loading grants
+under the new layout. Both directions are supported. The destination must be
+empty unless `--replace` explicitly authorizes deleting its rows. Replacement,
+the complete copy and exact `dst_after == src_count` verification share one
+transaction on `--database` (default: the active relationship model's write
+alias). A failure rolls back the whole copy, including destination deletion.
+`--dry-run` reports counts without writes; a non-empty destination still requires
+`--replace`. An empty source cannot replace a populated destination: the command
+refuses rather than deleting its grants. Intentional clearing uses the destination
+model's explicit `.objects.using(alias).all().delete()` instead.
+
+The source table is retained. After verifying the cutover and taking any required
+backup, remove only its rows through the Django ORM: for registry to denormalized,
+`RelationshipRegistry.objects.using("default").all().delete()`; for the reverse,
+`Relationship.objects.using("default").all().delete()` (both imports are from
+`rebac.models`; use the actual alias). Keep the migrated tables. Do not delete
+`RebacResource` identities as a substitute for clearing the inactive tuple table.
+`rebac.W022` remains until the inactive table is empty.
+
+Storage checks honour Django's `databases` argument, including an empty list;
+when it is `None` they fall back to the relationship models' routed read/write
+aliases. Django 6.1 expands an omitted `run_checks` argument to every connection
+before invoking registered checks. Pass `databases=["default"]` or `check
+--database default` to limit that selection. REBAC commands explicitly pass their
+`--database` or routed write alias to Django's startup checks, including
+database-tagged checks, as `migrate` does.
+An alias is inspected when the router permits the rebac app to migrate there or
+routes a relationship model there, matching the app-level rule used by E025 in
+0.42.3. `rebac.E031` refuses an empty configured relationship table beside a
+populated alternate; its hint names `--database <alias>`. Each table gets one
+existence query (`0` or `at least 1`, not a full count). Only a potential diagnostic
+consults the migration plan. Pending rebac migrations, missing tables and
+unavailable databases defer startup diagnostics. No I/O occurs in `ready()`.
+
+A shared write guard also checks the configured table before the first
+relationship write per process, layout and alias. It raises `ImproperlyConfigured`
+with E031's text and remedy before anything is written when only the alternate
+holds rows. Backend writes, public grants and owned model saves/bulk inserts all
+use it. A successful two-probe result is cached; failed probes are not. It does
+not depend on startup checks, so `migrate --skip-checks`, unchecked schema sync
+and then install-tier grant writes cannot hide a layout mismatch. Historical
+migration models and raw SQL remain outside these runtime owners.
+
+`rebac.W022` warns that two populated tables may contain different grants: the
+configured layout may be stale or partial. Only it is read. `rebac.W005` warns
+that registry is removed in 1.0. Both hints describe a frozen-write cutover and
+`--replace` for a stale destination. The storage-copy command brackets E031/W022
+and stored E029/E016 together because copying does not require the policy; unrelated
+checks still run. Repair storage first, then repair policy with `rebac sync`.
 
 **A storage choice only.** This is purely a `LocalBackend` optimisation; the
 wire shape of relationships is unchanged.
 
 **Current status.** Both tables have shipped since 0.7.0. The default remains
-`"denormalized"` and registry mode is opt-in. A future minor release may flip
-the default or remove the denormalized path after migration experience is
-boring enough to justify the churn.
+`"denormalized"`; registry is deprecated and will be removed in 1.0.
 
 ### `SchemaDefinition` / `SchemaRelation` / `SchemaPermission` / `SchemaCaveat` — Tier 1 baseline
 
@@ -1599,7 +1641,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | Setting | Default | Type | Purpose |
 |---|---|---|---|
 | `REBAC_BACKEND` | `"local"` | `"local"` | Select the local runtime; other values fail the system check. |
-| `REBAC_LOCAL_BACKEND_STORAGE` | `"denormalized"` | `"denormalized"` \| `"registry"` | LocalBackend relationship storage shape. Registry mode is opt-in and uses `RelationshipRegistry` + `RebacResource`. Exactly one of the two strings: any other value raises `ImproperlyConfigured` at every query, since after a cutover the other table is a stale copy (`rebac.E006`). |
+| `REBAC_LOCAL_BACKEND_STORAGE` | `"denormalized"` | `"denormalized"` \| `"registry"` | LocalBackend relationship storage shape. Denormalized is recommended; registry uses `RelationshipRegistry` + `RebacResource` and is removed in 1.0 (`rebac.W005`). An empty configured table beside a populated alternate is a startup error (`rebac.E031`); two populated tables warn (`rebac.W022`). Exactly one of the two strings: any other value raises `ImproperlyConfigured` at every query, since after a cutover the other table is a stale copy (`rebac.E006`). |
 | `REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE` | `5000` | `int` | Batch size for `python manage.py rebac migrate-storage`. |
 | `REBAC_SCHEMA_DIR` | `BASE_DIR / "rebac"` | `Path` \| `str` \| `None` | Where `build-zed` writes `effective.zed`. |
 | `REBAC_DEPTH_LIMIT` | `8` | `int` | Bound on a recursive permission other than stored subject-set membership (nested groups, followed to a fixed point), and the cap on the permission walker (`check_new`). Within the bound a point check answers; one that cannot be decided within it raises `PermissionDepthExceeded`; a queryset scope includes only rows provable within it. Choose it to cover the deepest recursive chain in the data. A finite recursive CTE carries the depth as a column; where recursion falls back to nested SQL, statement size grows linearly with the bound. See [Recursion](#recursion). |
@@ -1754,13 +1796,14 @@ System checks (in `rebac/checks.py`):
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
 | `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables lack NO PAD binary collations, or could not be checked. Defers while 0014 is pending on a migratable alias; otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E026` and `E027` are reserved.) |
-| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals produce one error with an upgrade hint. `rebac sync` validates sources and defers the stored-schema check to repair the baseline without `--skip-checks`; other errors still block it. |
+| `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
+| `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
 | `rebac.W004` | Warning | A role definition (`<namespace>/role`) does not list the members of `REBAC_UNIVERSAL_ADMIN_ROLE` (`<role>#member`) among the subjects of its `member` relation, so a grant of that role does not reach it. Reported only when the setting names a role. |
-| `rebac.W005` | Warning | `LocalBackend` stores relationships in the denormalized layout, and the registry layout is recommended for large tables. The [roadmap](./ROADMAP.md) proposes keeping one layout, the denormalized one, which would retire this warning with the registry: weigh a migration against that, and silence the warning if you stay. |
+| `rebac.W005` | Warning | Registry storage is configured; 1.0 removes it. Freeze writes, run `rebac migrate-storage --to denormalized` (`--replace` for a non-empty destination), then change the setting before resuming writes. |
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
@@ -1771,6 +1814,8 @@ System checks (in `rebac/checks.py`):
 | `rebac.W017` | Warning | The project's settings hold a `REBAC_*` name that is not a setting of the library ([Settings catalog](#settings-catalog)), so nothing reads it: a misspelling, for which the hint names the closest setting where one is close, or a setting an earlier release removed, which the message says. |
 | `rebac.W018` | Warning | An identified DRF URL lacks identity on an admitted permission branch. Its actor remains anonymous until an identity hook runs; preserve callback metadata and install `RebacIdentity` or `RebacPermission`. Dynamically hidden targets cannot be reported. |
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
+| `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
+| `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -3064,9 +3109,8 @@ no/profile facts can miss grants; stale yes or inherited positive choices can
 lose fallback grants, never add rows. Odd occurrences and convergence inputs
 retain the ordinary decision. Prepared facts can remain stale after writes,
 expiry or rollback under their existing rules. More questions and statement
-variants can offset smaller data SQL. The nullable-column `_flat_self_fk`
-defect remains; neither a larger ideal-policy result nor caller negation of
-an entire ORM scope is covered by this subset contract.
+variants can offset smaller data SQL. Neither a larger ideal-policy result nor
+caller negation of an entire ORM scope is covered by this subset contract.
 
 #### Kept statements and the policy fence
 
@@ -3306,8 +3350,7 @@ work but cannot be the reason an executed concrete single check denies.
 
 The soundness contract is the existing tested implication from a model-row LOWER to a point LOWER
 at that row's canonical id (`spec/test_read_surfaces.py`). `held`, `held_many`
-and queryset writes already authorize this way. The known nullable `_flat_self_fk` discrepancy makes
-the scope narrower; this check recovers on its miss. No point compiler receives new facts, and no
+and queryset writes already authorize this way. No point compiler receives new facts, and no
 point statement key or decision cache changes. An unsupported identity raises `rebac.E014` on an
 eligible check, as `held` does. With `REBAC_TRUSTED_IDS`, the row scope's trust in stored ids now also
 reaches checks.
@@ -3347,6 +3390,16 @@ just because time passes.
 
 #### Schema admission
 
+`parse_zed` retains 0.42.3's identifier acceptance. Invalid syntax and reserved
+words already refused still raise `rebac.schema.ParseError`. One shared
+identifier-rule owner diagnoses declarations and references against the pinned
+SpiceDB grammar through `rebac.W023`, including installed sources and stored
+policy. `rebac check`, `rebac sync --check` and `rebac build-zed` surface this warning too, including through `call_command`.
+Each diagnostic names the identifier and the broken rule and states that SpiceDB
+export will refuse it. Rename policy names and stored relationship references
+with an explicit migration before a future version refuses them. See
+[the naming rules](./ZED.md#schema-language-quick-reference).
+
 Every allowed subject type must be declared in the effective schema. App
 fragments may refer to definitions in other apps; after assembly, `rebac sync`,
 `rebac check` and `rebac build-zed` refuse unresolved types. Public
@@ -3357,8 +3410,26 @@ refuses wildcard-bearing relations included through another subject set, with
 SpiceDB's exemption for references between relations of the same type, and arrows whose left-hand relation
 admits a wildcard. Use an arrow to a wildcard-bearing relation instead of a
 subject-set inclusion. The source system check reports these as `rebac.E029`.
+Relations named `anonymous` or `authenticated` collide with the engine's built-in
+subject references and are refused by schema validation, runtime installation
+and ORM writes. An already-stored collision remains loadable in 0.42.4 so runtime
+permission checks retain their previous behavior, but startup reports E029.
+Existing collisions do not disable compile validation of later ORM policy edits:
+an edit must still compile and cannot introduce another built-in collision.
+Delete or rename the colliding `SchemaRelation` rows and migrate their tuples,
+or correct the sources and run `rebac sync --force-overwrite --yes` after reviewing
+its scope: it overwrites admin-edited baseline rows and deletes every stale row
+in the selected packages, including unmanaged relations and permissions. Plain
+sync may preserve these rows and is not sufficient. `migrate-storage` defers
+stored E029 so a simultaneous layout mismatch can be repaired first.
+The shared `is_builtin_reference` predicate determines which relation names are reserved. Permission expressions may still use these
+built-ins normally; a relation cannot redefine their meaning.
 
 #### Recursion
+
+A self foreign key to a nullable unique `to_field` still tests the row
+itself, including when that column is NULL, before inheriting from its parents.
+List and point reads agree both outside and inside an evaluator scope.
 
 A node is recursive when it lies on a cycle of the policy's dependency graph
 that traverses a relationship: a self-arrow (`parent->read`), a nested group
@@ -3441,7 +3512,9 @@ A refused component raises `SchemaError`, whose message ends with
 `(rebac.E016)`: when a permission is evaluated, and at the exit of the policy
 write that would publish it (see [Writes](#writes)), so a policy written
 through the owners never holds one. `rebac.E016` reports it as a system
-check. `rebac.compile.program.program_errors(schema)` returns the same
+check. Schema sync and storage copying defer the stored E016 diagnostic so their
+repair commands can run; sync still validates the policy it publishes.
+`rebac.compile.program.program_errors(schema)` returns the same
 diagnosis for a parsed schema.
 
 Where recursion falls back to nested SQL, statement size grows linearly with
@@ -3711,8 +3784,9 @@ locks it, creating it when absent, before it reads or writes policy rows.
 Each write publishes a fresh revision. When the outermost owner exits, the
 composed policy is validated once under that lock, so two changes that are
 each valid cannot combine into a refused one; a refusal raises `SchemaError`
-and rolls the transaction back. A policy that was already refused when the
-owner started is being repaired and is not validated again. Whether the
+and rolls the transaction back. A policy that already failed to load or compile
+when the owner started is being repaired and is not validated again. Existing
+built-in collisions do not waive compilation or admit new collisions. Whether the
 policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
 repaired while it disagrees with the models.
@@ -3839,15 +3913,6 @@ a stronger order uses a stronger transaction protocol of its own.
   where selection would be sound. The TRUE proof still compiles the whole union,
   so selection does not reduce compile time. The library benchmark has no actor
   whose yes is not also an own witness, so it shows no change for this rule.
-- A pre-existing `_flat_self_fk` defect remains: for a self foreign key to a
-  nullable unique column, the flattened recursive form does not test the row's
-  own base when the target column is NULL. With `parent` backed by that foreign
-  key, `view = admin->member + parent->view` and `read = view + viewer`, an actor
-  holding admin is denied a row whose target column is NULL and that has no
-  parent by a plain compile, although the policy grants it. A positive own
-  witness inside an evaluator scope admits the row, even with reach off.
-  Refusing to open recursive aliases preserves on/off equality without fixing
-  this incomplete ordinary result.
 - **Kept final decisions after out-of-band writes (separate correction).** A cached check can be
   wider or narrower than the database. `PermissionEvaluator.check()`
   (also behind `check_field_access()`, and what GraphQL resolvers reach through
@@ -5669,6 +5734,15 @@ other. A mismatch shrinks to a counterexample and remains a failure.
 
 - **Deliberate divergences** are listed here and nowhere else, and each has a
   test pinning our side:
+  - legacy identifiers accepted in 0.42.3 remain accepted with `rebac.W023` when
+    SpiceDB's naming grammar refuses them; syntax already refused stays refused.
+    The supported local subset also excludes slash-separated, non-ASCII and
+    digit-leading caveat names and bare `use` definition/caveat names, which
+    SpiceDB accepts;
+  - relations colliding with built-in subject references (`anonymous` and
+    `authenticated`) are refused on new admission, even though SpiceDB has no such
+    built-ins and accepts those relation names. Existing stored collisions report
+    E029 without changing runtime load behavior in 0.42.4;
   - the depth bound: a recursive permission other than stored subject-set
     membership is a lower bound at `REBAC_DEPTH_LIMIT`, and a
     point check that cannot be decided within it raises

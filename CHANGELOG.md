@@ -3,6 +3,97 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.42.4] — 2026-12-08
+
+### Security
+
+- **#106: exclusion could admit rows that point checks denied.** A flattened
+  self foreign key to a nullable unique `to_field` omitted the row's own base
+  when the target was NULL. Under `safe = viewer - blocked`, that omission
+  could remove a ban and widen list reads. The row now participates in its own
+  base, so unions and exclusions agree with point checks and SpiceDB, with or
+  without parents and evaluator scopes.
+- `rebac migrate-storage` refuses a non-empty destination unless `--replace`
+  is explicit. An old destination could retain revoked grants when copied back.
+  Replacement deletes destination rows and copies in one transaction, on the
+  selected `--database`, with exact `dst_after == src_count` verification. Any
+  failure rolls back the entire copy. An empty source cannot replace a populated
+  destination; the command refuses instead of deleting its grants. Stop writes
+  throughout the cutover.
+
+### Fixed
+
+- `rebac.E031` diagnoses an empty configured relationship table beside a
+  populated alternate, on explicitly selected or routed aliases. Startup probes
+  defer pending rebac migrations and unavailable stores. A write-path guard also
+  raises `ImproperlyConfigured` before the first relationship write per process,
+  layout and alias, so unchecked provisioning cannot turn E031 into a warning by
+  inserting install-tier grants. Successful two-query probes are cached.
+- `rebac.W005` now warns for registry storage, removed in 1.0. Denormalized is
+  the default and recommended layout. This supersedes older registry advice and
+  index-density claims. W022 warns that two populated tables can differ and the
+  configured one may be stale or partial. Hints describe `--replace` and cleanup.
+- The storage-copy command defers storage diagnostics and stored-policy E029/E016
+  together, so simultaneous policy and layout problems can be repaired in order.
+  It preserves unrelated checks. `--database` targets the alias named by E031.
+- `rebac.skeleton.export` preserves backing columns in exported benchmark
+  stand-ins: inherited fields stay with their owning table, and primary-key,
+  generic-FK, subject-identity and lineage dependencies survive the round trip.
+  Its regression test now runs in `bench-smoke`, including the release CI job.
+- `rebac.W023` warns about identifiers SpiceDB 1.57.1 refuses, naming the broken
+  rule. `rebac check`, `rebac sync --check` and `rebac build-zed` also print it
+  through `call_command`. Parsing retains 0.42.3's acceptance, including
+  `hr/employee`; previously refused syntax and reserved-word positions stay refused.
+
+### Validation changes
+
+- Relations colliding with built-in subject references (`anonymous`,
+  `authenticated`) are refused by source validation, `set_schema` and ORM writes.
+  **Already-stored policies that previously loaded now produce E029 at check
+  time.** They remain loadable for runtime permission checks in this patch release,
+  preserving their prior behavior until repaired. Expressions still treat these
+  names as built-in actor tests; a relation cannot safely redefine them.
+  Existing collisions do not disable compile validation of subsequent ORM edits,
+  and edits cannot introduce additional built-in collisions.
+
+### Upgrading
+
+- Pin existing deployments to their populated layout before changing a framework
+  default, or copy first. Stop relationship writes and deletes **before** copying;
+  keep them stopped until every process uses the new setting. Run
+  `rebac migrate-storage --to denormalized --database <alias>` before provisioning
+  or grant loading. A non-empty destination requires `--replace`, which deletes
+  its rows; `--dry-run --replace` previews counts without writes.
+- E031 blocks `check`, `migrate`, `runserver`, `rebac sync` and other commands
+  that run Django checks. WSGI/ASGI startup does not run them, and `call_command`
+  normally skips them; the relationship write guard still applies. The repair
+  command `rebac migrate-storage` brackets E031/W022 and stored E029/E016, so repair
+  storage first and then policy. Ordinary schema migrations can run with
+  `migrate --skip-checks`, but this does not authorize writing grants into the
+  wrong layout.
+- `rebac` subcommands run database-tagged checks for their database alias, as
+  `migrate` does. `rebac sync --force-overwrite --yes` and `migrate-storage` defer
+  stored-policy E016 so repair remains possible; unrelated checks still run.
+- The old tuple table remains populated after copying, so W022 remains until
+  cleanup. After verifying and backing up a registry-to-denormalized cutover,
+  run `RelationshipRegistry.objects.using("<alias>").all().delete()` (import
+  from `rebac.models`); clear `Relationship` instead for the reverse direction.
+  Keep both managed tables and do not delete `RebacResource` identities instead.
+- W005 and W023 cause `check --fail-level WARNING` to fail, as does W022.
+  The 0.42.3 W005 hint suggested silencing that ID for denormalized deployments;
+  a retained silence now hides registry's deprecation. Review `SILENCED_SYSTEM_CHECKS`.
+- For stored built-in collisions, delete or rename the colliding `SchemaRelation`
+  rows, migrate their tuples and review expressions using the name. Alternatively,
+  correct the sources and use `rebac sync --force-overwrite --yes`: it overwrites
+  admin-edited baseline rows and deletes every stale row in the selected packages,
+  including unmanaged relations and permissions. Review that scope first. Plain
+  sync can preserve these edits and leave E029 unresolved.
+- W023 does not stop local policies or rename data. SpiceDB refuses those names
+  in exported schemas. Before a future release refuses them, migrate declarations,
+  references and stored relationship type/relation names together, including
+  subject references. Renaming `hr/employee` needs a data migration, not just a
+  policy-file edit.
+
 ## [0.42.3] — 2026-12-08
 
 ### Fixed
@@ -765,8 +856,7 @@ denied is as in 0.39.0, and no message text changes.
   headers are optional and nothing reads them, where `docs/ZED.md` called them required; `AGENTS.md` no longer
   points at `swapper`. The `chain_resolvers` docstring said `ActorMiddleware` raises `NoActorResolvedError`;
   it installs no actor, and the first scoped read raises `MissingActorError`.
-- **The `rebac.W005` row names the roadmap's proposal** (one storage layout, the denormalized one) beside its
-  recommendation of the registry layout.
+- **The `rebac.W005` row named the roadmap's proposal** beside the then-current registry recommendation. Superseded by 0.42.4: registry is deprecated; migrate to denormalized.
 - **Deletes of third-party tracked models.** The writes section said they are not gated. The row's own
   delete is not; the delete is refused for what it reaches: each resource row deleted with it is checked for
   `delete`, and each row whose watched foreign key it sets to NULL is gated as a write of that column.
@@ -4527,34 +4617,36 @@ adapter for GraphQL-over-WebSocket subscriptions (proposal 0002).
   (default `"django.contrib.auth.middleware.AuthenticationMiddleware"`)
   lets frameworks that replace Django's stock auth middleware tell
   rebac's `E003` / `E004` order checks which path to look for.
-- Parser now accepts top-level keywords (`use`, `relation`,
-  `permission`, etc.) as relation and permission names — `permission
-  use = owner` parses cleanly, matching SpiceDB's own grammar.
+- Parser accepted top-level keywords as relation and permission names.
+  In 0.42.4 the parser remains unchanged; `rebac.W023` warns where SpiceDB
+  refuses these names. SpiceDB permits `use` but reserves `relation`,
+  `permission`, `definition`, `caveat`, `nil` and `with`.
 
 ### Added — proposal 0001 (registry storage shape)
 
 - **`REBAC_LOCAL_BACKEND_STORAGE = "denormalized" | "registry"`** —
   selects between the historical four-CharField shape (default in
   0.3.x) and a new `RelationshipRegistry` shape with two integer FKs
-  into a shared `RebacResource` table. ~5-10× index-density gain on
-  the hot path plus FK-CASCADE cleanup when the backing Django row
-  is deleted.
+  into a shared `RebacResource` table, with FK-CASCADE cleanup when the
+  backing Django row is deleted. The index-density rationale from this release
+  is superseded by 0.42.4: use denormalized storage.
 - New models `rebac.models.RebacResource`,
   `rebac.models.RelationshipRegistry`, manager
   `RelationshipRegistryManager` (string-kwarg translation), helper
   `rebac.models.active_relationship_model()`.
 - New management subcommand `python manage.py rebac migrate-storage
   --to registry [--from denormalized] [--batch N] [--dry-run]`.
-  Bidirectional, idempotent, parity-checked.
+  Bidirectional, idempotent, parity-checked. For current migration guidance,
+  use `--to denormalized` (0.42.4).
 - New settings: `REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE` (default
   `5000`).
 - New system checks: `rebac.E006` (invalid storage value),
-  `rebac.W005` (migrate-to-registry recommendation when on
+  `rebac.W005` (historically a migrate-to-registry recommendation, reversed in 0.42.4, when on
   `denormalized`).
 - Cascade signal handler `_rebac_cascade_resource` (registry mode
   only).
-- Registry storage remains opt-in in 0.7.0; any default flip or
-  denormalized-path removal is deferred to a future minor release.
+- Registry storage was opt-in in 0.7.0. The current roadmap retains
+  denormalized and removes registry in 1.0.
 
 ### Added — proposal 0002 (evaluator + Zookie freshness + Strawberry/Channels)
 

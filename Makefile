@@ -1,5 +1,5 @@
 .PHONY: install-dev lint format-check typecheck quality check ci spec spec-ci spec-mysql \
-	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope \
+	test test-fast test-pg test-release test-pg-scale bench-smoke bench-scope bench-cost \
 	test-schema-vendors test-typing spicedb-up pg-up pg-down \
 	require-postgres require-mysql require-docker require-vendor-drivers
 
@@ -77,7 +77,11 @@ test-pg-scale: require-postgres
 	REBAC_TEST_POSTGRES_BINDING=client $(PYTEST) -c pyproject.toml --ds=tests.settings_postgres -m 'not schema_vendors' --timeout=900 -s tests/test_capture_plans.py tests/test_scope_plans.py tests/test_scope_scale_limits.py $(ARGS)
 
 bench-smoke:
+	REBAC_TEST_POSTGRES_URL= $(PYTEST) -c pyproject.toml tests/bench/test_skeleton.py
 	DJANGO_SETTINGS_MODULE=tests.settings_bench REBAC_TEST_POSTGRES_URL= uv run --no-sync python -m tests.bench.run smoke
+
+bench-cost:
+	DJANGO_SETTINGS_MODULE=tests.settings_bench uv run --no-sync python -m tests.bench.run cost $(ARGS)
 
 bench-scope:
 	$(PYTEST) -c pyproject.toml -s tests/benchmark_scope.py $(ARGS)

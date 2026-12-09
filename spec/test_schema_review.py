@@ -12,7 +12,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core import checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import connection, models
+from django.db import connection
 from django.db.migrations.state import ProjectState
 from django.db.models import Case, Exists, OuterRef, Value, When
 from django.utils import timezone
@@ -30,7 +30,7 @@ from rebac.backends import reset_backend
 from rebac.models import SchemaCaveat, SchemaOverride, SchemaPermission
 from rebac.schema import parse_zed, validate_schema
 from rebac.testing import install_schema
-from spec.app.models import Doc, WriteDBPost
+from spec.app.models import Doc
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import FUTURE, PAST, edge, subject, world
@@ -317,14 +317,8 @@ def test_embedded_policy_fences_keep_deadline_intervals(tmp_path, monkeypatch, r
     "SCHEMA.undefined-reference",
 )
 @pytest.mark.django_db(transaction=True, databases="__all__")
+@pytest.mark.usefixtures("supported_startup_models")
 def test_stored_schema_check_and_repair(tmp_path, monkeypatch, oracle_channel):
-    if not connection.features.supports_on_delete_db_default:
-        # This unrelated model exists to test refusal of database SET_DEFAULT.
-        # Give the startup/repair fixture a supported declaration, keeping all
-        # system checks enabled; the write-gate case retains DB_SET_DEFAULT.
-        monkeypatch.setattr(
-            WriteDBPost._meta.get_field("defaulted").remote_field, "on_delete", models.DB_SET_NULL
-        )
     source = tmp_path / "permissions.zed"
     original = """// @rebac_package: spec.app
 // @rebac_package_version: 1.0.0

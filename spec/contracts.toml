@@ -576,13 +576,12 @@ notes = "Oracle through the D7 translation: the pinned alternative is compared a
 
 [SEM.flat-self-fk-null]
 statement = "With `parent` backed by a self FK to a nullable unique column, `view = admin->member + parent->view`, `read = view + viewer`, an actor holding admin reads a row whose target column is NULL and that has no parent."
-source = "docs/ARCHITECTURE.md § Known limits (_flat_self_fk defect)"
+source = "docs/ARCHITECTURE.md § Recursion"
 surfaces = ["check", "queryset", "lookup_resources"]
 oracle = "spicedb"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-status = "known-defect"
-notes = "KNOWN-DEFECT: the documentation says a plain compile denies this row although the policy grants it; code-fix in the self-FK flattening (test the row's own base independently of the target column). No spec test yet."
+notes = "Includes constant and non-constant grants on NULL target rows, with and without parents, outside and inside evaluator scope."
 
 # =====================================================================================
 # DIV -- deliberate divergences from SpiceDB; each pins the library's side
@@ -3163,7 +3162,7 @@ priority = "P2"
 notes = "DOC-LAG: ARCH:514 still describes it as 'the subjects of one relation on one resource'."
 
 [WRITE.migrate-storage]
-statement = "`rebac migrate-storage --to <layout>` copies every tuple in either direction, is idempotent on re-run, checks row-count parity, writes nothing under --dry-run, and leaves the source table in place."
+statement = "`rebac migrate-storage --to <layout> [--database alias]` refuses a non-empty destination unless --replace. An empty source cannot replace a populated destination, even with --replace. Destination deletion, every copied batch and exact dst_after == src_count verification share one transaction; failure rolls back all changes. --dry-run writes nothing. Source rows remain until explicitly cleaned after a frozen-write cutover."
 source = "docs/ARCHITECTURE.md § Storage modes (Migration command); README.md § Highlights"
 surfaces = ["command"]
 oracle = "documented"
@@ -3934,7 +3933,7 @@ dimensions = []
 priority = "P1"
 
 [SCHEMA.spicedb-accepts-same]
-statement = "Within the supported subset (backing directives and built-in terms translated), the library accepts exactly the schemas SpiceDB's WriteSchema accepts, with two listed exceptions: pinned-id subjects (D7: accepted here, refused by SpiceDB) and permission subject relations (D13: refused here, accepted by SpiceDB). It refuses what SpiceDB refuses: wildcards included through a subject set of another type, undefined subject types, and wildcard relations on the left of an arrow."
+statement = "Within the supported subset (backing directives and built-in terms translated), the library accepts the schemas SpiceDB's WriteSchema accepts, except documented divergences: pinned-id subjects, permission subject relations, legacy identifiers (W023 instead of refusal), and relation names colliding with local built-in subject references. It refuses wildcards included through a subject set of another type, undefined subject types, and wildcard relations on the left of an arrow."
 source = "docs/ARCHITECTURE.md § Schema admission; CHANGELOG.md Unreleased"
 surfaces = ["schema_api"]
 oracle = "spicedb"
@@ -4069,13 +4068,13 @@ priority = "P2"
 notes = "DOC-LAG: docs/ZED.md still says cycles between apps are rejected at build time."
 
 [SCHEMA.builtin-names]
-statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term."
+statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4. Subsequent ORM edits must still compile and cannot introduce new collisions."
 source = "docs/ZED.md § Schema language quick reference (built-in actor terms)"
 surfaces = ["schema_api", "relationship_api"]
 oracle = "documented"
 dimensions = []
 priority = "P1"
-notes = "Phrased as advice; whether each is refused is not documented."
+notes = "The relation-name refusal shares is_builtin_reference with expression resolution; SpiceDB itself accepts these relation names."
 
 [SCHEMA.backend-schema]
 statement = "backend().schema() returns the installed effective schema, overrides composed."
@@ -4550,7 +4549,7 @@ dimensions = ["database"]
 priority = "P1"
 
 [SCHEMA.E016]
-statement = "rebac.E016 (database check) is reported for a recursive component the compiler refuses."
+statement = "rebac.E016 (database check) is reported for a recursive component the compiler refuses. Sync and migrate-storage defer the stored E016 diagnostic so repair can run; sync validates the policy it publishes."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -4647,7 +4646,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.W005]
-statement = "rebac.W005 is reported when the layout is denormalized."
+statement = "rebac.W005 is reported when the layout is registry, which is removed in 1.0; migrate to denormalized."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -4737,7 +4736,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.database-only-checks]
-statement = "E014, E015, E016 and the backing-path form of E018 run only as database checks (`check --database <alias>` and the checks migrate runs)."
+statement = "E014, E015, E016 and the backing-path form of E018 run only as database checks (`check --database <alias>`, migrate, and rebac subcommands for their selected or routed write alias)."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5850,4 +5849,20 @@ source = "docs/ARCHITECTURE.md § Lineage-backed relations"
 surfaces = ["management_command"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.storage-layout-data]
+statement = "Storage checks honour explicit databases (including []), otherwise routed relationship aliases, with the app-level migration/routing rule. E031 reports an empty configured table beside a populated alternate; W022 warns that a populated configured table may be stale or partial. Probe both tables before consulting migrations. Pending rebac migrations and unavailable tables/databases defer checks. The first relationship write per process/layout/alias refuses the E031 condition with ImproperlyConfigured before mutation; successful probes are cached. migrate-storage brackets storage and stored-policy diagnostics together for repair."
+source = "docs/ARCHITECTURE.md § Storage modes"
+surfaces = ["system_check", "command"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+
+[SCHEMA.identifier-grammar]
+statement = "Identifiers accepted by the 0.42.3 parser remain accepted. W023 diagnoses each declaration or reference rejected by the pinned SpiceDB naming grammar, including length, case, path segments and reserved words, and names its broken rule and SpiceDB export refusal. Caveats retain their distinct grammar. Syntax and reserved words already refused stay refused. Installed and stored schemas, rebac check, rebac sync --check and rebac build-zed surface the warning without renaming policy or relationship data."
+source = "docs/ZED.md § Schema language quick reference"
+surfaces = ["schema_api"]
+oracle = "spicedb"
+dimensions = []
 priority = "P1"
