@@ -154,11 +154,13 @@ def resolve(
     answers ``(None, False)`` for an observer, and non-strict mode falls
     through unscoped.
 
-    With ``REBAC_ENABLED = False`` the answer is ``(None, True)``
-    whatever is pinned: an actor on the queryset scopes nothing.
+    With ``REBAC_ENABLED = False`` identity still resolves: the pinned actor
+    for row/relation mode, then the ambient actor, with bypass always True.
+    Sudo changes enforcement, not who is asking, in this mode.
     """
     if not enforcing():
-        return None, True
+        actor = pinned_actor if mode != "ambient" and pinned_actor is not None else current_actor()
+        return actor, True
     if mode == "row" and pinned_sudo:
         return None, True
     if mode != "ambient" and pinned_actor is not None:

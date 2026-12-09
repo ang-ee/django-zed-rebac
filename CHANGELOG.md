@@ -139,6 +139,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Fixed
 
+- Disabling enforcement preserves requester identity in sync/async HTTP and DRF,
+  matching Channels. Actor observers keep pinned or ambient readers and report
+  bypass `True`; reads remain unrestricted without additional permission SQL.
 - Literal NULL content-type filters recognize Django's related-field `isnull`
   lookup and omit all positive generic target arms while retaining independent
   grants.
@@ -147,6 +150,12 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Upgrade notes
 
+- With `REBAC_ENABLED=False`, `ActorMiddleware` now resolves the configured
+  requester and resets request-local identity and scopes on exit. DRF identity
+  hooks run after authentication; unintegrated views remain anonymous. Remove
+  workarounds that install a second requester identity. Code consuming
+  `effective_actor()` must use its bypass flag, not a non-None actor, to decide
+  whether to scope. Automatic superuser sudo and Zookie transport remain off.
 - Upgrade every process before publishing a `"generic"` marker. 0.42.x and
   earlier refuse any stored `"generic"` key, including single-type declarations:
   the entire schema load and every read fail.

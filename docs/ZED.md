@@ -1364,6 +1364,15 @@ identity vulnerability. Explicit queryset actors remain scoped even for superuse
 A POST that saves no gated model needs application authorization.
 See [the DRF contract](ARCHITECTURE.md#drf).
 
+`REBAC_ENABLED=False` disables checks and scoping, while preserving this identity
+lifetime. Ordinary sync and async views still receive the requester; DRF still
+waits for authentication and a `RebacIdentity` or `RebacPermission` hook.
+Unintegrated DRF views remain anonymous. `current_actor()` and pinned readers
+remain available, and `effective_actor()` reports the reader with bypass `True`.
+Both actor-bound and actor-less reads return every row without permission SQL.
+Identity is not evidence that a read was scoped. Automatic superuser elevation
+and Zookie header/session transport are skipped in this mode.
+
 DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 
 ```python

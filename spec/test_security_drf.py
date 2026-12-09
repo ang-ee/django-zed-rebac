@@ -535,7 +535,7 @@ def test_native_drf_response_caches(cache_mode, enabled):
             assert first.status_code == second.status_code == 200
             assert first.content == second.content
             assert first.json()["rows"] == ([{"id": 2}] if enabled else [{"id": 1}, {"id": 2}])
-            assert first.json()["actor"] == (str(to_subject_ref(api)) if enabled else "None")
+            assert first.json()["actor"] == str(to_subject_ref(api))
             assert APIClient().get("/probe/").json()["rows"] == (
                 [] if enabled else [{"id": 1}, {"id": 2}]
             )
@@ -574,23 +574,21 @@ def test_native_streaming_responses_keep_explicit_iterator_actor(response_type):
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.contract("INT.drf-no-actor", "ENF.disabled-other-gates")
-def test_disabled_drf_does_not_resolve_install_or_filter():
-    with (
-        security_world(ZED),
-        override_settings(
-            **HTTP_SETTINGS,
-            REBAC_ENABLED=False,
-            REBAC_ACTOR_RESOLVER="spec.security_views.forbidden_resolver",
-        ),
-    ):
-        identities()
+def test_disabled_drf_resolves_identity_without_filtering():
+    with security_world(ZED), override_settings(**HTTP_SETTINGS, REBAC_ENABLED=False):
+        session, api, token = identities()
+        client = APIClient()
+        client.force_login(session)
+        credentials(client, "token", token)
         outside = SubjectRef.of("auth/user", "outside")
         with actor_context(outside):
             for route in ("token", "plain", "unintegrated"):
-                response = APIClient().get(f"/{route}/")
+                response = client.get(f"/{route}/")
                 assert response.status_code == 200
-                assert response.json()["actor"] == str(outside)
+                expected = anonymous_actor() if route == "unintegrated" else to_subject_ref(api)
+                assert response.json()["actor"] == str(expected)
                 assert [r["id"] for r in response.json()["rows"]] == [1, 2]
+            assert client.get("/token/1/").status_code == 200
             assert current_actor() == outside
             assert not is_sudo()
 

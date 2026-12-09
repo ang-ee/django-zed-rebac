@@ -1560,7 +1560,7 @@ dimensions = ["vendor", "layout", "scope"]
 priority = "P1"
 
 [ENF.resolution-order]
-statement = "The effective actor is resolved in order: per-queryset or per-instance sudo; pinned actor; ambient sudo/system_context; current_actor(); then strict-mode handling."
+statement = "With enforcement on, the effective actor is resolved in order: per-queryset or per-instance sudo; pinned actor; ambient sudo/system_context; current_actor(); then strict-mode handling."
 source = "docs/ARCHITECTURE.md § Three actor-resolution paths"
 surfaces = ["queryset", "instance_check", "write_gate"]
 oracle = "documented"
@@ -2531,6 +2531,14 @@ oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P1"
 
+[ENF.disabled-identity]
+statement = "With REBAC_ENABLED=False HTTP and Channels retain requester identity; ordinary sync/async HTTP resolves at process_view, DRF only after authentication in its identity hook. effective_actor returns the pinned row/relation reader, otherwise the ambient actor, with bypass True; ambient operations ignore pins. relation_actor observes that reader without checking permissions. Request exit restores outer identity, sudo, evaluator and Zookie state; automatic superuser sudo and Zookie transport remain off."
+source = "docs/ARCHITECTURE.md § Unenforced deployments, § Three actor-resolution paths, § Middleware; docs/ZED.md § DRF viewsets"
+surfaces = ["middleware", "drf", "queryset", "instance_check", "graphql"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
 [ENF.disabled-stamps]
 statement = "With REBAC_ENABLED=False fetched rows are still stamped with their reader (instance.actor())."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
@@ -2580,7 +2588,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.disabled-other-gates]
-statement = "With REBAC_ENABLED=False check_new, @require_permission, has_perm, has_module_perms, the DRF permission class and the MCP tool gate allow without an actor; the GraphQL adapter and DRF filter backend are unrestricted; the middleware and the DRF permission and filter hooks pass through without resolving or installing an identity."
+statement = "With REBAC_ENABLED=False check_new, @require_permission, has_perm, has_module_perms, the DRF permission class and the MCP tool gate allow without an actor; the GraphQL adapter and DRF filter backend are unrestricted; middleware and DRF identity hooks still resolve and install the requester at their usual view boundary."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
 surfaces = ["check_new", "instance_check", "auth_backend", "drf", "mcp", "graphql"]
 oracle = "documented"

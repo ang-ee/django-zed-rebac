@@ -148,7 +148,3 @@ async def async_resolver(request):
     from rebac.actors import default_resolver
 
     return await sync_to_async(default_resolver)(request)
-
-
-def forbidden_resolver(request):
-    raise AssertionError("disabled enforcement must not resolve actors")

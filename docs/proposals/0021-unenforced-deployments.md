@@ -48,8 +48,10 @@ With `REBAC_ENABLED = False`:
 ## Implementation
 
 - `actors.resolve`, through which every queryset, model instance and signal gate resolves its authority,
-  answers `(None, True)` first. `actors.bypassing()` replaces the direct reads of the ambient sudo state in the
-  bulk write paths.
+  answers `(reader, True)` first: since 0.50 it preserves the pinned reader for
+  row/relation operations, otherwise the ambient actor. HTTP and DRF also keep
+  their identity-resolution boundaries when enforcement is off. `actors.bypassing()`
+  replaces the direct reads of the ambient sudo state in the bulk write paths.
 - `LocalBackend`'s decision methods answer before compiling anything.
 - The surfaces that decide by themselves read the setting: `check_new`, `@require_permission`, the Django auth
   backend, the DRF permission class and the MCP tool gate.

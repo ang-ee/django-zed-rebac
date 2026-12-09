@@ -744,6 +744,7 @@ from rebac import (
 )
 
 from rebac.field_visibility import omitted_fields, redacted_fields        # fields redacted on a loaded instance
+from rebac.relation_loading import relation_actor    # observe a queryset's related reader, not permission
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
@@ -1952,6 +1953,12 @@ class YourAppConfig(AppConfig):
 
 `REBAC_ENABLED = False` switches enforcement off for the whole process ([proposal 0021](./proposals/0021-unenforced-deployments.md)). It is a deployment's statement that it has one trusted user, or a way to measure an application's own queries; it is not a bypass, and nothing about it is per request. `False` stops the deciding only: the library still stores relationships and synchronises the policy.
 
+Enforcement decides what is checked, never who is asking. HTTP and Channels
+still install the requester. `current_actor()` reports that identity, and
+`effective_actor()` returns the pinned reader (otherwise the ambient actor)
+with `is_unscoped=True`. Identity alone must never be used as a scoping decision;
+callers must also inspect the bypass flag.
+
 | Surface | With `REBAC_ENABLED = False` |
 |---|---|
 | Querysets (`with_actor`, ambient actor, no actor) | No scope is added, whatever actor is pinned; a strict call without an actor does not raise. |
@@ -1969,7 +1976,7 @@ class YourAppConfig(AppConfig):
 
 No permission statement is issued on any of these paths, and no bypass audit row is written: there is no bypass to give a reason for. The library says so instead: `rebac.W011` in the system checks, and one `WARNING` on the `rebac` logger when the application starts.
 
-**Superuser bypass.** Preserved by default for operational ergonomics. When `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
+**Superuser bypass.** Preserved by default for operational ergonomics. With enforcement on, when `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
 
 1. `RebacBackend.has_perm(user, perm[, obj])` returns `True` immediately (this section's existing behaviour). Used by Django admin's "can the user see this row / use this app" probes.
 2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so ambient querysets such as `Model.objects.all()` bypass row scoping. An explicit `Model.objects.with_actor(superuser)` remains scoped to that actor, as does `RebacFilterBackend`; an explicit actor takes priority over ambient sudo.
@@ -4524,12 +4531,19 @@ non-strict no-actor fallthrough. In default observer mode a strict no-actor
 state returns `(None, False)` rather than raising; materialisation and write
 gates call the strict path and raise `MissingActorError`.
 
+With enforcement off, it instead returns `(reader, True)`: row and relation
+operations prefer their pinned actor, then the ambient actor, even under sudo;
+ambient operations ignore pins. Without either identity it returns `(None, True)`.
+`rebac.relation_loading.relation_actor(queryset)` observes that relation reader
+without deciding permission or issuing queries. It reports identity only; use
+`effective_actor()` when the caller also needs the bypass decision.
+
 `rebac.actors.resolve()` owns the shared precedence and strict-mode error for
 row, relation, and ambient operations. Querysets handle aggregate fail-closed
 and bypass-audit timing; instances handle insertion scope and, when auditing is
 enabled, emit their own lazy bypass audit after resolving an explicit instance sudo.
 
-Resolution order:
+Resolution order when enforcement is on:
 
 1. **Per-queryset or per-instance sudo**, set via `.sudo(reason=...)`. Bypasses scoping; logs a structured audit event when `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`.
 2. **Per-queryset or per-instance actor**, set via `.with_actor(actor)` / `.as_user(user)` / `.as_agent(agent, on_behalf_of=u)`. Stored on the queryset or instance — not on a ContextVar — so it survives chaining and DOESN'T leak across queryset boundaries. A related manager transfers its source instance's pin to its own fresh queryset after an explicit queryset pin.
@@ -5002,9 +5016,14 @@ and sudo is cleared, including inherited ambient authority. Inner middleware and
 strict and non-strict mode. Middleware outside `ActorMiddleware` must provide
 its own actor when reading protected rows.
 
-When `REBAC_ENABLED=False`, the middleware passes through without actor resolution,
-actor/sudo changes, evaluator or Zookie scopes. The DRF permission and filter
-hooks likewise pass through without resolving or installing an identity.
+When `REBAC_ENABLED=False`, the same request entry and view boundaries still
+resolve and install identity, including DRF's post-authentication permission
+hook. Unintegrated DRF views remain anonymous. Reads and permission gates stay
+unrestricted, and the filter backend adds no scope. Automatic superuser sudo
+is unnecessary and is not entered, so identity resolution emits no bypass audit.
+Fresh evaluator and Zookie scopes isolate each request and restore any outer
+state on exit, including exceptions and cancellation. These scopes do no database
+work at entry; Zookie header/session transport is skipped while enforcement is off.
 
 The superuser request bypass applies only when the configured actor resolver
 returns that active superuser's own subject. A resolver returning an agent,

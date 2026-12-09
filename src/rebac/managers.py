@@ -1947,10 +1947,6 @@ class RebacQuerySet(models.QuerySet[_M]):
             yield from chunk
             chunk = list(islice(rows, size))
 
-    def _reader(self) -> SubjectRef | None:
-        """Who reads through this queryset: its own actor, a carrying row's, or the ambient one."""
-        return self._rebac_actor or self._rebac_relation_actor or _current_actor()
-
     def _stamp(self, rows: Iterable[Any], actor: SubjectRef | None, sudo: bool) -> None:
         """Pin the queryset's actor on its materialised rows.
 
@@ -1959,7 +1955,8 @@ class RebacQuerySet(models.QuerySet[_M]):
         gets the answer it gets when permissions are enforced.
         """
         if not _enforcing() and not self.is_sudo():
-            actor, sudo = self._reader(), False
+            # resolve() kept the reader, including an iterator's call-time actor.
+            sudo = False
         if actor is None or sudo:
             return
         for inst in rows:
@@ -1983,9 +1980,10 @@ class RebacQuerySet(models.QuerySet[_M]):
 
         if rows is None:
             rows = self._result_cache or ()
+        actor, bypass = scope if scope is not None else _relation_scope(self)
         if not _enforcing():
             # Nothing to guard; the joined rows are stamped with their reader as the root's are.
-            reader = None if self.is_sudo() else self._reader()
+            reader = None if self.is_sudo() else actor
             if reader is not None:
                 stamp_selected_related_instances(
                     rows,
@@ -1995,7 +1993,6 @@ class RebacQuerySet(models.QuerySet[_M]):
                     mode=self._effective_field_mode(),
                 )
             return
-        actor, bypass = scope if scope is not None else _relation_scope(self)
         guard_selected_related_instances(
             rows,
             root_model=self.model,

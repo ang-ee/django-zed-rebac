@@ -82,7 +82,7 @@ def _install_actor(request: Any, actor: SubjectRef | None) -> None:
     _current_actor.set(actor)
     _sudo_state.set(None)
     _request_identity.set((request, actor))
-    if ActorMiddleware._should_sudo(request, actor):
+    if enforcing() and ActorMiddleware._should_sudo(request, actor):
         # Audit through public sudo. Enter and exit on this thread: retaining a
         # context-manager token across an ASGI thread boundary cannot be reset.
         # Only its already-entered state lives until the middleware's reset.
@@ -133,6 +133,9 @@ class ActorMiddleware:
     so subsequent reads upgrade to ``at_least_as_fresh``). Both ride on
     ContextVars; async tasks and Celery workers each see their own
     slot.
+
+    With enforcement off, identity and both scopes still have this lifetime,
+    but Zookie transport and automatic superuser elevation are skipped.
 
     Cross-request Zookie transport
     ------------------------------
@@ -187,27 +190,25 @@ class ActorMiddleware:
     def __call__(self, request: Any) -> Any:
         if self._async_mode:
             return self.__acall__(request)
-        if not enforcing():
-            return self.get_response(request)
+        enabled = enforcing()
         with _request_scope(), evaluator_scope():
-            with zookie_scope(initial=self._rehydrate_zookie(request)):
+            with zookie_scope(initial=self._rehydrate_zookie(request) if enabled else None):
                 response = self.get_response(request)
-                self._persist_zookie(request, response)
+                if enabled:
+                    self._persist_zookie(request, response)
                 return response
 
     async def __acall__(self, request: Any) -> Any:
         """Django adapts process_view and synchronous DRF hooks to its worker."""
-        if not enforcing():
-            return await self.get_response(request)
+        enabled = enforcing()
         with _request_scope(), evaluator_scope():
-            with zookie_scope(initial=await self._arehydrate_zookie(request)):
+            with zookie_scope(initial=await self._arehydrate_zookie(request) if enabled else None):
                 response = await self.get_response(request)
-                await self._apersist_zookie(request, response)
+                if enabled:
+                    await self._apersist_zookie(request, response)
                 return response
 
     def process_view(self, request: Any, view_func: Any, view_args: Any, view_kwargs: Any) -> None:
-        if not enforcing():
-            return
         from ._view_boundary import view_boundary
 
         # Never resolve the Django session user for a DRF callback. This hook
