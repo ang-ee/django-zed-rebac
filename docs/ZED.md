@@ -121,6 +121,27 @@ use expiration
 
 **Type identifiers** — `<namespace>/<name>` (e.g. `blog/post`, `auth/user`, `mcp/tool/edit`). Slashes are part of the identifier; no spaces.
 
+For SpiceDB export, definition segments and relation/permission names must match
+`[a-z][a-z0-9_]{1,62}[a-z0-9]`: 3–64 ASCII characters, starting with a
+lowercase letter and ending with a lowercase letter or digit. A definition's
+complete path is at most 128 characters. In a subject-type reference, namespace
+prefix segments are at most 63 characters (the last segment still allows 64).
+Names and path segments cannot be
+`definition`, `relation`, `permission`, `caveat`, `nil` or `with`.
+These are SpiceDB 1.57.1's rules. In 0.42.4, `rebac.W023` warns about each
+offending declaration or reference in installed sources or the stored schema,
+including the rule it breaks. `rebac check`, `rebac sync --check` and `rebac build-zed` also report
+the warning, including through `call_command`. SpiceDB will refuse these identifiers in an exported schema.
+The parser retains 0.42.3's acceptance: existing names such as `hr/employee`
+continue to work locally. Plan an explicit schema and relationship-data migration
+to rename them before a future version refuses them; no names are rewritten.
+Syntax and reserved words already refused by the parser stay refused.
+`use`, `self` and `expiration` are not SpiceDB keywords, although the local
+parser reserves bare `use` in definition and caveat declarations.
+Caveat names have their own grammar: uppercase letters, underscores and short
+names are legal. The local parser still does not support slash-separated caveat
+names. CEL parameters and bodies retain their own naming rules.
+
 **Relations** — typed edges from the definition to subject types. The right-hand side is a `|`-separated union:
 
 ```zed
@@ -391,7 +412,7 @@ Field gates are ordinary permissions whose names follow
 `<verb>__<field>`:
 
 ```zed
-definition hr/employee {
+definition hrm/employee {
     relation owner: auth/user
     relation manager: auth/user
 
@@ -432,6 +453,15 @@ whose subject type is either built-in actor. To write
 relationship-shaped grants for unauthenticated readers, type the
 subject as the configured anonymous type (e.g. `viewer: auth/anonymous:*`)
 — see `REBAC_ANONYMOUS_TYPE` in the settings catalog.
+
+Relation-name collisions are errors in source validation, `set_schema` and ORM
+writes. In 0.42.4 an already-stored collision reports E029 at check time but stays
+loadable for runtime checks. Rename or delete the colliding row, migrate its
+tuples and review expressions using that name: the engine treats it as the
+built-in actor test. Plain sync may preserve the row. `rebac sync
+--force-overwrite --yes` repairs from corrected sources but overwrites admin-edited
+baseline rows and deletes every stale row in the selected packages, including
+unmanaged relations and permissions; review that scope first.
 
 **Operators**:
 
@@ -674,7 +704,11 @@ arm such as `drive->read` can stay outside the arrow. There is no self-referenci
 CTE or permission depth bound. Every comparison uses an indexed decimal range
 plus exact prefix residuals. Add `models.Index(fields=["drive", "path"], name=...)`
 and measure plans on your data; budget MySQL's 3,072-byte InnoDB key limit.
-Numeric collations are refused by `check --database=<alias>`.
+Numeric collations are refused by `check --database=<alias>`. MySQL 8.4 reads
+and writes run nightly through the specification in both relationship layouts;
+MariaDB is untested. InnoDB can acquire locks in scan order, so applications
+must retry transactions selected as deadlock victims (see
+[relationship locking](ARCHITECTURE.md#permissionauditevent--append-only-audit)).
 
 Every owned write validates the path, segment, parent and scope, including
 sudo, system context and disabled enforcement. Each `update()` call must leave

@@ -17,6 +17,7 @@ jobs:
   specification:
     uses: ./.github/workflows/spec.yml
     with:
+      # run-spec.py includes both MySQL layouts; spec.yml owns the MySQL 8.4 service.
       profile: nightly
 
   retained:

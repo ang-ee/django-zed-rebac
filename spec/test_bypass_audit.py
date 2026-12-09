@@ -37,6 +37,7 @@ from rebac import (
 )
 from rebac.models import PermissionAuditEvent
 from spec.app.models import Doc
+from spec.databases import close_worker_connections
 from spec.security import security_world
 from spec.security_views import PlainAPI
 from spec.test_security_audit import ZED, actors
@@ -57,16 +58,15 @@ def bypass_worker_connections(django_db_setup):
     sender = type(connections["default"])
 
     def remember(sender, connection, **kwargs):
-        if current_thread() is not main_thread():
-            opened.append(connection.connection)
+        if current_thread() is not main_thread() and connection not in opened:
+            opened.append(connection)
 
     connection_created.connect(remember, sender=sender)
     try:
         yield
     finally:
         connection_created.disconnect(remember, sender=sender)
-        for handle in opened:
-            handle.close()
+        close_worker_connections(opened)
 
 
 @contextmanager

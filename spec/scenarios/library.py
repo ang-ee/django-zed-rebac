@@ -36,11 +36,21 @@ def materialize(scenario: Scenario, *, using="default"):
                     for id_ in scenario.ids("auth/user"):
                         get_user_model().objects.create(pk=int(id_), username=f"spec-user-{id_}")
                     for row in scenario.rows:
-                        values = {"pk": int(row.id), "parent_id": row.parent}
+                        values = {"pk": int(row.id)}
                         if row.type == "spec/doc":
-                            values["folder_id"] = row.folder
                             values["label"] = f"doc-{row.id}"
                         MODELS[row.type].objects.create(**values)
+                    # Populate every endpoint before linking cycles/forward
+                    # references. MySQL checks foreign keys immediately; the
+                    # committed world is identical on every vendor.
+                    for row in scenario.rows:
+                        links = {}
+                        if row.parent is not None:
+                            links["parent_id"] = row.parent
+                        if row.type == "spec/doc" and row.folder is not None:
+                            links["folder_id"] = row.folder
+                        if links:
+                            MODELS[row.type].objects.filter(pk=int(row.id)).update(**links)
                 # Backed edges are deliberately absent: their only local source
                 # is the FK column. The other materializer projects the rows.
                 write_relationships(

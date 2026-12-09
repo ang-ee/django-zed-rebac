@@ -981,7 +981,7 @@ class Compiler:
             )
             return cast(QuerySet[Any], first.union(step))
 
-        cte = CTE.recursive(body, name=self._cte_name("rebac_closure"))
+        cte = ctes.recursive(body, name=self._cte_name("rebac_closure"), using=self.using)
         return cast(
             QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte).values("resource_id"))
         )
@@ -1008,7 +1008,7 @@ class Compiler:
             # it needs to carry alongside the wire type/id/relation.
             return seed.values(*rows.frontier_fields(upper_bound=bound is Bound.UPPER)).union(step)
 
-        cte = CTE.recursive(body, name=self._cte_name(name))
+        cte = ctes.recursive(body, name=self._cte_name(name), using=self.using)
         return cast(QuerySet[Any], with_cte(cte, select=self._cte_queryset(cte)))
 
     def _not_converged(self, edges: Any, closure: QuerySet[Any], known: Q) -> Q:
@@ -1264,6 +1264,11 @@ class Compiler:
             # the field name converts every list entry as a plain value and
             # refuses an expression.
             ancestors = Q(In(F(target), chain))
+            if parent.target_field.null:
+                # NULL never equals an entry in the ancestor IN list. Keep
+                # this row's base, keyed by identity, without matching other
+                # rows whose nullable target also happens to be NULL.
+                ancestors |= Q(**{identity: OuterRef(identity), f"{target}__isnull": True})
             inherits = Q(Exists(source.filter(ancestors).filter(base_row)))
         # A profile can erase every grant, but not the undecided frontier.
         if bound is Bound.UPPER and depth_possible:
@@ -1371,7 +1376,7 @@ class Compiler:
                 # query; a CTE body carries none.
                 return cast(QuerySet[Any], first.union(step).order_by())
 
-            cte = CTE.recursive(path_rows, name=self._cte_name("rebac_path"))
+            cte = ctes.recursive(path_rows, name=self._cte_name("rebac_path"), using=self.using)
             reached = self._cte_queryset(cte).values("pk")
             # ``reached`` reads the CTE of the query it is nested in.
             members = with_cte(cte, select=source.filter(pk__in=reached))
@@ -1566,7 +1571,9 @@ class Compiler:
                     )
                     return cast(QuerySet[Any], first.union(step))
 
-                cte = CTE.recursive(reached_rows, name=self._cte_name("rebac_reached"))
+                cte = ctes.recursive(
+                    reached_rows, name=self._cte_name("rebac_reached"), using=self.using
+                )
                 # The complete closure starts at a statement constant; only
                 # its recursive step reads the local CTE. Share the enclosing
                 # id set, keeping that helper inside its definition.
@@ -1718,9 +1725,8 @@ class Compiler:
                                         == path.get(_HOPS, 0)
                                     )
                                 )
-                                # The ordinary compiler may flatten recursion
-                                # (_flat_self_fk) and deny a row the opened arm
-                                # admits. Opening it would break on <= off.
+                                # Keep recursive aliases at the ordinary bounded
+                                # compiler; reach selection does not open them.
                                 and key not in self.program.recursive
                                 and (named := self.schema.get_permission(*key)) is not None
                             ):

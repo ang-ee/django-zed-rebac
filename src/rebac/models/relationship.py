@@ -69,6 +69,16 @@ _REGISTRY_WIRE_FIELD_MAP = {
 }
 
 
+def _unique_probe[T: models.QuerySet[Any]](rows: T) -> T:
+    """Keep the planner limit only where a unique probe may appear inside IN.
+
+    Callers constrain a complete unique key, so removing the redundant slice
+    cannot add a row. MySQL/MariaDB refuse even scalar LIMIT subqueries in IN;
+    PostgreSQL needs the limit to retain the complete-key capture index plan.
+    """
+    return rows[:1] if connections[rows.db].features.allow_sliced_subqueries_with_in else rows
+
+
 def _wire_identity(tuple_: RelationshipTuple) -> dict[str, str]:
     return {
         "resource_type": tuple_.resource.resource_type,
@@ -95,9 +105,11 @@ def _tuple_of(row: Mapping[str, Any]) -> RelationshipTuple:
 def _owned_instance_save(
     row: Relationship | RelationshipRegistry, save: Callable[[], None], using: str | None
 ) -> None:
+    from .._storage import guard_relationship_write
     from ..backends.local import mark_relationships_changed
 
     using = using or router.db_for_write(type(row), instance=row)
+    guard_relationship_write(using, type(row))
     with transaction.atomic(using=using):
         save()
     mark_relationships_changed()
@@ -182,12 +194,14 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
         expression the short read/FK indexes cannot match. Equal tuple bounds
         therefore cannot degrade to a prefix probe plus filtering/sorting at
         empty estimates. The redundant length changes no identity comparison.
-        Every identity column is non-null. Callers retain LIMIT 1: PostgreSQL
-        estimates the range from its length prefix, and the limit makes it
+        Every identity column is non-null. The probe retains LIMIT 1 on PostgreSQL:
+        it estimates the range from its length prefix, and the limit makes it
         choose the capture index's first matching row over a broad bitmap walk.
-        SQLite uses its complete unique-key equality lookup instead.
+        SQLite uses its complete unique-key equality lookup instead. A complete
+        key still selects at most one row where sliced IN probes are unsupported.
         """
-        if connections[self.db].vendor == "sqlite":
+        connection = connections[self.db]
+        if connection.vendor == "sqlite" or not connection.features.allow_sliced_subqueries_with_in:
             return self.filter(**key).order_by()
         columns: tuple[BaseExpression, ...] = tuple(
             cast("models.Field[Any, Any]", self.model._meta.get_field(field)).get_col(
@@ -255,8 +269,9 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
         Validate its complete column mapping once; every later value is bound
         by that column's name, independent of mapping or lookup child order.
         """
-        template = self._identity_candidates(example)[:1]
-        if connections[self.db].vendor == "sqlite":
+        template = _unique_probe(self._identity_candidates(example))
+        connection = connections[self.db]
+        if connection.vendor == "sqlite" or not connection.features.allow_sliced_subqueries_with_in:
             return template._equality_probe(example)
         where = template.query.where
         if where.negated or where.connector != Q.AND or len(where.children) != 2:
@@ -355,6 +370,14 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
                 continue
         if not keys:
             return self.none()
+        if not connections[self.db].features.allow_sliced_subqueries_with_in:
+            # Complete native equalities keep InnoDB's capture on the unique
+            # keys, rather than a self-subquery that can scan and lock unrelated
+            # rows. The same native key owns both layouts and every caller.
+            selected_keys = Q()
+            for key in keys:
+                selected_keys |= Q(**key)
+            return self.filter(selected_keys).order_by()
         if connections[self.db].vendor == "postgresql" and len(keys) > 1:
             # At empty estimates even PK IN (scalar probes) can scan the whole
             # outer table. Keep only the bounded native rows in this input.
@@ -984,9 +1007,11 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
 
         keys = [
             models.Subquery(
-                RebacResource.objects.using(self.db)
-                .filter(resource_type=identity.resource_type, resource_id=identity.resource_id)
-                .values("pk")[:1]
+                _unique_probe(
+                    RebacResource.objects.using(self.db)
+                    .filter(resource_type=identity.resource_type, resource_id=identity.resource_id)
+                    .values("pk")
+                )
             )
             for identity in sorted(set(identities), key=str)
         ]
@@ -1257,11 +1282,14 @@ def _owned_tuple_bulk_create[T: Relationship | RelationshipRegistry](
     update_fields: Collection[str] | None,
     unique_fields: Collection[str] | None,
 ) -> list[T]:
+    from .._storage import guard_relationship_write
     from ..backends.local import mark_relationships_changed
 
     candidates = list(objs)
     if not candidates:
         return []
+    cast(Any, rows)._for_write = True
+    guard_relationship_write(rows.db, rows.model)
     if update_conflicts:
         constraint = (
             {"resource_fk", "relation", "subject_fk", "optional_subject_relation"}
@@ -1334,6 +1362,9 @@ class RelationshipRegistryManager(models.Manager.from_queryset(RelationshipRegis
 
     def _translate_write_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Upsert ``RebacResource`` rows for any (type, id) pair in kwargs."""
+        from .._storage import guard_relationship_write
+
+        guard_relationship_write(self._db or router.db_for_write(self.model), self.model)
         from .resource import RebacResource
 
         rt = kwargs.pop("resource_type", None)
@@ -1453,8 +1484,8 @@ class RelationshipRegistry(_CaveatedRelationship):
                 name="rebac_reg_rel_capture_idx",
             ),
             # Forward / reverse / subject-set parallels of the denormalized
-            # indexes; integer-FK leading columns shrink the leaf-page
-            # footprint ~5-10x for the hot lookup paths.
+            # indexes. Smaller endpoint keys do not imply lower query costs;
+            # registry is deprecated and removed in 1.0.
             models.Index(
                 fields=["resource_fk", "relation"],
                 name="rebac_reg_rel_fwd_idx",

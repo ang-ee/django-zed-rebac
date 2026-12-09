@@ -273,20 +273,9 @@ def test_mysql_unsigned_identity_ranges(vendor_connection, field_name, high):
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("collation_kind", ["binary", "unicode"])
-def test_vendor_lineage_equals_parent_recursion(vendor_connection, collation_kind, request):
+def test_vendor_lineage_equals_parent_recursion(vendor_connection, collation_kind):
     """Canonical decimal ranges retain exact answers under vendor collations."""
     import copy
-
-    from django.db.utils import NotSupportedError
-
-    if vendor_connection.vendor == "mysql":
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=NotSupportedError,
-                strict=True,
-                reason="MySQL relationship writes are broken (error 1235); see CHANGELOG Known issues",
-            )
-        )
 
     from django.core.management import call_command
     from django.test import override_settings

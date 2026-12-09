@@ -69,6 +69,16 @@ class Folder(RebacMixin, models.Model):
         rebac_resource_type = "spec/folder"
 
 
+class CodedFolder(RebacMixin, models.Model):
+    """The nullable parent target is independent of the resource's identity."""
+
+    code = models.CharField(max_length=20, null=True, unique=True)
+    parent = models.ForeignKey("self", to_field="code", null=True, on_delete=models.CASCADE)
+
+    class Meta:
+        rebac_resource_type = "spec/codedfolder"
+
+
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)

@@ -146,7 +146,15 @@ def test_bulk_caveat_actor_union_through_hops(oracle_channel, path):
                 for actor in ("1", "2", "4", "2")
             ]
             expected = oracle.bulk(questions)
-            assert decisions(backend().check_bulk_permissions(bulk_items(questions))) == expected
+            with CaptureQueriesContext(connection) as queries:
+                assert (
+                    decisions(backend().check_bulk_permissions(bulk_items(questions))) == expected
+                )
+            # Independently bound actors share one statement-local MySQL hint,
+            # without warning 3126 for conflicting/duplicated hints.
+            assert all(
+                query["sql"].count("SET_VAR(cte_max_recursion_depth") <= 1 for query in queries
+            )
             assert [library.decision(*question) for question in questions] == expected
 
 

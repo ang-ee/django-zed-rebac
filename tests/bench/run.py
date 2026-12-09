@@ -119,6 +119,8 @@ def main() -> None:
     cost.add_argument("--matrix", action="store_true", help="run both policies on existing servers")
     cost.add_argument("--pg16", help="PostgreSQL 16 server URL; creates only new bench_* databases")
     cost.add_argument("--pg18", help="PostgreSQL 18 server URL; creates only new bench_* databases")
+    cost.add_argument("--bindings", default="client,server", help="matrix bindings, in order")
+    cost.add_argument("--postgres-only", action="store_true", help="omit the SQLite matrix")
     cost.add_argument("--sizes", default="small,medium", help="sizes for --matrix")
     cost.add_argument("--resume", action="store_true", help="skip complete matrix cells")
     cost.add_argument(

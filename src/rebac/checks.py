@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from django.core import checks
 from django.db.utils import DatabaseError
 
+from ._storage import copying_storage, probe_layout
 from .conf import (
     _REMOVED,
     _closest_setting,
@@ -24,16 +25,19 @@ from .errors import SchemaError
 from .field_visibility import FIELD_DENY_MODES
 from .roles import is_role_type
 from .schema.ast import Definition
+from .schema.identifiers import identifier_warnings
 from .schema.sources import InstalledSources, declared_relations
 
 if TYPE_CHECKING:
+    from django.db.models import Model
+
     from .schema.ast import Schema
 
 type _Check = Callable[..., list[checks.CheckMessage]]
 
 # The ids each registered check reports, by function name.
 _CHECK_IDS: dict[str, tuple[str, ...]] = {}
-# Only sync may defer the stored-policy error; source validation still runs.
+# Sync and storage copying defer stored-policy errors; source validation still runs.
 _repairing_schema: ContextVar[bool] = ContextVar("rebac_repairing_schema", default=False)
 
 
@@ -84,7 +88,7 @@ def _type_hint(entry: _WronglyTyped) -> str:
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
 
 
-@_register(ids=("rebac.E029",))
+@_register(ids=("rebac.E029", "rebac.W023"))
 def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     """E029: installed schema sources do not form a valid effective schema.
 
@@ -93,8 +97,9 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
     Stored policy is checked once here; dependent checks defer a refused schema.
     """
     issues: list[checks.CheckMessage] = []
+    installed = InstalledSources()
     try:
-        for refusal in InstalledSources().refusals():
+        for refusal in installed.refusals():
             messages = refusal.errors or (
                 str(refusal.cause)
                 if refusal.cause is not None
@@ -106,8 +111,23 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             )
     except OSError as error:
         issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
-    if not _repairing_schema.get():
-        _schema_for_checks(issues)
+    schemas = [source.schema for source in installed.sources]
+    # Sync may repair a refused stored schema, but compatible legacy names in
+    # stored policy should still warn, including a source-less sync --check.
+    stored = _schema_for_checks(None if _repairing_schema.get() else issues)
+    if stored is not None:
+        schemas.append(stored)
+    issues.extend(
+        checks.Warning(
+            message,
+            hint="Rename policy and stored relationship references together before a future "
+            "version refuses these names; 0.42.4 keeps accepting legacy identifiers.",
+            id="rebac.W023",
+        )
+        for message in sorted(
+            {message for schema in schemas for message in identifier_warnings(schema)}
+        )
+    )
     return issues
 
 
@@ -169,20 +189,41 @@ def check_unknown_settings(app_configs: Any = None, **kwargs: Any) -> list[check
 def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schema | None:
     """Load current schema, allowing Django to migrate an older stored format.
 
-    Runtime permission evaluation remains strict. Dependent checks defer a
-    refused schema; the E029 owner passes its issue list for one diagnostic.
+    Legacy built-in collisions are diagnosed here without breaking stored loads.
+    Other refused schemas remain strict; the E029 owner requests one diagnostic.
     Pending migrations still defer that diagnostic.
     """
     from django.db import DEFAULT_DB_ALIAS, connections
     from django.db.migrations.executor import MigrationExecutor
 
     from .backends import backend
+    from .schema.parser import builtin_relation_errors
 
     if app_settings.REBAC_BACKEND != "local":
         return None  # E001 owns invalid selection; schema checks need a backend.
     try:
         try:
-            return backend().schema()
+            schema = backend().schema()
+            if issues is not None and (errors := builtin_relation_errors(schema)):
+                executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
+                if not executor.migration_plan(executor.loader.graph.leaf_nodes("rebac")):
+                    issues.append(
+                        checks.Error(
+                            f"Stored REBAC schema: {'; '.join(errors)}",
+                            hint=(
+                                "Delete or rename the colliding SchemaRelation rows and migrate "
+                                "their tuples, or correct sources and run `python manage.py rebac "
+                                "sync --force-overwrite --yes`. This overwrites admin-edited "
+                                "baseline rows and deletes every stale row in the selected "
+                                "packages, including unmanaged relations and permissions. Plain "
+                                "sync may preserve them. Runtime reads keep their previous "
+                                "behavior in 0.42.4. If storage also needs repair, migrate-storage "
+                                "defers stored E029; repair storage first."
+                            ),
+                            id="rebac.E029",
+                        )
+                    )
+            return schema
         except SchemaError as error:
             executor = MigrationExecutor(connections[DEFAULT_DB_ALIAS])
             targets = executor.loader.graph.leaf_nodes("rebac")
@@ -207,7 +248,7 @@ def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schem
         return None
 
 
-@_register(ids=("rebac.E001", "rebac.E006", "rebac.W005"))
+@_register(ids=("rebac.E001", "rebac.E006", "rebac.E031", "rebac.W005", "rebac.W022"))
 def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     issues: list[checks.CheckMessage] = []
     backend = app_settings.REBAC_BACKEND
@@ -228,25 +269,90 @@ def check_backend_setting(app_configs: Any = None, **kwargs: Any) -> list[checks
                 id="rebac.E006",
             )
         )
-    elif backend == "local" and app_settings.REBAC_LOCAL_BACKEND_STORAGE == "denormalized":
-        issues.append(
-            checks.Warning(
-                "REBAC_LOCAL_BACKEND_STORAGE='denormalized' — the registry "
-                "shape ships a 5-10x index density gain and "
-                "FK-CASCADE cleanup for deleted Django rows. Consider migrating via "
-                "`python manage.py rebac migrate-storage --to registry`.",
-                id="rebac.W005",
-                hint=(
-                    "Run `python manage.py rebac migrate-storage --to "
-                    "registry --dry-run` first to see the row count, then "
-                    "without --dry-run to perform the copy. Flip "
-                    "REBAC_LOCAL_BACKEND_STORAGE='registry' once the copy "
-                    "completes. Set REBAC_LOCAL_BACKEND_STORAGE='registry' "
-                    "in this settings file (or silence this warning with "
-                    "SILENCED_SYSTEM_CHECKS = ['rebac.W005'])."
-                ),
+    elif backend == "local":
+        layout = app_settings.REBAC_LOCAL_BACKEND_STORAGE
+        if layout == "registry":
+            issues.append(
+                checks.Warning(
+                    "REBAC_LOCAL_BACKEND_STORAGE='registry' is deprecated and will be "
+                    "removed in 1.0.",
+                    id="rebac.W005",
+                    hint=(
+                        "Stop relationship writes and run `python manage.py rebac migrate-storage "
+                        "--to denormalized --database <alias>`; a non-empty destination requires "
+                        "--replace, which deletes its rows before copying. Keep writes stopped "
+                        "until all processes use REBAC_LOCAL_BACKEND_STORAGE='denormalized'."
+                    ),
+                )
             )
+        if not copying_storage.get():
+            issues.extend(_check_storage_rows(layout, kwargs.get("databases")))
+    return issues
+
+
+def _rebac_stores(
+    models: Iterable[type[Model]], databases: Iterable[str] | None
+) -> list[tuple[str, bool, tuple[type[Model], ...]]]:
+    """Aliases, migration permission and models present in each checked store.
+
+    Candidates are the checked databases (Django supplies every connection when
+    none is named), else the models' read/write routes. A table is present where
+    the app-level migration rule allows it, as RunPython and 0014 require without
+    model hints, or where the model routes even if migrations run elsewhere.
+    """
+    from django.db import router
+
+    routed = {model: {router.db_for_read(model), router.db_for_write(model)} for model in models}
+    candidates = set().union(*routed.values()) if databases is None else set(databases)
+    stores = []
+    for alias in sorted(candidates):
+        migratable = router.allow_migrate(alias, "rebac")
+        present = tuple(
+            model for model, aliases in routed.items() if migratable or alias in aliases
         )
+        if present:
+            stores.append((alias, migratable, present))
+    return stores
+
+
+def _check_storage_rows(layout: str, databases: list[str] | None) -> list[checks.CheckMessage]:
+    """Probe each migrated store, never count or join its relationship rows."""
+    from django.db import connections
+    from django.db.migrations.executor import MigrationExecutor
+
+    from .models import Relationship, RelationshipRegistry
+
+    issues: list[checks.CheckMessage] = []
+    for alias, _, _ in _rebac_stores((Relationship, RelationshipRegistry), databases):
+        try:
+            rows = probe_layout(layout, alias)
+            if not rows.alternate:
+                continue
+            executor = MigrationExecutor(connections[alias])
+            if executor.migration_plan(executor.loader.graph.leaf_nodes("rebac")):
+                continue
+        except (DatabaseError, RuntimeError) as exc:
+            logging.getLogger("rebac.checks").debug(
+                "Storage layout check skipped on %s: tables unavailable (%s)", alias, exc
+            )
+            continue
+        if rows.selected:
+            issues.append(
+                checks.Warning(
+                    rows.message + " The configured table may be a stale or partial copy; "
+                    "its grants can differ from the other layout. Only the configured table is read.",
+                    hint=rows.warning_hint,
+                    id="rebac.W022",
+                )
+            )
+        else:
+            issues.append(
+                checks.Error(
+                    rows.message,
+                    hint=rows.repair_hint,
+                    id="rebac.E031",
+                )
+            )
     return issues
 
 
@@ -382,7 +488,8 @@ def check_policy_models(app_configs: Any = None, **kwargs: Any) -> list[checks.C
                         id="rebac.E018",
                     )
                 )
-        issues.extend(program_errors(schema))
+        if not _repairing_schema.get():
+            issues.extend(program_errors(schema))
     # Model/schema diagnostics may be identical on multiple explicitly checked aliases.
     unique: list[checks.CheckMessage] = []
     for issue in issues:
@@ -467,9 +574,10 @@ def check_field_backed_relations(
     )
     from .resources import model_resource_type
 
+    issues: list[checks.CheckMessage] = []
     schema = _schema_for_checks()
     if schema is None:
-        return []
+        return issues
 
     def backing_errors(definition: Any, relation: Any) -> list[str]:
         return [
@@ -479,7 +587,6 @@ def check_field_backed_relations(
             *lineage_backing_model_errors(definition, relation),
         ]
 
-    issues: list[checks.CheckMessage] = []
     unresolved = {
         (definition.resource_type, relation.name): errors
         for definition in schema.definitions
@@ -706,6 +813,131 @@ def _behind_the_code(
         logging.getLogger("rebac.checks").debug("Managed records unavailable (%s)", exc)
         return {}
     return behind
+
+
+@_register(ids=("rebac.E025",))
+def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """E025: owned MySQL identities need binary comparisons with NO PAD."""
+    from django.db import connections, models
+    from django.db.migrations.recorder import MigrationRecorder
+
+    from ._identity_collation import binary_collation, padding_by_collation
+    from .models import RebacResource, Relationship, RelationshipRegistry
+    from .models.relationship import WIRE_IDENTITY_FIELDS
+
+    if app_settings.REBAC_BACKEND != "local":
+        return []  # E001 owns invalid backend selection.
+    owned = {
+        model: tuple(
+            field for field in model._meta.local_fields if field.name in WIRE_IDENTITY_FIELDS
+        )
+        for model in (Relationship, RelationshipRegistry, RebacResource)
+    }
+    issues: list[checks.CheckMessage] = []
+    for alias, migratable, present_models in _rebac_stores(owned, kwargs.get("databases")):
+        connection = connections[alias]
+        if connection.vendor != "mysql":
+            continue
+        models_here = {model: fields for model, fields in owned.items() if model in present_models}
+        verification = f"Verify with manage.py check --database {alias}."
+        try:
+            if (
+                migratable
+                and ("rebac", "0014_mysql_identity_collations")
+                not in MigrationRecorder(connection).applied_migrations()
+            ):
+                logging.getLogger("rebac.checks").debug(
+                    "%s: E025 deferred until REBAC migration 0014 is applied", alias
+                )
+                continue
+            tables = connection.introspection.table_names()
+            present = {
+                model: fields
+                for model, fields in models_here.items()
+                if model._meta.db_table in tables
+            }
+            if not present:
+                continue
+            observed = {}
+            for model, fields in present.items():
+                # Django's MySQL introspection omits inherited collations.
+                # This aggregate asks for each column's actual collation even
+                # on an empty table, without scanning any relationship rows.
+                collations = (
+                    model._base_manager.using(alias)
+                    .filter(pk__isnull=True)
+                    .aggregate(
+                        **{
+                            field.name: models.Func(
+                                models.Max(field.name),
+                                function="COLLATION",
+                                output_field=models.CharField(),
+                            )
+                            for field in fields
+                        }
+                    )
+                )
+                observed[model] = collations
+            actual_names = {actual for columns in observed.values() for actual in columns.values()}
+            if any(not isinstance(actual, str) for actual in actual_names):
+                raise DatabaseError("An identity column's collation could not be determined")
+            padding = padding_by_collation(connection, actual_names)
+            failing = {
+                model: [
+                    field
+                    for field in fields
+                    if not (
+                        (
+                            observed[model][field.name] == "binary"
+                            or observed[model][field.name].endswith("_bin")
+                        )
+                        and padding[observed[model][field.name]] == "NO PAD"
+                    )
+                ]
+                for model, fields in present.items()
+            }
+            # Only confirmed unsafe columns need repair. Finish inspection
+            # before constructing any DDL, so check failures never suggest it.
+            qn = connection.ops.quote_name
+            collation = binary_collation(connection)
+            statements = []
+            for model, bad_fields in failing.items():
+                if bad_fields:
+                    clauses = ", ".join(
+                        f"MODIFY {qn(cast(str, field.column))} {field.db_type(connection)} "
+                        f"NOT NULL COLLATE {collation}"
+                        for field in bad_fields
+                    )
+                    statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
+            hint = (
+                "0014 is already recorded; restore the columns: "
+                if migratable
+                else "Migrations cannot reach this alias; apply where its schema is managed: "
+            )
+            hint += " ".join(statements)
+            hint += f" These statements copy each affected table and block writes. {verification}"
+            alias_issues = [
+                checks.Error(
+                    f"{alias}: {model._meta.db_table}.{field.name} uses collation "
+                    f"{observed[model][field.name]!r} ({padding[observed[model][field.name]]}); "
+                    "wire identities require NO PAD binary comparisons.",
+                    hint=hint,
+                    id="rebac.E025",
+                )
+                for model, bad_fields in failing.items()
+                for field in bad_fields
+            ]
+        except DatabaseError as exc:
+            issues.append(
+                checks.Error(
+                    f"{alias}: identity collations could not be checked: {exc}",
+                    hint=f"Resolve the database inspection error, then retry. {verification}",
+                    id="rebac.E025",
+                )
+            )
+        else:
+            issues.extend(alias_issues)
+    return issues
 
 
 def _attribute_collation_warnings(schema: Any) -> list[checks.CheckMessage]:

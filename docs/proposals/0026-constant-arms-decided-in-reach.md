@@ -209,8 +209,7 @@ has already been entered. This proves recursion context only: the data compile a
 render-time profile, nested yes/no answers and the own fold. These agree with the probe only with
 current facts. Alias expansion includes the aliases entered on the way to that disjunct; an alias
 already cut at this identity is not opened. Neither are source-tagged alias references or recursive
-aliases. In particular, `_flat_self_fk` can deny a row the opened arm admits, so opening such an alias
-breaks the requirement that on be a subset of off.
+aliases. The ordinary bounded compiler remains the owner of recursive decisions.
 The target must also reach no inherited witness choice: its probe uses the ordinary target, whereas
 an advisory inherited positive can still select a revoked constant arm in the data statement. A fresh
 target yes through a fallback then does not prove the selected recheck holds. Retain the union in this
@@ -359,7 +358,7 @@ reviewer reproduced the result: 32 failures with both guards removed, including 
 and 2 with only the negation guard removed. All these cases pass with the guards in place. The mutations
 were restored and are not part of the implementation.
 
-**Yes-rule mutation evidence, measured in review-fix pass 3.1f.** Targeted SQLite runs, both storage
+**Yes-rule mutation evidence, measured in review-fix pass 3.1f (before the 0.42.4 self-FK correction).** Targeted SQLite runs, both storage
 layouts: removing the recursive-alias refusal failed the nullable-column equality case twice, with
 off `{2, 3}` and on `{1, 2, 3}`. Removing the tagged-alias refusal failed twice, with off `{1}` and
 on `{1, 2}`. Removing only the negation guard failed both nested-intersection double-subtraction SQL
@@ -595,13 +594,6 @@ test-tier policy is unchanged.
   context is left alone, including an even number of exclusions where selection would be sound.
 - The TRUE proof compiles the whole union, so selection does not reduce compile time. The library
   benchmark has no actor whose yes is not also a positive own witness; it shows no change for this rule.
-- Pre-existing `_flat_self_fk` defect, not fixed here: with a self foreign key to a nullable unique
-  column, the flattened recursive form does not test the row's own base when its target column is NULL.
-  For `parent` backed by that foreign key, `view = admin->member + parent->view` and
-  `read = view + viewer`, an actor holding admin is denied the row with a NULL target column and no
-  parent by a plain compile, although the policy grants it. A positive own witness inside an evaluator
-  scope admits it, even with reach off. Refusing to open recursive aliases prevents yes selection from
-  introducing another on/off discrepancy; it does not complete the ordinary flattened result.
 - The probe and data statement need not see one database snapshot; permitted lowering only removes rows.
   `read_snapshot()` alone does not change PostgreSQL's isolation level.
 

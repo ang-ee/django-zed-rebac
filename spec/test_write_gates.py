@@ -884,7 +884,9 @@ def test_base_manager_upsert_of_watched_column_is_refused(record_property):
                 [WritePost(pk=post.pk, folder=theirs)],
                 update_conflicts=True,
                 update_fields=["folder"],
-                unique_fields=["id"],
+                unique_fields=(
+                    ["id"] if connection.features.supports_update_conflicts_with_target else None
+                ),
             )
 
         # The actor may write both folders: an upsert cannot check the row it updates.
@@ -1028,12 +1030,14 @@ def test_untracked_subject_delete_gates_its_collection_once(record_property):
             for gated in (True, False):
                 with sudo(reason="write fixture"):
                     key = Key.objects.create()
-                    rows = WriteKeyed.objects.bulk_create(
+                    WriteKeyed.objects.bulk_create(
                         [
                             WriteKeyed(set_null=key, set_default=None, set_default_callable=None)
                             for _ in range(size)
                         ]
                     )
+                    # MySQL does not return generated keys from bulk_create.
+                    rows = list(WriteKeyed.objects.filter(set_null=key))
                 backend().write_relationships(
                     [
                         RelationshipTuple(ObjectRef("writes/keyed", str(row.pk)), "owner", A)
@@ -1061,7 +1065,9 @@ def test_delete_leaves_unread_rows_to_a_fast_delete(record_property):
         for size in (2, 250):
             with sudo(reason="write fixture"):
                 post = WritePost.objects.create()
-                folders = WriteFolder.objects.bulk_create([WriteFolder() for _ in range(size)])
+                folders = WriteFolder.objects.bulk_create(
+                    [WriteFolder(pk=size * 1000 + index) for index in range(size)]
+                )
                 post.collections.add(*folders)
             grant(post, "owner")
             loaded = WritePost.objects.with_actor(A).get(pk=post.pk)

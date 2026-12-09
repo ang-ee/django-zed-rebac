@@ -187,7 +187,7 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
         for database in settings.DATABASES.values():
-            if database["ENGINE"] == "django.db.backends.postgresql":
+            if database["ENGINE"] in {"django.db.backends.postgresql", "django.db.backends.mysql"}:
                 name = database["TEST"]["NAME"]
                 database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
 
@@ -225,3 +225,17 @@ def oracle_channel():
         # An unavailable oracle is a setup error, never a skipped success.
         grpc.channel_ready_future(channel).result(timeout=10)
         yield channel
+
+
+@pytest.fixture
+def supported_startup_models(monkeypatch):
+    """Keep the unrelated negative DB_SET_DEFAULT fixture out of startup checks."""
+    from django.db import connection, models
+
+    from spec.app.models import WriteDBPost
+
+    if not connection.features.supports_on_delete_db_default:
+        # Opt-in only: the write-gate specs still exercise its refused declaration.
+        monkeypatch.setattr(
+            WriteDBPost._meta.get_field("defaulted").remote_field, "on_delete", models.DB_SET_NULL
+        )

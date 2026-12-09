@@ -7,7 +7,7 @@ python manage.py rebac sync --prune-stale --yes # retire removed package policy
 python manage.py rebac check                    # validate without writes
 python manage.py rebac build-zed                # emit effective.zed
 python manage.py rebac explain <type>.<perm>    # print compiled expression
-python manage.py rebac migrate-storage --to registry   # registry-storage cutover
+python manage.py rebac migrate-storage --to denormalized   # recommended storage cutover
 python manage.py rebac grant storage/role:viewer auth/user:42
 python manage.py rebac revoke storage/role:viewer auth/user:42
 python manage.py rebac relationships --resource storage/role:viewer
@@ -395,6 +395,12 @@ class Command(BaseCommand):
         )
         p_mig.add_argument("--batch", type=int, default=None, help="Override batch size.")
         p_mig.add_argument("--dry-run", action="store_true", help="Report counts without writes.")
+        p_mig.add_argument("--database", default=None, choices=tuple(connections))
+        p_mig.add_argument(
+            "--replace",
+            action="store_true",
+            help="Delete destination rows and copy the source in one transaction; stop writes until cutover.",
+        )
 
         p_grant = sub.add_parser("grant", help="Grant direct membership idempotently.")
         p_grant.add_argument("container", help="Container or role as TYPE:ID.")
@@ -457,22 +463,55 @@ class Command(BaseCommand):
             ),
         )
 
+    def get_check_kwargs(self, options: dict[str, Any]) -> dict[str | None, Any]:
+        """Check the command's selected store, not every configured connection."""
+        from django.db import DEFAULT_DB_ALIAS, router
+
+        from ...conf import app_settings
+        from ...models import active_relationship_model
+
+        using = options.get("database")
+        if using is None:
+            using = (
+                DEFAULT_DB_ALIAS
+                if app_settings.problem("REBAC_LOCAL_BACKEND_STORAGE") is not None
+                else router.db_for_write(active_relationship_model())
+            )
+        return {**super().get_check_kwargs(options), "databases": [using]}
+
     def execute(self, *args: Any, **options: Any) -> Any:
         if options.get("cmd") == "unset-ids":
             # The finder is for an upgrade in progress, which a check error can be part of.
             options["skip_checks"] = True
-        if options.get("cmd") == "sync":
+        if options.get("cmd") in {"sync", "migrate-storage"}:
+            from ..._storage import copying_storage
             from ...checks import _repairing_schema
 
-            token = _repairing_schema.set(True)
+            schema_token = _repairing_schema.set(True)
+            storage_token = (
+                copying_storage.set(True) if options["cmd"] == "migrate-storage" else None
+            )
             try:
                 return super().execute(*args, **options)
             finally:
-                _repairing_schema.reset(token)
+                if storage_token is not None:
+                    copying_storage.reset(storage_token)
+                _repairing_schema.reset(schema_token)
         return super().execute(*args, **options)
 
     def handle(self, *args: Any, **options: Any) -> None:
         cmd = options["cmd"]
+        if options.get("skip_checks") and (
+            cmd in {"check", "build-zed"} or (cmd == "sync" and options["check"])
+        ):
+            # call_command skips startup checks by default. These inspection
+            # commands still report export compatibility, without reporting it
+            # twice when Django has already run the ordinary system checks.
+            from ...checks import check_schema_sources
+
+            for issue in check_schema_sources():
+                if issue.id == "rebac.W023" and not issue.is_silenced():
+                    self.stderr.write(self.style.WARNING(str(issue)))
         if cmd == "sync":
             self._handle_sync(options)
         elif cmd == "check":
@@ -1558,89 +1597,64 @@ class Command(BaseCommand):
     # ---------- migrate-storage ----------
 
     def _handle_migrate_storage(self, options: dict[str, Any]) -> None:
-        """Copy rows between ``Relationship`` and ``RelationshipRegistry``.
+        """Copy into an empty destination, or replace it atomically and verify exact parity."""
+        from django.db import router, transaction
 
-        Both directions supported. Source defaults to the opposite of
-        ``--to``. The active table per
-        ``REBAC_LOCAL_BACKEND_STORAGE`` is not changed by this command —
-        the operator flips the setting after the copy completes.
-
-        Implementation notes:
-
-        - The denormalized → registry path upserts ``RebacResource`` rows
-          in bulk (``upsert_refs_bulk``) per batch, then issues a single
-          ``bulk_create(ignore_conflicts=True)`` for the registry rows.
-        - The registry → denormalized path projects through the FK rows
-          and writes denormalized rows in a single ``bulk_create``.
-        - Row-count parity is verified at the end; mismatch raises.
-        - ``--dry-run`` short-circuits before writes so consumers can
-          gauge cost.
-        - The source table is never dropped — the operator confirms by
-          flipping the setting then drops manually.
-        """
-
+        from ..._storage import tables
         from ...conf import app_settings
-        from ...models import RebacResource, Relationship, RelationshipRegistry
+        from ...models import RebacResource, active_relationship_model
 
         dst = options["dst"]
         src = options["src"] or ("registry" if dst == "denormalized" else "denormalized")
         if src == dst:
             raise CommandError("--from and --to must differ")
-        batch = options["batch"] or app_settings.REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE
-        dry_run = options["dry_run"]
-
-        if src == "denormalized":
-            src_count = Relationship.objects.count()
-        else:
-            src_count = RelationshipRegistry.objects.count()
-        dst_count_before = (
-            RelationshipRegistry.objects.count()
-            if dst == "registry"
-            else Relationship.objects.count()
-        )
-
+        batch = options["batch"]
+        if batch is None:
+            batch = app_settings.REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE
+        if batch <= 0:
+            raise CommandError("--batch must be positive")
+        using = options.get("database") or router.db_for_write(active_relationship_model())
+        dst_model, src_model = tables(dst)
+        with transaction.atomic(using=using):
+            src_count = src_model.objects.using(using).count()
+            destination = dst_model.objects.using(using)
+            dst_count_before = destination.count()
+            self.stdout.write(
+                f"migrate-storage {src} -> {dst} on {using}: "
+                f"src={src_count} dst_before={dst_count_before}"
+            )
+            if src_count == 0 and dst_count_before:
+                raise CommandError(
+                    f"Source {src} on {using!r} is empty; refusing to empty the destination. "
+                    f"If intended, clear it with `{dst_model.__name__}.objects.using({using!r})"
+                    ".all().delete()` (import from rebac.models)."
+                )
+            if dst_count_before and not options["replace"]:
+                raise CommandError(
+                    f"Destination {dst} on {using!r} is non-empty. Stop relationship writes and "
+                    "use --replace to delete its rows and copy the source in one transaction. "
+                    "Keep writes stopped until all processes use the new setting."
+                )
+            if options["dry_run"]:
+                self.stdout.write("--dry-run: no writes performed")
+                return
+            if options["replace"]:
+                destination.all().delete()
+            if dst == "registry":
+                self._copy_to_registry(src_model, dst_model, RebacResource, batch, using)
+            else:
+                self._copy_to_denormalized(src_model, dst_model, batch, using)
+            dst_count_after = destination.count()
+            if dst_count_after != src_count:
+                raise CommandError(
+                    f"parity: destination has {dst_count_after} rows but source had {src_count}; "
+                    "the complete copy is rolled back. Stop concurrent writes before retrying."
+                )
+        self.stdout.write(f"migrate-storage done: dst_after={dst_count_after} (src={src_count})")
         self.stdout.write(
-            f"migrate-storage {src} -> {dst}: src={src_count} dst_before={dst_count_before}"
+            "Keep relationship writes stopped until all processes use the new setting. "
+            "After verifying the cutover, back up and clear only the inactive table's rows."
         )
-        if dry_run:
-            self.stdout.write("--dry-run: no writes performed")
-            return
-        if src_count == 0:
-            self.stdout.write("source table empty; nothing to copy")
-            return
-
-        if src == "denormalized" and dst == "registry":
-            self._copy_to_registry(Relationship, RelationshipRegistry, RebacResource, batch)
-        else:
-            self._copy_to_denormalized(RelationshipRegistry, Relationship, batch)
-
-        dst_count_after = (
-            RelationshipRegistry.objects.count()
-            if dst == "registry"
-            else Relationship.objects.count()
-        )
-        added = dst_count_after - dst_count_before
-        self.stdout.write(f"migrate-storage done: dst_after={dst_count_after} (+{added})")
-        # Parity check — destinations may already hold some rows
-        # (re-running a partial migration is supported). The total
-        # destination row count after the copy must cover the unique-key
-        # tuples that exist in the source: every source row's
-        # unique-key signature must have a counterpart in the destination.
-        # Anything else is a silent dedup (registry unique-constraint
-        # collapse, write failure absorbed by ignore_conflicts) and
-        # warrants an abort.
-        expected_after = max(dst_count_before, src_count)
-        if dst_count_after < expected_after:
-            raise CommandError(
-                f"parity: destination has {dst_count_after} rows but expected at "
-                f"least {expected_after} (src={src_count}, dst_before={dst_count_before}). "
-                f"Investigate dedup or ignored write failures."
-            )
-        if added > src_count:
-            raise CommandError(
-                f"parity: destination grew by {added} but source had only {src_count} rows. "
-                f"Concurrent writes during migration?"
-            )
 
     def _copy_to_registry(
         self,
@@ -1648,89 +1662,69 @@ class Command(BaseCommand):
         dst_model: Any,
         resource_model: type[RebacResource],
         batch: int,
+        using: str,
     ) -> None:
-        """Stream rows from the denormalized table into the registry one.
-
-        For each batch:
-          1. Collect the unique ``(type, id)`` pairs across resource and
-             subject sides.
-          2. ``upsert_refs_bulk`` returns the ``(type, id) → pk`` map.
-          3. Build registry rows with ``resource_fk_id`` / ``subject_fk_id``
-             populated from the map.
-          4. ``bulk_create(ignore_conflicts=True)`` writes them; reruns
-             are idempotent.
-        """
-        from django.db import transaction
-
+        """Stream both tuple and identity writes on the copy owner's transaction/alias."""
         total = 0
-        qs = src_model.objects.all().order_by("pk")
+        qs = src_model.objects.using(using).order_by("pk")
         offset = 0
-        while True:
-            rows = list(qs[offset : offset + batch])
-            if not rows:
-                break
-            pairs: list[tuple[str, str]] = []
-            for r in rows:
-                pairs.append((r.resource_type, r.resource_id))
-                pairs.append((r.subject_type, r.subject_id))
-            with transaction.atomic():
-                pk_map = resource_model.upsert_refs_bulk(pairs)
-                new_rows = [
+        while rows := list(qs[offset : offset + batch]):
+            pairs = [
+                pair
+                for row in rows
+                for pair in (
+                    (row.resource_type, row.resource_id),
+                    (row.subject_type, row.subject_id),
+                )
+            ]
+            pk_map = resource_model.upsert_refs_bulk(pairs, using=using)
+            dst_model.objects.using(using).bulk_create(
+                [
                     dst_model(
-                        resource_fk_id=pk_map[(r.resource_type, r.resource_id)],
-                        relation=r.relation,
-                        subject_fk_id=pk_map[(r.subject_type, r.subject_id)],
-                        optional_subject_relation=r.optional_subject_relation,
-                        caveat_name=r.caveat_name,
-                        caveat_context=r.caveat_context,
-                        expires_at=r.expires_at,
-                        written_at_xid=r.written_at_xid,
+                        resource_fk_id=pk_map[(row.resource_type, row.resource_id)],
+                        relation=row.relation,
+                        subject_fk_id=pk_map[(row.subject_type, row.subject_id)],
+                        optional_subject_relation=row.optional_subject_relation,
+                        caveat_name=row.caveat_name,
+                        caveat_context=row.caveat_context,
+                        expires_at=row.expires_at,
+                        written_at_xid=row.written_at_xid,
                     )
-                    for r in rows
+                    for row in rows
                 ]
-                dst_model.objects.bulk_create(new_rows, ignore_conflicts=True)
+            )
             total += len(rows)
             offset += batch
             self.stdout.write(f"  copied {total}/...")
         self.stdout.write(f"  total: {total} rows")
 
-    def _copy_to_denormalized(
-        self,
-        src_model: Any,
-        dst_model: Any,
-        batch: int,
-    ) -> None:
-        """Stream rows from the registry table into the denormalized one.
-
-        Projects through ``resource_fk`` / ``subject_fk`` to get the
-        string columns. ``bulk_create(ignore_conflicts=True)`` deduplicates.
-        """
-        from django.db import transaction
-
+    def _copy_to_denormalized(self, src_model: Any, dst_model: Any, batch: int, using: str) -> None:
+        """Project registry endpoints into the copy owner's transaction/alias."""
         total = 0
-        qs = src_model.objects.all().select_related("resource_fk", "subject_fk").order_by("pk")
+        qs = (
+            src_model.objects.using(using)
+            .select_related("resource_fk", "subject_fk")
+            .order_by("pk")
+        )
         offset = 0
-        while True:
-            rows = list(qs[offset : offset + batch])
-            if not rows:
-                break
-            with transaction.atomic():
-                new_rows = [
+        while rows := list(qs[offset : offset + batch]):
+            dst_model.objects.using(using).bulk_create(
+                [
                     dst_model(
-                        resource_type=r.resource_fk.resource_type,
-                        resource_id=r.resource_fk.resource_id,
-                        relation=r.relation,
-                        subject_type=r.subject_fk.resource_type,
-                        subject_id=r.subject_fk.resource_id,
-                        optional_subject_relation=r.optional_subject_relation,
-                        caveat_name=r.caveat_name,
-                        caveat_context=r.caveat_context,
-                        expires_at=r.expires_at,
-                        written_at_xid=r.written_at_xid,
+                        resource_type=row.resource_fk.resource_type,
+                        resource_id=row.resource_fk.resource_id,
+                        relation=row.relation,
+                        subject_type=row.subject_fk.resource_type,
+                        subject_id=row.subject_fk.resource_id,
+                        optional_subject_relation=row.optional_subject_relation,
+                        caveat_name=row.caveat_name,
+                        caveat_context=row.caveat_context,
+                        expires_at=row.expires_at,
+                        written_at_xid=row.written_at_xid,
                     )
-                    for r in rows
+                    for row in rows
                 ]
-                dst_model.objects.bulk_create(new_rows, ignore_conflicts=True)
+            )
             total += len(rows)
             offset += batch
             self.stdout.write(f"  copied {total}/...")

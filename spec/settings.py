@@ -79,8 +79,11 @@ DATABASE_ROUTERS = ["spec.databases.ScenarioRouter"]
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 
 database_url = os.environ.get("REBAC_TEST_POSTGRES_URL")
+mysql_url = os.environ.get("REBAC_TEST_MYSQL_URL")
 SPEC_VENDOR = choice(
-    "REBAC_SPEC_VENDOR", "postgresql" if database_url else "sqlite", ("sqlite", "postgresql")
+    "REBAC_SPEC_VENDOR",
+    "postgresql" if database_url else "mysql" if mysql_url else "sqlite",
+    ("sqlite", "postgresql", "mysql"),
 )
 postgres_database = None
 if database_url:
@@ -107,29 +110,52 @@ if database_url:
         "TEST": {"NAME": f"test_rebac_spec_{unquote(parsed_url.path.lstrip('/'))}"},
     }
 
-if SPEC_VENDOR == "postgresql":
-    if postgres_database is None:
-        raise ValueError("PostgreSQL requires REBAC_TEST_POSTGRES_URL")
-    DATABASES["default"] = deepcopy(postgres_database)
+mysql_database = None
+if mysql_url:
+    parsed_mysql_url = urlsplit(mysql_url)
+    if parsed_mysql_url.scheme != "mysql":
+        raise ValueError("REBAC_TEST_MYSQL_URL must be a MySQL URL")
+    mysql_database = {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": unquote(parsed_mysql_url.path.lstrip("/")),
+        "USER": unquote(parsed_mysql_url.username or ""),
+        "PASSWORD": unquote(parsed_mysql_url.password or ""),
+        "HOST": parsed_mysql_url.hostname or "",
+        "PORT": str(parsed_mysql_url.port or 3306),
+        "OPTIONS": {"charset": "utf8mb4", **dict(parse_qsl(parsed_mysql_url.query))},
+        "TEST": {"NAME": f"test_rebac_spec_{unquote(parsed_mysql_url.path.lstrip('/'))}"},
+    }
+
+server_databases = {"postgresql": postgres_database, "mysql": mysql_database}
+url_settings = {"postgresql": "REBAC_TEST_POSTGRES_URL", "mysql": "REBAC_TEST_MYSQL_URL"}
+if SPEC_VENDOR != "sqlite":
+    primary_database = server_databases[SPEC_VENDOR]
+    if primary_database is None:
+        raise ValueError(f"{SPEC_VENDOR} requires {url_settings[SPEC_VENDOR]}")
+    DATABASES["default"] = deepcopy(primary_database)
 
 if SPEC_SECOND_DATABASE != "none":
     second_vendor = (
         SPEC_VENDOR
         if SPEC_SECOND_DATABASE == "same"
         else "sqlite"
-        if SPEC_VENDOR == "postgresql"
+        if SPEC_VENDOR != "sqlite"
         else "postgresql"
     )
     if second_vendor == "sqlite":
         DATABASES["second"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
     else:
-        if postgres_database is None:
-            raise ValueError("A PostgreSQL second database requires REBAC_TEST_POSTGRES_URL")
-        DATABASES["second"] = deepcopy(postgres_database)
+        second_database = server_databases[second_vendor]
+        if second_database is None:
+            raise ValueError(
+                f"A {second_vendor} second database requires {url_settings[second_vendor]}"
+            )
+        DATABASES["second"] = deepcopy(second_database)
+        name_setting = "POSTGRES" if second_vendor == "postgresql" else "MYSQL"
         second_name = os.environ.get(
-            "REBAC_SPEC_SECOND_POSTGRES_NAME", f"{postgres_database['NAME']}_two"
+            f"REBAC_SPEC_SECOND_{name_setting}_NAME", f"{second_database['NAME']}_two"
         )
-        if second_name == postgres_database["NAME"]:
+        if second_name == second_database["NAME"]:
             raise ValueError("The second database must have a different name")
         DATABASES["second"]["NAME"] = second_name
         DATABASES["second"]["TEST"] = {"NAME": f"test_rebac_spec_{second_name}"}

@@ -41,6 +41,19 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.configurations) }}
     services:
+      mysql:
+        # Only the nightly MySQL configurations provision this service.
+        image: ${{ startsWith(matrix.configuration, 'mysql-') && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: rebac-test
+          MYSQL_DATABASE: rebac_test_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -prebac-test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
       postgres:
         image: postgres:16
         env:
@@ -56,6 +69,7 @@ jobs:
           --health-retries 10
     env:
       REBAC_TEST_POSTGRES_URL: postgresql://postgres:rebac-test@127.0.0.1:5432/rebac_test_ci
+      REBAC_TEST_MYSQL_URL: mysql://root:rebac-test@127.0.0.1:3306/rebac_test_ci
       REBAC_SPEC_SECOND_POSTGRES_NAME: rebac_test_ci_two
       SPEC_CONFIG: ${{ matrix.configuration }}
       SPEC_SHARD: ${{ matrix.shard }}
@@ -65,10 +79,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
+      - name: Install MySQL build prerequisites
+        if: startsWith(matrix.configuration, 'mysql-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmysqlclient-dev pkg-config
       - name: Install dependencies
         env:
           PYTHON_VERSION: ${{ matrix.python }}
-        run: uv sync --locked --python "$PYTHON_VERSION" --managed-python --extra caveats --extra drf --extra strawberry --group postgres
+        run: |
+          groups=(--group postgres)
+          if [[ "$SPEC_CONFIG" == mysql-* ]]; then groups+=(--group mysql); fi
+          uv sync --locked --python "$PYTHON_VERSION" --managed-python --extra caveats --extra drf --extra strawberry "${groups[@]}"
       - name: Restore nightly Hypothesis examples
         if: inputs.profile == 'nightly'
         uses: actions/cache/restore@v4
