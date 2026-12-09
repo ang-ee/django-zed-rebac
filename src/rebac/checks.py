@@ -135,7 +135,7 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
         checks.Warning(
             message,
             hint="Rename policy and stored relationship references together before a future "
-            "version refuses these names; 0.42.4 keeps accepting legacy identifiers.",
+            "version refuses these names; this version keeps accepting legacy identifiers.",
             id="rebac.W023",
         )
         for message in sorted(
@@ -232,7 +232,7 @@ def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schem
                                 "baseline rows and deletes every stale row in the selected "
                                 "packages, including unmanaged relations and permissions. Plain "
                                 "sync may preserve them. Runtime reads keep their previous "
-                                "behavior in 0.42.4. If storage also needs repair, migrate-storage "
+                                "behavior in this version. If storage also needs repair, migrate-storage "
                                 "defers stored E029; repair storage first."
                             ),
                             id="rebac.E029",

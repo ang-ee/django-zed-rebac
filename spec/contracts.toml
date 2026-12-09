@@ -4076,7 +4076,7 @@ priority = "P2"
 notes = "DOC-LAG: docs/ZED.md still says cycles between apps are rejected at build time."
 
 [SCHEMA.builtin-names]
-statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4. Subsequent ORM edits must still compile and cannot introduce new collisions."
+statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in this release. Subsequent ORM edits must still compile and cannot introduce new collisions."
 source = "docs/ZED.md § Schema language quick reference (built-in actor terms)"
 surfaces = ["schema_api", "relationship_api"]
 oracle = "documented"
