@@ -79,10 +79,14 @@ class CodedFolder(RebacMixin, models.Model):
         rebac_resource_type = "spec/codedfolder"
 
 
+@rebac_subject(type="alias/doc", id_attr="pk")
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
     label = models.CharField(max_length=32, default="")
+    content_type = models.ForeignKey(ContentType, null=True, on_delete=models.SET_NULL)
+    object_id = models.PositiveBigIntegerField(null=True)
+    generic_parent = GenericForeignKey("content_type", "object_id")
 
     class Meta:
         rebac_resource_type = "spec/doc"

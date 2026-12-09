@@ -127,13 +127,13 @@ class CompileProgram:
                 definition = self.schema.get_definition(key[0])
                 assert definition is not None
                 relation = next((r for r in definition.relations if r.name == expr.via), None)
-                resolved = resolve_field_backing(definition, relation) if relation else None
-                if resolved is None or not resolved.single_valued:
-                    return
-                target = (resolved.target_resource_type, expr.target)
-                if target not in self.recursive:
-                    found.add(target)
-                    visit(target)
+                arms = resolve_field_backing(definition, relation) if relation else ()
+                for resolved in arms:
+                    if resolved.single_valued:
+                        target = (resolved.target_resource_type, expr.target)
+                        if target not in self.recursive:
+                            found.add(target)
+                            visit(target)
 
         def visit(key: Key) -> None:
             if key in seen or key in self.recursive:

@@ -88,7 +88,24 @@ def scenarios(draw, grammar: Grammar):
                 rule.owner == type_ and rule.declaration.field == "folder" for rule in rules
             ):
                 folder = "1"
-            rows.append(Row(type_, id_, parent, folder))
+            generic_parent = None
+            if type_ == "spec/doc" and {"generic_arrow", "multi_generic_arrow"}.intersection(
+                grammar.constructs
+            ):
+                generic_parent = draw(
+                    st.sampled_from(
+                        (
+                            None,
+                            Subject("auth/user", "1"),
+                            Subject("spec/folder", "99"),
+                            *(Subject("spec/folder", value) for value in ids["spec/folder"]),
+                            *(Subject("spec/doc", value) for value in ids[type_][:index]),
+                        )
+                    )
+                )
+                if id_ == "1":
+                    generic_parent = Subject("spec/folder", "1")
+            rows.append(Row(type_, id_, parent, folder, generic_parent))
 
     selected = tuple(PRODUCTIONS[name] for name in grammar.constructs)
     vertices = (

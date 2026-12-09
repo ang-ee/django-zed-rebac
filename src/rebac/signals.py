@@ -898,14 +898,27 @@ def _affected_backing_ids(
                     if ids:
                         affected.setdefault(type_, set()).update(ids)
                 continue
-            backing = resolve_field_backing(definition, relation)
+            arms = resolve_field_backing(definition, relation)
+            # Arms share their source and filters. Inspect each shared column
+            # once; affected declaring identities are accumulated in sets.
+            backing = arms[0] if arms else None
             attribute = resolve_attribute_backing(definition, relation)
             const = resolve_const_backing(definition, relation)
             if backing is not None:
                 source = backing.source_model
-                paths = (backing.path, *backing.filters)
-                if backing.generic is not None:
-                    paths = (*paths, backing.generic.ct_field)
+                paths = tuple(
+                    sorted(
+                        {
+                            path
+                            for arm in arms
+                            for path in (
+                                arm.path,
+                                *arm.filters,
+                                *((arm.generic.ct_field,) if arm.generic else ()),
+                            )
+                        }
+                    )
+                )
             elif attribute is not None:
                 source = attribute.target_model
                 paths = (attribute.field.name, *attribute.filters)

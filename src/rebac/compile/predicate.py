@@ -1157,10 +1157,12 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == recursive_arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved = resolve_field_backing(definition, relation)
+        resolved_arms = resolve_field_backing(definition, relation)
+        if len(resolved_arms) != 1:
+            return None
+        (resolved,) = resolved_arms
         if (
-            resolved is None
-            or resolved.source_model is not model
+            resolved.source_model is not model
             or resolved.target_model is not model
             or resolved.filters
             or "__" in resolved.path
@@ -1273,13 +1275,15 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved = resolve_field_backing(definition, relation)
+        resolved_arms = resolve_field_backing(definition, relation)
+        if len(resolved_arms) != 1:
+            return None
+        (resolved,) = resolved_arms
         if (
-            resolved is None
-            or resolved.generic is not None
+            resolved.generic is not None
             or resolved.source_model is not model
             or resolved.target_model is not model
-            or resolved.relation.allowed_subjects[0].relation
+            or resolved.allowed.relation
         ):
             return None
         identity = resource_id_attr(model)
@@ -1838,6 +1842,25 @@ class Compiler:
 
         parts: list[Q] = []
         for arm in sorted(arms, key=lambda arm: not constant(arm)):
+            # A polymorphic arrow is the same union as its per-type spelling.
+            # Give each type to this union, without an intervening id set.
+            relation = self._multi_field_arrow(definition, arm)
+            if relation is not None and not self._tagged_inside(arm):
+                assert isinstance(arm, PermArrow)
+                parts.extend(
+                    self._field_parts(
+                        definition,
+                        relation,
+                        at,
+                        bound,
+                        {**visits, _HOPS: visits.get(_HOPS, 0) + 1},
+                        arm.target,
+                        depth_possible,
+                    )
+                )
+                if any(part is _TRUE for part in parts):
+                    return [_TRUE]
+                continue
             part = self._expression(
                 definition, arm, at, bound, visits, depth_possible=depth_possible
             )
@@ -1885,17 +1908,36 @@ class Compiler:
                     for arm in arms
                 )
             )
+        inner = at if at.row else At(at.resource_type, _one_level_out(at.ref), at.key, False)
+        relation = self._multi_field_arrow(definition, expr)
+        if relation is not None and not self._tagged_inside(expr):
+            assert isinstance(expr, PermArrow)
+            positives = self._field_parts(
+                definition,
+                relation,
+                inner,
+                bound,
+                {**visits, _HOPS: visits.get(_HOPS, 0) + 1},
+                expr.target,
+                depth_possible,
+            )
+        else:
+            positives = [
+                self._expression(
+                    definition, expr, inner, bound, visits, depth_possible=depth_possible
+                )
+            ]
+        return _and(*(self._anti_predicate(at, positive) for positive in positives))
+
+    def _anti_predicate(self, at: At, positive: Q) -> Q:
+        if positive is _TRUE or positive is _FALSE or positive is _BOUND:
+            return _not(positive)
         rows: Any
         if at.row:
             model = model_for_resource_type(at.resource_type)
             if model is None:
                 return _TRUE
             identity = resource_id_attr(model)
-            positive = self._expression(
-                definition, expr, at, bound, visits, depth_possible=depth_possible
-            )
-            if positive is _TRUE or positive is _FALSE or positive is _BOUND:
-                return _not(positive)
             rows = (
                 model._base_manager.using(self.using)
                 .filter(**{identity: OuterRef(identity)})
@@ -1904,17 +1946,6 @@ class Compiler:
         else:
             from ..models.generation import SchemaGeneration
 
-            ref = _one_level_out(at.ref)
-            positive = self._expression(
-                definition,
-                expr,
-                At(at.resource_type, ref, at.key, False),
-                bound,
-                visits,
-                depth_possible=depth_possible,
-            )
-            if positive is _TRUE or positive is _FALSE or positive is _BOUND:
-                return _not(positive)
             rows = SchemaGeneration.objects.using(self.using).filter(pk=1).filter(positive)
         return ~Q(Exists(rows))
 
@@ -1937,6 +1968,42 @@ class Compiler:
 
     # ---------- Relations ----------
 
+    @staticmethod
+    def _multi_field_arrow(definition: Definition, expr: PermExpr) -> Relation | None:
+        if not isinstance(expr, PermArrow):
+            return None
+        return next(
+            (
+                relation
+                for relation in definition.relations
+                if relation.name == expr.via
+                and isinstance(relation.backing, FieldBinding)
+                and len(relation.allowed_subjects) > 1
+            ),
+            None,
+        )
+
+    def _field_parts(
+        self,
+        definition: Definition,
+        relation: Relation,
+        at: At,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        target: str | None,
+        depth_possible: bool,
+    ) -> list[Q]:
+        try:
+            resolved = _resolve_field_backing(definition, relation)
+        except ValueError as exc:
+            raise SchemaError(
+                f"Field backing {definition.resource_type}#{relation.name} does not resolve "
+                f"against the models (rebac.E009): {exc}"
+            ) from exc
+        return [
+            self._field_relation(arm, at, bound, visits, target, depth_possible) for arm in resolved
+        ]
+
     def _relation(
         self,
         definition: Definition,
@@ -1951,14 +2018,10 @@ class Compiler:
         # Following a relation moves to its subjects: one hop.
         visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
         if isinstance(relation.backing, FieldBinding):
-            try:
-                resolved = _resolve_field_backing(definition, relation)
-            except ValueError as exc:
-                raise SchemaError(
-                    f"Field backing {definition.resource_type}#{relation.name} does not resolve "
-                    f"against the models (rebac.E009): {exc}"
-                ) from exc
-            return self._field_relation(resolved, at, bound, visits, target, depth_possible)
+            return self._union(
+                at,
+                self._field_parts(definition, relation, at, bound, visits, target, depth_possible),
+            )
         if isinstance(relation.backing, ConstBinding):
             resolved_const = resolve_const_backing(definition, relation)
             if resolved_const is None:
@@ -2046,7 +2109,7 @@ class Compiler:
         if self.point is not None and not self.point.may_name(resolved, at, self.using):
             # The point row names another type: this arm's chain is not built.
             return _FALSE
-        allowed = resolved.relation.allowed_subjects[0]
+        allowed = resolved.allowed
         if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
             return _FALSE
         target_path = resolved.target_values_path()

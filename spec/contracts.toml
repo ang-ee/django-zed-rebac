@@ -3992,7 +3992,7 @@ priority = "P3"
 notes = "Resolved: nothing reads the headers. DOC-LAG: docs/ZED.md § Anti-patterns 7 still calls them required."
 
 [SCHEMA.backed-relation-shape]
-statement = "A field-, attribute- or const-backed relation with more than one subject type, a subject set, a wildcard, a specific id, a caveat or expiration is refused by schema validation."
+statement = "A backed relation with a subject set, wildcard, specific id, caveat or expiration is refused by schema validation. Multiple subject types require a field backing with generic=true; all other backings require one subject type."
 source = "docs/ARCHITECTURE.md § Field-backed structural relations; docs/ZED.md § Schema language quick reference"
 surfaces = ["schema_api", "command"]
 oracle = "documented"
@@ -5865,4 +5865,36 @@ source = "docs/ZED.md § Schema language quick reference"
 surfaces = ["schema_api"]
 oracle = "spicedb"
 dimensions = []
+priority = "P1"
+
+[SEM.gfk-multi-type]
+statement = "A generic=true field relation over distinct canonical models is the union of the same per-type backings with shared source filters, including missing arrow targets, missing target rows and unknown content types."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["check", "queryset", "lookup_resources", "lookup_subjects", "write_gate"]
+oracle = "spicedb"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
+priority = "P1"
+
+[SEM.gfk-sql-identity]
+statement = "A generic multi-type arrow compiles to byte-identical SQL to the complete union of the same per-type arrows for scope, point, constant, subjects and accessible statements."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["check", "queryset", "lookup_resources", "lookup_subjects"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.gfk-model]
+statement = "E009 requires generic=true to name a GenericForeignKey on the declaring model, validates every arm's canonical model and primary-key compatibility, and refuses two types resolving to the same canonical model atomically."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["schema_api", "system_check", "command"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.arrow-target-warning]
+statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind. Missing targets contribute nothing, and do not refuse the policy."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks"
+surfaces = ["system_check", "check"]
+oracle = "spicedb"
+dimensions = ["vendor", "layout"]
 priority = "P1"

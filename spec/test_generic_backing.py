@@ -1,0 +1,425 @@
+"""Generic arms have the same answers and SQL as the explicit per-type union."""
+
+import json
+from dataclasses import replace
+from io import StringIO
+
+import pytest
+from django.apps import apps
+from django.contrib.contenttypes.models import ContentType
+from django.core import checks
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.db.models import F
+
+from rebac import (
+    ObjectRef,
+    PermissionDenied,
+    SchemaError,
+    SubjectRef,
+    actor_context,
+    backend,
+    proposed_forward_relationships,
+)
+from rebac.backends import reset_backend
+from rebac.models import SchemaRelation
+from rebac.schema import ParseError, parse_zed, validate_schema
+from rebac.schema.introspection import permission_sources
+from rebac.testing import install_schema
+from spec.app.models import Doc, Folder
+from spec.scenarios.data import Row, Subject
+from spec.scenarios.library import materialize
+from spec.scenarios.review import edge, world
+from spec.surfaces import library
+from spec.surfaces.spicedb import SpiceDB
+
+pytestmark = [
+    pytest.mark.django_db(transaction=True),
+    pytest.mark.contract("SEM.gfk-multi-type", "SEM.gfk-relation", "SEM.gfk-target-gone"),
+]
+A = SubjectRef.of("auth/user", "1")
+ACTOR = Subject("auth/user", "1")
+MARKER = '{"path":"generic_parent","generic":true}'
+
+
+def scenario(*, filtered=False, expression="{arrow}"):
+    binding = {"path": "generic_parent"}
+    if filtered:
+        binding["filters"] = {"label": "doc-2"}
+    single = json.dumps(binding)
+    multi = json.dumps(binding | {"generic": True})
+    per_type = "(parent__1->base + parent__2->base)"
+    text = f"""
+    definition auth/user {{}}
+    definition spec/folder {{
+        relation viewer: auth/user
+        permission base = viewer
+    }}
+    definition spec/doc {{
+        relation viewer: auth/user
+        relation parent__1: spec/doc // rebac:field={single}
+        relation parent__2: spec/folder // rebac:field={single}
+        relation parent: spec/doc | spec/folder // rebac:field={multi}
+        relation fixed: spec/doc // rebac:const=2
+        permission base = viewer
+        permission per_type = {expression.format(arrow=per_type)}
+        permission multi = {expression.format(arrow="parent->base")}
+        permission constant_per_type = fixed->per_type
+        permission constant_multi = fixed->multi
+        permission read = (viewer + multi)
+        permission create = multi
+        permission write = viewer
+        permission delete = multi
+    }}
+    """
+    rows = (
+        Row("spec/folder", "1"),
+        Row("spec/doc", "1"),
+        Row("spec/doc", "2", generic_parent=Subject("spec/folder", "1")),
+        Row("spec/doc", "3", generic_parent=Subject("spec/doc", "1")),
+        Row("spec/doc", "4", generic_parent=Subject("auth/user", "1")),
+        Row("spec/doc", "5", generic_parent=Subject("spec/folder", "99")),
+        Row("spec/doc", "6"),
+    )
+    projected = [edge(f"spec/doc:{value}#fixed@spec/doc:2") for value in range(1, 7)]
+    for value, target, name in ((2, "spec/folder:1", "parent__2"), (3, "spec/doc:1", "parent__1")):
+        if not filtered or value == 2:
+            projected.extend(
+                (
+                    edge(f"spec/doc:{value}#{name}@{target}"),
+                    edge(f"spec/doc:{value}#parent@{target}"),
+                )
+            )
+    return world(
+        text,
+        [
+            edge(f"{obj}#viewer@auth/user:1")
+            for obj in ("spec/folder:1", "spec/doc:1", "spec/doc:2")
+        ],
+        rows,
+        projected=projected,
+    )
+
+
+def capture_sql(function):
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        answer = function()
+    return answer, statements
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("SEM.gfk-sql-identity", "CFG.layout-invariant", "CFG.vendor-invariant")
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "expression", ["{arrow}", "(viewer + {arrow})", "(viewer & {arrow})", "(viewer - {arrow})"]
+)
+def test_union_sql_and_oracle_identity(oracle_channel, filtered, expression):
+    case = scenario(filtered=filtered, expression=expression)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        # Load schema and profile through real public reads before capturing each
+        # compiled statement. No compiler objects or SQL normalization are used.
+        backend().schema()
+        operations = {
+            "scope": lambda name: list(
+                Doc.objects.with_actor(A).with_action(name).values_list("pk", flat=True)
+            ),
+            "point": lambda name: backend().check_access(
+                subject=A, action=name, resource=ObjectRef("spec/doc", "2")
+            ),
+            "constant": lambda name: backend().grants_all(
+                subject=A, action=f"constant_{name}", resource_type="spec/doc"
+            ),
+            "subjects": lambda name: list(
+                backend().lookup_subjects(
+                    resource=ObjectRef("spec/doc", "2"), action=name, subject_type="auth/user"
+                )
+            ),
+            "accessible": lambda name: list(
+                backend().accessible(subject=A, action=name, resource_type="spec/doc")
+            ),
+        }
+        for surface, operation in operations.items():
+            operation("per_type")
+            operation("multi")
+            left, left_sql = capture_sql(lambda operation=operation: operation("per_type"))
+            right, right_sql = capture_sql(lambda operation=operation: operation("multi"))
+            assert left == right, (surface, left, right)
+            assert left_sql, surface
+            assert left_sql == right_sql, (surface, left_sql, right_sql)
+        for name in ("per_type", "multi"):
+            for value in range(1, 7):
+                assert library.decision(ACTOR, name, "spec/doc", str(value)) == oracle.decision(
+                    ACTOR, name, "spec/doc", str(value)
+                )
+            assert set(
+                backend().accessible(subject=A, action=name, resource_type="spec/doc")
+            ) == oracle.resources(ACTOR, name, "spec/doc")
+            assert library.subjects(name, "spec/doc", "2", "auth/user") == oracle.subjects(
+                name, "spec/doc", "2", "auth/user"
+            )
+
+
+@pytest.mark.contract("ENF.gfk-create", "ENF.gfk-no-move", "ENF.gfk-delete", "ENF.backed-edge-gate")
+@pytest.mark.parametrize("target_type", ["spec/doc", "spec/folder"])
+def test_candidate_and_write_gates(target_type):
+    with materialize(scenario(filtered=True)):
+        model = Doc if target_type == "spec/doc" else Folder
+        ct = ContentType.objects.get_for_model(model)
+        definition = backend().schema().get_definition("spec/doc")
+
+        def proposed(candidate):
+            return proposed_forward_relationships(
+                candidate, definition, required_relations=frozenset({"parent"})
+            )
+
+        # Generated rows use explicit keys; PostgreSQL's sequence is unchanged.
+        candidate = Doc(pk=7, content_type=ct, object_id=1, label="doc-2")
+        assert proposed(candidate) == {"parent": (SubjectRef.of(target_type, "1"),)}
+        assert proposed(Doc(content_type=ct, object_id=99, label="doc-2")) == {"parent": ()}
+        assert proposed(Doc(content_type=ct, object_id=1, label="hidden")) == {"parent": ()}
+        assert proposed(Doc(content_type=ct, object_id=F("pk"), label="doc-2")) == {"parent": None}
+        assert proposed(Doc(object_id=1, label="doc-2")) == {"parent": ()}
+        with actor_context(A):
+            candidate.save()
+            candidate.delete()
+            with pytest.raises(PermissionDenied):
+                Doc(content_type=ct, object_id=99, label="doc-2").save()
+            # The actor owns row 2; naming either target column is still refused.
+            for values in ({"content_type": ct}, {"object_id": 1}):
+                with pytest.raises(PermissionDenied, match="not moved"):
+                    Doc._base_manager.filter(pk=2).update(**values)
+            owned = Doc.objects.with_actor(A).get(pk=2)
+            owned.object_id = 99
+            with pytest.raises(PermissionDenied, match="not moved"):
+                owned.save()
+            # Shared filters must gate every declaring row, whichever type its
+            # GFK currently names. Row 3 is not writable by A.
+            with pytest.raises(PermissionDenied):
+                Doc._base_manager.filter(pk__in=(2, 3)).update(label="doc-2")
+            assert Doc._base_manager.get(pk=3).label == "doc-3"
+            assert Doc._base_manager.filter(pk=2).update(label="hidden") == 1
+        assert not library.check(ACTOR, "multi", "spec/doc", "2")
+
+
+@pytest.mark.contract("SCHEMA.backed-relation-shape")
+@pytest.mark.parametrize(
+    "marker",
+    ["generic_parent", '{"path":"generic_parent"}', '{"path":"generic_parent","generic":false}'],
+)
+def test_multitype_requires_marker(marker, tmp_path, monkeypatch):
+    text = f"""definition spec/folder {{}}
+    definition spec/doc {{ relation parent: spec/doc | spec/folder // rebac:field={marker}
+    }}"""
+    assert validate_schema(parse_zed(text))
+    with pytest.raises(SchemaError, match="exactly one"):
+        install_schema(text)
+    source = tmp_path / "permissions.zed"
+    source.write_text(text)
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    with pytest.raises((CommandError, SchemaError, ParseError)):
+        call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
+
+
+@pytest.mark.contract("SCHEMA.gfk-model")
+@pytest.mark.parametrize(
+    "path,types,reason",
+    [
+        ("folder", "spec/doc | spec/folder", "GenericForeignKey"),
+        ("parent__generic_parent", "spec/doc | spec/folder", "GenericForeignKey"),
+        ("generic_parent", "spec/doc | unknown/type", "concrete Django model"),
+        ("generic_parent", "spec/doc | alias/doc", "distinct canonical"),
+        ("generic_parent", "spec/doc | tree/child", "canonical model"),
+    ],
+)
+def test_all_arms_validate_atomically(path, types, reason):
+    text = f"""definition auth/user {{}}
+    definition alias/doc {{}}
+    definition unknown/type {{}}
+    definition tree/child {{}}
+    definition spec/folder {{}}
+    definition spec/doc {{
+      relation parent: {types} // rebac:field={json.dumps({"path": path, "generic": True})}
+      permission read = parent->missing
+    }}"""
+    install_schema(text)
+    issues = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.E009"]
+    assert len(issues) == 1 and reason in issues[0].msg, issues
+    with pytest.raises(SchemaError, match=r"rebac\.E009"):
+        backend().check_access(subject=A, action="read", resource=ObjectRef("spec/doc", "1"))
+
+
+@pytest.mark.contract("SCHEMA.arrow-target-warning")
+@pytest.mark.parametrize(
+    "declaration,definitions",
+    [
+        ("relation parent: spec/doc | spec/folder", ""),
+        (f"relation parent: spec/doc | spec/folder // rebac:field={MARKER}", ""),
+        ("relation parent: spec/folder // rebac:field=folder", ""),
+        ("relation parent: spec/folder // rebac:const=1", ""),
+        ('relation parent: spec/folder // rebac:attribute={"field":"id"}', ""),
+    ],
+)
+def test_missing_arrow_targets_warn_without_refusal(declaration, definitions, oracle_channel):
+    text = f"""definition auth/user {{}}
+    definition spec/folder {{
+      relation viewer: auth/user
+    }}
+    definition spec/doc {{
+      {declaration}
+      permission some = parent->viewer
+      permission none = parent->missing
+    }} {definitions}"""
+    case = world(text)
+    SpiceDB(oracle_channel).materialize(case)
+    install_schema(text)
+    issues = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+    assert any("parent->missing" in issue.msg and "spec/folder" in issue.msg for issue in issues)
+    assert any("parent->viewer" in issue.msg for issue in issues) == ("spec/doc |" in declaration)
+    assert (
+        not backend()
+        .check_access(subject=A, action="none", resource=ObjectRef("spec/doc", "1"))
+        .allowed
+    )
+
+
+@pytest.mark.contract(
+    "SCHEMA.gfk-model", "SCHEMA.permission-sources", "SCHEMA.sync-applies-declaration"
+)
+def test_marker_roundtrip_sync_build_and_sources(tmp_path, monkeypatch):
+    case = scenario()
+    source = tmp_path / "permissions.zed"
+    source.write_text(case.zed)
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    output = StringIO()
+    call_command("rebac", "sync", stdout=output, stderr=output)
+    stored = SchemaRelation.objects.get(definition__resource_type="spec/doc", name="parent")
+    assert stored.backing == {"kind": "fk", "path": "generic_parent", "generic": True}
+    reset_backend()
+    schema = backend().schema()
+    assert permission_sources(schema, "spec/doc", "multi").arrows == frozenset({("parent", "base")})
+    assert permission_sources(schema, "spec/doc", "per_type").arrows == frozenset(
+        {("parent__1", "base"), ("parent__2", "base")}
+    )
+    call_command("rebac", "sync", check=True, stdout=output, stderr=output)
+    paths = [tmp_path / "first.zed", tmp_path / "second.zed"]
+    for path in paths:
+        call_command("rebac", "build-zed", out=str(path), stdout=output, stderr=output)
+    assert paths[0].read_bytes() == paths[1].read_bytes()
+    assert b"use typechecking" in paths[0].read_bytes()
+    assert b"rebac:field" not in paths[0].read_bytes()
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract(
+    "SEM.caveat-missing-conditional", "SEM.caveat-through-hops", "SEM.arrow-stored"
+)
+def test_residual_and_missing_targets_match_oracle(oracle_channel):
+    case = scenario()
+    case = replace(
+        case,
+        schema_text=case.zed.replace(
+            "use typechecking", "use typechecking\ncaveat flag(on bool) { on }"
+        ).replace("relation viewer: auth/user", "relation viewer: auth/user with flag"),
+        facts=tuple(replace(fact, caveat="flag") for fact in case.facts),
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        for context in (None, {"on": False}, {"on": True}):
+            for row in ("2", "3", "4", "5", "6"):
+                for name in ("per_type", "multi"):
+                    assert library.decision(
+                        ACTOR, name, "spec/doc", row, context
+                    ) == oracle.decision(ACTOR, name, "spec/doc", row, context)
+                    assert library.subjects(
+                        name, "spec/doc", row, "auth/user", context
+                    ) == oracle.subjects(name, "spec/doc", row, "auth/user", context=context)
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("SEM.gfk-target-gone", "SEM.authenticated-builtin")
+def test_dangling_and_unknown_targets_never_form_edges(oracle_channel):
+    case = scenario()
+    # A tuple grant to the missing row does not turn it into a GFK target.
+    case = replace(case, facts=(*case.facts, edge("spec/folder:99#viewer@auth/user:1")))
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        for row in ("4", "5", "6"):
+            assert (
+                library.decision(ACTOR, "multi", "spec/doc", row)
+                == oracle.decision(ACTOR, "multi", "spec/doc", row)
+                == ("NO_PERMISSION", ())
+            )
+        missing = SubjectRef.of("spec/folder", "99")
+        assert not backend().check_access(
+            subject=missing, action="parent", resource=ObjectRef("spec/doc", "5")
+        )
+        assert not list(Doc.objects.with_actor(missing).with_action("parent"))
+        # Even an unconditional target permission must require the target row.
+        install_schema(
+            case.zed.replace("permission base = viewer", "permission base = authenticated")
+        )
+        assert not backend().check_access(
+            subject=A, action="multi", resource=ObjectRef("spec/doc", "5")
+        )
+
+
+@pytest.mark.contract("SCHEMA.arrow-target-warning")
+def test_lineage_arrow_target_warning():
+    install_schema("""
+    definition auth/user {}
+    definition tree/node {
+      relation lineage: tree/node // rebac:lineage={"path":"path","parent":"parent","width":6}
+      permission read = lineage->missing
+    }
+    """)
+    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+    assert len(warnings) == 1 and "lineage->missing" in warnings[0].msg
+
+
+@pytest.mark.contract("WRITE.override-stale", "SCHEMA.sync-applies-declaration")
+def test_retired_per_type_override_is_reported(tmp_path, monkeypatch):
+    from rebac.models import SchemaOverride, SchemaPermission
+
+    source = tmp_path / "permissions.zed"
+    text = scenario().zed
+    source.write_text(text)
+    monkeypatch.setattr(apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False)
+    call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
+    permission = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="multi")
+    override = SchemaOverride.objects.create(
+        kind="tighten",
+        target=permission,
+        expression="parent__1->base",
+        reason="restrict to one former parent type",
+    )
+    # Retire both old relations and their diagnostic comparison permissions.
+    new_text = "\n".join(
+        line
+        for line in text.splitlines()
+        if not any(
+            term in line
+            for term in ("relation parent__", "permission per_type", "permission constant_per_type")
+        )
+    )
+    source.write_text(new_text)
+    call_command("rebac", "sync", prune_stale=True, yes=True, stdout=StringIO(), stderr=StringIO())
+    reset_backend()
+    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    assert any(str(override.pk) in issue.msg for issue in warnings)
+    assert permission_sources(backend().schema(), "spec/doc", "multi").arrows == frozenset(
+        {("parent", "base")}
+    )
+    output = StringIO()
+    call_command("rebac", "sync", check=True, stdout=output, stderr=output)
+    assert "rebac.W010" in output.getvalue() or str(override.pk) in output.getvalue()

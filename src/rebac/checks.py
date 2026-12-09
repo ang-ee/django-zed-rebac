@@ -544,6 +544,54 @@ def check_field_read_mode_setting(
     return issues
 
 
+@_register(ids=("rebac.W024",))
+def check_arrow_targets(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Missing arrow targets are empty arms, for every relation kind."""
+    from .schema.ast import PermArrow, PermBinOp, PermExpr, Relation, member
+
+    schema = _schema_for_checks()
+    if schema is None:
+        return []
+
+    def arrows(expr: PermExpr) -> Iterable[tuple[str, str]]:
+        if isinstance(expr, PermArrow):
+            yield expr.via, expr.target
+        elif isinstance(expr, PermBinOp):
+            yield from arrows(expr.left)
+            yield from arrows(expr.right)
+
+    def missing_types(schema: Schema, relation: Relation, target: str) -> list[str]:
+        return sorted(
+            {
+                allowed.type
+                for allowed in relation.allowed_subjects
+                if (definition := schema.get_definition(allowed.type)) is None
+                or member(definition, target) is None
+            }
+        )
+
+    issues: list[checks.CheckMessage] = []
+    for definition in sorted(schema.definitions, key=lambda item: item.resource_type):
+        relations = {relation.name: relation for relation in definition.relations}
+        for permission in sorted(definition.permissions, key=lambda item: item.name):
+            for via, target in sorted(set(arrows(permission.expression))):
+                relation = relations.get(via)
+                if relation is None:
+                    continue  # Undefined left sides have their own validation error.
+                missing = missing_types(schema, relation, target)
+                if missing:
+                    issues.append(
+                        checks.Warning(
+                            f"{definition.resource_type}#{permission.name}: {via}->{target} has no target on "
+                            + ", ".join(missing)
+                            + ".",
+                            hint="These subject types contribute nothing through this arrow (SpiceDB semantics).",
+                            id="rebac.W024",
+                        )
+                    )
+    return issues
+
+
 @_register(
     ids=(
         "rebac.E009",

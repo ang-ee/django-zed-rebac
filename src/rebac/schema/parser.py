@@ -20,6 +20,7 @@ from .ast import (
     Caveat,
     CaveatParam,
     Definition,
+    FieldBinding,
     LineageBinding,
     PermArrow,
     PermBinOp,
@@ -743,10 +744,14 @@ def backing_errors(schema: Schema) -> list[str]:
                     backing_from_dict(backing_to_dict(relation.backing))
                 except (ValueError, TypeError) as exc:
                     errors.append(f"{definition.resource_type}#{relation.name}: {exc}")
-                if len(relation.allowed_subjects) != 1:
+                if len(relation.allowed_subjects) != 1 and not (
+                    relation.allowed_subjects
+                    and isinstance(relation.backing, FieldBinding)
+                    and relation.backing.generic
+                ):
                     errors.append(
                         f"{definition.resource_type}#{relation.name}: "
-                        "backed relation must declare exactly one subject type"
+                        'backed relation must declare exactly one subject type unless its field backing has "generic": true'
                     )
                 if relation.with_expiration:
                     errors.append(

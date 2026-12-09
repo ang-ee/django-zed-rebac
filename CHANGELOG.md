@@ -3,6 +3,30 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased] — 0.50
+
+### Added
+
+- GenericForeignKey-backed relations may name several subject types with
+  `// rebac:field={"path":"parent","generic":true}`. Each type must resolve to
+  a distinct canonical model with a compatible primary key. Shared local
+  filters and target-existence checks apply to every arm; unknown content
+  types hold nothing. SQL matches the complete union of the per-type arrows.
+- `rebac.W024` warns when an arrow target is absent on some or all subject
+  types, for every relation kind. Such types contribute nothing, as in
+  SpiceDB; the policy remains valid. E009 checks the generic marker's model
+  fit and refuses multi-hop generic paths. Unmarked multi-type backings remain
+  refused by schema validation and `rebac sync`.
+
+### Upgrading
+
+- `permission_sources()` reports one relation/arrow after replacing per-type
+  relations. Stored overrides naming retired relations stop narrowing (W010);
+  `rebac sync --check` lists them. Review those overrides before retiring names.
+- A 0.49 or earlier process refuses a stored multi-type policy. Upgrade every
+  process before publishing it. Generic edges still cannot be retargeted
+  under an actor: delete and recreate them. No runtime tuple exporter is added.
+
 ## [0.42.4] — 2026-12-08
 
 ### Security

@@ -507,10 +507,20 @@ class Command(BaseCommand):
             # call_command skips startup checks by default. These inspection
             # commands still report export compatibility, without reporting it
             # twice when Django has already run the ordinary system checks.
-            from ...checks import check_schema_sources
+            from ...checks import (
+                check_arrow_targets,
+                check_schema_sources,
+                check_stale_override_references,
+            )
 
-            for issue in check_schema_sources():
-                if issue.id == "rebac.W023" and not issue.is_silenced():
+            diagnostics = [*check_schema_sources(), *check_arrow_targets()]
+            if cmd == "sync":
+                diagnostics.extend(check_stale_override_references())
+            for issue in diagnostics:
+                if (
+                    issue.id in {"rebac.W010", "rebac.W023", "rebac.W024"}
+                    and not issue.is_silenced()
+                ):
                     self.stderr.write(self.style.WARNING(str(issue)))
         if cmd == "sync":
             self._handle_sync(options)

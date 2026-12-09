@@ -1198,10 +1198,10 @@ def _type_columns(policy: _Policy, key: Key) -> tuple[str, ...]:
     for relation in definition.relations if definition is not None else ():
         if (key[0], relation.name) not in reached or not isinstance(relation.backing, FieldBinding):
             continue
-        resolved = resolve_field_backing(definition, relation)  # type: ignore[arg-type]
-        if resolved is not None and resolved.generic is not None:
-            field = resolved.source_model._meta.get_field(resolved.generic.ct_field)
-            found.add(cast(Any, field).attname)
+        for resolved in resolve_field_backing(definition, relation):  # type: ignore[arg-type]
+            if resolved.generic is not None:
+                field = resolved.source_model._meta.get_field(resolved.generic.ct_field)
+                found.add(cast(Any, field).attname)
     columns = tuple(sorted(found))
     with _lock:
         _generic_columns[memo] = columns
@@ -2220,15 +2220,18 @@ def _named_parts(
     one_row = SchemaGeneration.objects.using(using).filter(pk=1)
     for definition in schema.definitions:
         for relation in definition.relations:
-            targets_type = bool(
-                relation.allowed_subjects and relation.allowed_subjects[0].type == resource_type
+            targets_type = any(
+                allowed.type == resource_type for allowed in relation.allowed_subjects
             )
             if targets_type and isinstance(relation.backing, ConstBinding):
                 fixed = Value(relation.backing.target_id, output_field=models.CharField())
                 yield one_row.annotate(_rebac_wire_id=fixed), "_rebac_wire_id"
             if targets_type and isinstance(relation.backing, FieldBinding):
-                resolved_field = resolve_field_backing(definition, relation)
-                if resolved_field is not None and not stores_rows(resolved_field.target_model):
+                for resolved_field in resolve_field_backing(definition, relation):
+                    if resolved_field.allowed.type != resource_type or stores_rows(
+                        resolved_field.target_model
+                    ):
+                        continue
                     codec = identity_codec(
                         resolved_field.target_model, resolved_field.target_id_attr
                     )

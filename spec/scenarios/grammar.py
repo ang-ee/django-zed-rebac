@@ -122,6 +122,38 @@ PRODUCTIONS = {
             ),
         ),
     ),
+    "generic_arrow": Production(
+        "read_generic",
+        binary("union", arrow("generic_folder", "base"), arrow("generic_doc", "base")),
+        (("spec/folder", "base", True), ("spec/doc", "read_generic", True)),
+        (
+            RelationRule(
+                "spec/doc",
+                Relation("generic_folder", ("spec/folder",), field="generic_parent"),
+                "field",
+            ),
+            RelationRule(
+                "spec/doc", Relation("generic_doc", ("spec/doc",), field="generic_parent"), "field"
+            ),
+        ),
+    ),
+    "multi_generic_arrow": Production(
+        "read_generic_multi",
+        arrow("generic_parent", "base"),
+        (("spec/folder", "base", True), ("spec/doc", "read_generic_multi", True)),
+        (
+            RelationRule(
+                "spec/doc",
+                Relation(
+                    "generic_parent",
+                    ("spec/doc", "spec/folder"),
+                    field="generic_parent",
+                    generic=True,
+                ),
+                "field",
+            ),
+        ),
+    ),
     "wildcard": Production(
         "read_public",
         ref("public"),
@@ -167,6 +199,8 @@ GRAMMARS = {
     "subject_sets": Grammar(("subject_set", "nested_permission")),
     "tuple_arrows": Grammar(("tuple_arrow", "nested_permission")),
     "field_arrows": Grammar(("field_arrow", "nested_permission")),
+    "generic_arrows": Grammar(("generic_arrow", "nested_permission")),
+    "multi_generic_arrows": Grammar(("multi_generic_arrow", "nested_permission")),
     "wildcards": Grammar(("wildcard", "nested_permission")),
     "mixed": Grammar(tuple(PRODUCTIONS)),
 }

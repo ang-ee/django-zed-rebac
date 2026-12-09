@@ -1245,8 +1245,10 @@ class LocalBackend:
         )
         definition = schema.get_definition(resource_type)
         if definition is not None:
-            field_backing = resolve_field_backing(definition, relation)
-            if field_backing is not None:
+            arms = resolve_field_backing(definition, relation)
+            if arms:
+                # All arms name the same source field; report it once.
+                field_backing = arms[0]
                 model_hint = field_backing.source_model.__name__
                 field_hint = (
                     field_backing.generic.name

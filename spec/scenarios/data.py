@@ -41,6 +41,7 @@ class Relation:
     subjects: tuple[str, ...]
     field: str = ""
     constant: str = ""
+    generic: bool = False
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class Row:
     id: str
     parent: str | None = None
     folder: str | None = None
+    generic_parent: Subject | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,10 @@ class Scenario:
             lines.append(f"definition {definition.name} {{")
             for relation in sorted(definition.relations, key=lambda r: r.name):
                 backing = f" // rebac:field={relation.field}" if relation.field else ""
+                if relation.generic:
+                    backing = " // rebac:field=" + json.dumps(
+                        {"path": relation.field, "generic": True}, sort_keys=True
+                    )
                 if relation.constant:
                     backing = f" // rebac:const={relation.constant}"
                 lines.append(
@@ -181,6 +187,15 @@ class Scenario:
             for id_ in self.ids(definition.name):
                 row = rows.get((definition.name, id_))
                 for relation in definition.relations:
+                    if relation.field == "generic_parent":
+                        target = row.generic_parent if row else None
+                        if (
+                            target is not None
+                            and target.type in relation.subjects
+                            and (target.type, target.id) in rows
+                        ):
+                            projected.append(Fact(definition.name, id_, relation.name, target))
+                        continue
                     target = relation.constant or (
                         getattr(row, relation.field) if relation.field and row else None
                     )

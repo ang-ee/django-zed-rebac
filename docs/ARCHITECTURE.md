@@ -236,8 +236,9 @@ backing exposes virtual containers derived from a scalar subject column;
 fixed `resource`/`value` bindings own just that container, leaving other IDs
 tuple-backed. The native AST codec owns parsing and schema persistence.
 
-The schema validator rejects backed relations with multiple subject types,
-subject sets, wildcards, specific ids, caveats, or expiration. `rebac.E009`
+The schema validator rejects backed relations with subject sets, wildcards,
+specific ids, caveats, or expiration. Multiple subject types require a field
+backing with `"generic": true`; other backings keep one subject type. `rebac.E009`
 validates every Django path, lookup, and target model. The compiler and the
 write gates share these resolved backings.
 
@@ -281,21 +282,18 @@ warns, best-effort, about case-insensitive attribute collations.
 
 A polymorphic edge model (an attachment, a tag assignment, a binding of a
 page to any record) names its target through a `GenericForeignKey`. A field
-backing may end in a `GenericForeignKey` of the declaring model, and the
-relation keeps exactly one subject type: it holds the edge rows whose content
-type is that type's model. An edge that can point at several types declares
-one relation per type, and its permissions are expressions over them
-([proposal 0016](./proposals/0016-generic-foreign-key-backings.md)):
+backing may name a `GenericForeignKey` of the declaring model. A single-type
+relation holds the edge rows whose content type is that type's model. Since
+0.50, `"generic": true` permits several types in one relation:
 
 ```zed
 definition tags/tag_assignment {
     relation tag:   tags/tag      // rebac:field=tag
-    relation party: parties/party // rebac:field=target
-    relation file:  storage/file  // rebac:field=target
+    relation parent: parties/party | storage/file // rebac:field={"path":"target","generic":true}
 
-    permission create = (party->write + file->write)
-    permission delete = (party->write + file->write)
-    permission read   = (tag->read & (party->read + file->read))
+    permission create = parent->write
+    permission delete = parent->write
+    permission read   = (tag->read & parent->read)
 }
 ```
 
@@ -307,13 +305,26 @@ definition tags/tag_assignment {
   `ObjectRef` an edge stores and names, and `GenericTarget.lookups(model,
   name)` the filter keywords for an edge model's `GenericForeignKey`. A row
   with no typed model in its chain raises `ValueError`.
-- **What the declaration needs** (`rebac.E009` otherwise): one subject type,
-  no subject relation, no wildcard; the type's model is its own canonical
-  model (otherwise edges, stored under its ancestor, would never match); the
+- **What the declaration needs** (`rebac.E009` otherwise): the marked field
+  is a `GenericForeignKey` on the declaring model, never a multi-hop path.
+  Each subject type has no subject relation or wildcard; its model is its own
+  canonical model (otherwise edges, stored under its ancestor, would never match); the
   type's identity is its primary key (the object id stores a primary key and
   nothing joins it to another column); the object id field holds values of
   the primary key's type (integer columns of any width match each other); and
-  filters, if any, name the edge model's own local columns.
+  filters, if any, name the edge model's own local columns. One filter set
+  applies to every arm. Two declared types resolving to the same canonical
+  model are refused. Without the marker, parsing and `rebac sync` refuse
+  multiple subject types, including on plain FK backings.
+- **Arrows.** `parent->p` is the union of the same arrow over separate
+  per-type relations with identical paths and filters, with byte-identical
+  compiled SQL for scope, point, constant, subject lookup and accessible
+  statements. As in SpiceDB, a type
+  with no relation or permission named `p` contributes nothing. `rebac.W024`
+  warns when the target is missing on some or all subject types, for every
+  relation kind; it does not refuse the policy. An unknown content type also
+  contributes nothing. Keep per-type relations when targets, filters or
+  selected subsets differ.
 - **Reads.** At an edge row the relation over `T` is the content type of `T`'s
   model and an object id among the primary keys of `T`'s rows that hold the
   target permission. Nothing constrains the object id, so the predicate reads
@@ -340,6 +351,14 @@ definition tags/tag_assignment {
   edges that named the deleted row, as tuples do when an identity is reused.
   Delete edges with their target (a `GenericRelation` on the target model
   cascades them) when primary keys can be reused.
+
+**Upgrading to the multi-type form.** `permission_sources()` reports the one
+relation and its arrow, instead of the retired per-type names. Stored overrides
+naming those retired relations stop narrowing: `rebac.W010` warns and
+`rebac sync --check` lists stale references. Review and replace them explicitly
+before retiring the names. A 0.49 or earlier process refuses the stored
+multi-type policy; upgrade every reader before publishing it. This is a
+schema change, with no runtime backing-to-tuples exporter.
 
 #### Backings are `LocalBackend`-only until the projector ships
 
@@ -1782,7 +1801,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
-| `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
+| `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than a declared subject type; a generic marker on anything other than a GenericForeignKey on the declaring model, incompatible per-type primary keys, or two generic subject types naming the same canonical model; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
 | `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; owned ORM updates refuse inconsistent survivors, but database-side scope changes are not validated. CASCADE and DB_CASCADE do not warn. |
 | `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness on an alias allowed by the migration router (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
@@ -1816,6 +1835,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
 | `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
+| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.

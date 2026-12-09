@@ -16,7 +16,7 @@ Install `libmysqlclient` and `pkg-config`, then the Python driver with
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.
 The oracle and grammar import no library code. Ordinary worlds give both engines
-the same generated Zed text; the oracle additionally receives the FK tuples
+the same generated Zed text; the oracle additionally receives the FK and GenericForeignKey tuples
 implied by that world's rows. Built-ins use the explicit translation below.
 
 | Environment | Default | Choices |
@@ -252,3 +252,11 @@ whose shared identities (`B`/`a` and `user_2`/`user-1`) cross batch boundaries a
 sort differently under locale and binary collation. They record the database's
 natural order and check committed audits; both physical layouts run the same
 probe. SQLite records serial execution because it has no row locks.
+
+W1 generic worlds contain single-type and marked multi-type relations on the
+declaring model's GenericForeignKey. The test-side projector emits an edge only
+when the generated content type is declared and its target row exists. Public
+SQL captures compare the exact per-type and multi-type statements for scopes,
+points, constants, subjects and accessible resources; no compiler imports or
+SQL normalization participate. Explicit cases cover filters, unknown/empty
+candidates, missing arrow targets, residual caveats and retargeting refusal.

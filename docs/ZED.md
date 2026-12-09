@@ -167,8 +167,10 @@ a permission is evaluated. There is no `Relationship` row for it and nothing
 is copied: the column is the only copy of the fact.
 Tuple writes/deletes for that relation
 raise `SchemaError`; update the Django field instead. Field-backed relations
-must point at exactly one concrete resource type: no subject sets, wildcards,
-specific ids, caveats, or expiration. The `rebac.E009` system check verifies
+point at concrete resource types: no subject sets, wildcards, specific ids,
+caveats, or expiration. Multiple types require `"generic": true` on a
+GenericForeignKey backing; other backings name exactly one type. The
+`rebac.E009` system check verifies
 that the named field exists and points at the schema's declared type. The
 `rebac build-zed` output omits the comment directive, so the emitted schema
 remains valid SpiceDB `.zed`.
@@ -796,30 +798,41 @@ def assign_parent(self, new_parent):
 ### Polymorphic edges (attachments, tags, bindings)
 
 An edge model that points at any record through a `GenericForeignKey`
-declares one relation per type it may point at, each backed by the same
-`GenericForeignKey`, and writes its permissions over them. The edge then
-follows its target: attaching needs `write` on the record, listing needs
+can declare one relation over every type it may point at, marked with
+`"generic": true` and backed by that `GenericForeignKey` on the declaring
+model. The edge then follows its target: attaching needs `write` on the record, listing needs
 `read` on it.
 
 ```zed
 definition storage/file_attachment {
     relation file:  storage/file  // rebac:field=file
-    relation party: parties/party // rebac:field=target
-    relation task:  projects/task // rebac:field=target
+    relation parent: parties/party | projects/task // rebac:field={"path":"target","generic":true}
 
-    permission create = (file->read & (party->write + task->write))
-    permission delete = (party->write + task->write)
-    permission read   = (file->read & (party->read + task->read))
+    permission create = (file->read & parent->write)
+    permission delete = parent->write
+    permission read   = (file->read & parent->read)
 }
 ```
 
 - Store targets with `rebac.generic_target(row)`: a proxy is stored as its
   concrete row and a multi-table child as its topmost typed ancestor, so the
   relation names the ancestor's type.
-- A type with no relation has no arm, so an edge to it is refused under an
-  actor. A package that makes its records attachable contributes its
-  relation and its arms to the edge's definition.
+- Each declared type must resolve to a distinct canonical model with a
+  compatible primary key. Shared filters name local columns of the edge model.
+  Multi-hop generic paths are refused (`rebac.E009`). Without `"generic": true`,
+  the parser and `rebac sync` require one subject type per backing.
+- An unknown content type or missing target row contributes nothing. A type
+  missing the arrow target also contributes nothing, following SpiceDB;
+  `rebac.W024` warns for some or all missing targets on every relation kind.
+  Keep separate per-type relations for different targets, filters or subsets.
 - An edge is not moved under an actor: delete it and create a new one.
+
+When replacing per-type relations, `permission_sources()` reports the single
+relation and arrow. Stored overrides naming retired relations stop narrowing
+(`rebac.W010`); `rebac sync --check` lists stale references. Review and replace
+them before retiring names. Upgrade all processes before publishing: a 0.49
+or earlier process refuses the stored multi-type policy. Backing projection
+for the SpiceDB oracle is test-side only; there is no runtime tuple exporter.
 
 ### Time-bound access
 

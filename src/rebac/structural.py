@@ -332,10 +332,12 @@ def _proves(
         [allowed] = relation.allowed_subjects
         if allowed.type != parent_type or allowed.relation or allowed.wildcard or allowed.id:
             continue
-        resolved = resolve_field_backing(definition, relation)
+        arms = resolve_field_backing(definition, relation)
+        if len(arms) != 1:
+            continue
+        (resolved,) = arms
         if (
-            resolved is not None
-            and resolved.source_model is child_model
+            resolved.source_model is child_model
             and resolved.target_model is parent_model
             and resolved.generic is None
             and resolved.single_valued

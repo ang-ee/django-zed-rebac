@@ -62,6 +62,14 @@ SHAPES = [
         ),
     ),
     pytest.param(
+        "generic_arrows",
+        marks=pytest.mark.contract("SEM.gfk-relation", "SEM.gfk-target-gone"),
+    ),
+    pytest.param(
+        "multi_generic_arrows",
+        marks=pytest.mark.contract("SEM.gfk-relation", "SEM.gfk-target-gone", "SEM.gfk-multi-type"),
+    ),
+    pytest.param(
         "mixed",
         marks=pytest.mark.contract(
             "SEM.union",

@@ -153,15 +153,16 @@ def skeleton(schema: Schema) -> dict[str, Any]:
             where = f"{definition.resource_type}#{relation.name}"
             try:
                 if isinstance(backing, FieldBinding):
-                    resolved = resolve_field_backing(definition, relation)
-                    if resolved is None:
+                    arms = resolve_field_backing(definition, relation)
+                    if not arms:
                         notes.append(f"{where}: field backing unresolved")
                         continue
-                    walk(resolved.source_model, backing.path)
-                    want(resolved.target_model)
-                    walk(resolved.target_model, resolved.target_id_attr)
-                    for lookup in resolved.filters:
-                        walk(resolved.source_model, lookup)
+                    for resolved in arms:
+                        walk(resolved.source_model, backing.path)
+                        want(resolved.target_model)
+                        walk(resolved.target_model, resolved.target_id_attr)
+                        for lookup in resolved.filters:
+                            walk(resolved.source_model, lookup)
                 elif isinstance(backing, ConstBinding):
                     constant = resolve_const_backing(definition, relation)
                     if constant is None:
