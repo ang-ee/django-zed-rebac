@@ -227,13 +227,20 @@ def prepared(sql: str, using: str) -> dict[str, Any] | None:
 
 
 def explain(
-    connection: Any, sql: str, params: Any, name: str | None = None, *, analyze: bool = True
+    connection: Any,
+    sql: str,
+    params: Any,
+    name: str | None = None,
+    *,
+    analyze: bool = True,
+    plans_path: Path | None = None,
 ) -> dict[str, Any]:
     """Three plans; EXECUTE observes the original prepared statement's plan choice."""
     import psycopg
     from psycopg import sql as composition
 
     plans = []
+    full_plans = []
     for _ in range(3):
         if name is None:
             with connection.connection.cursor() as cursor:
@@ -263,6 +270,9 @@ def explain(
         plans.append(
             {"planning_ms": plan["Planning Time"], "execution_ms": plan.get("Execution Time")}
         )
+        if plans_path is not None:
+            full_plans.append(plan)
+            write_json(plans_path, {"samples": full_plans})
     return {
         "planning_ms": median(item["planning_ms"] for item in plans),
         "execution_ms": median(item["execution_ms"] for item in plans) if analyze else None,
@@ -270,7 +280,9 @@ def explain(
     }
 
 
-def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
+def measure_statement(
+    connection: Any, sql: str, params: Any, *, plans_path: Path | None = None
+) -> dict[str, Any]:
     """First execute and steady state after ten executions on one persistent connection."""
     connection.close()
     connection.ensure_connection()
@@ -288,10 +300,12 @@ def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
     row.update(first_ms=times[0], steady_ms=median(times[-3:]), execution_samples_ms=times)
     state = row.get("prepared_after_13")
     if state:
-        row["steady_explain"] = explain(connection, sql, params, state["name"])
+        row["steady_explain"] = explain(
+            connection, sql, params, state["name"], plans_path=plans_path
+        )
     else:
         # Raw EXPLAIN is separately planned; it does not measure prepared-plan reuse.
-        row["unprepared_explain"] = explain(connection, sql, params)
+        row["unprepared_explain"] = explain(connection, sql, params, plans_path=plans_path)
         row["steady_explain"] = row["unprepared_explain"]
     row["uses_generic_plan"] = bool(state and state["generic_plans"])
     return row
@@ -317,20 +331,29 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
         row["database"] = []
         write_json(path, row)
         for index, (sql, params) in enumerate(statements):
+            plans_path = path.with_suffix(f".{index}.plans.json") if arguments.save_plans else None
             if arguments.save_sql:
                 path.with_suffix(f".{index}.sql").write_text(sql + "\n")
             if connection.vendor == "postgresql":
                 try:
                     if "error" in cold:
                         row["database"].append(
-                            {"planning_only": explain(connection, sql, params, analyze=False)}
+                            {
+                                "planning_only": explain(
+                                    connection, sql, params, analyze=False, plans_path=plans_path
+                                )
+                            }
                         )
                     else:
-                        row["database"].append(measure_statement(connection, sql, params))
+                        row["database"].append(
+                            measure_statement(connection, sql, params, plans_path=plans_path)
+                        )
                 except Exception as error:
                     failure: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
                     try:
-                        failure["planning_only"] = explain(connection, sql, params, analyze=False)
+                        failure["planning_only"] = explain(
+                            connection, sql, params, analyze=False, plans_path=plans_path
+                        )
                     except Exception as plan_error:
                         failure["planning_error"] = str(plan_error)
                     row["database"].append(failure)

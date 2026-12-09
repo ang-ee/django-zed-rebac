@@ -10,8 +10,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - **#117: exact generic read pruning.** Queryset scopes omit positive generic
   arms excluded by mandatory literal content-type filters, using already known
   ContentType metadata without another statement. Bounded `held`/`held_many`
-  reads group candidates by their exact row content types through the point
-  compiler and recheck those values in the decision statement. NULL and
+  reads use one scope per chunk, narrowed to the union of present declared
+  targets; full presence keeps the ordinary scope unchanged. NULL and
   undeclared types retain independent grants; traversed rows and exclusions
   keep their full predicates. Write selection and gates remain unpruned.
 

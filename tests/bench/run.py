@@ -106,6 +106,7 @@ def main() -> None:
     )
     cost.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
     cost.add_argument("--save-sql", action="store_true")
+    cost.add_argument("--save-plans", action="store_true", help="retain the full EXPLAIN samples")
     cost.add_argument("--matrix", action="store_true", help="run both policies on existing servers")
     cost.add_argument("--pg16", help="PostgreSQL 16 server URL; creates only new bench_* databases")
     cost.add_argument("--pg18", help="PostgreSQL 18 server URL; creates only new bench_* databases")

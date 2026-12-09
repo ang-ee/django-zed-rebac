@@ -189,25 +189,24 @@ def _one_level_out(ref: Any) -> Any:
     return moved
 
 
-# Static choices use natural keys, not connection-local ContentType ids.
+# Scope choices use natural keys, not connection-local ContentType ids.
 TypeChoices = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 
 
 @dataclass(frozen=True)
 class PointRow:
-    """Exact content-type choices at one row reference, never a traversed row.
+    """Content-type choices at one row reference, never a traversed row.
 
     ``ref`` is the statement's reference to the row; ``types`` maps each
-    content-type column's attname to its value. The reference may stand for a
-    point or a bounded group with one complete vector, or carry literal choices
-    proved by a scope's WHERE. A positive generic arm of another type cannot
-    hold at that reference.
+    content-type column's attname to its value for an exact point check.
+    ``choices`` are proved by a scope's WHERE or read from its candidates.
+    Omitting positive arms outside those choices remains a lower bound even
+    if a candidate changes between preparation and the scope statement.
     """
 
     ref: Any
     types: tuple[tuple[str, Any], ...]
-    # A query-only proof: the outer WHERE fixes this column to these types.
-    # Unlike exact row values, it requires no phase-two witness.
+    # A scope's union of target choices needs no point-value witness.
     choices: TypeChoices = ()
 
     def may_name(self, resolved: ResolvedFieldBacking, at: At, using: str) -> bool:
@@ -2548,10 +2547,7 @@ class Compiler:
         model = model_for_resource_type(at.resource_type)
         if model is None:
             return _TRUE
-        condition = Q(**dict(point.types))
-        if at.row:
-            return condition
-        rows = model._base_manager.using(self.using).filter(condition)
+        rows = model._base_manager.using(self.using).filter(**dict(point.types))
         return self._model_membership(at, rows, model, resource_id_attr(model))
 
     def _model_membership(

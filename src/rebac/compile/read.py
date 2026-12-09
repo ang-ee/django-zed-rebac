@@ -30,6 +30,7 @@ from django.db.models.lookups import (
     IntegerFieldExact,
     IsNull,
     LessThan,
+    Lookup,
 )
 from django.db.models.sql.compiler import SQLDeleteCompiler, SQLUpdateCompiler
 from django.db.models.sql.where import WhereNode
@@ -102,6 +103,8 @@ _LIMIT = 512
 # The most literal identities a scoped read is bounded to; a longer list uses
 # the general scope (the size crossover, and the vendors' bind limits).
 _CANDIDATE_LIMIT = 256
+# Bound the literal content-type proof independently of candidate slot counts.
+_TYPE_LITERAL_LIMIT = 256
 # Items of a bulk check compiled together, and the SQL text one statement of
 # their bounds may reach before it is cut.
 _BULK = 50
@@ -201,7 +204,7 @@ def reset() -> None:
     with _lock:
         _policies.clear()
         _statements.clear()
-        _generic_columns.clear()
+        _generic_types.clear()
     # What the switchable mechanisms keep is derived from a policy too (proposal 0020).
     for module, name in (("rebac.rowscope", "_built"), ("rebac.structural", "_PROOFS")):
         kept = getattr(sys.modules.get(module), name, None)
@@ -398,30 +401,6 @@ class _Sql(Expression):
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
         sql, params = self.kept.render(self.operation.bound(self.kept.params, self.resource_id))
         return f"EXISTS {sql}", params
-
-
-class _PointRows(_Sql):
-    """Embed a bounded group compiled by the point owner as native identities."""
-
-    def __init__(
-        self, kept: _Kept, operation: _Operation, identity: str, candidates: tuple[Any, ...]
-    ) -> None:
-        super().__init__(kept, operation)
-        self.lhs: Any = F(identity)
-        self.candidates = candidates
-
-    def get_source_expressions(self) -> list[Any]:
-        return [self.lhs]
-
-    def set_source_expressions(self, exprs: Any) -> None:
-        [self.lhs] = exprs
-
-    def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
-        sql, params = self.kept.render(
-            self.operation.bound(self.kept.params, candidates=self.candidates)
-        )
-        lhs, lhs_params = compiler.compile(self.lhs)
-        return f"({lhs} IN {sql})", (*lhs_params, *params)
 
 
 @dataclass(frozen=True)
@@ -1165,32 +1144,18 @@ def _point_statement(
     key: Key,
     which: str,
     row_types: RowTypes | None = None,
-    *,
-    model: type[models.Model] | None = None,
-    slots: int | None = None,
 ) -> _Kept | bool:
     """One bound of ``key`` at one identity, as SQL; a bool when it needs no rows.
 
     ``row_types`` are the row's GenericForeignKey content types, when read
     (``_row_types``): the statement is compiled and kept for them, with only
-    the positive arms of those types, and re-reads them. With ``model`` and
-    ``slots``, decide a group of native candidate rows sharing that exact
-    vector, rather than one wire identity. Both forms use PointRow and its
-    live witness; no group can supply a pruned predicate to another row.
+    the positive arms of those types, and re-reads them.
     """
-    if in_model_write(operation.using):
-        row_types = None
     verdicts = operation.verdicts(key)
 
     def build() -> models.QuerySet[Any] | bool:
         # Bound to an ObjectRef's id, which is a string, never None.
-        at = (
-            _model_at(model)
-            if model is not None
-            else At(
-                key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False
-            )
-        )
+        at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False)
         point = PointRow(at.ref, row_types) if row_types is not None else None
         compiler = operation.compiler(
             verdicts, point=point, subject_set_constraints=which != "subjects"
@@ -1208,66 +1173,64 @@ def _point_statement(
             if is_false(condition):
                 return False
         rows = operation.gate()
-        if model is not None:
-            assert slots is not None
-            identity = resource_id_attr(model)
-            _, scalar = model_identity_fields(model, identity)
-            candidates = model._base_manager.using(operation.using).filter(
-                In(F(identity), [_Param(slot, scalar) for slot in _CANDIDATES[:slots]])
-            )
-            return compiler.statement(
-                candidates.filter(Q(Exists(rows)) & condition).order_by().values(identity)
-            )
         if is_true(condition):
             return rows.values("pk")
         return compiler.statement(rows.filter(condition).values("pk"))
 
-    shape: tuple[Any, ...] = ("point", key, which, row_types)
-    if model is not None:
-        shape += (model._meta.label_lower, slots)
-    return operation.statement(shape, verdicts, build)
+    return operation.statement(("point", key, which, row_types), verdicts, build)
 
 
 # A point row's content types: each content-type column's attname, with its value.
 RowTypes = tuple[tuple[str, Any], ...]
 
-# The content-type columns that prune a permission at a point row, by policy
-# and permission (``_type_columns``).
-_generic_columns: OrderedDict[tuple[Any, ...], tuple[str, ...]] = OrderedDict()
+# Declared targets per content-type column, by policy and permission.
+_generic_types: OrderedDict[tuple[Any, ...], TypeChoices] = OrderedDict()
 
 
-def _type_columns(policy: _Policy, key: Key) -> tuple[str, ...]:
-    """The content-type columns of the GenericForeignKeys that back the
-    relations of ``key``'s type which ``key`` reaches; none when it reaches
-    none, and the row's types are then not read."""
+def _declared_types(policy: _Policy, key: Key) -> TypeChoices:
+    """Generic targets reached on the key's own row, never another row."""
     memo = (policy.key, key)
     with _lock:
-        columns = _generic_columns.get(memo)
-    if columns is not None:
-        return columns
+        targets = _generic_types.get(memo)
+    if targets is not None:
+        return targets
     definition = policy.schema.get_definition(key[0])
     reached = policy.program.reachable(key)
-    found: set[str] = set()
+    found: dict[str, set[tuple[str, str]]] = {}
     for relation in definition.relations if definition is not None else ():
         if (key[0], relation.name) not in reached or not isinstance(relation.backing, FieldBinding):
             continue
         resolved = resolve_field_backing(definition, relation)  # type: ignore[arg-type]
         if resolved is not None and resolved.generic is not None:
             field = resolved.source_model._meta.get_field(resolved.generic.ct_field)
-            found.add(cast(Any, field).attname)
-    columns = tuple(sorted(found))
+            target = resolved.target_model._meta
+            assert target.model_name is not None
+            found.setdefault(cast(Any, field).attname, set()).add(
+                (target.app_label, target.model_name)
+            )
+    targets = tuple((name, tuple(sorted(values))) for name, values in sorted(found.items()))
     with _lock:
-        _generic_columns[memo] = columns
-        while len(_generic_columns) > _LIMIT:
-            _generic_columns.popitem(last=False)
-    return columns
+        _generic_types[memo] = targets
+        while len(_generic_types) > _LIMIT:
+            _generic_types.popitem(last=False)
+    return targets
+
+
+def _type_columns(policy: _Policy, key: Key) -> tuple[str, ...]:
+    return tuple(column for column, _ in _declared_types(policy, key))
 
 
 def _row_types(
-    using: str, resource_type: str, columns: tuple[str, ...], ids: Iterable[str]
+    using: str,
+    resource_type: str,
+    columns: tuple[str, ...],
+    ids: Iterable[str],
+    *,
+    named: bool = False,
 ) -> dict[str, RowTypes]:
     """The values the rows ``ids`` name have in ``columns``, read by one
-    statement per 500 ids; an id that names no row has none."""
+    statement per 500 ids; an id that names no row has none. ``named`` joins
+    the natural keys in that same read, without separate metadata queries."""
     model = model_for_resource_type(resource_type)
     if not columns or model is None or not stores_rows(model) or in_model_write(using):
         return {}
@@ -1280,15 +1243,42 @@ def _row_types(
         if value and codec.is_canonical(value, using=using)
     }
     rows = model._base_manager.using(using)
+    selected = (
+        tuple(
+            f"{model._meta.get_field(column).name}__{part}"
+            for column in columns
+            for part in ("app_label", "model")
+        )
+        if named
+        else columns
+    )
     values = list(native)
     found: dict[str, RowTypes] = {}
     for start in range(0, len(values), 500):
         chunk = values[start : start + 500]
         for value, *row in rows.filter(**{f"{identity}__in": chunk}).values_list(
-            identity, *columns
+            identity, *selected
         ):
-            found[native[value]] = tuple(zip(columns, row, strict=True))
+            values_row = tuple(batched(row, 2, strict=True)) if named else row
+            found[native[value]] = tuple(zip(columns, values_row, strict=True))
     return found
+
+
+def _present_types(declared: TypeChoices, rows: Iterable[RowTypes]) -> TypeChoices:
+    """Only columns missing a declared target need a different scope template.
+
+    NULL and undeclared types add no targets. Positive-only omission remains
+    a lower bound if a row changes afterwards, so this needs no witness.
+    """
+    present: dict[str, set[Any]] = {column: set() for column, _ in declared}
+    for row in rows:
+        for column, value in row:
+            present[column].add(value)
+    return tuple(
+        (column, tuple(target for target in targets if target in present[column]))
+        for column, targets in declared
+        if not set(targets) <= present[column]
+    )
 
 
 def _key_types(policy: _Policy, using: str, key: Key, ids: Iterable[str]) -> dict[str, RowTypes]:
@@ -1833,7 +1823,7 @@ def _scope_statement(
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         at = _model_at(model)
-        point = PointRow(at.ref, (), generic_types) if generic_types and not writing else None
+        point = PointRow(at.ref, (), generic_types) if generic_types else None
         compiler = operation.compiler(
             verdicts,
             fold=fold,
@@ -1882,35 +1872,19 @@ def _scope_statement(
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
-        + ((generic_types,) if generic_types and not writing else ()),
+        + ((generic_types,) if generic_types else ()),
         verdicts,
         build,
         allow_keep=allow_keep,
     )
 
 
-def _known_identities(
-    model: type[models.Model], lhs: Any, where: Any, using: str
-) -> tuple[int, ...] | None:
-    """Native literal identities mandatory in this resolved query, or no proof.
-
-    Only positive AND paths are traversed. Unknown fields, lookups and expression
-    shapes keep the general scope; the original Django predicates are untouched.
-    """
+def _literal_constraints(
+    lhs: Any, where: Any, *, lookups: tuple[type[Lookup], ...], limit: int
+) -> Iterator[tuple[Col, tuple[Any, ...]]]:
+    """Literal constraints on this alias along the mandatory AND path."""
     if type(lhs) is not Col:
-        return None
-    identity = resource_id_attr(model)
-    field, scalar = model_identity_fields(model, identity)
-    if type(scalar) not in _NATIVE_INTEGER_FIELDS:
-        return None
-    if field is not scalar and (
-        type(field) not in (models.ForeignKey, models.OneToOneField)
-        or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
-    ):
-        return None
-    if not field.unique or lhs.target is not field or lhs.output_field is not scalar:
-        return None
-    codec = identity_codec(model, identity)
+        return
     pending = [where]
     while pending:
         node = pending.pop()
@@ -1918,10 +1892,9 @@ def _known_identities(
             if node.connector == "AND" and not node.negated:
                 pending.extend(node.children)
             continue
-        if type(node) not in (Exact, IntegerFieldExact, RelatedExact, In, TupleIn):
+        if type(node) not in lookups:
             continue
-        column = node.lhs
-        value = node.rhs
+        column, value = node.lhs, node.rhs
         if type(node) is TupleIn:
             if (
                 type(column) is not ColPairs
@@ -1936,39 +1909,69 @@ def _known_identities(
                 continue
             [value] = value
             [column] = column.get_cols()
-        if (
-            type(column) is not Col
-            or column.alias != lhs.alias
-            or column.target is not field
-            or (column.output_field is not field and column.output_field is not scalar)
-        ):
+        if type(column) is not Col or column.alias != lhs.alias:
             continue
-        if type(node) is In:
-            if type(value) not in (list, tuple) or not 0 < len(value) <= _CANDIDATE_LIMIT:
+        values: tuple[Any, ...]
+        if type(node) is IsNull:
+            if value is not True:
                 continue
-            values = value
+            values = ()
+        elif type(node) in (In, RelatedIn):
+            if type(value) not in (list, tuple) or len(value) > limit:
+                continue
+            values = tuple(value)
         else:
             values = (value,)
-        if any(type(item) is not int for item in values) or len(set(values)) != len(values):
+        yield column, values
+
+
+def _known_identities(
+    model: type[models.Model], lhs: Any, where: Any, using: str
+) -> tuple[int, ...] | None:
+    """Native literal identities mandatory in this resolved query, or no proof."""
+    if type(lhs) is not Col:
+        return None
+    identity = resource_id_attr(model)
+    field, scalar = model_identity_fields(model, identity)
+    if type(scalar) not in _NATIVE_INTEGER_FIELDS:
+        return None
+    if field is not scalar and (
+        type(field) not in (models.ForeignKey, models.OneToOneField)
+        or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
+    ):
+        return None
+    if not field.unique or lhs.target is not field or lhs.output_field is not scalar:
+        return None
+    codec = identity_codec(model, identity)
+    for column, values in _literal_constraints(
+        lhs,
+        where,
+        lookups=(Exact, IntegerFieldExact, RelatedExact, In, TupleIn),
+        limit=_CANDIDATE_LIMIT,
+    ):
+        if column.target is not field or (
+            column.output_field is not field and column.output_field is not scalar
+        ):
+            continue
+        if (
+            not values
+            or any(type(item) is not int for item in values)
+            or len(set(values)) != len(values)
+        ):
             continue
         try:
             for item in values:
                 codec.wire(item, using=using)
         except SchemaError:
             continue
-        return tuple(values)
+        return values
     return None
 
 
 def _known_types(
     model: type[models.Model], lhs: Any, where: Any, using: str, columns: tuple[str, ...]
 ) -> TypeChoices:
-    """Literal content-type choices on the scoped row's mandatory AND path.
-
-    No query may run while proving this. Django's CT cache supplies the
-    natural keys of already-known literals; a cache miss keeps the full arm.
-    The proof is recomputed for each render, never pinned on a lazy scope.
-    """
+    """Query-only type proof, using already cached metadata and no new read."""
     if not columns or type(lhs) is not Col:
         return ()
     identity, _ = model_identity_fields(model, resource_id_attr(model))
@@ -1979,29 +1982,14 @@ def _known_types(
     cached = cast(Any, ContentType.objects)._cache.get(using, {})
     fields = {model._meta.get_field(name): name for name in columns}
     choices: dict[str, set[tuple[str, str]]] = {}
-    pending = [where]
-    while pending:
-        node = pending.pop()
-        if type(node) is WhereNode:
-            if node.connector == "AND" and not node.negated:
-                pending.extend(node.children)
+    for column, values in _literal_constraints(
+        lhs,
+        where,
+        lookups=(Exact, IntegerFieldExact, RelatedExact, In, RelatedIn, IsNull),
+        limit=_TYPE_LITERAL_LIMIT,
+    ):
+        if column.target not in fields:
             continue
-        if type(node) not in (Exact, IntegerFieldExact, RelatedExact, In, RelatedIn, IsNull):
-            continue
-        column, value = node.lhs, node.rhs
-        if type(column) is not Col or column.alias != lhs.alias or column.target not in fields:
-            continue
-        values: Sequence[Any]
-        if type(node) is IsNull:
-            if value is not True:
-                continue
-            values = ()
-        elif type(node) in (In, RelatedIn):
-            if type(value) not in (list, tuple) or len(value) > _CANDIDATE_LIMIT:
-                continue
-            values = value
-        else:
-            values = (value,)
         if any(type(item) is not int or item not in cached for item in values):
             continue
         targets = {(cached[item].app_label, cached[item].model) for item in values}
@@ -2053,6 +2041,8 @@ class _Scope(Expression):
         )
         self.operation: _Operation | None = None
         self.lhs: Any = F(resource_id_attr(model))
+        self.generic_types: TypeChoices = ()
+        self.candidates: tuple[Any, ...] | None = None
 
     def get_source_expressions(self) -> list[Any]:
         return [self.lhs]
@@ -2072,13 +2062,16 @@ class _Scope(Expression):
         # A query that names the identities it reads proves access over
         # exactly those rows; every other shape uses the general scope.
         identities = (
-            _known_identities(self.model, self.lhs, compiler.query.where, self.using)
+            self.candidates
+            if self.candidates is not None
+            else _known_identities(self.model, self.lhs, compiler.query.where, self.using)
             if self.operation is None
             else None
         )
         writing = isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler))
         generic_types = (
-            _known_types(
+            self.generic_types
+            or _known_types(
                 self.model,
                 self.lhs,
                 compiler.query.where,
@@ -2676,19 +2669,28 @@ def _row_verdicts(
     model: type[models.Model],
     identity: str,
     native: Mapping[Any, str],
-    scope: Q,
+    scope: Q | Expression,
     using: str,
+    *,
+    generic_types: TypeChoices = (),
 ) -> Iterator[tuple[Any, bool]]:
-    """Each returned row's native identity and scope verdict, in chunks of 500."""
+    """One scope per chunk; a pruned scope uses the existing candidate slots."""
     rows = model._base_manager.using(using).order_by()
     values = list(native)
-    verdict = models.Case(
-        models.When(scope, then=models.Value(True)),
-        default=models.Value(False),
-        output_field=models.BooleanField(),
-    )
-    for start in range(0, len(values), 500):
-        chunk = values[start : start + 500]
+    size = _CANDIDATE_LIMIT if generic_types else 500
+    for start in range(0, len(values), size):
+        chunk = values[start : start + size]
+        expression = scope
+        if generic_types:
+            assert isinstance(scope, _Scope)
+            expression = scope.copy()
+            expression.generic_types = generic_types
+            expression.candidates = tuple(chunk)
+        verdict = models.Case(
+            models.When(expression, then=models.Value(True)),
+            default=models.Value(False),
+            output_field=models.BooleanField(),
+        )
         yield from rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
 
 
@@ -2723,43 +2725,24 @@ def _held(
         if context is None:
             key = resource_type, action
             policy = _policy(backend)
-            types = _key_types(policy, using, key, sorted(pending))
-            if types:
-                operation = _Operation.begin(backend, actor, using, policy=policy)
-                groups: dict[RowTypes, dict[Any, str]] = {}
-                for value, row_types in sorted(types.items()):
-                    groups.setdefault(row_types, {})[identity_field.to_python(value)] = value
-                # These ids named rows at preparation. A changed/deleted row
-                # must fail its witness, never retry without that witness.
-                pending.difference_update(types)
-                for row_types in sorted(groups, key=repr):
-                    group = groups[row_types]
-                    for chunk in batched(group, _CANDIDATE_LIMIT, strict=False):
-                        compiled = _point_statement(
-                            operation,
-                            key,
-                            "lower",
-                            row_types,
-                            model=model,
-                            slots=_candidate_slots(len(chunk)),
-                        )
-                        if isinstance(compiled, bool):
-                            continue  # Only False: a row group always carries its fence.
-                        scope = Q(_PointRows(compiled, operation, identity, chunk))
-                        for value, allowed in _row_verdicts(
-                            model, identity, {value: group[value] for value in chunk}, scope, using
-                        ):
-                            if allowed:
-                                found.add(group[value])
-            else:
-                scope = scope_q(
-                    backend=backend, model=model, action=action, actor=actor, using=using
-                )
-                for identity_value, allowed in _row_verdicts(model, identity, native, scope, using):
-                    value = native[identity_value]
-                    pending.discard(value)
-                    if allowed:
-                        found.add(value)
+            types = _row_types(
+                using, resource_type, _type_columns(policy, key), sorted(pending), named=True
+            )
+            generic_types = (
+                _present_types(_declared_types(policy, key), types.values()) if types else ()
+            )
+            # A row deleted after preparation must not retry as a tuple-only id.
+            pending.difference_update(types)
+            scope = scope_expression(
+                backend=backend, model=model, action=action, actor=actor, using=using
+            )
+            for identity_value, allowed in _row_verdicts(
+                model, identity, native, scope, using, generic_types=generic_types
+            ):
+                value = native[identity_value]
+                pending.discard(value)
+                if allowed:
+                    found.add(value)
     if not pending:
         return found
     # Ids that name no row, and every id under a caveat context, are checked

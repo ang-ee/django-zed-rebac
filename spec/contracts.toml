@@ -5513,7 +5513,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.held-many-shared]
-statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, grouped by exact row content types for generic backings."
+statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, plus one exact type read per 500 ids for generic backings. Field-gate page materialization pays per chunk, not per type vector."
 source = "docs/ARCHITECTURE.md § The unified check API"
 surfaces = ["held", "field_visibility"]
 oracle = "documented"
@@ -5529,7 +5529,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.exact-generic-pruning]
-statement = "Read predicates omit only positive generic arms excluded by mandatory literal content-type constraints with known metadata, or by the exact content-type vector of a bounded held/batch group. The proof never applies to another row, preserves NULL and undeclared-type independent grants, and is disabled in write owners. Identity-only querysets issue no content-type read."
+statement = "Read predicates omit only positive generic arms excluded by mandatory literal content-type constraints with known metadata, or outside the union of declared targets present in bounded held/batch candidates. Full presence keeps the ordinary scope unchanged; sparse presence uses one bounded scope per chunk without a vector witness. The proof never applies to a traversed row, preserves NULL and undeclared-type independent grants, and is disabled in write owners. Identity-only querysets issue no content-type read."
 source = "docs/ARCHITECTURE.md § Inline permission scopes"
 surfaces = ["queryset", "held", "bulk"]
 oracle = "documented"
