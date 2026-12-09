@@ -2712,6 +2712,15 @@ bounds select the same objects.
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
+- **A scope embedded in a PostgreSQL consumer subquery keeps its set hashable.**
+  Its membership in the compiled permission ids is wrapped in
+  `COALESCE((ref IN (…)), FALSE)`. This prevents semi-join pullup from placing
+  repeated scans of an uncorrelated permission set inside a correlated consumer
+  loop. The planner can hash the scope's ids once. The scope still pins its
+  actor, bounds, candidates, policy fence and override context. Its compiled
+  permission body, conversion guards and CTE placement are unchanged. Ordinary
+  top-level scopes, point and fixed-object statements, and other vendors retain
+  their SQL. An all-row scope still tests its policy fence with `EXISTS`.
 - **An arm over a multi-valued path is its own subquery.** A path or filter
   that crosses a reverse or many-to-many relation never shares its join with
   another arm. An arm over a single-valued path is inlined into the caller's

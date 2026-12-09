@@ -5513,6 +5513,14 @@ oracle = "documented"
 dimensions = ["vendor", "layout", "binding"]
 priority = "P3"
 
+[COST.correlated-membership]
+statement = "A permission scope embedded in a PostgreSQL consumer Subquery wraps its membership in compiled permission ids in COALESCE(..., FALSE), preserving two-valued membership and allowing a hashed SubPlan instead of repeated semi-join scans inside a correlated loop. Its actor, candidate bounds, fences, override context and compiled body are unchanged. Top-level scopes, point probes and other vendors retain their SQL."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
 [COST.pg-wire-id-once]
 statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once. A positive typed resource point projects its known resource endpoint without a join and reads unknown subject metadata through scalar primary-key probes after bounding tuple rows; recursive seeds, entering edges and caveat candidates use the same bounded probes. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. NULL rejection belongs to membership on every vendor."
 source = "docs/ARCHITECTURE.md § Statement shape"

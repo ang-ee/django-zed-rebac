@@ -9,13 +9,13 @@ from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.db import connection
-from django.db.models import Case, Value, When
+from django.db.models import Case, OuterRef, Subquery, Value, When
 from django.test.utils import CaptureQueriesContext
 
 from rebac import SubjectRef, app_settings, backend, share_id_sets
 from rebac.backends import reset_backend
 from rebac.models import SchemaOverride, SchemaPermission
-from spec.app.models import Doc
+from spec.app.models import Doc, Folder
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import FLAG, FUTURE, PAST, edge, subject, world
@@ -23,6 +23,79 @@ from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
+
+
+@pytest.mark.contract("COST.correlated-membership", "SEM.exclusion")
+def test_scoped_membership_inside_correlated_subquery(oracle_channel):
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/folder {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition spec/doc {
+            relation viewer: auth/user
+            relation editor: auth/user
+            relation blocked: auth/user
+            permission read = (viewer + editor) - blocked
+        }
+        """,
+        [
+            *(
+                edge(f"spec/folder:{folder}#viewer@auth/user:{actor}")
+                for folder in (1, 2, 3)
+                for actor in (1, 2)
+            ),
+            edge("spec/doc:1#viewer@auth/user:1"),
+            edge("spec/doc:1#blocked@auth/user:1"),
+            edge("spec/doc:2#editor@auth/user:1"),
+            edge("spec/doc:3#viewer@auth/user:2"),
+        ],
+        [
+            *(Row("spec/folder", str(folder)) for folder in (1, 2, 3)),
+            Row("spec/doc", "1", folder="1"),
+            Row("spec/doc", "2", folder="1"),
+            Row("spec/doc", "3", folder="2"),
+            Row("spec/doc", "4"),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        for actor_id, expected in (
+            ("1", [(1, 2), (2, None), (3, None)]),
+            ("2", [(1, None), (2, 3), (3, None)]),
+        ):
+            actor = SubjectRef.of("auth/user", actor_id)
+            readable = oracle.resources(subject(f"auth/user:{actor_id}"), "read", "spec/doc")
+            assert readable == ({"2"} if actor_id == "1" else {"3"})
+            with CaptureQueriesContext(connection) as captured:
+                ordinary = set(Doc.objects.with_actor(actor).values_list("pk", flat=True))
+            assert set(map(str, ordinary)) == readable
+            assert "COALESCE" not in captured[-1]["sql"]
+            first = (
+                Doc.objects.with_actor(actor)
+                .filter(folder_id=OuterRef("pk"))
+                .order_by("pk")
+                .values("pk")[:1]
+            )
+            with CaptureQueriesContext(connection) as captured:
+                actual = list(
+                    Folder.objects.with_actor(actor)
+                    .annotate(first_doc=Subquery(first))
+                    .order_by("pk")
+                    .values_list("pk", "first_doc")
+                )
+            assert actual == expected
+            sql = captured[-1]["sql"]
+            if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
+                # The annotation is a genuinely correlated consumer subquery.
+                head = sql.split(' AS "first_doc"', 1)[0]
+                projection = head[head.rindex('SELECT "spec_app_folder"."id"') :]
+                annotation = projection[projection.index("(SELECT ") :]
+                assert '"folder_id" = ("spec_app_folder"."id")' in annotation
+                assert re.search(r'COALESCE\(\("[^\"]+"\."[^\"]+" IN \(SELECT ', annotation)
 
 
 def observed(permission, actor):

@@ -2092,7 +2092,12 @@ class _Scope(Expression):
         if compiled.every:
             return f"EXISTS {sql}", params
         lhs_sql, lhs_params = compiler.compile(self.lhs)
-        return f"({lhs_sql} IN {sql})", (*lhs_params, *params)
+        membership = f"({lhs_sql} IN {sql})"
+        if connection.vendor == "postgresql" and compiler.query.subquery:
+            # Keep this fixed-actor set hashable inside a consumer's correlated
+            # loop. Semi-join pullup can otherwise rescan it for every outer row.
+            membership = f"COALESCE({membership}, FALSE)"
+        return membership, (*lhs_params, *params)
 
 
 @schema_operation
