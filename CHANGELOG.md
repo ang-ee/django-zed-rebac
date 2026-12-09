@@ -59,10 +59,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Changed
 
-- PostgreSQL permission scopes embedded in consumer subqueries keep their id
-  sets eligible for hashed SubPlans, avoiding repeated merge semi-join scans in
-  correlated reads. Top-level scopes, point probes and other vendors retain
-  their SQL; permission decisions, fences and identity conversion are unchanged.
+- PostgreSQL permission scopes in correlated consumer subqueries keep their id
+  sets eligible for hashed SubPlans when the operand is a non-null column on a
+  base table or inner join. Nullable operands preserve SQL NULL under negation
+  and projection; uncorrelated subqueries, top-level scopes, point probes and
+  other vendors retain their SQL. Hashing requires the estimated set to fit
+  hash memory; above that limit the wrapped form can cost more than a semi-join.
+  Permission decisions, fences and identity conversion are unchanged.
 - The loader ignores overrides only for a missing target row or local expression
   name (`rebac.W010`). Partial arrows keep restricting on subject types where
   their targets resolve; other arms are empty. Creating an active override or

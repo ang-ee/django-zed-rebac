@@ -9,7 +9,7 @@ from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.db import connection
-from django.db.models import Case, OuterRef, Subquery, Value, When
+from django.db.models import Case, Exists, F, OuterRef, Subquery, Value, When
 from django.test.utils import CaptureQueriesContext
 
 from rebac import SubjectRef, app_settings, backend, share_id_sets
@@ -73,7 +73,7 @@ def test_scoped_membership_inside_correlated_subquery(oracle_channel):
             with CaptureQueriesContext(connection) as captured:
                 ordinary = set(Doc.objects.with_actor(actor).values_list("pk", flat=True))
             assert set(map(str, ordinary)) == readable
-            assert "COALESCE" not in captured[-1]["sql"]
+            assert 'COALESCE(("spec_app_doc"."id" IN ' not in captured[-1]["sql"]
             first = (
                 Doc.objects.with_actor(actor)
                 .filter(folder_id=OuterRef("pk"))
@@ -91,11 +91,114 @@ def test_scoped_membership_inside_correlated_subquery(oracle_channel):
             sql = captured[-1]["sql"]
             if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
                 # The annotation is a genuinely correlated consumer subquery.
+                # Row scope uses a different expression, with no scope membership.
                 head = sql.split(' AS "first_doc"', 1)[0]
                 projection = head[head.rindex('SELECT "spec_app_folder"."id"') :]
                 annotation = projection[projection.index("(SELECT ") :]
                 assert '"folder_id" = ("spec_app_folder"."id")' in annotation
                 assert re.search(r'COALESCE\(\("[^\"]+"\."[^\"]+" IN \(SELECT ', annotation)
+
+
+@pytest.mark.contract("COST.correlated-membership")
+@pytest.mark.parametrize("shape", ["in", "distinct-count", "sliced-count"])
+def test_uncorrelated_scoped_queries_keep_bare_membership(oracle_channel, shape):
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/doc {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        """,
+        [edge(f"spec/doc:{doc}#viewer@auth/user:1") for doc in (1, 3)],
+        [Row("spec/doc", str(doc)) for doc in (1, 2, 3)],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    readable = oracle.resources(subject("auth/user:1"), "read", "spec/doc")
+    assert readable == {"1", "3"}
+    with materialize(scenario), library.observation_scope():
+        scoped = Doc.objects.with_actor(SubjectRef.of("auth/user", "1")).order_by("pk")
+        with CaptureQueriesContext(connection) as captured:
+            if shape == "in":
+                actual = set(
+                    Doc._base_manager.filter(pk__in=scoped.values("pk")).values_list(
+                        "pk", flat=True
+                    )
+                )
+                assert set(map(str, actual)) == readable
+            elif shape == "distinct-count":
+                assert scoped.distinct().count() == len(readable)
+            else:
+                assert scoped[:1].count() == min(1, len(readable))
+        sql = captured[-1]["sql"]
+        assert "SELECT" in sql and (" IN (SELECT " in sql or " FROM (SELECT " in sql)
+        assert not re.search(r'COALESCE\(\("[^\"]+"\."id" IN \(SELECT ', sql)
+
+
+@pytest.mark.contract("COST.correlated-membership", "SEM.exclusion")
+@pytest.mark.parametrize("identity", ["folder_id", "folder__doc__pk"])
+def test_nullable_scope_membership_preserves_negation_and_projection(oracle_channel, identity):
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/folder {
+            relation viewer: auth/user
+            relation banned: auth/user
+            permission read = viewer - banned
+        }
+        definition spec/doc {}
+        """,
+        [
+            edge("spec/folder:1#viewer@auth/user:1"),
+            edge("spec/folder:2#viewer@auth/user:2"),
+            edge("spec/folder:3#viewer@auth/user:1"),
+            edge("spec/folder:3#banned@auth/user:1"),
+        ],
+        [
+            *(Row("spec/folder", str(folder)) for folder in (1, 2, 3)),
+            *(Row("spec/doc", str(doc), folder=str(doc)) for doc in (1, 2, 3)),
+            *(Row("spec/doc", str(doc)) for doc in (4, 5, 6, 7)),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        for actor_id in ("1", "2"):
+            readable = oracle.resources(subject(f"auth/user:{actor_id}"), "read", "spec/folder")
+            assert readable == {actor_id}
+            hook = backend().permission_expression(
+                model=Folder,
+                subject=SubjectRef.of("auth/user", actor_id),
+                action="read",
+                using="default",
+                identity=F(identity),
+            )
+            docs = Doc._base_manager.all()
+            denied = {doc for doc in (1, 2, 3) if str(doc) not in readable}
+            expected = {doc: None if doc > 3 else str(doc) in readable for doc in range(1, 8)}
+            top = docs.exclude(hook)
+            nested = docs.filter(pk__in=top.values("pk"))
+            correlated = docs.filter(Exists(docs.filter(pk=OuterRef("pk")).exclude(hook)))
+            for query in (top, nested, correlated):
+                assert set(query.values_list("pk", flat=True)) == denied
+            assert dict(docs.annotate(allowed=hook).values_list("pk", "allowed")) == expected
+            with CaptureQueriesContext(connection) as captured:
+                projected = dict(
+                    docs.annotate(
+                        allowed=Subquery(
+                            docs.filter(pk=OuterRef("pk"))
+                            .annotate(allowed=hook)
+                            .values("allowed")[:1]
+                        )
+                    ).values_list("pk", "allowed")
+                )
+            assert projected == expected
+            sql = captured[-1]["sql"]
+            assert not re.search(r'COALESCE\(\("[^\"]+"\."(?:id|folder_id)" IN \(SELECT ', sql)
+            if identity == "folder__doc__pk":
+                # The operand is a non-null PK column made nullable by the join.
+                assert 'LEFT OUTER JOIN "spec_app_doc"' in sql
 
 
 def observed(permission, actor):

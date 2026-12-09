@@ -33,6 +33,7 @@ from django.db.models.lookups import (
     Lookup,
 )
 from django.db.models.sql.compiler import SQLDeleteCompiler, SQLUpdateCompiler
+from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 from django_cte import CTE, with_cte
@@ -2093,9 +2094,17 @@ class _Scope(Expression):
             return f"EXISTS {sql}", params
         lhs_sql, lhs_params = compiler.compile(self.lhs)
         membership = f"({lhs_sql} IN {sql})"
-        if connection.vendor == "postgresql" and compiler.query.subquery:
-            # Keep this fixed-actor set hashable inside a consumer's correlated
-            # loop. Semi-join pullup can otherwise rescan it for every outer row.
+        if (
+            connection.vendor == "postgresql"
+            and compiler.query.subquery
+            and compiler.query.get_external_cols()
+            and isinstance(self.lhs, Col)
+            and not self.lhs.target.null
+            and self.lhs.alias in compiler.query.alias_map
+            and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
+        ):
+            # Keep the scope set hashable inside a correlated consumer loop.
+            # Only a non-NULL operand can keep its answer under COALESCE.
             membership = f"COALESCE({membership}, FALSE)"
         return membership, (*lhs_params, *params)
 

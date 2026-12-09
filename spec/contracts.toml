@@ -5514,7 +5514,7 @@ dimensions = ["vendor", "layout", "binding"]
 priority = "P3"
 
 [COST.correlated-membership]
-statement = "A permission scope embedded in a PostgreSQL consumer Subquery wraps its membership in compiled permission ids in COALESCE(..., FALSE), preserving two-valued membership and allowing a hashed SubPlan instead of repeated semi-join scans inside a correlated loop. Its actor, candidate bounds, fences, override context and compiled body are unchanged. Top-level scopes, point probes and other vendors retain their SQL."
+statement = "A permission scope in a PostgreSQL consumer subquery wraps its membership in compiled permission ids in COALESCE(..., FALSE) only when Django reports referenced outer columns and the operand is a non-null column on a base table or inner join. Nullable operands, outer-joined columns and other expressions retain bare membership, including NULL under negation and projection. Uncorrelated subqueries (including count and prefetch inner queries), top-level scopes, point probes and other vendors retain their SQL. The wrapper permits a hashed SubPlan when the estimated set fits work_mem times hash_mem_multiplier; above that limit its rescanning SubPlan can be worse than a semi-join even when correlated. Actors, candidate bounds, fences, override context and compiled bodies are unchanged."
 source = "docs/ARCHITECTURE.md § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"

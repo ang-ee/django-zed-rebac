@@ -2712,15 +2712,21 @@ bounds select the same objects.
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
-- **A scope embedded in a PostgreSQL consumer subquery keeps its set hashable.**
-  Its membership in the compiled permission ids is wrapped in
-  `COALESCE((ref IN (…)), FALSE)`. This prevents semi-join pullup from placing
-  repeated scans of an uncorrelated permission set inside a correlated consumer
-  loop. The planner can hash the scope's ids once. The scope still pins its
-  actor, bounds, candidates, policy fence and override context. Its compiled
-  permission body, conversion guards and CTE placement are unchanged. Ordinary
-  top-level scopes, point and fixed-object statements, and other vendors retain
-  their SQL. An all-row scope still tests its policy fence with `EXISTS`.
+- **A scope in a correlated PostgreSQL consumer subquery keeps its set hashable.**
+  When Django reports referenced outer columns and the scope's operand is a
+  non-null column on a base table or inner join, its membership in the compiled
+  permission ids is wrapped in `COALESCE((ref IN (…)), FALSE)`. This prevents
+  semi-join pullup from repeatedly scanning an uncorrelated permission set inside
+  the consumer's loop. Hashing depends on the estimated set fitting
+  `work_mem × hash_mem_multiplier`; above that limit a plain SubPlan can rescan
+  the set and be worse than the semi-join, even in a correlated query.
+  Nullable operands, outer-joined columns and other expressions retain bare
+  membership, including SQL NULL under projection and negation. Uncorrelated
+  subqueries (including Django's count and prefetch inner queries), top-level
+  scopes, point and fixed-object statements, and other vendors retain their SQL.
+  The scope still pins its actor, bounds, candidates, policy fence and override
+  context. Its compiled permission body, conversion guards and CTE placement
+  are unchanged. An all-row scope still tests its policy fence with `EXISTS`.
 - **An arm over a multi-valued path is its own subquery.** A path or filter
   that crosses a reverse or many-to-many relation never shares its join with
   another arm. An arm over a single-valued path is inlined into the caller's
