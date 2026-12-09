@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import pickle
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -181,6 +182,8 @@ def assemble(
     """
     if not body[0]:
         return body
+    if definitions and connection.vendor == "postgresql":
+        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
     if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
@@ -303,6 +306,48 @@ def _references(texts: tuple[_Text, ...]) -> tuple[re.Pattern[str], dict[str, in
         ),
         sets,
     )
+
+
+@lru_cache(maxsize=512)
+def _single_references(texts: tuple[_Text, ...]) -> frozenset[str]:
+    token, _sets = _references(texts)
+    counts = Counter(
+        match[2] for _name, sql, _count in texts for match in token.finditer(sql) if match[2]
+    )
+    return frozenset(name for name, count in counts.items() if count == 1)
+
+
+def _single_use(
+    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
+) -> tuple[SQL, tuple[Definition, ...]]:
+    """Place PostgreSQL's single-use id sets before its planner expands their graph.
+
+    The bodies are already frozen Django SQL. Keeping every intermediate CTE
+    makes PostgreSQL repeatedly copy its expanded dependencies while inlining
+    a chain. A set named once needs no definition of its own. Shared sets,
+    explicit materialization choices, application CTEs and policy fences keep
+    their names; the planner still owns their materialization.
+    """
+    singles = _single_references(
+        (
+            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
+            (None, body[0], len(body[1])),
+        )
+    )
+    # _in_place keeps definitions with no template. Mark the retained ones
+    # for this assembly only, then restore their real template identities.
+    marked = tuple(
+        item
+        if item.template
+        and not item.independent
+        and item.materialized is None
+        and quote(item.name) in singles
+        else replace(item, template=b"")
+        for item in definitions
+    )
+    originals = {item.name: item.template for item in definitions}
+    body, kept = _in_place(body, marked, quote, 0)
+    return body, tuple(replace(item, template=originals[item.name]) for item in kept)
 
 
 @lru_cache(maxsize=512)

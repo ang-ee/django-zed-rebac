@@ -15,6 +15,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   components, tagged arms, reflexive seeds, built-in names and permission aliases
   stay separate. Row conditions (`REBAC_ROW_SCOPE`) keep one `EXISTS` per relation;
   the optional bounded walk keeps its own proof path.
+- PostgreSQL places single-use compiled id sets at their reference, reducing
+  planning work from repeated CTE expansion. Shared sets, candidate conversion
+  fences, policy fences and application CTEs keep their definitions. SQLite and
+  MySQL keep their existing statement assembly.
 - PostgreSQL materializes a compiled candidate id set that converts tuple resource
   identities, preventing repeated conversion guards inside semi-joins. Nested
   arrow targets and identity bridges retain the planner's default. This applies

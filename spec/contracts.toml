@@ -5562,8 +5562,8 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.distinct-id-sets]
-statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them."
-source = "docs/ARCHITECTURE.md § Inline permission scopes"
+statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them. PostgreSQL places single-use frozen id sets at their reference, within the placement adapter's limits; shared sets, explicit materialization choices, application CTEs and policy fences keep their definitions."
+source = "docs/ARCHITECTURE.md § Inline permission scopes; § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor"]

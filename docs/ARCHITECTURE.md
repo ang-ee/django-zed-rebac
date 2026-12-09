@@ -2561,6 +2561,13 @@ bounds select the same objects.
   ungrouped relation. Only the statement's model candidates request this fence;
   nested arrow targets and identity bridges keep the planner's default. Wire-id
   sets and other vendors retain their existing form.
+- **PostgreSQL single-use id sets are placed at their reference.** The statement
+  assembler uses the frozen Django SQL and its parameter positions, avoiding
+  the planner's repeated copying of expanded dependencies through CTE chains.
+  Shared sets, explicit materialization choices, application CTEs and policy
+  fences keep their definitions. This changes neither grouping eligibility nor
+  the candidate-only conversion fence. The placement adapter retains its size
+  and nesting limits and falls back to named definitions when placement is refused.
 - **PostgreSQL reads each ordinary registry endpoint through one join.**
   The wire type and id share that endpoint's `RebacResource` row, so the
   canonical conversion guard reads a column rather than repeating scalar
@@ -2606,7 +2613,9 @@ with two deliberate exceptions, in both of which the SQL is Django's own:
    expression embeds the body and registers its definitions with the selecting statement
    (see [Kept statements and the policy fence](#kept-statements-and-the-policy-fence)).
    django-cte assembles the definitions into the outer prefix (see
-   [Inline permission scopes](#inline-permission-scopes)).
+   [Inline permission scopes](#inline-permission-scopes)). PostgreSQL single-use
+   id sets are written at their reference using those same compiled bodies and
+   ordered parameters; shared sets and fences retain their named definitions.
 2. **The identity conversion's guard.** `codec.to_wire()` and
    `codec.to_column()` wrap an expression in a validity check that reads it
    about ten times and depends only on the identity field, the direction and

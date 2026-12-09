@@ -191,7 +191,9 @@ def test_thirty_relations_share_one_direct_lookup(oracle_channel, record_propert
             assert all(tuple_selects(statement) == 3 for statement in statements)
 
 
-@pytest.mark.contract("COST.same-shape-union", "SEM.union", "SEM.arrow-to-relation")
+@pytest.mark.contract(
+    "COST.same-shape-union", "COST.distinct-id-sets", "SEM.union", "SEM.arrow-to-relation"
+)
 def test_shared_union_relations_and_arrow_targets_keep_one_id_set(oracle_channel):
     scenario = Scenario(
         definitions=(
@@ -242,6 +244,15 @@ def test_shared_union_relations_and_arrow_targets_keep_one_id_set(oracle_channel
             if not app_settings.REBAC_ROW_SCOPE:
                 assert relation_groups(sql) == []
                 assert len(re.findall(r""""relation"\s*=\s*'editor'""", sql)) == 1
+                if connection.vendor == "postgresql":
+                    # Shared sets and explicit candidate fences keep their
+                    # definitions; a singly used ordinary set is placed at its
+                    # reference so the planner need not expand the CTE chain.
+                    for name, fenced in re.findall(
+                        r'("rebac_ids_[^"]+") AS (MATERIALIZED )?\(', sql
+                    ):
+                        references = re.findall(rf"\b(?:FROM|JOIN) {re.escape(name)}(?!\.)", sql)
+                        assert fenced or len(references) > 1
 
 
 @pytest.mark.contract("COST.same-shape-union", "SEM.exclusion")
