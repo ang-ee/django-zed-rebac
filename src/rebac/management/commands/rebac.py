@@ -840,7 +840,7 @@ class Command(BaseCommand):
         from ...models import SchemaDefinition
         from ...models.generation import SchemaGeneration, schema_write_atomic
         from ...models.policy_reach import PolicyWriteReport
-        from ...models.schema_write import PolicyWriteRefused, schema_index_write
+        from ...models.schema_write import schema_index_write
 
         check_only = options["check"]
         force = options["force_overwrite"]
@@ -913,7 +913,7 @@ class Command(BaseCommand):
                 if check_only:
                     # Include a missing lock row's creation in check's rollback.
                     transaction.set_rollback(True, using=alias)
-        except PolicyWriteRefused as exc:
+        except SchemaError as exc:
             raise CommandError(
                 str(exc).replace(
                     "schema_changes(allow_stale_overrides=True)", "--allow-stale-overrides"
@@ -964,6 +964,9 @@ class Command(BaseCommand):
                 expected_external_ids = _schema_external_ids(schema)
                 expected_by_package[package_name] = expected_external_ids
                 batch = _SyncBatch(schema, package=package_name, using=using)
+                # True retires every tuple for a new backing; False retires
+                # only expiring tuples when the relation loses expiration.
+                retired_tuples: dict[tuple[str, str], bool] = {}
                 sync = partial(
                     self._sync_row,
                     batch,
@@ -992,6 +995,10 @@ class Command(BaseCommand):
                     if schema_def is None:
                         continue
                     for r in d.relations:
+                        relation_key = {"definition": schema_def, "name": r.name}
+                        old_relation = batch.row(SchemaRelation, relation_key)
+                        was_stored = old_relation is not None and old_relation.backing is None
+                        had_expiration = old_relation is not None and old_relation.with_expiration
                         allowed = [
                             {
                                 "type": s.type,
@@ -1010,10 +1017,22 @@ class Command(BaseCommand):
                         }
                         any_drift |= sync(
                             SchemaRelation,
-                            {"definition": schema_def, "name": r.name},
+                            relation_key,
                             payload,
                             _external_id("relation", d.resource_type, r.name),
                         )
+                        if (
+                            was_stored
+                            and old_relation is not None
+                            and old_relation.backing is not None
+                        ):
+                            retired_tuples[d.resource_type, r.name] = True
+                        elif (
+                            had_expiration
+                            and old_relation is not None
+                            and not old_relation.with_expiration
+                        ):
+                            retired_tuples[d.resource_type, r.name] = False
                     for p in d.permissions:
                         any_drift |= sync(
                             SchemaPermission,
@@ -1022,6 +1041,27 @@ class Command(BaseCommand):
                             _external_id("permission", d.resource_type, p.name),
                         )
                 batch.flush()
+                if prune_stale and retired_tuples:
+                    from ...models import active_relationship_model
+                    from ...models.schema_write import schema_audit_decision
+                    from ...relationships import _delete_audited
+
+                    model = active_relationship_model()
+                    alias = router.db_for_write(model)
+                    if alias != using or not router.allow_migrate_model(alias, model):
+                        raise CommandError(
+                            "--prune-stale must write policy and relationships on one database "
+                            "that hosts the relationship model."
+                        )
+                    for (type_, name), backing_added in sorted(retired_tuples.items()):
+                        rows = model.objects.using(alias).filter(resource_type=type_, relation=name)
+                        if not backing_added:
+                            rows = rows.filter(expires_at__isnull=False)
+                        count, _ = _delete_audited(rows, auditing=schema_audit_decision(using))
+                        reason = "new backing" if backing_added else "removed expiration"
+                        self.stdout.write(
+                            f"  - {count} relationship(s) retired for {reason} {type_}#{name}"
+                        )
                 any_drift |= self._prune_schema_children(
                     batch, force=force, using=using, retire=prune_stale
                 )

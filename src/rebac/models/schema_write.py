@@ -103,7 +103,7 @@ def schema_index_write(
         finally:
             _owners.reset(token)
         resulting = PolicyState.read(using, at=at)
-        if errors := removed_subject_errors(restrictions.stored, resulting.stored, using):
+        if errors := removed_subject_errors(restrictions.stored, resulting.stored, using, at=at):
             raise PolicyWriteRefused("; ".join(errors))
         restrictions.compare(resulting, report)
         if report.uninspectable and not allow_stale_overrides:

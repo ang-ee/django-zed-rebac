@@ -182,9 +182,10 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     """Keep local matrix shards isolated even after a timed-out predecessor.
 
     pytest-django has already applied its worker suffix. The two configured
-    authorization stores remain distinct; preparation resumes after migrations.
+    authorization stores remain distinct. Only spec-app migrations suspend
+    preparation; contrib and rebac migrations retain the configured threshold.
     """
-    from django.db import connections
+    from django.db.migrations import Migration
 
     if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
@@ -192,16 +193,30 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
             if database["ENGINE"] in {"django.db.backends.postgresql", "django.db.backends.mysql"}:
                 name = database["TEST"]["NAME"]
                 database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
-    preparation = {}
-    for connection in connections.all():
-        options = connection.settings_dict.get("OPTIONS", {})
-        if connection.vendor == "postgresql" and options.get("prepare_threshold") == 0:
-            # Django's AddField FK DDL includes SET CONSTRAINTS in the same
-            # execute. Only database creation runs without preparation; the
-            # owning setup fixture restores it before any test observation.
-            preparation[connection.alias] = options["prepare_threshold"]
-            options["prepare_threshold"] = None
-    return preparation
+
+    def spec_ddl(method):
+        def run(migration, state, schema_editor, *args, **kwargs):
+            connection = schema_editor.connection
+            raw = connection.connection
+            suspend = (
+                migration.app_label == "spec_app"
+                and connection.vendor == "postgresql"
+                and raw.prepare_threshold == 0
+            )
+            if suspend:
+                raw.prepare_threshold = None
+            try:
+                return method(migration, state, schema_editor, *args, **kwargs)
+            finally:
+                if suspend:
+                    raw.prepare_threshold = 0
+
+        return run
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Migration, "apply", spec_ddl(Migration.apply))
+        patch.setattr(Migration, "unapply", spec_ddl(Migration.unapply))
+        yield
 
 
 @pytest.fixture(scope="session")
@@ -214,12 +229,6 @@ def django_db_setup(django_db_setup, django_db_blocker, django_db_modify_db_sett
     statistics is guarded by tests/test_capture_plans.py (issue #113).
     """
     from django.db import connections
-
-    for alias, threshold in django_db_modify_db_settings.items():
-        connection = connections[alias]
-        connection.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
-        if connection.connection is not None:
-            connection.connection.prepare_threshold = threshold
 
     with django_db_blocker.unblock():
         for alias in settings.DATABASES:
