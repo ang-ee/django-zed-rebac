@@ -16,6 +16,7 @@ from .generation import SchemaGeneration, schema_write_atomic
 
 if TYPE_CHECKING:
     from .overrides import SchemaOverride
+    from .policy_reach import PolicyWriteReport
 
 _owners: ContextVar[dict[str, bool] | None] = ContextVar("rebac_schema_owners", default=None)
 
@@ -56,7 +57,13 @@ def _stored_policy_errors(using: str) -> tuple[list[str], list[str]] | None:
 
 @contextmanager
 def schema_index_write(
-    using: str, *, audit_target: str = "policy", publish: bool = False, auditing: bool | None = None
+    using: str,
+    *,
+    audit_target: str = "policy",
+    publish: bool = False,
+    auditing: bool | None = None,
+    allow_stale_overrides: bool = False,
+    report: PolicyWriteReport | None = None,
 ) -> Iterator[bool]:
     """One transaction that owns policy writes on ``using``.
 
@@ -72,16 +79,33 @@ def schema_index_write(
         with schema_write_atomic(using):
             yield owners[using]
         return
+    from django.utils import timezone
+
+    from .policy_reach import PolicyState, PolicyWriteReport
+
     auditing = audit_enabled(auditing)
+    report = report if report is not None else PolicyWriteReport()
     with schema_write_atomic(using):
         SchemaGeneration.objects.lock(using)
         before = SchemaGeneration.objects.revision(using)
+        at = timezone.now()
+        restrictions = PolicyState.read(using, at=at)
+        before_reach = restrictions.reach()
+        report.before_stale = len(restrictions.stale)
         before_errors = _stored_policy_errors(using)
         token = _owners.set({**owners, using: auditing})
         try:
             yield auditing
         finally:
             _owners.reset(token)
+        restrictions.compare(PolicyState.read(using, at=at), before_reach, report)
+        if report.lost and not allow_stale_overrides:
+            losses = ", ".join(f"{pk}: {type_}#{name}" for pk, type_, name in report.lost)
+            raise SchemaError(
+                f"Policy write would newly strand restrictive override(s) {losses}; "
+                "all changes rolled back. Update them first or explicitly confirm "
+                "with --allow-stale-overrides when syncing."
+            )
         if (
             before_errors is not None
             and not before_errors[1]
@@ -137,11 +161,23 @@ def schema_changes(using: str | None = None) -> Iterator[None]:
 
 def _validate_override_rows(using: str, rows: Iterable[SchemaOverride]) -> None:
     """Reject invalid new arms while allowing old stale arms to be ignored on reads."""
-    from ..backends.local import LocalBackend
-    from ..composition import compose
+    from django.utils import timezone
 
+    from ..backends.local import LocalBackend
+    from ..composition import compose, split_stale_overrides
+
+    now = timezone.now()
+    active = [row for row in rows if row.expires_at is None or row.expires_at > now]
+    if not active:
+        return
     baseline, _deadline = LocalBackend()._load_schema_from_db(using, overrides=())
-    compose(baseline, rows)
+    valid, stale = split_stale_overrides(baseline, active)
+    if stale:
+        ids = ", ".join(str(row.pk) for row in stale)
+        raise SchemaError(
+            f"Override(s) {ids} cannot apply: missing target row or undefined local expression name."
+        )
+    compose(baseline, valid)
 
 
 class SchemaQuerySet[T: models.Model](models.QuerySet[T]):

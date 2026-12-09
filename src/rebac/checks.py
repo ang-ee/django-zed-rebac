@@ -1405,7 +1405,7 @@ def check_default_managers(app_configs: Any = None, **kwargs: Any) -> list[check
 def check_stale_override_references(
     app_configs: Any = None, **kwargs: Any
 ) -> list[checks.CheckMessage]:
-    """W010: a stored override no longer names a baseline relation/permission."""
+    """W010: an active override has a missing target row or local expression name."""
     from django.db import DEFAULT_DB_ALIAS
 
     from .backends import backend
@@ -1426,7 +1426,7 @@ def check_stale_override_references(
         return []
     return [
         checks.Warning(
-            f"Stored override {row.pk} references a name removed from the baseline; ignored.",
+            f"Stored override {row.pk} has a missing target row or local expression name; ignored.",
             id="rebac.W010",
             hint="Update or delete the stale SchemaOverride row.",
         )

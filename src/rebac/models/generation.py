@@ -8,13 +8,19 @@ from django.db.transaction import Atomic
 
 
 def schema_write_atomic(using: str) -> Atomic:
-    # SQLite's manually managed transactions begin at the first write. An
-    # earlier SAVEPOINT/RELEASE could commit that write independently. Retain
-    # normal nested savepoints when Django owns the outer transaction.
     connection = connections[using]
-    return transaction.atomic(
-        using=using, savepoint=connection.in_atomic_block and connection.commit_on_exit
-    )
+    if (
+        connection.vendor == "sqlite"
+        and not connection.get_autocommit()
+        and not connection.in_atomic_block
+    ):
+        # Start SQLite's manual transaction before SAVEPOINT: otherwise RELEASE
+        # could commit it independently. Even an empty UPDATE starts the physical
+        # transaction, without creating a generation row outside our savepoint.
+        SchemaGeneration.objects.using(using).filter(pk=1).update(revision=models.F("revision"))
+    # A refusal must unwind our savepoint, not mark a caller's manual transaction
+    # for rollback. Django's atomic() also creates that savepoint with autocommit off.
+    return transaction.atomic(using=using)
 
 
 class SchemaGenerationManager(models.Manager["SchemaGeneration"]):

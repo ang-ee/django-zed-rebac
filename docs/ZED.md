@@ -834,9 +834,16 @@ When replacing per-type relations, `permission_sources()` reports the single
 relation and arrow. Stored overrides naming retired relations stop narrowing
 (`rebac.W010`); `rebac sync --check` lists overrides the pending source policy
 newly strands, then rolls its writes back. It requires a writable primary.
-Plain sync refuses new `tighten`, `disable` or `recaveat` strandings;
-`--allow-stale-overrides` explicitly confirms that loss. Already-stale and expired
-overrides never block a sync that strands nothing new.
+The shared policy-write owner refuses removal of previously present names reached
+by active `tighten`, `disable` or `recaveat` overrides, following named permissions
+and arrows transitively. `--allow-stale-overrides` explicitly confirms that loss.
+Already missing names and expired overrides do not block. Creating an active override or reactivating
+one requires its target row and all local names to exist. Missing arrow
+targets contribute nothing on those types; the other arms keep restricting and
+do not produce W010. Adding a subject type without the target is allowed.
+The guard also covers `schema_changes()` and owned ORM writes. Raw SQL,
+historical/unowned queryset deletion and fixture paths bypassing the owner are
+outside it; see the policy-write contract in ARCHITECTURE.
 Review and replace them before retiring names. Upgrade all processes before
 publishing a marker: 0.42.x and earlier refuse any stored `"generic"` key, even on
 a single-type relation, failing the whole schema load and every read. Backing projection

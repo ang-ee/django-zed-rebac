@@ -10,11 +10,25 @@ from django.apps import apps
 from django.core import checks
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection, connections
+from django.db import connection, connections, models, transaction
 
-from rebac import ObjectRef, RelationshipTuple, SubjectRef, backend, write_relationships
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    SubjectRef,
+    backend,
+    schema_changes,
+    write_relationships,
+)
 from rebac.backends import reset_backend
-from rebac.models import PackageManagedRecord, SchemaCaveat, SchemaOverride, SchemaPermission
+from rebac.errors import SchemaError
+from rebac.models import (
+    PackageManagedRecord,
+    SchemaCaveat,
+    SchemaOverride,
+    SchemaPermission,
+    SchemaRelation,
+)
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -187,18 +201,15 @@ def test_cross_type_target_rename_refuses_and_rolls_back(monkeypatch, tmp_path):
         with pytest.raises(CommandError, match="newly strand restrictive") as exc:
             call_command("rebac", "sync", stdout=out, stderr=out, **options)
         reasons.append(str(exc.value))
-        assert f"rebac.W010: Override {override.pk} (disable)" in out.getvalue()
+        assert f"{override.pk}: spec/folder#is_blocked" in str(exc.value)
+        assert "rebac.W010: Override" not in out.getvalue()
         assert "Sync complete." not in out.getvalue()
         assert stored_state() == before
         assert not allowed()
     assert len(set(reasons)) == 1
     sync(allow_stale_overrides=True)
     assert allowed()
-    assert any(
-        str(override.pk) in issue.msg
-        for issue in checks.run_checks(tags=["rebac"])
-        if issue.id == "rebac.W010"
-    )
+    assert not any(issue.id == "rebac.W010" for issue in checks.run_checks(tags=["rebac"]))
 
 
 def test_already_stale_overrides_never_block_provisioning(monkeypatch, tmp_path):
@@ -386,4 +397,262 @@ def test_sync_savepoint_stays_inside_manually_managed_transaction(monkeypatch, t
         transaction.rollback()
     finally:
         transaction.set_autocommit(True)
+    assert stored_state() == before
+
+
+def arrow_policy(*, partial=True, named=False):
+    subjects = "spec/folder | spec/project" if partial else "spec/folder"
+    names = (
+        "permission indirect = parent->is_blocked permission parent_blocked = indirect"
+        if named
+        else ""
+    )
+    return f"""
+        definition auth/user {{}}
+        definition spec/folder {{
+            relation blocked: auth/user
+            permission is_blocked = blocked
+        }}
+        definition spec/project {{ relation member: auth/user }}
+        definition spec/doc {{
+            relation viewer: auth/user
+            relation parent: {subjects}
+            permission read = viewer
+            {names}
+        }}
+    """
+
+
+def restrict_parent(kind="disable", *, named=False):
+    target = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="read")
+    row = SchemaOverride.objects.create(
+        kind=kind,
+        target=target,
+        expression="parent_blocked" if named else "parent->is_blocked",
+        reason="restrict through parent",
+    )
+    facts = [
+        RelationshipTuple(ObjectRef("spec/doc", "1"), "viewer", U),
+        RelationshipTuple(ObjectRef("spec/doc", "1"), "parent", SubjectRef.of("spec/folder", "1")),
+    ]
+    if kind == "disable":
+        facts.append(RelationshipTuple(ObjectRef("spec/folder", "1"), "blocked", U))
+    write_relationships(facts)
+    return row
+
+
+@pytest.mark.parametrize("kind", ["disable", "tighten"])
+def test_partial_arrow_override_keeps_resolving_restrictions(monkeypatch, tmp_path, kind):
+    sources(monkeypatch, tmp_path, spec_app=arrow_policy())
+    sync()
+    restrict_parent(kind)
+    assert not allowed()
+    assert not any(issue.id == "rebac.W010" for issue in checks.run_checks(tags=["rebac"]))
+    # Missing targets are empty, not an excuse to drop the whole override.
+    write_relationships(
+        [
+            RelationshipTuple(ObjectRef("spec/doc", "2"), "viewer", U),
+            RelationshipTuple(
+                ObjectRef("spec/doc", "2"), "parent", SubjectRef.of("spec/project", "1")
+            ),
+        ]
+    )
+    assert backend().check_access(
+        subject=U, action="read", resource=ObjectRef("spec/doc", "2")
+    ).allowed == (kind == "disable")
+
+
+def test_adding_missing_arrow_type_is_not_a_stranding(monkeypatch, tmp_path):
+    paths = sources(monkeypatch, tmp_path, spec_app=arrow_policy(partial=False))
+    sync()
+    restrict_parent()
+    assert not allowed()
+    paths["spec_app"].write_text(arrow_policy())
+    before = stored_state()
+    with pytest.raises(CommandError, match="Schema drift"):
+        sync(check=True)
+    assert stored_state() == before
+    assert "rebac.W010" not in sync()
+    assert not allowed()
+
+
+def test_named_permission_reach_refuses_target_rename(monkeypatch, tmp_path):
+    text = arrow_policy(named=True)
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    override = restrict_parent(named=True)
+    assert not allowed()
+    paths["spec_app"].write_text(text.replace("permission is_blocked", "permission blocked_now"))
+    before = stored_state()
+    for options in ({"check": True}, {}, {"prune_stale": True, "yes": True}):
+        out = StringIO()
+        with pytest.raises(CommandError, match=f"{override.pk}: spec/folder#is_blocked"):
+            call_command("rebac", "sync", stdout=out, stderr=out, **options)
+        assert "rebac.W010" not in out.getvalue()
+        assert stored_state() == before
+        assert not allowed()
+    sync(allow_stale_overrides=True)
+    assert allowed()
+    sync(prune_stale=True, yes=True)
+
+
+def test_corrupt_backing_repair_keeps_existing_stale_history(monkeypatch, tmp_path):
+    text = "definition auth/user {}\n" + DOC
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    target = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="read")
+    SchemaOverride.objects.create(
+        kind="disable", target=target, expression="blocked", reason="deny"
+    )
+    paths["spec_app"].write_text(text.replace("    relation blocked: auth/user\n", ""))
+    sync(allow_stale_overrides=True)
+    # Emulate corrupt historical data through Django's plain, unowned queryset.
+    models.QuerySet(model=SchemaRelation, using="default").filter(name="viewer").update(
+        backing={"bogus": 1}
+    )
+    before = stored_state()
+    with pytest.raises(CommandError, match="Schema drift"):
+        sync(check=True, force_overwrite=True, prune_stale=True)
+    assert stored_state() == before
+    out = sync(force_overwrite=True, prune_stale=True, yes=True)
+    assert "Already-stale overrides before sync: 1." in out
+    assert "rebac.W010: Override" not in out
+    assert SchemaRelation.objects.get(name="viewer").backing is None
+
+
+def test_already_stale_override_cannot_lose_another_present_name(monkeypatch, tmp_path):
+    text = "definition auth/user {}\n" + DOC
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    target = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="read")
+    override = SchemaOverride.objects.create(
+        kind="disable", target=target, expression="blocked", reason="deny"
+    )
+    paths["spec_app"].write_text(text.replace("    relation blocked: auth/user\n", ""))
+    sync(allow_stale_overrides=True)
+    paths["spec_app"].write_text(text.replace("    permission read = viewer\n", ""))
+    before = stored_state()
+    for options in ({"check": True}, {}):
+        with pytest.raises(CommandError, match=f"{override.pk}: spec/doc#read"):
+            sync(**options)
+        assert stored_state() == before
+    sync(allow_stale_overrides=True)
+    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    assert len(warnings) == 1 and "missing target row" in warnings[0].msg
+
+
+@pytest.mark.parametrize("writer", ["queryset", "save", "group"])
+def test_policy_owner_guards_transitive_restriction_reach(monkeypatch, tmp_path, writer):
+    sources(monkeypatch, tmp_path, spec_app=arrow_policy(named=True))
+    sync()
+    override = restrict_parent(named=True)
+    before = stored_state()
+    with pytest.raises(SchemaError, match=f"{override.pk}: spec/folder#is_blocked"):
+        row = SchemaPermission.objects.get(
+            definition__resource_type="spec/folder", name="is_blocked"
+        )
+        if writer == "queryset":
+            SchemaPermission.objects.filter(pk=row.pk).delete()
+        elif writer == "save":
+            row.name = "blocked_now"
+            row.save()
+        else:
+            with schema_changes():
+                SchemaPermission.objects.filter(pk=row.pk).update(name="blocked_now")
+    assert stored_state() == before
+    assert not allowed()
+    # A grouped repair may temporarily remove a reached name, then restore it.
+    with schema_changes():
+        relation = SchemaRelation.objects.get(
+            definition__resource_type="spec/folder", name="blocked"
+        )
+        definition = relation.definition
+        relation.delete()
+        SchemaRelation.objects.create(
+            definition=definition, name="blocked", allowed_subjects=[{"type": "auth/user"}]
+        )
+    assert not allowed()
+
+
+@pytest.mark.parametrize("operation", ["check", "refusal", "owner_refusal"])
+def test_trial_leaves_manual_transaction_usable(monkeypatch, tmp_path, operation):
+    paths = sources(monkeypatch, tmp_path, spec_app=arrow_policy(named=True))
+    sync()
+    restrict_parent(named=True)
+    before = stored_state()
+    if operation == "check":
+        paths["spec_app"].write_text(
+            arrow_policy(named=True).replace("read = viewer", "read = viewer + viewer")
+        )
+    else:
+        paths["spec_app"].write_text(
+            arrow_policy(named=True).replace("permission is_blocked", "permission blocked_now")
+        )
+    transaction.set_autocommit(False)
+    try:
+        # Begin the caller's physical transaction with a plain Django INSERT,
+        # before any API opens a savepoint (SQLite otherwise defers BEGIN).
+        user_model = apps.get_model("auth", "User")
+        caller = user_model.objects.create(username="manual-transaction")
+        write_relationships([RelationshipTuple(ObjectRef("spec/doc", "99"), "viewer", U)])
+        caller_state = stored_state()
+        with pytest.raises(SchemaError if operation == "owner_refusal" else CommandError):
+            if operation == "owner_refusal":
+                SchemaPermission.objects.filter(
+                    definition__resource_type="spec/folder", name="is_blocked"
+                ).delete()
+            else:
+                sync(check=operation == "check")
+        assert stored_state() == caller_state  # Also proves queries remain usable.
+        assert (
+            backend()
+            .check_access(subject=U, action="read", resource=ObjectRef("spec/doc", "99"))
+            .allowed
+        )
+    finally:
+        transaction.rollback()
+        transaction.set_autocommit(True)
+    assert stored_state() == before
+    assert not user_model.objects.filter(pk=caller.pk).exists()
+
+
+@pytest.mark.parametrize("missing", ["target", "local"])
+@pytest.mark.parametrize("writer", ["create", "save", "update", "bulk_create", "bulk_update"])
+def test_override_activation_uses_loader_applicability(monkeypatch, tmp_path, missing, writer):
+    text = "definition auth/user {}\n" + DOC
+    paths = sources(monkeypatch, tmp_path, spec_app=text)
+    sync()
+    target = SchemaPermission.objects.get(definition__resource_type="spec/doc", name="read")
+    expired = SchemaOverride.objects.create(
+        kind="disable",
+        target=target,
+        expression="blocked",
+        reason="deny",
+        expires_at=datetime(2000, 1, 1, tzinfo=UTC),
+    )
+    remove = (
+        "    permission read = viewer\n"
+        if missing == "target"
+        else "    relation blocked: auth/user\n"
+    )
+    paths["spec_app"].write_text(text.replace(remove, ""))
+    sync()
+    before = stored_state()
+    with pytest.raises(SchemaError, match=r"missing target row|undefined"):
+        if writer == "create":
+            SchemaOverride.objects.create(
+                kind="tighten", target=target, expression="blocked", reason="deny"
+            )
+        elif writer == "bulk_create":
+            SchemaOverride.objects.bulk_create(
+                [SchemaOverride(kind="disable", target=target, expression="blocked", reason="deny")]
+            )
+        elif writer == "update":
+            SchemaOverride.objects.filter(pk=expired.pk).update(expires_at=None)
+        else:
+            expired.expires_at = None
+            if writer == "bulk_update":
+                SchemaOverride.objects.bulk_update([expired], ["expires_at"])
+            else:
+                expired.save()
     assert stored_state() == before

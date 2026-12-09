@@ -27,35 +27,28 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Changed
 
-- Sync executes its actual write in a savepoint under the policy lock and uses
-  the loader's stale-override rule before and after. Only new active strandings
-  count: missing target rows, local references and cross-type arrow targets.
-  `tighten`, `disable` and `recaveat` require `--allow-stale-overrides`.
-  Already-stale restrictions no longer make later syncs fail; expired overrides
-  never block. `--prune-stale --yes` succeeds when it strands nothing new.
-- Script-visible sync changes: apply and `--check` both exit non-zero for new
-  restrictive strandings without the flag, with the same refusal reason.
-  `--check` still exits non-zero on drift and zero otherwise. Stderr W010 lines
-  now name only newly stranded overrides (`rebac.W010: Override N (kind) would
-  lose its target or an expression reference.`). A single stdout line,
-  `Already-stale overrides before sync: N.`, replaces per-row messages for
-  existing strandings. Check prints the real apply row messages (`~ updated`,
-  `- pruned`, and relationship retirement counts), then rolls back, instead of
-  the old dry-run `(declaration changed; sync applies)` / `(no longer declared;
-  sync prunes)` / `--prune-stale retires` messages. Refusals say `Sync would newly
-  strand restrictive override(s) N; all changes rolled back. Update them first
-  or explicitly confirm with --allow-stale-overrides.` `Sync complete.` is
-  printed only after acceptance; successful checks retain `OK — no drift.`.
-  Ownership-only transfers still count as drift, but check no longer prints
-  the old `! drift: stale managed row ... (--prune-stale transfers to OWNER)`
-  line: it uses apply's source-section output. The `--check` help now says
-  `CI gate: apply and roll back to detect drift/refusals; needs a writable primary.`
-- `sync --check` needs a writable primary and apply's write privileges. It rolls
-  back schema, relationships, ownership, audits and generation changes. On a
-  PostgreSQL read-only connection, expect `cannot execute SELECT FOR UPDATE in
-  a read-only transaction`; hot standbys are unsupported, and insufficient table privileges report
-  `permission denied`. A missing generation row is created under the transaction
-  to serialize writers and is rolled back by check.
+- The loader ignores overrides only for a missing target row or local expression
+  name (`rebac.W010`). Partial arrows keep restricting on subject types where
+  their targets resolve; other arms are empty. Creating an active override or
+  re-activating an unapplicable one now refuses with `SchemaError`.
+- The shared policy-write owner guards active `tighten`, `disable` and `recaveat`
+  reach through named permissions and arrows. Removing a previously present name
+  refuses, keyed by override/type/name; already missing names and expired rows
+  do not block repairs. Adding an arrow subject type without the target is safe.
+  Reach uses stored metadata even if an unrelated backing cannot load.
+- Sync passes `--allow-stale-overrides` to that owner, replacing its command-local
+  comparison. Check and apply have the same refusal, naming each lost reach name.
+  W010 lines identify only newly unapplicable rows; stdout still counts
+  `Already-stale overrides before sync: N.`. Check prints real apply row messages,
+  rolls back and exits non-zero on drift/refusal; acceptance retains
+  `OK — no drift.` / `Sync complete.`. `--prune-stale --yes` needs no repeated
+  confirmation unless another previously present reached name is removed.
+- Check and refusals roll back schema, relationships, ownership, audits and
+  generation changes, including a newly created lock row. Caller-managed
+  transactions retain earlier writes and remain usable. Check requires a writable
+  primary and apply's privileges. Owned ORM writes and `schema_changes()` share
+  the guard; raw SQL, historical/unowned queryset deletion and fixture paths
+  bypassing the owner are outside it.
 - Package moves under `--force-overwrite` preserve and transfer permission and
   caveat rows, as `--prune-stale` does, retaining override targets.
 - W023 and W024 share one installed-source traversal. W024's object prefix and

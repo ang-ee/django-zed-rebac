@@ -1305,17 +1305,32 @@ effective_expr = (baseline_expr + extends) AND tightens
                                  with caveats merged from recaveats
 ```
 
-Every relation or permission newly named by an override expression must already
-exist in the target definition. Composition and override writes reject newly
-introduced undefined names with `SchemaError`, including undefined arrow
-sources. A pre-existing undefined reference in the baseline remains a baseline
-error; composition does not add a second failure for it.
-An active stored override with a missing target row or expression reference is
-ignored during loading, and `rebac.W010` identifies the stale row. This includes
-an arrow target missing on any allowed subject type; ordinary baseline arrows
-still use SpiceDB’s empty-arm rule. Loader, system check and sync share this
-classification. Other valid overrides continue to apply; operators should update
-or delete the stale row. Expired overrides are not reported or counted by sync.
+An override is applicable when its target row exists and every name local to
+its own expression exists in the target definition (including arrow sources).
+Creating an active override, or re-activating one, with a missing target or local name raises
+`SchemaError`. The loader ignores such stored overrides and `rebac.W010` names
+them. An arrow target missing on some or all subject types does **not** make an
+override unapplicable: each missing arm contributes nothing, as in SpiceDB.
+Partial restrictions keep applying on the types where their arrows resolve.
+
+The policy-write owner separately protects active `tighten`, `disable` and
+`recaveat` restrictions. Under the generation lock it records each override's
+present target and the names its expression reaches, transitively through named
+permissions and arrows on every subject type. Removing a previously present
+name refuses with `SchemaError`, keyed by `(override id, type, name)`. Already
+missing names and expired restrictions do not block repairs; adding a subject
+type without an arrow target does not lose an existing name. Reach is read from
+stored name/expression metadata, independently of backing validation, so an
+unrelated corrupt backing cannot erase the before-state.
+
+This guard covers `schema_changes()` and the model and queryset writers that
+enter the policy owner, including shell and data-migration calls. Sync passes
+`--allow-stale-overrides` as explicit confirmation to that same owner. Other
+callers can update the restriction before changing the baseline, or remove it
+in their grouped write. Writes bypassing the owner remain outside this guarantee: raw SQL, `QuerySet.delete()`
+on historical/unowned schema querysets, and `loaddata` paths that bypass the
+owner. Ordinary schema-model queryset deletion does enter the owner and is
+guarded. Fixture loads still require a valid effective policy before serving.
 
 #### Effective schema loading and generation
 
@@ -1840,7 +1855,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
-| `rebac.W010` | Warning | An active stored override has a missing target row, local reference or cross-type arrow target; that override is ignored until updated or deleted. Sync reports only newly stranded rows and a count of existing strandings. |
+| `rebac.W010` | Warning | An active stored override has a missing target row or local expression reference and is ignored until repaired. Missing arrow targets use empty-arm semantics, not W010. Sync reports newly unapplicable rows and a count of existing ones. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
@@ -3823,7 +3838,11 @@ when the owner started is being repaired and is not validated again. Existing
 built-in collisions do not waive compilation or admit new collisions. Whether the
 policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
-repaired while it disagrees with the models.
+repaired while it disagrees with the models. The separate restriction-reach guard
+always runs, even during such repairs: previously present names reached by active
+restrictive overrides cannot disappear without confirmation (see SchemaOverride).
+A refusal rolls back the owner's savepoint and leaves a caller's outer transaction
+usable.
 
 **What a gate locks, and what it does not.** One gate takes a lock: the gate
 on a column the policy reads locks the rows whose stored values it compares
@@ -5405,27 +5424,31 @@ For each AppConfig that declares rebac_schema:
 
 A deployment that runs plain `rebac sync` receives every changed declaration
 on rows nobody edited. Both apply and `--check` execute the same write inside a
-savepoint under the policy lock. The loader's stale-override rule is evaluated
-before and after that write: missing target rows, local expression references,
-and arrow targets on any subject type make an active override stale. Expired
-overrides do not count. Only strandings added by this sync are refused.
+savepoint under the policy lock. The policy owner compares restrictive reach
+before and after that write; sync has no separate prediction or stranding rule.
 
-Each newly stranded override is reported on stderr as
-`rebac.W010: Override N (kind) would lose its target or an expression reference.`
+Each newly unapplicable override is reported on stderr as
+`rebac.W010: Override N (kind) would lose its target or a local expression reference.`
 One stdout summary, `Already-stale overrides before sync: N.`, counts existing
-strandings without refusing them. A newly stranded `tighten`, `disable` or
-`recaveat` requires `--allow-stale-overrides`; neither `--yes` nor
-`--force-overwrite` alone confirms that loss. The flag leaves the override stored
-but ineffective. Update or delete it separately. Later syncs that strand nothing
-new, including `--prune-stale --yes`, succeed without repeating the flag.
+unapplicable rows. Removing a previously present name reached by an active
+`tighten`, `disable` or `recaveat` requires `--allow-stale-overrides`; neither
+`--yes` nor `--force-overwrite` confirms that loss. The refusal names each override
+and lost `type#name`, including names behind named permissions. Arrow-target loss
+alone is not W010: the override remains applicable, with the missing arm empty.
+The flag acknowledges that loss; it does not delete the override. Later syncs
+that remove no further reached names, including `--prune-stale --yes`, succeed
+without repeating the flag. An already-stale override can still lose another
+previously present name, which requires fresh confirmation.
 
-`--check` rolls back the savepoint and the outer transaction, including schema,
-relationship, ownership, audit and generation changes. A refusal also rolls
-back; an accepted apply commits. Check uses the apply row messages (`~ updated`,
-`- pruned`, and retirement counts) for changes it rolls back. It exits non-zero
-when the apply would refuse, with the same reason, or when drift exists; otherwise
-it prints `OK — no drift.` and succeeds. Apply prints `Sync complete.` only after
-acceptance. No success line is printed for a refusal.
+`--check` and refusals roll back schema, relationship, ownership, audit and
+generation changes, including creation of a missing generation row. Inside a
+caller's `atomic()` or manually managed transaction, only the command's own
+savepoint is rolled back: earlier writes remain and the transaction stays usable.
+An accepted apply commits only its own transaction. Check uses the apply row
+messages (`~ updated`, `- pruned`, and retirement counts) for changes it rolls
+back. It exits non-zero when apply would refuse, with the same reason, or when
+drift exists; otherwise it prints `OK — no drift.` and succeeds. Apply prints
+`Sync complete.` only after acceptance.
 
 This transactional check requires a **writable primary connection**, with the
 same write privileges as apply. PostgreSQL read-only transactions

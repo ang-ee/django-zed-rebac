@@ -837,9 +837,9 @@ class Command(BaseCommand):
         from django.db import router, transaction
 
         from ...backends import reset_backend
-        from ...composition import stored_stale_overrides
-        from ...models import SchemaDefinition, SchemaOverride
+        from ...models import SchemaDefinition
         from ...models.generation import SchemaGeneration, schema_write_atomic
+        from ...models.policy_reach import PolicyWriteReport
         from ...models.schema_write import schema_index_write
 
         check_only = options["check"]
@@ -885,18 +885,20 @@ class Command(BaseCommand):
         )
 
         alias = options.get("database") or router.db_for_write(SchemaDefinition)
+        report = PolicyWriteReport()
         try:
             with schema_write_atomic(alias):
                 # This also creates the row when fixtures loaded policy without it.
                 # Hold this lock outside the trial savepoint until acceptance/rollback.
                 SchemaGeneration.objects.lock(alias)
-                try:
-                    before = {row.pk for row in stored_stale_overrides(alias)}
-                except SchemaError:
-                    before = set()  # A refused baseline is being repaired; assume no prior loss.
-                self.stdout.write(f"Already-stale overrides before sync: {len(before)}.")
                 with transaction.atomic(using=alias):
-                    with schema_index_write(alias, audit_target="rebac sync", publish=True):
+                    with schema_index_write(
+                        alias,
+                        audit_target="rebac sync",
+                        publish=True,
+                        allow_stale_overrides=options["allow_stale_overrides"],
+                        report=report,
+                    ):
                         drift = self._apply_schema_sources(
                             sources,
                             force=force,
@@ -905,40 +907,26 @@ class Command(BaseCommand):
                             only_package=only_package,
                             source_owners=source_owners,
                         )
-                        newly_stale = [
-                            row for row in stored_stale_overrides(alias) if row.pk not in before
-                        ]
-                        for row in newly_stale:
-                            self.stderr.write(
-                                self.style.WARNING(
-                                    f"rebac.W010: Override {row.pk} ({row.kind}) would lose its target "
-                                    "or an expression reference."
-                                )
-                            )
-                        restrictive = [
-                            row
-                            for row in newly_stale
-                            if row.kind
-                            in (
-                                SchemaOverride.KIND_TIGHTEN,
-                                SchemaOverride.KIND_DISABLE,
-                                SchemaOverride.KIND_RECAVEAT,
-                            )
-                        ]
-                        if restrictive and not options["allow_stale_overrides"]:
-                            ids = ", ".join(str(row.pk) for row in restrictive)
-                            raise CommandError(
-                                f"Sync would newly strand restrictive override(s) {ids}; "
-                                "all changes rolled back. Update them first or explicitly "
-                                "confirm with --allow-stale-overrides."
-                            )
                     # Validation and audit use the real resulting state before rollback.
                     if check_only:
                         transaction.set_rollback(True, using=alias)
                 if check_only:
                     # Include a missing lock row's creation in check's rollback.
                     transaction.set_rollback(True, using=alias)
+        except SchemaError as exc:
+            if report.lost:
+                raise CommandError(str(exc)) from exc
+            raise
         finally:
+            if report.before_stale is not None:
+                self.stdout.write(f"Already-stale overrides before sync: {report.before_stale}.")
+            for row in report.newly_stale:
+                self.stderr.write(
+                    self.style.WARNING(
+                        f"rebac.W010: Override {row.pk} ({row.kind}) would lose its target "
+                        "or a local expression reference."
+                    )
+                )
             reset_backend()  # A trial write may have invalidated/read process caches.
         if check_only:
             if drift:

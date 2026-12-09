@@ -41,7 +41,7 @@ from .schema.ast import (
     PermRef,
     Schema,
 )
-from .schema.parser import missing_arrow_targets, parse_permission_expression, reference_issues
+from .schema.parser import parse_permission_expression, reference_issues
 
 if TYPE_CHECKING:
     from .models import SchemaOverride
@@ -156,7 +156,7 @@ def compose_tagged(baseline: Schema, overrides: Iterable[SchemaOverride]) -> Tag
 def split_stale_overrides(
     baseline: Schema, overrides: list[SchemaOverride]
 ) -> tuple[list[SchemaOverride], list[SchemaOverride]]:
-    """Ignore stored arms whose names disappeared from the current baseline."""
+    """Ignore only missing targets or local names; partial arrows still apply."""
     groups, caveats = _group_overrides(overrides)
     grouped = {id(row) for rows in (*groups.values(), *caveats.values()) for row in rows}
     # The loader drops dangling/unknown targets too: they are stranded, not valid.
@@ -174,14 +174,12 @@ def split_stale_overrides(
                 tuple(
                     Permission(
                         perm.name,
-                        expression if perm.name == permission_name else perm.expression,
+                        expression if perm.name == permission_name else PermNil(),
                     )
                     for perm in definition.permissions
                 ),
             )
-            before = Counter(reference_issues(Schema(definitions=[definition])))
-            after = Counter(reference_issues(Schema(definitions=[candidate])))
-            if after - before or missing_arrow_targets(baseline, definition, expression):
+            if reference_issues(Schema(definitions=[candidate])):
                 stale.add(id(row))
     for name, rows in caveats.items():
         if baseline.get_caveat(name) is None:
@@ -193,23 +191,12 @@ def split_stale_overrides(
 
 
 def stored_stale_overrides(using: str) -> list[SchemaOverride]:
-    """Active stored strandings, using exactly the loader's baseline and rule."""
-    from django.db.models import Q
+    """Active unapplicable rows, even when unrelated policy metadata is corrupt."""
     from django.utils import timezone
 
-    from .backends.local import LocalBackend
-    from .models import SchemaOverride
+    from .models.policy_reach import PolicyState
 
-    rows = list(
-        SchemaOverride.objects.using(using)
-        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
-        .select_related("target_ct")
-        .order_by("pk")
-    )
-    if not rows:
-        return []
-    baseline, _ = LocalBackend()._load_schema_from_db(using, overrides=())
-    return split_stale_overrides(baseline, rows)[1]
+    return PolicyState.read(using, at=timezone.now()).stale
 
 
 def recaveat_targets(overrides: Iterable[SchemaOverride]) -> frozenset[str]:
