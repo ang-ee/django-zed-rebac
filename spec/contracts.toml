@@ -5578,7 +5578,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.shared-subscopes]
-statement = "On PostgreSQL, a row-independent nonrecursive permission target or fixed-target check referenced more than once in one compiled statement has one MATERIALIZED id-set definition; single-use candidates remain inline. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
+statement = "On PostgreSQL, row-independent nonrecursive fixed-target checks are lifted into id sets. Equal SQL and parameters share one definition, with the model-candidate conversion's materialization choice also part of its identity, as field-arrow target sets already did. Multiply referenced sets retain a named definition with the planner's default; ordinary single-use sets remain inline. Only model-candidate conversions request MATERIALIZED. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
 source = "docs/ARCHITECTURE.md § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"

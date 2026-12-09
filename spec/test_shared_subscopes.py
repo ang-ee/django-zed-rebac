@@ -33,8 +33,16 @@ def observed(permission, actor):
     return set(map(str, result)), captured[-1]["sql"]
 
 
-def materialized_sets(sql):
-    return re.findall(r'"(_*rebac_ids_[0-9a-f]+)" AS MATERIALIZED \(', sql)
+def fixed_target_sets(sql):
+    return re.findall(
+        r'"(_*rebac_ids_[0-9a-f]+)" AS (?:MATERIALIZED )?'
+        r'\(SELECT 1 AS "[^"]+" FROM "rebac_relationship(?:registry)?"',
+        sql,
+    )
+
+
+def references(sql, name):
+    return len(re.findall(rf'\b(?:FROM|JOIN) "{re.escape(name)}"(?!\.)', sql))
 
 
 @pytest.mark.contract("COST.shared-subscopes", "SEM.field-forward", "SEM.intersection")
@@ -84,12 +92,13 @@ def test_permission_target_is_defined_once(oracle_channel, uses, mixed_sides):
             # shared only with multiple uses, beside W3's converted tuple set.
             assert sql.count('FROM "spec_app_folder"') == 1
             sets = re.findall(
-                r'"(_*rebac_ids_[0-9a-f]+)" AS MATERIALIZED \(SELECT [^)]*FROM "spec_app_folder"',
+                r'"(_*rebac_ids_[0-9a-f]+)" AS (?:MATERIALIZED )?'
+                r'\(SELECT [^)]*FROM "spec_app_folder"',
                 sql,
             )
             assert len(sets) == (1 if uses > 1 else 0)
             if uses > 1:
-                assert any(sql.count(f'FROM "{name}"') == uses for name in sets)
+                assert references(sql, sets[0]) == uses
 
 
 def fixed_world():
@@ -150,7 +159,10 @@ def test_fixed_target_keeps_bounds_and_tuple_only_identity(oracle_channel):
                 ):
                     # A constant target has no native identity projection, so
                     # this names only the new shared Boolean scope, if any.
-                    assert len(materialized_sets(sql)) == (permission == "read")
+                    sets = fixed_target_sets(sql)
+                    assert len(sets) == (permission == "read")
+                    if sets:
+                        assert references(sql, sets[0]) == 2
                     assert (
                         sql.count('FROM "rebac_relationship"')
                         + sql.count('FROM "rebac_relationshipregistry"')
@@ -219,15 +231,27 @@ def test_one_statement_never_reuses_another_actors_bound_scope(oracle_channel, f
                 (3, False, False),
             ]
             if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
-                assert len(materialized_sets(captured[-1]["sql"])) == (
-                    2 if first_action == "read" else 1
+                sql = captured[-1]["sql"]
+                # Different parameter bindings still need separate bodies. A
+                # nested shadow can retain the outer single-use definition.
+                assert (
+                    sql.count('FROM "rebac_relationship"')
+                    + sql.count('FROM "rebac_relationshipregistry"')
+                    == 2
                 )
+                sets = fixed_target_sets(sql)
+                if first_action == "read":
+                    assert len(sets) == 2
+                    assert sum(references(sql, name) for name in set(sets)) == 4
+                else:
+                    assert 1 <= len(sets) <= 2
+                    assert sum(references(sql, name) for name in set(sets)) == len(sets) + 1
         assert oracle.resources(subject("auth/user:1"), "read", "spec/doc") == set()
         assert oracle.resources(subject("auth/user:2"), "read", "spec/doc") == {"1", "2"}
 
 
 @pytest.mark.contract("COST.shared-subscopes", "SEM.wildcard-concrete")
-def test_actor_independent_target_still_keeps_actor_bindings_separate(oracle_channel):
+def test_actor_independent_target_shares_equal_bindings(oracle_channel):
     original = fixed_world()
     scenario = replace(
         original,
@@ -260,7 +284,11 @@ def test_actor_independent_target_still_keeps_actor_bindings_separate(oracle_cha
         for id_ in ("1", "2"):
             assert oracle.resources(subject(f"auth/user:{id_}"), "read", "spec/doc") == {"1", "2"}
         if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
-            assert len(materialized_sets(captured[-1]["sql"])) == 2
+            sql = captured[-1]["sql"]
+            sets = fixed_target_sets(sql)
+            assert len(sets) == 1
+            # Both annotations also share the enclosing permission set.
+            assert references(sql, sets[0]) == 2
 
 
 @pytest.mark.contract(
@@ -293,3 +321,57 @@ def test_shared_target_keeps_each_source_override_deadline(oracle_channel, tmp_p
             assert (
                 actual == oracle.resources(subject("auth/user:2"), action, "spec/doc") == expected
             )
+
+
+@pytest.mark.contract("COST.shared-subscopes", "SEM.field-forward", "SEM.exclusion")
+def test_target_at_both_polarities_is_one_definition(oracle_channel):
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/folder {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition spec/doc {
+            relation folder: spec/folder // rebac:field=folder
+            relation mask: auth/user
+            relation viewer: auth/user
+            relation blocked: auth/user
+            permission both = (mask & folder->read) + (viewer - (blocked - folder->read))
+        }
+        """,
+        [
+            edge("spec/folder:1#viewer@auth/user:1"),
+            edge("spec/doc:1#mask@auth/user:1"),
+            edge("spec/doc:2#viewer@auth/user:1"),
+            edge("spec/doc:3#viewer@auth/user:1"),
+            edge("spec/doc:2#blocked@auth/user:1"),
+            edge("spec/doc:3#blocked@auth/user:1"),
+        ],
+        [
+            Row("spec/folder", "1"),
+            Row("spec/folder", "2"),
+            Row("spec/doc", "1", folder="1"),
+            Row("spec/doc", "2", folder="1"),
+            Row("spec/doc", "3", folder="2"),
+        ],
+        projected=[
+            edge("spec/doc:1#folder@spec/folder:1"),
+            edge("spec/doc:2#folder@spec/folder:1"),
+            edge("spec/doc:3#folder@spec/folder:2"),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), library.observation_scope():
+        actual, sql = observed("both", SubjectRef.of("auth/user", "1"))
+        assert actual == oracle.resources(subject("auth/user:1"), "both", "spec/doc") == {"1", "2"}
+        if connection.vendor == "postgresql" and not app_settings.REBAC_ROW_SCOPE:
+            assert sql.count('FROM "spec_app_folder"') == 1
+            sets = re.findall(
+                r'"(_*rebac_ids_[0-9a-f]+)" AS (?:MATERIALIZED )?'
+                r'\(SELECT [^)]*FROM "spec_app_folder"',
+                sql,
+            )
+            assert len(sets) == 1
+            assert references(sql, sets[0]) == 2

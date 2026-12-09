@@ -42,7 +42,6 @@ from django_cte.query import CTECompiler, _ignore_with_col_aliases
 
 from .. import clock as application_clock
 from ..errors import SchemaError
-from ..types import SubjectRef
 
 type SQL = tuple[str, tuple[Any, ...]]
 
@@ -147,10 +146,6 @@ class Definition:
     template: bytes
     materialized: bool | None = None
     independent: bool = False
-    shared: bool = False
-    # Wildcard bodies can omit the actor from their SQL parameters entirely.
-    # Keep that binding explicit without changing the reusable SQL template.
-    actor: SubjectRef | None = None
 
 
 class _CompiledQuery(Query):
@@ -187,13 +182,7 @@ def assemble(
     if not body[0]:
         return body
     if definitions and connection.vendor == "postgresql":
-        statement = _current.get()
-        body, definitions = _single_use(
-            body,
-            definitions,
-            connection.ops.quote_name,
-            statement.local_bindings if statement is not None else {},
-        )
+        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
     if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
@@ -330,68 +319,35 @@ def _reference_counts(texts: tuple[_Text, ...]) -> tuple[int, ...] | None:
             if match[2]:
                 counts[sets[match[2]]] += 1
             elif match[4] and not match[5]:
-                # An unprotected nested WITH owns another binding of this name.
+                # A nested WITH owns another binding of this name.
                 return None
     return tuple(counts)
 
 
 def _single_use(
-    body: SQL,
-    definitions: tuple[Definition, ...],
-    quote: Callable[[str], str],
-    local_bindings: Mapping[str, int],
+    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """One PostgreSQL placement and materialization decision per assembled statement.
+    """Place PostgreSQL's single-use id sets before planning expands their chains.
 
-    Only model-candidate conversion sets request a fence during compilation.
-    Here a row-independent permission target gets one only when referenced
-    more than once. Nested conversions stay unfenced: their single-use chains
-    are placed before planning, without adding a fence at every arrow depth.
-    Other shared sets keep the planner's default. Application CTEs, policy
-    fences and explicit materialization choices always retain their names.
+    Only model-candidate conversions request MATERIALIZED during compilation;
+    multiply referenced sets retain the planner's default. Application CTEs,
+    policy fences and explicit materialization choices keep their names.
+    A nested binding that shadows a name keeps its existing placement.
     """
-    protected = {}
-    for index, (local, count) in enumerate(
-        sorted(local_bindings.items(), key=lambda item: (-len(item[0]), item[0]))
-    ):
-        # A refused binding owns its nested WITH. Hide its references from the
-        # outer count and placement, retaining the positions of its parameters.
-        marker = f"\0rebac_binding_{index}\0" + "%s" * count + "\0"
-        protected[marker] = local
-
-    def mask(sql: str) -> str:
-        for marker, local in protected.items():
-            sql = sql.replace(local, marker)
-        return sql
-
-    def restore(sql: str) -> str:
-        for marker, local in protected.items():
-            sql = sql.replace(marker, local)
-        return sql
-
-    masked = tuple(replace(item, sql=mask(item.sql)) for item in definitions)
-    masked_body = (mask(body[0]), body[1])
     counts = _reference_counts(
         (
-            *((quote(item.name), item.sql, len(item.params)) for item in masked),
-            (None, masked_body[0], len(body[1])),
+            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
+            (None, body[0], len(body[1])),
         )
     )
     if counts is None:
         return body, definitions
-    masked = tuple(
-        replace(item, materialized=True) if item.shared and count > 1 else item
-        for item, count in zip(masked, counts[:-1], strict=True)
-    )
     keep = frozenset(
         item.name
-        for item, count in zip(masked, counts[:-1], strict=True)
+        for item, count in zip(definitions, counts[:-1], strict=True)
         if not item.template or item.independent or item.materialized is not None or count != 1
     )
-    placed, kept = _in_place(masked_body, masked, quote, keep=keep)
-    return (restore(placed[0]), placed[1]), tuple(
-        replace(item, sql=restore(item.sql)) for item in kept
-    )
+    return _in_place(body, definitions, quote, keep=keep)
 
 
 @lru_cache(maxsize=512)
@@ -556,7 +512,6 @@ def _same_value(left: Any, right: Any) -> bool:
 class _Statement:
     now: datetime
     definitions: dict[str, Definition] = field(default_factory=dict)
-    local_bindings: dict[str, int] = field(default_factory=dict)
 
     def add(self, definitions: tuple[Definition, ...]) -> bool:
         """Atomically accept one binding, or keep its whole nested WITH.
@@ -571,7 +526,7 @@ class _Statement:
             if previous is not None:
                 if previous.template != item.template:
                     raise SchemaError("Conflicting REBAC id-set CTE definitions")
-                if item.actor != previous.actor or not _same_params(item.params, previous.params):
+                if not _same_params(item.params, previous.params):
                     compatible = False
             seen[item.name] = item
         if compatible:
@@ -628,14 +583,6 @@ def embedded() -> bool:
     return _current.get() is not None
 
 
-def preserve_binding(body: SQL, connection: Any) -> SQL:
-    """A refused nested binding keeps its own definitions and parameter order."""
-    statement = _current.get()
-    if connection.vendor == "postgresql" and statement is not None and body[0]:
-        statement.local_bindings[body[0]] = len(body[1])
-    return body
-
-
 def _compile(compiler: Any, method: Callable[[], Any], body: Callable[[], Any]) -> Any:
     query = compiler.query
     own = getattr(query, "_rebac_id_sets", ())
@@ -660,8 +607,7 @@ def _render(compiler: Any, body_method: Callable[[], Any], own: tuple[Definition
     attached = getattr(query, "_with_ctes", ())
     explain = query.explain_info
     # Rendered inside a collecting statement only for a binding that statement refused.
-    parent = _current.get()
-    second = parent is not None
+    second = embedded()
     # Exactly the metadata bracket used by django-cte. It is restored even
     # on failure; no query graph or compiler.query substitution is involved.
     query.explain_info = None
@@ -690,16 +636,13 @@ def _render(compiler: Any, body_method: Callable[[], Any], own: tuple[Definition
                 return result
             if any(item.name in statement.definitions for item in application):
                 raise SchemaError("An application CTE conflicts with a REBAC id-set name")
-            rendered = assemble(
+            return assemble(
                 (result[0], tuple(result[1])),
                 (*statement.definitions.values(), *application),
                 compiler.connection,
                 explain,
                 second=second,
             )
-            if parent is not None and compiler.connection.vendor == "postgresql":
-                parent.local_bindings[rendered[0]] = len(rendered[1])
-            return rendered
     finally:
         query.explain_info = explain
 

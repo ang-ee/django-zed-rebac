@@ -2603,22 +2603,20 @@ bounds select the same objects.
 
 #### Statement shape
 
-- **PostgreSQL shares row-independent permission subscopes.** Nonrecursive
-  field-arrow target sets and fixed-target checks use the existing id-set
-  definitions, with placement and materialization decided below. Fixed-target checks
+- **PostgreSQL lifts row-independent fixed-target checks into id sets.**
+  Equal compiled SQL and parameters share one definition, with the explicit
+  candidate-conversion materialization choice also part of its identity.
+  Field-arrow target sets with equal SQL already used this sharing before the
+  fixed-target lift. Fixed-target checks
   reuse an `EXISTS` body's constant projection, or select the policy singleton
-  for a compound predicate, never a universe of resource rows. The key retains
-  the permission, bound, relevant recursion path, polarity and convergence.
-  That context qualifies the compiled, grouped and profile-pruned body together
-  with its candidate-conversion fence choice; it does not change grouping eligibility.
-  Wildcard constraints are applied
-  by the predicate memo before registration; equal compiled bodies can share
-  across intersection sides. Target tags, deadlines and actor bindings retain
-  their ordinary SQL and parameter identity. Candidate metadata also binds
-  the actor explicitly, including wildcard bodies with no actor parameter.
-  An incompatible second binding keeps its nested definitions; its compiled
-  body stays opaque to the outer placer, so each binding counts only its own
-  references.
+  for a compound predicate, never a universe of resource rows. The predicate
+  memo still owns bounds, recursion paths, polarity, convergence and wildcard
+  constraints before registration. Equal resulting SQL and parameters can share
+  across those contexts and across actors, including wildcard bodies with no
+  actor parameter. Target tags and deadlines retain their SQL and parameter
+  identity. Atomic registration compares the whole dependency binding; an
+  incompatible binding keeps its nested definitions. Placement declines when
+  a nested definition shadows a name, leaving its binding intact.
   Source filters and override guards stay at each use. Correlated actor
   projections and recursive components retain their existing shapes. The
   predicate memo, witnesses, profiles, reach choices and policy fences keep
@@ -2645,10 +2643,9 @@ bounds select the same objects.
   identity conversion requests `MATERIALIZED` only for the statement's model
   candidates (`At.candidates`), in either layout and for ungrouped relations too.
   Its projected column avoids repeating the guard in the enclosing semi-join.
-  The assembler counts references in the whole statement, separately for each
-  actor binding. A row-independent permission target referenced more than once
-  also keeps one `MATERIALIZED` definition. Other shared sets keep the planner's
-  default. Singly referenced ordinary id sets are written at their reference
+  Only this model-candidate conversion requests `MATERIALIZED`. Shared targets
+  retain the planner's default, which already materializes a multiply referenced
+  CTE on PostgreSQL. Singly referenced ordinary id sets are written at their reference
   using their frozen Django SQL and parameter positions. Explicit materialization
   choices, application CTEs and policy fences retain their definitions through
   an explicit keep-set. Nested conversions and identity bridges acquire no
@@ -2744,7 +2741,8 @@ resolves a selection from a name, not the id set, inside every enclosing
 re-resolve its id sets at every level. A statement therefore grows with the
 number of distinct id sets in reach, not with the number of paths to them.
 A kept template is independent of the actor's id; sharing in the final statement
-also depends on whether its embeddings bind the same actor. An id set that reads
+depends on equal bound parameters across its whole dependency binding. Equal
+bindings can share across actors. An id set that reads
 a CTE of the query it sits in (a recursive closure's own rows) stays in place.
 
 REBAC queryset SELECT roots collect the uncorrelated id sets of embedded
