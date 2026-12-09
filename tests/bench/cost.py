@@ -22,7 +22,8 @@ from statistics import median
 from time import perf_counter, sleep
 from typing import Any
 
-OPERATIONS = ("list", "count", "held_many", "point")
+PARENT_OPERATIONS = ("parent_list", "parent_count", "parent_prefetch")
+OPERATIONS = ("list", "count", "held_many", "point", "root_list", "root_count", *PARENT_OPERATIONS)
 CACHE_UNAVAILABLE = {
     "hits": None,
     "misses": None,
@@ -103,12 +104,33 @@ def sql_metrics(sql: str, params: Any) -> dict[str, Any]:
 
 
 def operation(bench: Any, label: str, name: str, who: str) -> Any:
+    from django.db.models import Prefetch, prefetch_related_objects
+
     from rebac import ObjectRef, backend
 
     model = bench.models[label]
     resource_type = bench.entries[label]["resource_type"]
     actor = bench.actor(who)
     local = backend()
+    if name in (*PARENT_OPERATIONS, "root_list", "root_count"):
+        rows = model.objects.using(bench.using).with_actor(actor).order_by("pk")
+        if name.startswith("root_"):
+            return (
+                rows.count()
+                if name == "root_count"
+                else list(rows.values_list("pk", flat=True)[:20])
+            )
+        parent_model, ids, relation, conditions, field = bench.cost_parents[label]
+        if name == "parent_prefetch":
+            # Parent admission is outside this child-read measurement. Fresh
+            # instances keep every cold/warm prefetch uncached and identical.
+            parents = [parent_model(pk=pk) for pk in ids]
+            prefetch_related_objects(
+                parents, Prefetch(relation, queryset=rows, to_attr="cost_children")
+            )
+            return [(parent.pk, [child.pk for child in parent.cost_children]) for parent in parents]
+        rows = rows.filter(**conditions, **{field: ids[0]})
+        return rows.count() if name == "parent_count" else list(rows.values_list("pk", flat=True))
     if name in ("list", "count"):
         rows = model._base_manager.using(bench.using).filter(
             local.queryset_filter(model=model, subject=actor, action="read", using=bench.using)
@@ -325,6 +347,17 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
                         row["database"].append(
                             {"planning_only": explain(connection, sql, params, analyze=False)}
                         )
+                    elif arguments.operation_plans:
+                        state = prepared(sql, connection.alias)
+                        row["database"].append(
+                            {
+                                "operation_connection": True,
+                                "prepared": state,
+                                "steady_explain": explain(
+                                    connection, sql, params, state["name"] if state else None
+                                ),
+                            }
+                        )
                     else:
                         row["database"].append(measure_statement(connection, sql, params))
                 except Exception as error:
@@ -343,6 +376,14 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
                 except Exception as error:
                     row["reference_limit"] = {"status": "failed", "error": str(error)}
             write_json(path, row)
+        plans = [entry.get("steady_explain", {}) for entry in row["database"]]
+        row["operation_plan_totals"] = {
+            "planning_ms": sum(plan.get("planning_ms", 0) for plan in plans),
+            "execution_ms": sum(plan.get("execution_ms", 0) or 0 for plan in plans),
+            "explained_statements": sum(bool(plan) for plan in plans),
+            "captured_statements": len(statements),
+        }
+        write_json(path, row)
     except Exception as error:
         row["error"] = f"{type(error).__name__}: {error}"
         write_json(path, row)
@@ -355,6 +396,7 @@ def run(bench: Any, arguments: Any) -> None:
     import django
     from django.conf import settings
     from django.contrib.contenttypes.fields import GenericForeignKey
+    from django.contrib.contenttypes.models import ContentType
     from django.db import connections
 
     from rebac import __version__
@@ -398,6 +440,7 @@ def run(bench: Any, arguments: Any) -> None:
         "generic_presence": presence,
         "actor": arguments.actor,
         "scope": "none",
+        "operation_plans": arguments.operation_plans,
         "jobs": arguments.jobs,
         "empty_held_timeout": arguments.empty_held_timeout,
         "statement_cache": CACHE_UNAVAILABLE,
@@ -420,6 +463,32 @@ def run(bench: Any, arguments: Any) -> None:
     names = arguments.operations.split(",")
     if set(names) - set(OPERATIONS):
         raise ValueError(f"operations must be drawn from {OPERATIONS}")
+    bench.cost_parents = {}
+    if set(names) & set(PARENT_OPERATIONS):
+        for label in labels:
+            described = getattr(bench.profile, "COST_PARENTS", {}).get(label)
+            if described is None:
+                raise ValueError(f"No parent-read scenario for {label}")
+            parent_label, relation, field, content_type_field = described
+            parent = bench.models[parent_label]
+            conditions = (
+                {
+                    content_type_field: ContentType.objects.db_manager(bench.using)
+                    .get_for_model(parent)
+                    .pk
+                }
+                if content_type_field
+                else {}
+            )
+            ids = list(
+                parent._base_manager.using(bench.using)
+                .order_by("pk")
+                .values_list("pk", flat=True)[:20]
+            )
+            bench.cost_parents[label] = parent, ids, relation, conditions, field
+    # --build warms this Django cache while later cells attach to an existing
+    # fixture. Every operation child must inherit the same cold metadata state.
+    ContentType.objects.clear_cache()
     # fork inherits the SQLite fixture, and an untouched permission-statement
     # cache. PostgreSQL connections must never be shared across a fork.
     if connection.vendor != "sqlite":

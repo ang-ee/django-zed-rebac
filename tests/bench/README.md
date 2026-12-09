@@ -109,6 +109,40 @@ them: `ROWS` (rows per unit for the models that matter), the names the generator
 
 ## Compiled-read cost
 
+The parent-read scenarios run the scoped manager: `parent_list` and
+`parent_count` select children of one parent; `parent_prefetch` loads children
+for twenty parents with an explicit actor-scoped prefetch. `root_list` and
+`root_count` are unfiltered controls. Synthetic generic widths 4/16 and nested
+widths 4/16, and the exported message parts, share these operations. Parent
+identities are prepared outside measurement; every prefetch receives fresh
+instances. Both cold and warm operation totals, statement counts and each
+statement's planning/execution times are retained.
+The Django ContentType cache is cleared before forking operation workers, so
+fixture construction does not warm only the first cell's metadata lookups.
+
+```sh
+make bench-cost ARGS='--parent-matrix --pg18 postgresql://postgres:rebac-bench@127.0.0.1:32792/postgres --output /tmp/rebac-050/parent-reads'
+
+# One small cell through the same matrix runner.
+make bench-cost ARGS='--parent-matrix --pg18 postgresql://postgres:rebac-bench@127.0.0.1:32792/postgres --policies angee --sizes small --layouts denormalized --bindings client --output /tmp/rebac-050/parent-read-smoke'
+```
+
+The default matrix covers both policies (`synthetic,angee`), sizes
+(`small,medium`), layouts (`denormalized,registry`) and bindings (`client,server`):
+sixteen cells, run sequentially with one operation worker. It builds once per
+policy/size/layout, then measures each binding against the same data. The
+`--policies`, `--sizes`, `--layouts` and `--bindings` options select cells in the
+given order. It creates and drops only its own `bench_l51_*` databases on the
+supplied existing server. Results live under `policy/size/layout/binding/`.
+
+The matrix uses `--operation-plans`: after the cold and warm operations, it
+explains each cold statement three times on that operation's connection and
+sums the median planning and execution times. These are separate observations
+from the wall-clock totals. This mode retains the connection's prepared
+statements; it does not perform the isolated thirteen-execution steady-state
+replay of the ordinary cost mode. A failed explanation is reported, and the
+captured/explained counts show whether the plan totals are complete.
+
 `cost` uses these same stand-ins and data generator. It measures every managed
 type declaring `read`, with the `light` actor by default, outside an evaluator
 scope: the base manager filtered by `queryset_filter(read)` (ordered identities,

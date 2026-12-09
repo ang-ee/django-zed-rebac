@@ -36,6 +36,7 @@ ROWS = {
     "provenance.Changeset": 40,
 }
 DEFAULT_ROWS = 0.02
+COST_PARENTS = {"messaging.Part": ("messaging.Message", "parts", "message_id", None)}
 
 # Nullable foreign keys that stay NULL: they mark a rare state, not a parent.
 INERT = (

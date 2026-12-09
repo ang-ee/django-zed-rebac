@@ -96,6 +96,19 @@ def main() -> None:
         "--types", default="", help="comma-separated type names; default all read types"
     )
     cost.add_argument("--operations", default="list,count,held_many,point")
+    cost.add_argument(
+        "--parent-matrix",
+        action="store_true",
+        help="parent reads across policies, sizes, layouts and bindings",
+    )
+    cost.add_argument(
+        "--policies", default="synthetic,angee", help="policies for --parent-matrix, in order"
+    )
+    cost.add_argument(
+        "--layouts",
+        default="denormalized,registry",
+        help="layouts for --parent-matrix, in order",
+    )
     cost.add_argument("--output", required=True)
     cost.add_argument("--operation-timeout", type=float, default=60)
     cost.add_argument(
@@ -106,12 +119,17 @@ def main() -> None:
     )
     cost.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
     cost.add_argument("--save-sql", action="store_true")
+    cost.add_argument(
+        "--operation-plans",
+        action="store_true",
+        help="explain captured statements on the operation connection, without isolated replay",
+    )
     cost.add_argument("--matrix", action="store_true", help="run both policies on existing servers")
     cost.add_argument("--pg16", help="PostgreSQL 16 server URL; creates only new bench_* databases")
     cost.add_argument("--pg18", help="PostgreSQL 18 server URL; creates only new bench_* databases")
     cost.add_argument("--bindings", default="client,server", help="matrix bindings, in order")
     cost.add_argument("--postgres-only", action="store_true", help="omit the SQLite matrix")
-    cost.add_argument("--sizes", default="small,medium", help="sizes for --matrix")
+    cost.add_argument("--sizes", default="small,medium", help="matrix sizes, in order")
     cost.add_argument("--resume", action="store_true", help="skip complete matrix cells")
     cost.add_argument(
         "--focused-medium",
@@ -120,10 +138,13 @@ def main() -> None:
     )
     arguments = parser.parse_args()
 
-    if arguments.command == "cost" and arguments.matrix:
+    if arguments.command == "cost" and (arguments.matrix or arguments.parent_matrix):
         from tests.bench import matrix
 
-        matrix.run(arguments)
+        if arguments.parent_matrix:
+            matrix.parent_reads(arguments)
+        else:
+            matrix.run(arguments)
         return
 
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.settings_bench")
