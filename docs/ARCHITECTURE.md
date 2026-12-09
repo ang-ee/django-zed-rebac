@@ -2843,6 +2843,35 @@ to the next power of two (1, 2, 4, … 256), the spare slots repeating the last
 identity. It is kept like the general scope, one statement per slot count, so a
 repeated read by id compiles nothing.
 
+Generic arms can also be omitted when the selecting query's mandatory,
+non-negated AND path fixes a GenericForeignKey content-type column to literal
+values (`exact`, `in`, or `isnull=True`). The proof applies only to the same
+table alias as the scoped identity. It reads no rows: content-type literals
+are resolved from Django's already populated ContentType cache on that alias;
+an unknown mapping keeps the ordinary scope. Expressions, subqueries, OR and
+negated constraints provide no proof. Identity-only constraints keep the
+bounded statement above and never fetch content types.
+
+Only positive generic arms are omitted, never an exclusion's operands below
+its negative boundary. An intersection keeps both operands. The compiler
+distinguishes the narrowed row in its predicate memo, so a same-type row
+reached through another relation receives the full predicate. NULL and
+undeclared content types leave independent grants such as `viewer` intact.
+The original WHERE remains in the selecting statement; there is no presence
+probe or table-wide content-type cache. The kept template includes the sorted
+column/type choices, within the existing 512-entry limit.
+
+`held()` and `held_many()` already receive bounded candidate ids. For generic
+backings they read those rows' content-type columns exactly, group candidates
+by their complete column/value vector, and compile each group's lower bound
+through the point-statement owner, in chunks of at most 256. Each statement
+rechecks that vector, including NULL values; a row whose type changed between
+the read and the decision is omitted. This is a conservative bound, not a
+snapshot of the first read. Missing rows retain the bulk point fallback, and
+equal permissions still share one decision. Non-generic reads keep their
+existing scoped chunks. Write owners, including their SELECT-based row
+selection and permission gates, do not use content-type pruning.
+
 A policy revision fence closes a scope after a new revision is published.
 A scope built without an actor fails closed. Parametric permission embeddings
 bind the application clock at the start of outermost hooked SELECT compilation,
@@ -4703,8 +4732,8 @@ The engine computes visibility per row, not with a blanket `.defer()`. The
 materialisation pass calls the backend's `held_many()` with the fetched rows'
 ids and every declared `read__<field>` action. Fields whose gates are one
 unmodified permission expression share its decision; distinct expressions are
-decided separately, each by one statement per chunk of candidate ids,
-independent of the number of rows in it. A row whose resource id is not in a
+decided separately, each by one statement per chunk of candidate ids (grouped
+by exact content types for generic backings, as described above). A row whose resource id is not in a
 field's held set has that field redacted. This preserves cases where Alice may
 read `title` on her own row but not on Bob's row in the same queryset.
 

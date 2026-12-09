@@ -3,6 +3,18 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Performance
+
+- **#117: exact generic read pruning.** Queryset scopes omit positive generic
+  arms excluded by mandatory literal content-type filters, using already known
+  ContentType metadata without another statement. Bounded `held`/`held_many`
+  reads group candidates by their exact row content types through the point
+  compiler and recheck those values in the decision statement. NULL and
+  undeclared types retain independent grants; traversed rows and exclusions
+  keep their full predicates. Write selection and gates remain unpruned.
+
 ## [0.42.4] — 2026-12-08
 
 ### Security

@@ -5513,7 +5513,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.held-many-shared]
-statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, independent of the rows in it."
+statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, grouped by exact row content types for generic backings."
 source = "docs/ARCHITECTURE.md § The unified check API"
 surfaces = ["held", "field_visibility"]
 oracle = "documented"
@@ -5526,6 +5526,14 @@ source = "docs/ARCHITECTURE.md § Inline permission scopes"
 surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor"]
+priority = "P3"
+
+[COST.exact-generic-pruning]
+statement = "Read predicates omit only positive generic arms excluded by mandatory literal content-type constraints with known metadata, or by the exact content-type vector of a bounded held/batch group. The proof never applies to another row, preserves NULL and undeclared-type independent grants, and is disabled in write owners. Identity-only querysets issue no content-type read."
+source = "docs/ARCHITECTURE.md § Inline permission scopes"
+surfaces = ["queryset", "held", "bulk"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P3"
 
 [COST.recursive-size-data-independent]

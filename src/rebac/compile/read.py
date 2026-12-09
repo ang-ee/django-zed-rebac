@@ -21,7 +21,7 @@ from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
 from django.db.models import Case, Count, Exists, Expression, F, Q, Subquery, Value, When
 from django.db.models.expressions import Col, ColPairs
-from django.db.models.fields.related_lookups import RelatedExact
+from django.db.models.fields.related_lookups import RelatedExact, RelatedIn
 from django.db.models.fields.tuple_lookups import TupleIn
 from django.db.models.lookups import (
     Exact,
@@ -66,6 +66,7 @@ from rebac.schema.ast import (
 from rebac.schema.cache import SchemaSnapshot, schema_operation
 from rebac.schema.walker import find_permission, find_relation
 from rebac.types import CheckItem, CheckResult, ObjectRef, SubjectRef, WildcardSubject
+from rebac.watch import in_model_write
 
 from . import At, Bound, Compiler, ctes
 from .conditions import CaveatVerdicts, caveated_relations
@@ -75,6 +76,7 @@ from .predicate import (
     PROFILE_ANY,
     ActorOperands,
     PointRow,
+    TypeChoices,
     _and,
     _Param,
     actor_shape,
@@ -398,6 +400,30 @@ class _Sql(Expression):
         return f"EXISTS {sql}", params
 
 
+class _PointRows(_Sql):
+    """Embed a bounded group compiled by the point owner as native identities."""
+
+    def __init__(
+        self, kept: _Kept, operation: _Operation, identity: str, candidates: tuple[Any, ...]
+    ) -> None:
+        super().__init__(kept, operation)
+        self.lhs: Any = F(identity)
+        self.candidates = candidates
+
+    def get_source_expressions(self) -> list[Any]:
+        return [self.lhs]
+
+    def set_source_expressions(self, exprs: Any) -> None:
+        [self.lhs] = exprs
+
+    def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
+        sql, params = self.kept.render(
+            self.operation.bound(self.kept.params, candidates=self.candidates)
+        )
+        lhs, lhs_params = compiler.compile(self.lhs)
+        return f"({lhs} IN {sql})", (*lhs_params, *params)
+
+
 @dataclass(frozen=True)
 class _Operation:
     """What one statement is compiled for: a policy and an actor."""
@@ -593,7 +619,7 @@ class _Operation:
         self,
         params: Iterable[Any],
         resource_id: str | None = None,
-        candidates: tuple[int, ...] = (),
+        candidates: tuple[Any, ...] = (),
     ) -> list[Any]:
         result: list[Any] = []
         for param in bind(params, self.actor, connections[self.using]):
@@ -1139,18 +1165,32 @@ def _point_statement(
     key: Key,
     which: str,
     row_types: RowTypes | None = None,
+    *,
+    model: type[models.Model] | None = None,
+    slots: int | None = None,
 ) -> _Kept | bool:
     """One bound of ``key`` at one identity, as SQL; a bool when it needs no rows.
 
     ``row_types`` are the row's GenericForeignKey content types, when read
     (``_row_types``): the statement is compiled and kept for them, with only
-    the arms of those types, and re-reads them.
+    the positive arms of those types, and re-reads them. With ``model`` and
+    ``slots``, decide a group of native candidate rows sharing that exact
+    vector, rather than one wire identity. Both forms use PointRow and its
+    live witness; no group can supply a pruned predicate to another row.
     """
+    if in_model_write(operation.using):
+        row_types = None
     verdicts = operation.verdicts(key)
 
     def build() -> models.QuerySet[Any] | bool:
         # Bound to an ObjectRef's id, which is a string, never None.
-        at = At(key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False)
+        at = (
+            _model_at(model)
+            if model is not None
+            else At(
+                key[0], _Param(_RESOURCE_WIRE, models.TextField(), never_null=True), None, False
+            )
+        )
         point = PointRow(at.ref, row_types) if row_types is not None else None
         compiler = operation.compiler(
             verdicts, point=point, subject_set_constraints=which != "subjects"
@@ -1168,11 +1208,24 @@ def _point_statement(
             if is_false(condition):
                 return False
         rows = operation.gate()
+        if model is not None:
+            assert slots is not None
+            identity = resource_id_attr(model)
+            _, scalar = model_identity_fields(model, identity)
+            candidates = model._base_manager.using(operation.using).filter(
+                In(F(identity), [_Param(slot, scalar) for slot in _CANDIDATES[:slots]])
+            )
+            return compiler.statement(
+                candidates.filter(Q(Exists(rows)) & condition).order_by().values(identity)
+            )
         if is_true(condition):
             return rows.values("pk")
         return compiler.statement(rows.filter(condition).values("pk"))
 
-    return operation.statement(("point", key, which, row_types), verdicts, build)
+    shape: tuple[Any, ...] = ("point", key, which, row_types)
+    if model is not None:
+        shape += (model._meta.label_lower, slots)
+    return operation.statement(shape, verdicts, build)
 
 
 # A point row's content types: each content-type column's attname, with its value.
@@ -1216,7 +1269,7 @@ def _row_types(
     """The values the rows ``ids`` name have in ``columns``, read by one
     statement per 500 ids; an id that names no row has none."""
     model = model_for_resource_type(resource_type)
-    if not columns or model is None or not stores_rows(model):
+    if not columns or model is None or not stores_rows(model) or in_model_write(using):
         return {}
     identity = resource_id_attr(model)
     codec = identity_codec(model, identity)
@@ -1752,6 +1805,7 @@ def _scope_statement(
     allow_keep: bool = True,
     even_exclusion_facts: bool = False,
     writing: bool = False,
+    generic_types: TypeChoices = (),
 ) -> _Kept | bool:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -1778,6 +1832,8 @@ def _scope_statement(
     materialize = writing and not connections[operation.using].features.update_can_self_select
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
+        at = _model_at(model)
+        point = PointRow(at.ref, (), generic_types) if generic_types and not writing else None
         compiler = operation.compiler(
             verdicts,
             fold=fold,
@@ -1785,8 +1841,9 @@ def _scope_statement(
             answers=answers,
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
+            point=point,
         )
-        predicate = compiler.holds(key, _model_at(model), Bound.LOWER)
+        predicate = compiler.holds(key, at, Bound.LOWER)
         if is_false(predicate):
             return False
         gate = operation.gate()
@@ -1824,7 +1881,8 @@ def _scope_statement(
         ("scope", label, key, fold is not None, inherited, slots)
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
-        + (("materialized",) if materialize else ()),
+        + (("materialized",) if materialize else ())
+        + ((generic_types,) if generic_types and not writing else ()),
         verdicts,
         build,
         allow_keep=allow_keep,
@@ -1902,6 +1960,56 @@ def _known_identities(
     return None
 
 
+def _known_types(
+    model: type[models.Model], lhs: Any, where: Any, using: str, columns: tuple[str, ...]
+) -> TypeChoices:
+    """Literal content-type choices on the scoped row's mandatory AND path.
+
+    No query may run while proving this. Django's CT cache supplies the
+    natural keys of already-known literals; a cache miss keeps the full arm.
+    The proof is recomputed for each render, never pinned on a lazy scope.
+    """
+    if not columns or type(lhs) is not Col:
+        return ()
+    identity, _ = model_identity_fields(model, resource_id_attr(model))
+    if lhs.target is not identity:
+        return ()
+    from django.contrib.contenttypes.models import ContentType
+
+    cached = cast(Any, ContentType.objects)._cache.get(using, {})
+    fields = {model._meta.get_field(name): name for name in columns}
+    choices: dict[str, set[tuple[str, str]]] = {}
+    pending = [where]
+    while pending:
+        node = pending.pop()
+        if type(node) is WhereNode:
+            if node.connector == "AND" and not node.negated:
+                pending.extend(node.children)
+            continue
+        if type(node) not in (Exact, IntegerFieldExact, RelatedExact, In, RelatedIn, IsNull):
+            continue
+        column, value = node.lhs, node.rhs
+        if type(column) is not Col or column.alias != lhs.alias or column.target not in fields:
+            continue
+        values: Sequence[Any]
+        if type(node) is IsNull:
+            if value is not True:
+                continue
+            values = ()
+        elif type(node) in (In, RelatedIn):
+            if type(value) not in (list, tuple) or len(value) > _CANDIDATE_LIMIT:
+                continue
+            values = value
+        else:
+            values = (value,)
+        if any(type(item) is not int or item not in cached for item in values):
+            continue
+        targets = {(cached[item].app_label, cached[item].model) for item in values}
+        name = fields[column.target]
+        choices[name] = choices[name] & targets if name in choices else targets
+    return tuple((name, tuple(sorted(targets))) for name, targets in sorted(choices.items()))
+
+
 class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
@@ -1968,6 +2076,18 @@ class _Scope(Expression):
             if self.operation is None
             else None
         )
+        writing = isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler))
+        generic_types = (
+            _known_types(
+                self.model,
+                self.lhs,
+                compiler.query.where,
+                self.using,
+                _type_columns(self.policy, key),
+            )
+            if self.operation is None and not writing and not in_model_write(self.using)
+            else ()
+        )
         compiled = _scope_statement(
             operation,
             self.model,
@@ -1978,7 +2098,8 @@ class _Scope(Expression):
             answers=self.answers,
             even_exclusion_facts=self.even_exclusion_facts,
             allow_keep=self.operation is None,
-            writing=isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler)),
+            writing=writing,
+            generic_types=generic_types,
         )
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
@@ -2600,12 +2721,45 @@ def _held(
             return set()
         pending = set(native.values())
         if context is None:
-            scope = scope_q(backend=backend, model=model, action=action, actor=actor, using=using)
-            for identity_value, allowed in _row_verdicts(model, identity, native, scope, using):
-                value = native[identity_value]
-                pending.discard(value)
-                if allowed:
-                    found.add(value)
+            key = resource_type, action
+            policy = _policy(backend)
+            types = _key_types(policy, using, key, sorted(pending))
+            if types:
+                operation = _Operation.begin(backend, actor, using, policy=policy)
+                groups: dict[RowTypes, dict[Any, str]] = {}
+                for value, row_types in sorted(types.items()):
+                    groups.setdefault(row_types, {})[identity_field.to_python(value)] = value
+                # These ids named rows at preparation. A changed/deleted row
+                # must fail its witness, never retry without that witness.
+                pending.difference_update(types)
+                for row_types in sorted(groups, key=repr):
+                    group = groups[row_types]
+                    for chunk in batched(group, _CANDIDATE_LIMIT, strict=False):
+                        compiled = _point_statement(
+                            operation,
+                            key,
+                            "lower",
+                            row_types,
+                            model=model,
+                            slots=_candidate_slots(len(chunk)),
+                        )
+                        if isinstance(compiled, bool):
+                            continue  # Only False: a row group always carries its fence.
+                        scope = Q(_PointRows(compiled, operation, identity, chunk))
+                        for value, allowed in _row_verdicts(
+                            model, identity, {value: group[value] for value in chunk}, scope, using
+                        ):
+                            if allowed:
+                                found.add(group[value])
+            else:
+                scope = scope_q(
+                    backend=backend, model=model, action=action, actor=actor, using=using
+                )
+                for identity_value, allowed in _row_verdicts(model, identity, native, scope, using):
+                    value = native[identity_value]
+                    pending.discard(value)
+                    if allowed:
+                        found.add(value)
     if not pending:
         return found
     # Ids that name no row, and every id under a caveat context, are checked

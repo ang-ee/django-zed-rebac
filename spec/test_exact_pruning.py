@@ -1,0 +1,409 @@
+"""Exact generic read specialization, observed only through consumer APIs and SQL capture."""
+
+from contextlib import contextmanager
+
+import pytest
+from django.conf import settings
+from django.contrib.contenttypes.models import ContentType
+from django.db import connection
+from django.db.models import Exists, F, OuterRef, Q, Subquery
+from django.test.utils import CaptureQueriesContext
+from hypothesis import given
+from hypothesis import strategies as st
+
+from rebac import (
+    CheckItem,
+    ObjectRef,
+    RelationshipTuple,
+    SubjectRef,
+    backend,
+    generic_target,
+    permission_expression,
+    system_context,
+    write_relationships,
+)
+from spec.app.models import Doc, Folder, GenericEdge, Key
+from spec.scenarios.review import edge, subject, world
+from spec.security import security_world
+from spec.surfaces import library
+from spec.surfaces.spicedb import SpiceDB
+
+pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
+TYPE = "spec/genericedge"
+SCHEMA = """
+    definition spec/person {}
+    definition spec/folder {
+        relation viewer: spec/person
+        permission read = viewer
+    }
+    definition spec/doc {
+        relation viewer: spec/person
+        permission read = viewer
+    }
+    definition spec/genericedge {
+        relation viewer: spec/person
+        relation folder: spec/folder // rebac:field=target
+        relation doc: spec/doc // rebac:field=target
+        relation other_folder: spec/folder // rebac:field=other
+        relation other_doc: spec/doc // rebac:field=other
+        relation previous: spec/genericedge // rebac:field=previous
+        permission via_parent = (folder->read + doc->read)
+        permission via_alias = (folder->read + doc->read)
+        permission via_other = (other_folder->read + other_doc->read)
+        permission read = ((viewer + via_parent) + previous->via_parent)
+        permission alias = ((viewer + via_parent) + previous->via_parent)
+        permission safe = ((viewer + via_parent) - previous->via_parent)
+        permission intersection = (via_parent & previous->via_parent)
+        permission negative_intersection = (viewer - (via_parent & previous->via_parent))
+        permission double_negative = (viewer - (previous->via_parent - via_parent))
+        permission both = (via_parent & via_other)
+        permission write = (viewer + via_parent)
+        permission delete = (viewer + via_parent)
+    }
+"""
+# id, target type (None/unknown are deliberate), target id, previous, other type.
+ROWS = (
+    (1, "folder", 1, 2, "doc"),
+    (2, "doc", 1, None, "folder"),
+    (3, None, None, None, "folder"),
+    (4, "unknown", 1, None, None),
+    (5, "folder", 999, None, "doc"),  # dangling: no projected relation
+    (6, "doc", 1, 1, None),
+    (7, "folder", 1, 2, "doc"),
+    (8, None, None, 1, "unknown"),
+)
+ACTIONS = (
+    "via_parent",
+    "via_other",
+    "read",
+    "alias",
+    "safe",
+    "intersection",
+    "negative_intersection",
+    "double_negative",
+    "both",
+)
+DEFAULT_GRANTS = frozenset({("folder", "alice"), ("doc", "bob")})
+
+
+@contextmanager
+def materialized(oracle_channel, grants=DEFAULT_GRANTS):
+    facts = [edge(f"spec/{kind}:1#viewer@spec/person:{actor}") for kind, actor in sorted(grants)]
+    facts += [
+        edge(f"{TYPE}:{pk}#viewer@spec/person:{actor}")
+        for pk, actor in (
+            (1, "alice"),
+            (3, "alice"),
+            (4, "alice"),
+            (5, "bob"),
+            (6, "alice"),
+            (7, "bob"),
+            (8, "bob"),
+            (999, "alice"),
+        )
+    ]
+    projected = []
+    for pk, kind, target_id, previous, other in ROWS:
+        if kind in {"folder", "doc"} and target_id == 1:
+            projected.append(edge(f"{TYPE}:{pk}#{kind}@spec/{kind}:1"))
+        if other in {"folder", "doc"}:
+            projected.append(edge(f"{TYPE}:{pk}#other_{other}@spec/{other}:1"))
+        if previous is not None:
+            projected.append(edge(f"{TYPE}:{pk}#previous@{TYPE}:{previous}"))
+    scenario = world(SCHEMA, facts, projected=projected)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with security_world(scenario.zed):
+        with system_context(reason="exact generic read fixture"):
+            folder = Folder.objects.create(pk=1)
+            Doc.objects.create(pk=1)
+            Key.objects.create(pk=1)
+            types = {
+                name: ContentType.objects.get_for_model(model)
+                for name, model in (("folder", Folder), ("doc", Doc), ("unknown", Key))
+            }
+            for pk, kind, target_id, _previous, other in ROWS:
+                GenericEdge.objects.create(
+                    pk=pk,
+                    content_type=types.get(kind),
+                    object_id=target_id,
+                    other_content_type=types.get(other),
+                    other_object_id=1 if other else None,
+                )
+            for pk, _, _, previous, _ in ROWS:
+                if previous is not None:
+                    GenericEdge.objects.filter(pk=pk).update(previous_id=previous)
+        write_relationships(
+            RelationshipTuple(
+                ObjectRef(f.type, f.id), f.relation, SubjectRef.of(f.subject.type, f.subject.id)
+            )
+            for f in facts
+        )
+        yield oracle, types, folder
+
+
+def expected(oracle, actor, action, ids):
+    return {
+        str(pk)
+        for pk in ids
+        if oracle.check(subject(f"spec/person:{actor}"), action, TYPE, str(pk))
+    }
+
+
+def scoped(actor, action):
+    return GenericEdge.objects.with_actor(SubjectRef.of("spec/person", actor)).with_action(action)
+
+
+def ids(rows):
+    return {str(pk) for pk in rows.values_list("pk", flat=True)}
+
+
+@pytest.mark.contract(
+    "COST.exact-generic-pruning",
+    "SEM.gfk-relation",
+    "SEM.gfk-target-gone",
+    "IDENT.generic-target-lookups",
+    "SURF.queryset-row-equals-check",
+)
+@pytest.mark.parametrize("actor", ("alice", "bob"))
+def test_static_lists_edges_and_same_type_traversal(oracle_channel, actor):
+    with materialized(oracle_channel) as (oracle, types, folder), library.observation_scope():
+        filters = (
+            Q(content_type=types["folder"]),
+            Q(content_type_id__in=[types["folder"].pk, types["doc"].pk]),
+            Q(content_type__isnull=True),
+            Q(content_type=types["unknown"]),
+            Q(**generic_target(folder).lookups(GenericEdge, "target")),
+            Q(content_type=types["folder"], other_content_type=types["doc"]),
+            Q(pk__in=[1, 2, 3, 4]),
+            Q(content_type=types["folder"]) | Q(pk=2),
+            ~Q(content_type=types["folder"]),
+            Q(previous__content_type=types["folder"]),
+            Q(content_type_id=F("other_content_type_id")),
+            Q(
+                content_type_id__in=Subquery(
+                    ContentType.objects.filter(pk=types["folder"].pk).values("pk")
+                )
+            ),
+        )
+        for action in ACTIONS:
+            for restriction in filters:
+                candidates = list(
+                    GenericEdge._base_manager.filter(restriction).values_list("pk", flat=True)
+                )
+                answer = expected(oracle, actor, action, candidates)
+                rows = scoped(actor, action).filter(restriction)
+                assert ids(rows) == answer, (actor, action, restriction)
+                assert rows.count() == len(answer)
+                assert (
+                    list(rows.order_by("pk").values_list("pk", flat=True)[:2])
+                    == sorted(map(int, answer))[:2]
+                )
+
+        # One query-independent Q can serve different literal constraints; its
+        # prior rendering cannot pin a type choice onto a later clone.
+        predicate = backend().queryset_filter(
+            model=GenericEdge,
+            subject=SubjectRef.of("spec/person", actor),
+            action="read",
+            using="default",
+        )
+        base = GenericEdge._base_manager.filter(predicate)
+        for kind in ("folder", "doc", "unknown"):
+            candidates = [pk for pk, target, *_ in ROWS if target == kind]
+            assert ids(base.filter(content_type=types[kind])) == expected(
+                oracle, actor, "read", candidates
+            )
+
+        # OuterRef keeps the query lazy; the literal proof belongs to the
+        # inner edge alias, never to the folder or a previous edge.
+        inner = scoped(actor, "safe").filter(content_type=types["folder"], object_id=OuterRef("pk"))
+        with CaptureQueriesContext(connection) as capture:
+            query = Folder._base_manager.annotate(visible=Exists(inner))
+        assert len(capture) == 0
+        visible = bool(expected(oracle, actor, "safe", (1, 7)))
+        assert list(query.values_list("visible", flat=True)) == [visible]
+        projection = GenericEdge._base_manager.filter(content_type=types["folder"]).annotate(
+            can_read=permission_expression(
+                GenericEdge, "safe", actor=SubjectRef.of("spec/person", actor)
+            )
+        )
+        assert {
+            str(pk) for pk, allowed in projection.values_list("pk", "can_read") if allowed
+        } == expected(oracle, actor, "safe", (1, 5, 7))
+
+
+@pytest.mark.contract(
+    "COST.exact-generic-pruning",
+    "COST.held-many-shared",
+    "SEM.gfk-relation",
+    "SEM.exclusion",
+    "SURF.queryset-row-equals-check",
+)
+@given(
+    grants=st.sets(
+        st.tuples(st.sampled_from(("folder", "doc")), st.sampled_from(("alice", "bob"))), max_size=4
+    )
+)
+def test_exact_batches_preserve_all_row_types(oracle_channel, grants):
+    with (
+        materialized(oracle_channel, grants) as (oracle, _types, _folder),
+        library.observation_scope(),
+    ):
+        candidates = [*(str(row[0]) for row in ROWS), "999", "1000"]
+        for actor_name in ("alice", "bob"):
+            actor = SubjectRef.of("spec/person", actor_name)
+            wanted = {
+                action: expected(oracle, actor_name, action, candidates) for action in ACTIONS
+            }
+            assert (
+                backend().held_many(
+                    subject=actor, resource_type=TYPE, actions=ACTIONS, ids=reversed(candidates)
+                )
+                == wanted
+            )
+            for action in ("read", "safe", "both"):
+                assert (
+                    backend().held(subject=actor, resource_type=TYPE, action=action, ids=candidates)
+                    == wanted[action]
+                )
+            items = [
+                CheckItem(actor, action, ObjectRef(TYPE, pk))
+                for action in ACTIONS
+                for pk in candidates
+            ]
+            answers = backend().check_bulk_permissions(items)
+            assert [answer.allowed for answer in answers] == [
+                item.resource.resource_id in wanted[item.action] for item in items
+            ]
+
+
+@pytest.mark.contract("COST.exact-generic-pruning", "COST.bounded-pk-read")
+def test_static_shape_is_query_only_and_does_not_leak_through_memo(oracle_channel):
+    with materialized(oracle_channel) as (_oracle, types, _folder):
+        actor = SubjectRef.of("spec/person", "alice")
+        predicate = backend().queryset_filter(
+            model=GenericEdge, subject=actor, action="via_parent", using="default"
+        )
+        base = GenericEdge._base_manager.filter(predicate)
+        with CaptureQueriesContext(connection) as capture:
+            sql, _ = base.filter(content_type=types["folder"]).query.sql_with_params()
+        assert not capture.captured_queries
+        assert Doc._meta.db_table not in sql
+        assert Folder._meta.db_table in sql
+        with CaptureQueriesContext(connection) as capture:
+            sql, _ = base.filter(pk=1).query.sql_with_params()
+        assert not capture.captured_queries
+        assert Doc._meta.db_table in sql and Folder._meta.db_table in sql
+        # A cold metadata cache is no license to fetch or guess type identities.
+        ContentType.objects.clear_cache()
+        with CaptureQueriesContext(connection) as capture:
+            sql, _ = base.filter(content_type_id=types["folder"].pk).query.sql_with_params()
+        assert not capture.captured_queries
+        assert Doc._meta.db_table in sql and Folder._meta.db_table in sql
+        ContentType.objects.get_for_model(Folder)
+        predicate = backend().queryset_filter(
+            model=GenericEdge, subject=actor, action="read", using="default"
+        )
+        sql, _ = GenericEdge._base_manager.filter(
+            predicate, content_type=types["folder"]
+        ).query.sql_with_params()
+        # The root's doc arm is absent, but the previous row's doc arm remains.
+        assert Doc._meta.db_table in sql
+
+
+@pytest.mark.contract(
+    "COST.exact-generic-pruning", "ENF.update-scope-rows", "ENF.delete-scope-rows"
+)
+def test_write_selection_and_gates_keep_all_generic_arms(oracle_channel):
+    with materialized(oracle_channel) as (_oracle, types, _folder):
+        # Compilation and SELECT-based selection inside both write owners must
+        # keep the doc arm even though the user pins a folder content type.
+        for actor, pk, operation in (("alice", 1, "update"), ("bob", 7, "delete")):
+            query = scoped(actor, "via_parent").filter(content_type=types["folder"], pk=pk)
+            with CaptureQueriesContext(connection) as capture:
+                if operation == "update":
+                    assert query.update(label="changed") == 1
+                else:
+                    # Bob has no folder grant, so the read scope selects no rows.
+                    assert query.delete()[0] == 0
+            selecting = [
+                entry["sql"]
+                for entry in capture
+                if GenericEdge._meta.db_table in entry["sql"]
+                and Folder._meta.db_table in entry["sql"]
+            ]
+            assert selecting
+            assert all(Doc._meta.db_table in sql for sql in selecting)
+
+
+@pytest.mark.contract("COST.exact-generic-pruning", "SURF.queryset-row-equals-check")
+def test_bounded_group_rechecks_null_type_before_granting(oracle_channel):
+    with materialized(oracle_channel) as (_oracle, types, _folder):
+        actor = SubjectRef.of("spec/person", "alice")
+        prepared = False
+        changed = False
+
+        def move_after_preparation(execute, sql, params, many, context):
+            nonlocal prepared, changed
+            if not changed and GenericEdge._meta.db_table in sql:
+                # Public cursor instrumentation observes the exact two-column
+                # preparation, then moves the row before the decision executes.
+                if (
+                    "SELECT" in sql
+                    and "content_type_id" in sql
+                    and "object_id" not in sql
+                    and "EXISTS" not in sql
+                ):
+                    prepared = True
+                elif prepared:
+                    changed = True
+                    with system_context(reason="concurrent generic retarget in spec"):
+                        GenericEdge.objects.filter(pk=3).update(
+                            content_type=types["doc"], object_id=1
+                        )
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(move_after_preparation):
+            found = backend().held(subject=actor, action="write", resource_type=TYPE, ids=("3",))
+        if not prepared:
+            assert settings.SPEC_MECHANISMS in {"on", "REBAC_BOUNDED_WALK"}
+            assert found == {"3"} and not changed
+            return
+        assert changed
+        # Viewer still grants this row; the old NULL vector must nevertheless
+        # fail its live guard. A fresh read sees the independent viewer grant.
+        assert found == set()
+        assert backend().held(subject=actor, action="write", resource_type=TYPE, ids=("3",)) == {
+            "3"
+        }
+
+
+@pytest.mark.contract("COST.exact-generic-pruning", "COST.held-many-shared")
+def test_batch_shape_shares_equal_permissions_and_bounds_groups(oracle_channel):
+    with materialized(oracle_channel) as (_oracle, types, _folder):
+        with system_context(reason="bounded generic group shape fixture"):
+            GenericEdge.objects.bulk_create(
+                [
+                    GenericEdge(pk=pk, content_type=types["folder"], object_id=1)
+                    for pk in range(11, 311)
+                ]
+            )
+        actor = SubjectRef.of("spec/person", "alice")
+        candidates = tuple(str(pk) for pk in range(11, 311))
+        with library.observation_scope(), CaptureQueriesContext(connection) as capture:
+            result = backend().held_many(
+                subject=actor,
+                actions=("via_parent", "via_alias"),
+                resource_type=TYPE,
+                ids=candidates,
+            )
+        assert result == {action: set(candidates) for action in ("via_parent", "via_alias")}
+        if settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}:
+            queries = [
+                entry["sql"] for entry in capture if GenericEdge._meta.db_table in entry["sql"]
+            ]
+            # One exact read and two bounded group decisions; equal permission
+            # expressions never duplicate the work. Neither group compiles doc.
+            assert len(queries) == 3
+            assert all(Doc._meta.db_table not in sql for sql in queries)

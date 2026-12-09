@@ -189,24 +189,39 @@ def _one_level_out(ref: Any) -> Any:
     return moved
 
 
+# Static choices use natural keys, not connection-local ContentType ids.
+TypeChoices = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+
+
 @dataclass(frozen=True)
 class PointRow:
-    """The content types a point check's row has in its GenericForeignKey columns.
+    """Exact content-type choices at one row reference, never a traversed row.
 
     ``ref`` is the statement's reference to the row; ``types`` maps each
-    content-type column's attname to its value.  An arm backed by one of those
-    columns names a row of its own type only, so on that row the arm of any
-    other type cannot hold and is not compiled.
+    content-type column's attname to its value. The reference may stand for a
+    point or a bounded group with one complete vector, or carry literal choices
+    proved by a scope's WHERE. A positive generic arm of another type cannot
+    hold at that reference.
     """
 
     ref: Any
     types: tuple[tuple[str, Any], ...]
+    # A query-only proof: the outer WHERE fixes this column to these types.
+    # Unlike exact row values, it requires no phase-two witness.
+    choices: TypeChoices = ()
 
     def may_name(self, resolved: ResolvedFieldBacking, at: At, using: str) -> bool:
         if resolved.generic is None or at.ref is not self.ref:
             return True
         column = resolved.source_model._meta.get_field(resolved.generic.ct_field)
-        stored = dict(self.types).get(cast(Any, column).attname, _ABSENT)
+        name = cast(Any, column).attname
+        for constrained, targets in self.choices:
+            if constrained == name:
+                return (
+                    resolved.target_model._meta.app_label,
+                    resolved.target_model._meta.model_name,
+                ) in targets
+        stored = dict(self.types).get(name, _ABSENT)
         if stored is _ABSENT:
             return True
         content_type = _content_type(resolved.target_model, using)
@@ -783,6 +798,9 @@ class Compiler:
             self._negated > 0,
             self._converging > 0,
             self._wildcard_constraint,
+            # F(identity) compares equal across different same-type rows. Only
+            # the exact reference carrying this proof may reuse its predicate.
+            self.point is not None and at.ref is self.point.ref,
         )
         found = self._memo.get(memo)
         if found is None:
@@ -2043,7 +2061,11 @@ class Compiler:
         target: str | None,
         depth_possible: bool,
     ) -> Q:
-        if self.point is not None and not self.point.may_name(resolved, at, self.using):
+        if (
+            self.point is not None
+            and not self._negated
+            and not self.point.may_name(resolved, at, self.using)
+        ):
             # The point row names another type: this arm's chain is not built.
             return _FALSE
         allowed = resolved.relation.allowed_subjects[0]
@@ -2526,7 +2548,10 @@ class Compiler:
         model = model_for_resource_type(at.resource_type)
         if model is None:
             return _TRUE
-        rows = model._base_manager.using(self.using).filter(**dict(point.types))
+        condition = Q(**dict(point.types))
+        if at.row:
+            return condition
+        rows = model._base_manager.using(self.using).filter(condition)
         return self._model_membership(at, rows, model, resource_id_attr(model))
 
     def _model_membership(
