@@ -7,6 +7,8 @@ from types import ModuleType
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.core.management.color import no_style
+from django.db import connections, router
 from django.test import AsyncClient, override_settings
 from django.urls import path
 from django.utils.deprecation import MiddlewareMixin
@@ -69,7 +71,14 @@ def identities():
     with system_context(reason="security fixture"):
         for id_ in (1, 2):
             Folder.objects.create(pk=id_)
-            Doc.objects.create(folder_id=id_)
+            Doc.objects.create(pk=id_, folder_id=id_)
+    # The tuples below name these identities, so the rows carry them explicitly;
+    # an earlier transactional test may have left the generated sequence moved.
+    # Advance each sequence past them, as loaddata does, for later generated rows.
+    connection = connections[router.db_for_write(Doc)]
+    with connection.cursor() as cursor:
+        for statement in connection.ops.sequence_reset_sql(no_style(), [Folder, Doc]):
+            cursor.execute(statement)
     write_relationships(
         [
             RelationshipTuple(ObjectRef(type_, str(id_)), relation, to_subject_ref(user))
