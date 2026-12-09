@@ -446,6 +446,7 @@ def test_lineage_arrow_target_warning():
 @pytest.mark.parametrize("kind", ["tighten", "disable"])
 def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
     from rebac.models import SchemaOverride, SchemaPermission
+    from spec.test_sync_stranding import stored_state
 
     source = tmp_path / "permissions.zed"
     text = scenario().zed
@@ -472,6 +473,7 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
         )
     )
     source.write_text(new_text)
+    before = stored_state()
     for options in ({"check": True}, {"check": True, "prune_stale": True}, {}, {"yes": True}):
         output = StringIO()
 
@@ -479,10 +481,8 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
             with pytest.raises(CommandError):
                 call_command("rebac", "sync", stdout=output, stderr=output, **options)
 
-        _, statements = capture_sql(refuse)
-        assert not any(
-            sql.lstrip().split()[0] in {"INSERT", "UPDATE", "DELETE"} for sql, _ in statements
-        )
+        refuse()
+        assert stored_state() == before
         for row in (override, other):
             assert f"rebac.W010: Override {row.pk} ({row.kind})" in output.getvalue()
         assert SchemaRelation.objects.filter(
@@ -497,7 +497,8 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
     )
     output = StringIO()
     call_command("rebac", "sync", check=True, stdout=output, stderr=output)
-    assert "rebac.W010" in output.getvalue() or str(override.pk) in output.getvalue()
+    assert "Already-stale overrides before sync: 2." in output.getvalue()
+    assert "rebac.W010: Override" not in output.getvalue()
 
 
 @pytest.mark.contract("SCHEMA.arrow-target-warning", "SCHEMA.checks-silenced")
@@ -533,6 +534,18 @@ def test_arrow_warning_composes_sources_deduplicates_and_silences(tmp_path, monk
     assert output.getvalue().count("rebac.W024") == 2
     install_schema("\n".join(sources.values()))
     assert [str(issue) for issue in warnings()] == [str(issue) for issue in before]
+    with override_settings(SILENCED_SYSTEM_CHECKS=["rebac.W024:spec/doc#parent->viewer"]):
+        found = warnings()
+        assert next(issue for issue in found if "parent->viewer" in issue.msg).is_silenced()
+        assert not next(issue for issue in found if "parent->missing" in issue.msg).is_silenced()
+        output = StringIO()
+        call_command(
+            "rebac", "build-zed", out=str(tmp_path / "narrow.zed"), stdout=output, stderr=output
+        )
+        assert output.getvalue().count("rebac.W024") == 1
+        assert "parent->missing" in output.getvalue()
+    with override_settings(SILENCED_SYSTEM_CHECKS=["rebac.W024"]):
+        assert all(issue.is_silenced() for issue in warnings())
     with override_settings(SILENCED_SYSTEM_CHECKS=["rebac.W024:spec/doc#parent"]):
         assert all(issue.is_silenced() for issue in warnings())
         output = StringIO()

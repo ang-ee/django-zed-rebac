@@ -88,15 +88,12 @@ def _type_hint(entry: _WronglyTyped) -> str:
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
 
 
-@_register(ids=("rebac.E029", "rebac.W023"))
-def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
-    """E029: installed schema sources do not form a valid effective schema.
+def _source_check_schemas(
+    issues: list[checks.CheckMessage],
+) -> tuple[list[Schema], list[Schema]]:
+    """One installed-source traversal and stored load for W023 and W024."""
+    from .schema.ast import Schema
 
-    Resolve every installed app even when Django limits checks to one app:
-    a fragment may depend on definitions owned by a different app.
-    Stored policy is checked once here; dependent checks defer a refused schema.
-    """
-    issues: list[checks.CheckMessage] = []
     installed = InstalledSources()
     try:
         for refusal in installed.refusals():
@@ -111,12 +108,29 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             )
     except OSError as error:
         issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
-    schemas = [source.schema for source in installed.sources]
+    schemas = [
+        Schema(
+            definitions=[d for source in installed.sources for d in source.schema.definitions],
+            caveats=[c for source in installed.sources for c in source.schema.caveats],
+        )
+    ]
+    # Legacy identifier warnings survive other source refusals. Arrow diagnostics
+    # need the complete valid source graph, so cannot use a refused partial load.
+    arrow_schemas = [] if issues else schemas.copy()
     # Sync may repair a refused stored schema, but compatible legacy names in
     # stored policy should still warn, including a source-less sync --check.
     stored = _schema_for_checks(None if _repairing_schema.get() else issues)
     if stored is not None:
         schemas.append(stored)
+        arrow_schemas.append(stored)
+    return schemas, arrow_schemas
+
+
+@_register(ids=("rebac.E029", "rebac.W023", "rebac.W024"))
+def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Validate composed sources once; report identifier and arrow diagnostics."""
+    issues: list[checks.CheckMessage] = []
+    schemas, arrow_schemas = _source_check_schemas(issues)
     issues.extend(
         checks.Warning(
             message,
@@ -128,6 +142,7 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             {message for schema in schemas for message in identifier_warnings(schema)}
         )
     )
+    issues.extend(_arrow_target_warnings(arrow_schemas))
     return issues
 
 
@@ -548,65 +563,31 @@ class _ArrowTargetWarning(checks.Warning):
     def is_silenced(self) -> bool:
         from django.conf import settings
 
-        return super().is_silenced() or f"{self.id}:{self.obj}" in settings.SILENCED_SYSTEM_CHECKS
+        keys = {f"{self.id}:{self.obj}", f"{self.id}:{str(self.obj).partition('->')[0]}"}
+        return super().is_silenced() or bool(keys.intersection(settings.SILENCED_SYSTEM_CHECKS))
 
 
-@_register(ids=("rebac.W024",))
-def check_arrow_targets(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
-    """Missing arrow targets in composed sources and stored policy are empty arms."""
-    from .schema.ast import PermArrow, PermBinOp, PermExpr, Schema, member
-
-    schemas = []
-    installed = InstalledSources()
-    try:
-        if not list(installed.refusals()):
-            schemas.append(
-                Schema(
-                    definitions=[
-                        d for source in installed.sources for d in source.schema.definitions
-                    ],
-                    caveats=[c for source in installed.sources for c in source.schema.caveats],
-                )
-            )
-    except OSError:
-        pass  # E029 reports refused or unreadable sources.
-    stored = _schema_for_checks()
-    if stored is not None:
-        schemas.append(stored)
-
-    def arrows(expr: PermExpr) -> Iterable[tuple[str, str]]:
-        if isinstance(expr, PermArrow):
-            yield expr.via, expr.target
-        elif isinstance(expr, PermBinOp):
-            yield from arrows(expr.left)
-            yield from arrows(expr.right)
+def _arrow_target_warnings(schemas: list[Schema]) -> list[checks.CheckMessage]:
+    """Missing arrow targets are empty arms in baseline policy, for every kind."""
+    from .schema.parser import missing_arrow_targets
 
     found: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
     for schema in schemas:
         for definition in schema.definitions:
-            relations = {relation.name: relation for relation in definition.relations}
             for permission in definition.permissions:
-                for via, target in sorted(set(arrows(permission.expression))):
-                    relation = relations.get(via)
-                    if relation is None:
-                        continue  # Undefined left sides have their own validation error.
-                    missing = {
-                        allowed.type
-                        for allowed in relation.allowed_subjects
-                        if (subject := schema.get_definition(allowed.type)) is None
-                        or member(subject, target) is None
-                    }
-                    if missing:
-                        types, permissions = found.setdefault(
-                            (definition.resource_type, via, target), (set(), set())
-                        )
-                        types.update(missing)
-                        permissions.add(permission.name)
+                for via, target, missing in sorted(
+                    missing_arrow_targets(schema, definition, permission.expression)
+                ):
+                    types, permissions = found.setdefault(
+                        (definition.resource_type, via, target), (set(), set())
+                    )
+                    types.add(missing)
+                    permissions.add(permission.name)
     return [
         _ArrowTargetWarning(
             f"{via}->{target} has no target on {', '.join(sorted(types))}; "
             f"used by permissions {', '.join(sorted(permissions))}.",
-            obj=f"{resource_type}#{via}",
+            obj=f"{resource_type}#{via}->{target}",
             hint="These subject types contribute nothing through this arrow (SpiceDB semantics).",
             id="rebac.W024",
         )
@@ -1425,12 +1406,13 @@ def check_stale_override_references(
     app_configs: Any = None, **kwargs: Any
 ) -> list[checks.CheckMessage]:
     """W010: a stored override no longer names a baseline relation/permission."""
-    from django.db import DEFAULT_DB_ALIAS, connections
+    from django.db import DEFAULT_DB_ALIAS
 
     from .backends import backend
-    from .composition import split_stale_overrides
-    from .models import SchemaOverride
+    from .composition import stored_stale_overrides
 
+    if _repairing_schema.get():
+        return []  # Sync reports new strandings and a summary itself.
     try:
         active = backend()
     except ValueError:
@@ -1439,15 +1421,7 @@ def check_stale_override_references(
     if active._schema_is_manual:
         return []
     try:
-        if active._read_schema_revision(connections[DEFAULT_DB_ALIAS]) is None:
-            return []
-        loaded = active._load_schema_from_db(DEFAULT_DB_ALIAS, overrides=())
-        rows = list(
-            SchemaOverride.objects.using(DEFAULT_DB_ALIAS)
-            .select_related("target_ct")
-            .order_by("pk")
-        )
-        _valid, stale = split_stale_overrides(loaded[0], rows)
+        stale = stored_stale_overrides(DEFAULT_DB_ALIAS)
     except DatabaseError, RuntimeError, SchemaError:
         return []
     return [

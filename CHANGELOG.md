@@ -20,20 +20,51 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   types, for every relation kind. Such types contribute nothing, as in
   SpiceDB; the policy remains valid. Composed installed sources and stored policy
   are checked together, once per relation/target, listing affected permissions.
-  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation"]` silences one
-  relation. E009 checks the generic marker's model
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation->target"]` silences
+  one target. E009 checks the generic marker's model
   fit and refuses multi-hop generic paths. Unmarked multi-type backings remain
   refused by schema validation and `rebac sync`.
 
-### Upgrading
+### Changed
 
+- Sync executes its actual write in a savepoint under the policy lock and uses
+  the loader's stale-override rule before and after. Only new active strandings
+  count: missing target rows, local references and cross-type arrow targets.
+  `tighten`, `disable` and `recaveat` require `--allow-stale-overrides`.
+  Already-stale restrictions no longer make later syncs fail; expired overrides
+  never block. `--prune-stale --yes` succeeds when it strands nothing new.
+- Script-visible sync changes: apply and `--check` both exit non-zero for new
+  restrictive strandings without the flag, with the same refusal reason.
+  `--check` still exits non-zero on drift and zero otherwise. Stderr W010 lines
+  now name only newly stranded overrides (`rebac.W010: Override N (kind) would
+  lose its target or an expression reference.`). A single stdout line,
+  `Already-stale overrides before sync: N.`, replaces per-row messages for
+  existing strandings. Check prints the real apply row messages (`~ updated`,
+  `- pruned`, and relationship retirement counts), then rolls back, instead of
+  the old dry-run `(declaration changed; sync applies)` / `(no longer declared;
+  sync prunes)` / `--prune-stale retires` messages. Refusals say `Sync would newly
+  strand restrictive override(s) N; all changes rolled back. Update them first
+  or explicitly confirm with --allow-stale-overrides.` `Sync complete.` is
+  printed only after acceptance; successful checks retain `OK — no drift.`.
+  Ownership-only transfers still count as drift, but check no longer prints
+  the old `! drift: stale managed row ... (--prune-stale transfers to OWNER)`
+  line: it uses apply's source-section output. The `--check` help now says
+  `CI gate: apply and roll back to detect drift/refusals; needs a writable primary.`
+- `sync --check` needs a writable primary and apply's write privileges. It rolls
+  back schema, relationships, ownership, audits and generation changes. On a
+  PostgreSQL read-only connection, expect `cannot execute SELECT FOR UPDATE in
+  a read-only transaction`; hot standbys are unsupported, and insufficient table privileges report
+  `permission denied`. A missing generation row is created under the transaction
+  to serialize writers and is rolled back by check.
+- Package moves under `--force-overwrite` preserve and transfer permission and
+  caveat rows, as `--prune-stale` does, retaining override targets.
+- W023 and W024 share one installed-source traversal. W024's object prefix and
+  narrow silence key are now `namespace/type#relation->target`, e.g.
+  `rebac.W024:spec/doc#parent->viewer`. The relation-only key remains an explicit
+  wider silence for every target through that relation; the global ID still works.
 - `permission_sources()` reports one relation/arrow after replacing per-type
-  relations. Stored overrides naming retired relations stop narrowing (W010);
-  `rebac sync --check` lists every override the pending source policy would
-  strand, before any write. Applying sync refuses to strand a `tighten` or
-  `disable` override unless `--allow-stale-overrides` explicitly confirms that
-  loss. Review those overrides before retiring names.
-- A 0.42 process refuses any stored `"generic"` key, including single-type
+  relations. Review overrides naming retired per-type relations before syncing.
+- 0.42.x and earlier refuse any stored `"generic"` key, including single-type
   declarations: the entire schema load and every read fail. Upgrade every
   process before publishing a marker. Generic edges still cannot be retargeted
   under an actor: delete and recreate them. No runtime tuple exporter is added.

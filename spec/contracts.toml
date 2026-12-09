@@ -3278,7 +3278,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRITE.override-stale]
-statement = "An override naming something a later baseline removed is ignored in composition and reported by rebac.W010, while other overrides keep applying."
+statement = "An active override with a dangling target, missing local expression reference or missing arrow target on any subject type is ignored by the loader and reported by rebac.W010, while other overrides keep applying."
 source = "docs/ARCHITECTURE.md § SchemaOverride"
 surfaces = ["check", "system_check"]
 oracle = "documented"
@@ -4248,7 +4248,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [SCHEMA.sync-check]
-statement = "`sync --check` writes nothing, reports admin edits, changed declarations `(declaration changed; sync applies)` and prunable children `(no longer declared; sync prunes)`, and exits non-zero for any of them."
+statement = "`sync --check` executes the real write under the policy lock, reports apply row messages and rolls back all changes. It requires a writable primary; a missing generation row is created to serialize writers and rolled back too. It exits non-zero on drift or when apply would refuse, with the same refusal reason."
 source = "docs/ARCHITECTURE.md § sync lifecycle"
 surfaces = ["command"]
 oracle = "documented"
@@ -4296,7 +4296,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.prune-stale-confirm]
-statement = "--prune-stale requires confirmation or --yes; `--prune-stale --check` needs neither, reports retirement as drift and writes nothing."
+statement = "--prune-stale requires confirmation or --yes; `--prune-stale --check` needs neither, reports retirement as drift and rolls all writes back."
 source = "docs/ARCHITECTURE.md § Explicit retirement of package-owned policy"
 surfaces = ["command"]
 oracle = "documented"
@@ -5892,7 +5892,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.arrow-target-warning]
-statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind, in composed installed sources and stored policy. One warning per relation/target lists the permissions and deduplicates both schemas; SILENCED_SYSTEM_CHECKS may silence rebac.W024:namespace/type#relation. Missing targets contribute nothing and do not refuse the policy."
+statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind, in composed installed sources and stored policy. One warning per relation/target lists the permissions and deduplicates both schemas; SILENCED_SYSTEM_CHECKS may silence rebac.W024:namespace/type#relation->target, or every target through a relation with the relation-only key. W023 and W024 share one installed-source traversal. Missing targets contribute nothing and do not refuse the policy."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check", "check"]
 oracle = "spicedb"
@@ -5900,7 +5900,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.sync-override-preflight]
-statement = "Before any write, sync compares stored overrides with the pending composed source policy. --check lists every stranded override by id as W010. Apply refuses to strand tighten/disable overrides without --allow-stale-overrides; --yes alone does not acknowledge losing a restriction."
+statement = "Under the policy lock, sync applies the real write in a savepoint and compares loader-classified active strandings after minus before, including dangling targets and cross-type arrow targets. Only new strandings get per-row W010; a summary counts already-stale overrides, which never block. New tighten/disable/recaveat strandings refuse without --allow-stale-overrides; expired overrides never count. Check and refusals roll back all changes; check also fails on any refusal. Forced package moves preserve and transfer target rows."
 source = "docs/ARCHITECTURE.md § sync lifecycle"
 priority = "P1"
 surfaces = ["sync", "system_check"]

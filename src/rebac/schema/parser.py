@@ -33,6 +33,7 @@ from .ast import (
     backing_from_dict,
     backing_to_dict,
     is_builtin_reference,
+    member,
 )
 
 _HEADER_RE = re.compile(r"^//\s*@(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<value>.+?)\s*$")
@@ -920,3 +921,28 @@ def reference_issues(schema: Schema) -> list[ReferenceIssue]:
             {item.name for item in definition.permissions},
         )
     ]
+
+
+def missing_arrow_targets(
+    schema: Schema, definition: Definition, expression: PermExpr
+) -> set[tuple[str, str, str]]:
+    """Missing (relation, target, subject type) names, not schema refusals.
+
+    Baseline arrows retain SpiceDB's empty-arm rule. W024 reports these names;
+    override loading uses the same names to identify stale stored arms.
+    """
+    if isinstance(expression, PermBinOp):
+        return missing_arrow_targets(schema, definition, expression.left) | missing_arrow_targets(
+            schema, definition, expression.right
+        )
+    if not isinstance(expression, PermArrow):
+        return set()
+    relation = next((r for r in definition.relations if r.name == expression.via), None)
+    if relation is None:
+        return set()  # reference_issues owns missing left sides.
+    return {
+        (expression.via, expression.target, allowed.type)
+        for allowed in relation.allowed_subjects
+        if (subject := schema.get_definition(allowed.type)) is None
+        or member(subject, expression.target) is None
+    }

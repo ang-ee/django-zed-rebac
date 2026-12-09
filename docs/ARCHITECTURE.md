@@ -328,9 +328,10 @@ definition tags/tag_assignment {
   warns when the target is missing on some or all subject types, for every
   relation kind, across composed installed sources and stored policy. It emits
   one warning per relation/target, listing the affected permissions; it does not
-  refuse the policy. Silence an intentional partial relation with
-  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:tags/tag_assignment#parent"]` (or use
-  `"rebac.W024"` for the whole check). An unknown content type also
+  refuse the policy. Silence one target with
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:tags/tag_assignment#parent->p"]`.
+  The relation-only key `"rebac.W024:tags/tag_assignment#parent"` remains a wider
+  silence for every target through that relation; `"rebac.W024"` silences the check. An unknown content type also
   contributes nothing. Keep per-type relations when targets, filters or
   selected subsets differ.
 - **Reads.** At an edge row the relation over `T` is the content type of `T`'s
@@ -363,11 +364,11 @@ definition tags/tag_assignment {
 **Upgrading to the multi-type form.** `permission_sources()` reports the one
 relation and its arrow, instead of the retired per-type names. Stored overrides
 naming those retired relations stop narrowing: `rebac.W010` warns and
-`rebac sync --check` lists every override the pending source policy would strand,
-before any write. Applying sync refuses to strand a `tighten` or `disable`
-override unless `--allow-stale-overrides` explicitly acknowledges that loss.
-Review and replace them before retiring the names. A 0.42 process refuses any
-stored `"generic"` key, even on a single-type relation, and fails the entire
+`rebac sync --check` lists every active override newly stranded by the real sync
+and rolls all changes back. Apply refuses new `tighten`, `disable` or `recaveat`
+strandings unless `--allow-stale-overrides` explicitly acknowledges that loss.
+Review and replace them before retiring the names. 0.42.x and earlier refuse any
+stored `"generic"` key, even on a single-type relation, and fail the entire
 schema load and every read; upgrade every reader before publishing a marker. This is a
 schema change, with no runtime backing-to-tuples exporter.
 
@@ -1309,10 +1310,12 @@ exist in the target definition. Composition and override writes reject newly
 introduced undefined names with `SchemaError`, including undefined arrow
 sources. A pre-existing undefined reference in the baseline remains a baseline
 error; composition does not add a second failure for it.
-When a later baseline removes a name referenced by a stored override, that
-override is ignored during composition and `rebac.W010` identifies the stale
-row. Other valid overrides continue to apply; operators should update or delete
-the stale row.
+An active stored override with a missing target row or expression reference is
+ignored during loading, and `rebac.W010` identifies the stale row. This includes
+an arrow target missing on any allowed subject type; ordinary baseline arrows
+still use SpiceDB’s empty-arm rule. Loader, system check and sync share this
+classification. Other valid overrides continue to apply; operators should update
+or delete the stale row. Expired overrides are not reported or counted by sync.
 
 #### Effective schema loading and generation
 
@@ -1837,7 +1840,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
-| `rebac.W010` | Warning | A stored override references a relation or permission removed from the current baseline; that override is ignored until updated or deleted. |
+| `rebac.W010` | Warning | An active stored override has a missing target row, local reference or cross-type arrow target; that override is ignored until updated or deleted. Sync reports only newly stranded rows and a count of existing strandings. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
@@ -1846,7 +1849,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
 | `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
-| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation in composed installed sources or stored policy. One warning per relation/target lists affected permissions, deduplicated across both schemas. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. Silence one relation with `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation"]`. |
+| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation in composed installed sources or stored policy. One warning per relation/target lists affected permissions, deduplicated across both schemas. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. Silence one target with `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation->target"]`; the relation-only form silences every target through that relation. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -5400,20 +5403,36 @@ For each AppConfig that declares rebac_schema:
      back.
 ```
 
-A deployment that runs plain `rebac sync` therefore receives every changed
-declaration on the rows nobody edited, and its output lists exactly the rows
-that still need a decision. `--check` writes nothing. It reports a pending
-change as drift too, a changed declaration as `(declaration changed; sync
-applies)` and a prunable child as `(no longer declared; sync prunes)`, beside
-the admin edits, and exits non-zero for either.
+A deployment that runs plain `rebac sync` receives every changed declaration
+on rows nobody edited. Both apply and `--check` execute the same write inside a
+savepoint under the policy lock. The loader's stale-override rule is evaluated
+before and after that write: missing target rows, local expression references,
+and arrow targets on any subject type make an active override stale. Expired
+overrides do not count. Only strandings added by this sync are refused.
 
-Before applying or checking sync, compare stored overrides with the composed
-source schema under the policy lock. `--check` reports each override that would
-lose its target or an expression reference as `rebac.W010`, without writing.
-An apply that would strand a `tighten` or `disable` override refuses before
-writing unless `--allow-stale-overrides` is given. Neither `--yes` nor
-`--force-overwrite` alone confirms this loss of a restriction. The explicit flag
-leaves such overrides stored but ineffective; update or delete them separately.
+Each newly stranded override is reported on stderr as
+`rebac.W010: Override N (kind) would lose its target or an expression reference.`
+One stdout summary, `Already-stale overrides before sync: N.`, counts existing
+strandings without refusing them. A newly stranded `tighten`, `disable` or
+`recaveat` requires `--allow-stale-overrides`; neither `--yes` nor
+`--force-overwrite` alone confirms that loss. The flag leaves the override stored
+but ineffective. Update or delete it separately. Later syncs that strand nothing
+new, including `--prune-stale --yes`, succeed without repeating the flag.
+
+`--check` rolls back the savepoint and the outer transaction, including schema,
+relationship, ownership, audit and generation changes. A refusal also rolls
+back; an accepted apply commits. Check uses the apply row messages (`~ updated`,
+`- pruned`, and retirement counts) for changes it rolls back. It exits non-zero
+when the apply would refuse, with the same reason, or when drift exists; otherwise
+it prints `OK — no drift.` and succeeds. Apply prints `Sync complete.` only after
+acceptance. No success line is printed for a refusal.
+
+This transactional check requires a **writable primary connection**, with the
+same write privileges as apply. PostgreSQL read-only transactions
+report `cannot execute SELECT FOR UPDATE in a read-only transaction`; hot
+standbys cannot serve this check either. A role lacking the required table privileges reports `permission denied`.
+The policy owner creates the generation row if absent, so concurrent writers
+still serialize. Check rolls that creation back as well.
 
 An ordinary sync never prunes a definition or a caveat the source no longer
 declares, edited or not. Deleting a definition cascades to every relation and
@@ -5422,6 +5441,10 @@ tuples of its type naming nothing; a caveat still conditions the tuples that
 carry its name and any kept relation that allows it. Neither can be decided
 row by row as a child is, so both wait for `--prune-stale`, which retires them
 with those tuples, or `--force-overwrite`.
+
+Package moves under either `--force-overwrite` or `--prune-stale` transfer
+ownership while preserving the definition, permission and caveat row identities,
+so overrides retain their targets.
 
 The whole sync is one policy write: it locks the `SchemaGeneration` row
 before it reads or writes a schema row and holds the lock until it commits.
@@ -5441,8 +5464,7 @@ records whether or not `--force-overwrite` is given, and never selects live
 `no_update` rows or unmanaged policy on its own; `--force-overwrite` alone
 still deletes stale children including unmanaged ones, and with both flags the
 tuples of an unmanaged stale relation are retired too. A stale child row is
-reported as "retired by --prune-stale" when a managed record owns it (in
-`--check`, "--prune-stale retires"), and as "unmanaged; --force-overwrite to
+reported as "retired by --prune-stale" when a managed record owns it, and as "unmanaged; --force-overwrite to
 delete" otherwise. Explicitly retiring a managed parent definition uses
 Django's native cascade for its children, including unmanaged children; their
 foreign keys cannot survive without the parent. This matches existing forced
@@ -5470,7 +5492,7 @@ divergence, listed under § SpiceDB conformance suite: SpiceDB's `WriteSchema`
 refuses to drop a relation while relationships use it.
 
 `--prune-stale` requires confirmation or `--yes`. `--check` requires neither,
-reports retirement as drift and writes nothing. Ordinary sync behavior is
+reports retirement as drift and rolls all writes back. Ordinary sync behavior is
 unchanged; `--force-overwrite` retains its separate overwrite and stale-child
 behavior. Use both flags only when replacing edited live policy is also intended.
 

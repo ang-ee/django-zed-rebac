@@ -826,17 +826,19 @@ definition storage/file_attachment {
   `rebac.W024` checks composed installed sources and stored policy for missing
   targets on every relation kind, once per relation/target, listing permissions.
   Silence an intentional partial relation with
-  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:storage/file_attachment#parent"]`.
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:storage/file_attachment#parent->read"]`.
   Keep separate per-type relations for different targets, filters or subsets.
 - An edge is not moved under an actor: delete it and create a new one.
 
 When replacing per-type relations, `permission_sources()` reports the single
 relation and arrow. Stored overrides naming retired relations stop narrowing
 (`rebac.W010`); `rebac sync --check` lists overrides the pending source policy
-would strand before writing anything. Plain sync refuses to strand a `tighten`
-or `disable` override; `--allow-stale-overrides` explicitly confirms that loss.
+newly strands, then rolls its writes back. It requires a writable primary.
+Plain sync refuses new `tighten`, `disable` or `recaveat` strandings;
+`--allow-stale-overrides` explicitly confirms that loss. Already-stale and expired
+overrides never block a sync that strands nothing new.
 Review and replace them before retiring names. Upgrade all processes before
-publishing a marker: a 0.42 process refuses any stored `"generic"` key, even on
+publishing a marker: 0.42.x and earlier refuse any stored `"generic"` key, even on
 a single-type relation, failing the whole schema load and every read. Backing projection
 for the SpiceDB oracle is test-side only; there is no runtime tuple exporter.
 

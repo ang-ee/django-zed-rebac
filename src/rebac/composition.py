@@ -41,7 +41,7 @@ from .schema.ast import (
     PermRef,
     Schema,
 )
-from .schema.parser import parse_permission_expression, reference_issues
+from .schema.parser import missing_arrow_targets, parse_permission_expression, reference_issues
 
 if TYPE_CHECKING:
     from .models import SchemaOverride
@@ -158,7 +158,9 @@ def split_stale_overrides(
 ) -> tuple[list[SchemaOverride], list[SchemaOverride]]:
     """Ignore stored arms whose names disappeared from the current baseline."""
     groups, caveats = _group_overrides(overrides)
-    stale: set[int] = set()
+    grouped = {id(row) for rows in (*groups.values(), *caveats.values()) for row in rows}
+    # The loader drops dangling/unknown targets too: they are stranded, not valid.
+    stale = {id(row) for row in overrides if id(row) not in grouped}
     for (_kind, resource_type, permission_name), rows in groups.items():
         definition = baseline.get_definition(resource_type)
         if definition is None or baseline.get_permission(resource_type, permission_name) is None:
@@ -179,7 +181,7 @@ def split_stale_overrides(
             )
             before = Counter(reference_issues(Schema(definitions=[definition])))
             after = Counter(reference_issues(Schema(definitions=[candidate])))
-            if after - before:
+            if after - before or missing_arrow_targets(baseline, definition, expression):
                 stale.add(id(row))
     for name, rows in caveats.items():
         if baseline.get_caveat(name) is None:
@@ -188,6 +190,26 @@ def split_stale_overrides(
         [row for row in overrides if id(row) not in stale],
         [row for row in overrides if id(row) in stale],
     )
+
+
+def stored_stale_overrides(using: str) -> list[SchemaOverride]:
+    """Active stored strandings, using exactly the loader's baseline and rule."""
+    from django.db.models import Q
+    from django.utils import timezone
+
+    from .backends.local import LocalBackend
+    from .models import SchemaOverride
+
+    rows = list(
+        SchemaOverride.objects.using(using)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        .select_related("target_ct")
+        .order_by("pk")
+    )
+    if not rows:
+        return []
+    baseline, _ = LocalBackend()._load_schema_from_db(using, overrides=())
+    return split_stale_overrides(baseline, rows)[1]
 
 
 def recaveat_targets(overrides: Iterable[SchemaOverride]) -> frozenset[str]:

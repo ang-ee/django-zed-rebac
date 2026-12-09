@@ -35,6 +35,11 @@ class SchemaGenerationManager(models.Manager["SchemaGeneration"]):
         if rows.filter(pk=1).first() is None:
             self.using(using).get_or_create(pk=1, defaults={"revision": ""})
             rows.filter(pk=1).first()
+        if not connections[using].features.has_select_for_update:
+            # SQLite needs a write lock, also starting a manually managed
+            # transaction before a caller opens a trial savepoint. Otherwise
+            # releasing that savepoint could commit the trial independently.
+            self.using(using).filter(pk=1).update(revision=models.F("revision"))
 
     def advance(self, *, using: str) -> None:
         """Publish policy writes atomically, using a fresh, rollback-safe identity."""
