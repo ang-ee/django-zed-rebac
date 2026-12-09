@@ -131,15 +131,15 @@ def test_complete_registry_probes_imply_wire_equalities(settings, tmp_path):
         sql, params = rows.query.sql_with_params()
         (tmp_path / f"{name}.json").write_text(json.dumps({"sql": sql, "params": params}))
         assert list(rows) == list(reference) == [{"pk": keys[key]} for key in expected], name
-        # PostgreSQL rechecks read wire metadata through scalar PK probes;
-        # other vendors read the same columns through the endpoint joins.
-        pattern = (
-            r'SELECT [^ ]+\."(?:resource_type|resource_id)"(?: AS "[^"]+")? '
-            r'FROM "rebac_rebacresource"'
-            if connection.vendor == "postgresql"
-            else r'(?:"rebac_rebacresource"|"?T\d+"?)\."(?:resource_type|resource_id)"'
-        )
+        # Ordinary reads recheck wire metadata through one join per endpoint;
+        # complete typed probes still imply their removed wire equalities.
+        pattern = r'(?:"rebac_rebacresource"|"?T\d+"?)\."(?:resource_type|resource_id)"'
         assert bool(re.search(pattern, sql)) == rechecks, (name, sql)
+        assert not re.search(
+            r'SELECT [^ ]+\."(?:resource_type|resource_id)"(?: AS "[^"]+")? '
+            r'FROM "rebac_rebacresource"',
+            sql,
+        ), (name, sql)
         for endpoint in ("resource", "subject"):
             assert (f'"{endpoint}_fk_id" = (SELECT' in sql) == (endpoint in probes), (name, sql)
 

@@ -216,7 +216,10 @@ def test_cross_type_target_rename_refuses_and_rolls_back(monkeypatch, tmp_path):
     assert len(set(reasons)) == 1
     sync(allow_stale_overrides=True)
     assert allowed()
-    assert not any(issue.id == "rebac.W010" for issue in checks.run_checks(tags=["rebac"]))
+    assert not any(
+        issue.id == "rebac.W010"
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+    )
 
 
 def test_already_stale_overrides_never_block_provisioning(monkeypatch, tmp_path):
@@ -274,7 +277,11 @@ def test_deleted_targets_and_expiration(monkeypatch, tmp_path, kind, expired):
         if expired:
             assert "rebac.W010: Override" not in out.getvalue()
     sync(force_overwrite=True, yes=True, allow_stale_overrides=True)
-    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    warnings = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.W010"
+    ]
     assert bool(warnings) == (not expired)
     sync(prune_stale=True, yes=True)
 
@@ -435,7 +442,10 @@ def test_partial_arrow_override_keeps_resolving_restrictions(monkeypatch, tmp_pa
     sync()
     restrict_parent(kind)
     assert not allowed()
-    assert not any(issue.id == "rebac.W010" for issue in checks.run_checks(tags=["rebac"]))
+    assert not any(
+        issue.id == "rebac.W010"
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+    )
     # Missing targets are empty, not an excuse to drop the whole override.
     write_relationships(
         [
@@ -525,7 +535,11 @@ def test_already_stale_override_cannot_lose_another_present_name(monkeypatch, tm
             sync(**options)
         assert stored_state() == before
     sync(allow_stale_overrides=True)
-    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    warnings = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.W010"
+    ]
     assert len(warnings) == 1 and "missing target row" in warnings[0].msg
 
 

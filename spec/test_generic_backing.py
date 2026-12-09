@@ -304,7 +304,11 @@ def test_all_arms_validate_atomically(path, types, reason):
       permission read = parent->missing
     }}"""
     install_schema(text)
-    issues = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.E009"]
+    issues = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.E009"
+    ]
     assert len(issues) == 1 and reason in issues[0].msg, issues
     with pytest.raises(SchemaError, match=r"rebac\.E009"):
         backend().check_access(subject=A, action="read", resource=ObjectRef("spec/doc", "1"))
@@ -334,7 +338,11 @@ def test_missing_arrow_targets_warn_without_refusal(declaration, definitions, or
     case = world(text)
     SpiceDB(oracle_channel).materialize(case)
     install_schema(text)
-    issues = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+    issues = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.W024"
+    ]
     assert any("parent->missing" in issue.msg and "spec/folder" in issue.msg for issue in issues)
     assert any("parent->viewer" in issue.msg for issue in issues) == ("spec/doc |" in declaration)
     assert (
@@ -436,7 +444,11 @@ def test_lineage_arrow_target_warning():
       permission read = lineage->missing
     }
     """)
-    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+    warnings = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.W024"
+    ]
     assert len(warnings) == 1 and "lineage->missing" in warnings[0].msg
 
 
@@ -490,7 +502,11 @@ def test_retired_per_type_override_is_reported(tmp_path, monkeypatch, kind):
         ).exists()
     call_command("rebac", "sync", allow_stale_overrides=True, stdout=StringIO(), stderr=StringIO())
     reset_backend()
-    warnings = [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W010"]
+    warnings = [
+        issue
+        for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+        if issue.id == "rebac.W010"
+    ]
     assert any(str(override.pk) in issue.msg for issue in warnings)
     assert permission_sources(backend().schema(), "spec/doc", "multi").arrows == frozenset(
         {("parent", "base")}
@@ -522,7 +538,11 @@ def test_arrow_warning_composes_sources_deduplicates_and_silences(tmp_path, monk
     install_schema("definition auth/user {}")
 
     def warnings():
-        return [issue for issue in checks.run_checks(tags=["rebac"]) if issue.id == "rebac.W024"]
+        return [
+            issue
+            for issue in checks.run_checks(tags=["rebac"], databases=["default"])
+            if issue.id == "rebac.W024"
+        ]
 
     before = warnings()
     assert len(before) == 2

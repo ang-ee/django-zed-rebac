@@ -181,19 +181,31 @@ def pytest_terminal_summary(terminalreporter):
 def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     """Keep local matrix shards isolated even after a timed-out predecessor.
 
-    pytest-django has already applied its worker suffix. Only test database
-    names change; the two configured authorization stores remain distinct.
+    pytest-django has already applied its worker suffix. The two configured
+    authorization stores remain distinct; preparation resumes after migrations.
     """
+    from django.db import connections
+
     if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
         for database in settings.DATABASES.values():
             if database["ENGINE"] in {"django.db.backends.postgresql", "django.db.backends.mysql"}:
                 name = database["TEST"]["NAME"]
                 database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
+    preparation = {}
+    for connection in connections.all():
+        options = connection.settings_dict.get("OPTIONS", {})
+        if connection.vendor == "postgresql" and options.get("prepare_threshold") == 0:
+            # Django's AddField FK DDL includes SET CONSTRAINTS in the same
+            # execute. Only database creation runs without preparation; the
+            # owning setup fixture restores it before any test observation.
+            preparation[connection.alias] = options["prepare_threshold"]
+            options["prepare_threshold"] = None
+    return preparation
 
 
 @pytest.fixture(scope="session")
-def django_db_setup(django_db_setup, django_db_blocker):
+def django_db_setup(django_db_setup, django_db_blocker, django_db_modify_db_settings):
     """Keep autovacuum's timing out of the specification's results.
 
     Autovacuum analyzes a table once enough rows changed. A table an earlier
@@ -202,6 +214,12 @@ def django_db_setup(django_db_setup, django_db_blocker):
     statistics is guarded by tests/test_capture_plans.py (issue #113).
     """
     from django.db import connections
+
+    for alias, threshold in django_db_modify_db_settings.items():
+        connection = connections[alias]
+        connection.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+        if connection.connection is not None:
+            connection.connection.prepare_threshold = threshold
 
     with django_db_blocker.unblock():
         for alias in settings.DATABASES:

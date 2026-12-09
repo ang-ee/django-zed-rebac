@@ -828,6 +828,10 @@ definition storage/file_attachment {
   Silence an intentional partial relation with
   `SILENCED_SYSTEM_CHECKS = ["rebac.W024:storage/file_attachment#parent->read"]`.
   Keep separate per-type relations for different targets, filters or subsets.
+- Literal content-type filters and bounded `held`/`held_many` reads can prune
+  positive arms across all declared types. A batch containing every declared
+  type keeps the ordinary scope; NULL and undeclared types retain independent
+  grants. Excluded arms and write gates keep their full predicates.
 - An edge is not moved under an actor: delete it and create a new one.
 
 When replacing per-type relations, `permission_sources()` reports the single

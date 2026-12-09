@@ -152,9 +152,10 @@ directly in permission expressions. They are schema-level grants, not
 relationship rows and not user-declared definitions. `anonymous`
 matches the canonical anonymous SubjectRef typed by `REBAC_ANONYMOUS_TYPE`
 (default `auth/anonymous:*`); `authenticated` matches any non-anonymous
-resolved subject. Inside an expression the two names are these terms
-even where a definition declares a permission under one of them; that
-permission is read only by a check of its name or an arrow to it. See "Anonymous
+resolved subject. New relations under either name are refused by schema admission
+and ORM writes. Legacy stored namesakes still load, with E029 reporting them;
+inside an expression the names retain their built-in meaning. A stored member
+is read only by a check of its name or an arrow to it. See "Anonymous
 subject — built-in" below for the typing rationale.
 
 The fundamental check operation: `check_access(subject, action, resource, context)` returns one of:
@@ -2537,8 +2538,8 @@ the resource foreign key and join it to the next tuple's subject foreign key,
 always joining the subject relation too. Equal foreign keys identify the same
 `RebacResource` row, so the layout's wire projection takes the incoming subject's
 type and id from the frontier. PostgreSQL reads the new resource identity through
-a scalar primary-key probe; its lower-bound seeds and point reads use that same
-layout-owned metadata projection. Constant typed seeds and point reads also
+a scalar primary-key probe; ordinary seeds and point reads join their endpoints
+as described under Statement shape. Constant typed seeds and point reads also
 probe their native endpoint by the complete registry type/id key. Empty estimates
 cannot turn those lookups into repeated scans of the identity table.
 
@@ -2602,14 +2603,64 @@ bounds select the same objects.
 
 #### Statement shape
 
-- **A disjunction over a row is one `id IN (UNION of id sets)`.** Each arm is
+- **In a compiled scope, direct stored relations of one union share a lookup
+  when their shapes match.** The key is the resource type, the complete allowed-subject
+  shapes (including caveat names and wildcards), and `with_expiration`. Each relation's
+  actor-profile pruning runs first; only equal surviving shapes share
+  `relation__in=(...)`. A relation is eligible only when exactly one union arm
+  in the program names it, counting every declared target of a polymorphic
+  arrow too. Relations shared by
+  different unions retain their own shared id sets. This eligibility is computed
+  once for the program. Fully pruned relations contribute no lookup. This also
+  applies to a union inside an exclusion, with its existing bound and polarity.
+  Recursive stored components, tagged arms, reflexive subject-set seeds,
+  built-in names and permission aliases stay separate. Logical relation identities,
+  memo keys, caches, own witnesses, reach questions and introspection do not change:
+  `(a + b) & a` still denies an actor holding only `b`. Thirty same-shape
+  direct relations compile to one direct relationship lookup, plus any
+  recursive subject-set seed and step reads. This is SQL generation only;
+  the optional bounded walk keeps its own proof path. Row conditions (`REBAC_ROW_SCOPE`)
+  keep one `EXISTS` per relation instead of applying this grouping.
+- **PostgreSQL materializes the candidate id set when it converts tuple identities.**
+  The conversion guard is evaluated in that CTE, so an enclosing semi-join
+  compares its projected column without repeating the guard for each candidate
+  and tuple pair. This applies to both storage layouts, including a single
+  ungrouped relation. Only the statement's model candidates request this fence;
+  nested arrow targets and identity bridges keep the planner's default. Wire-id
+  sets and other vendors retain their existing form.
+- **PostgreSQL single-use id sets are placed at their reference.** The statement
+  assembler uses the frozen Django SQL and its parameter positions, avoiding
+  the planner's repeated copying of expanded dependencies through CTE chains.
+  Shared sets, explicit materialization choices, application CTEs and policy
+  fences keep their definitions. This changes neither grouping eligibility nor
+  the candidate-only conversion fence. The placement adapter retains its size
+  and nesting limits and falls back to named definitions when placement is refused.
+- **PostgreSQL reads each ordinary registry endpoint through one join.**
+  The wire type and id share that endpoint's `RebacResource` row, so the
+  canonical conversion guard reads a column rather than repeating scalar
+  primary-key probes. A positive typed point lookup already establishes its
+  endpoint; that endpoint is projected from the known values without another
+  join. When the resource is such a typed point, its unknown subject endpoint
+  retains bounded scalar primary-key probes at empty-table estimates. Other
+  endpoints constrained only under disjunction or negation still join.
+  Recursive seeds, entering edges and candidate-caveat reads keep
+  their bounded probe plans even after empty-table statistics. Conversion still belongs to the identity codec;
+  malformed and out-of-range stored ids never name a native model row.
+- **A disjunction over a row is one semi-join against a union of id sets.** Each arm is
   a queryset of the model's identities and the arms are united, so no `OR` is
   left above a subquery of the row's model. At an identity that is not a row
   (a tuple column, a parameter) the arms are joined with `OR`.
-- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm.
+- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
+  or eligible direct-relation group.
   `NOT IN` is never emitted.
-- **Membership is two-valued.** An `IN` arm is `ref IS NOT NULL AND ref IN
-  (…)`, and the id set excludes `NULL`. Where `ref` is a point check's resource
+- **Membership is two-valued.** PostgreSQL uses an `EXISTS` semi-join for
+  converted references and unfenced converted id sets: equality rejects NULL
+  without separately evaluating the conversion to test it for NULL. Other plain column references keep
+  `ref IS NOT NULL AND ref IN (…)`, with NULL rejected at the id set's projected
+  column. Candidate conversion is therefore computed once inside its materialized
+  CTE. Keeping plain membership as `IN` also preserves hashed subplans without
+  expanding nested endpoint joins into the planner's join search. Other vendors
+  keep their existing NULL exclusions and membership form. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
@@ -2631,7 +2682,9 @@ with two deliberate exceptions, in both of which the SQL is Django's own:
    expression embeds the body and registers its definitions with the selecting statement
    (see [Kept statements and the policy fence](#kept-statements-and-the-policy-fence)).
    django-cte assembles the definitions into the outer prefix (see
-   [Inline permission scopes](#inline-permission-scopes)).
+   [Inline permission scopes](#inline-permission-scopes)). PostgreSQL single-use
+   id sets are written at their reference using those same compiled bodies and
+   ordered parameters; shared sets and fences retain their named definitions.
 2. **The identity conversion's guard.** `codec.to_wire()` and
    `codec.to_column()` wrap an expression in a validity check that reads it
    about ten times and depends only on the identity field, the direction and
@@ -2908,6 +2961,45 @@ statement binds its identities as parameters, in a number of slots rounded up
 to the next power of two (1, 2, 4, … 256), the spare slots repeating the last
 identity. It is kept like the general scope, one statement per slot count, so a
 repeated read by id compiles nothing.
+
+Generic arms can also be omitted when the selecting query's mandatory,
+non-negated AND path fixes a GenericForeignKey content-type column to literal
+values (`exact`, `in`, or `isnull=True`). The proof applies only to the same
+table alias as the scoped identity. It reads no rows: content-type literals
+are resolved from Django's already populated ContentType cache on that alias;
+an unknown mapping keeps the ordinary scope. Expressions, subqueries, OR and
+negated constraints provide no proof. Identity-only constraints keep the
+bounded statement above and never fetch content types.
+
+Only positive generic arms are omitted, never an exclusion's operands below
+its negative boundary. For a static proof or an exact point, this is defence
+in depth: an excluded arm is false at that exact row in either polarity,
+and a negation reuses that row only through its correlated identity. For a
+prepared batch, positive-only omission also keeps the result a lower bound
+if a row changes after its type was read. An intersection keeps both operands. The compiler
+distinguishes the narrowed row in its predicate memo, so a same-type row
+reached through another relation receives the full predicate. NULL and
+undeclared content types leave independent grants such as `viewer` intact.
+The original WHERE remains in the selecting statement; there is no presence
+probe or table-wide content-type cache. The kept template includes the sorted
+column/type choices, within the existing 512-entry limit.
+
+`held()` and `held_many()` already receive bounded candidate ids. For generic
+backings they read those rows' content types and their natural keys together,
+in one exact read per 500 candidates. For each column, present targets are
+intersected with every declared target the permission reaches on that column,
+including every arm of a `"generic": true` relation; NULL and
+undeclared types contribute no targets. If every declared target is present
+on every column, the ordinary scope and its kept template are unchanged.
+Otherwise, one bounded scope per chunk of at most 256 candidates omits the
+positive arms outside that union of present targets. There is no split by
+type vector and no vector witness. A retargeted row can lose a pruned arm,
+but a live independent grant such as `viewer` still applies. This is a lower
+bound on the decision statement's truth, not a snapshot of the preparation.
+Rows missing at preparation retain the bulk point fallback; a row deleted
+after preparation does not retry through it. Equal permissions still share
+one decision. Non-generic reads keep their existing scoped chunks. Write
+owners, including their SELECT-based selection and gates, do not prune.
 
 A policy revision fence closes a scope after a new revision is published.
 A scope built without an actor fails closed. Parametric permission embeddings
@@ -4775,8 +4867,10 @@ The engine computes visibility per row, not with a blanket `.defer()`. The
 materialisation pass calls the backend's `held_many()` with the fetched rows'
 ids and every declared `read__<field>` action. Fields whose gates are one
 unmodified permission expression share its decision; distinct expressions are
-decided separately, each by one statement per chunk of candidate ids,
-independent of the number of rows in it. A row whose resource id is not in a
+decided separately, each by one statement per chunk of candidate ids, plus
+an exact type read for generic backings as described above. A page with a
+generic field gate pays once per chunk, regardless of its number of type
+vectors. A row whose resource id is not in a
 field's held set has that field redacted. This preserves cases where Alice may
 read `title` on her own row but not on Bob's row in the same queryset.
 
@@ -5656,7 +5750,10 @@ against one shared PostgreSQL server. Scenarios commit before observation and fl
 afterwards; every oracle example and shrink has an isolated bearer token.
 PostgreSQL JIT is disabled in the specification connection options. Real
 server-side binding tests parameter inference; no test-side SQL pattern scanner
-stands in for that run. The scale suite measures client-binding plans only.
+stands in for that run. Test database creation alone disables automatic
+preparation for Django migration DDL containing multiple commands; server cursors
+remain selected and `prepare_threshold=0` is restored on existing and future
+connections before test observations. The scale suite measures client-binding plans only.
 
 Hypothesis profiles and their per-test timeouts have one definition in
 `spec/conftest.py`: `dev` uses 8 examples / 900 seconds, `pr` 64 / 1,800 seconds,

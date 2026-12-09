@@ -22,7 +22,8 @@ from statistics import median
 from time import perf_counter, sleep
 from typing import Any
 
-OPERATIONS = ("list", "count", "held_many", "point")
+PARENT_OPERATIONS = ("parent_list", "parent_count", "parent_prefetch")
+OPERATIONS = ("list", "count", "held_many", "point", "root_list", "root_count", *PARENT_OPERATIONS)
 CACHE_UNAVAILABLE = {
     "hits": None,
     "misses": None,
@@ -103,12 +104,33 @@ def sql_metrics(sql: str, params: Any) -> dict[str, Any]:
 
 
 def operation(bench: Any, label: str, name: str, who: str) -> Any:
+    from django.db.models import Prefetch, prefetch_related_objects
+
     from rebac import ObjectRef, backend
 
     model = bench.models[label]
     resource_type = bench.entries[label]["resource_type"]
     actor = bench.actor(who)
     local = backend()
+    if name in (*PARENT_OPERATIONS, "root_list", "root_count"):
+        rows = model.objects.using(bench.using).with_actor(actor).order_by("pk")
+        if name.startswith("root_"):
+            return (
+                rows.count()
+                if name == "root_count"
+                else list(rows.values_list("pk", flat=True)[:20])
+            )
+        parent_model, ids, relation, conditions, field = bench.cost_parents[label]
+        if name == "parent_prefetch":
+            # Parent admission is outside this child-read measurement. Fresh
+            # instances keep every cold/warm prefetch uncached and identical.
+            parents = [parent_model(pk=pk) for pk in ids]
+            prefetch_related_objects(
+                parents, Prefetch(relation, queryset=rows, to_attr="cost_children")
+            )
+            return [(parent.pk, [child.pk for child in parent.cost_children]) for parent in parents]
+        rows = rows.filter(**conditions, **{field: ids[0]})
+        return rows.count() if name == "parent_count" else list(rows.values_list("pk", flat=True))
     if name in ("list", "count"):
         rows = model._base_manager.using(bench.using).filter(
             local.queryset_filter(model=model, subject=actor, action="read", using=bench.using)
@@ -143,7 +165,9 @@ class Captured(BaseException):
     """End a SQLite compile-only call at its first permission statement."""
 
 
-def capture(bench: Any, label: str, name: str, who: str) -> tuple[dict[str, Any], list[Any]]:
+def capture(
+    bench: Any, label: str, name: str, who: str, *, execute_sqlite: bool = False
+) -> tuple[dict[str, Any], list[Any]]:
     from django.db import connections
 
     connection = connections[bench.using]
@@ -158,8 +182,10 @@ def capture(bench: Any, label: str, name: str, who: str) -> tuple[dict[str, Any]
         now = perf_counter()
         spans.append({"python_compile_dispatch_ms": (now - previous) * 1000})
         statements.append((sql, tuple(params or ())))
-        if connection.vendor == "sqlite" and (
-            "rebac_schemageneration" in sql or "rebac_relationship" in sql
+        if (
+            connection.vendor == "sqlite"
+            and not execute_sqlite
+            and ("rebac_schemageneration" in sql or "rebac_relationship" in sql)
         ):
             raise Captured
         started = perf_counter()
@@ -227,13 +253,20 @@ def prepared(sql: str, using: str) -> dict[str, Any] | None:
 
 
 def explain(
-    connection: Any, sql: str, params: Any, name: str | None = None, *, analyze: bool = True
+    connection: Any,
+    sql: str,
+    params: Any,
+    name: str | None = None,
+    *,
+    analyze: bool = True,
+    plans_path: Path | None = None,
 ) -> dict[str, Any]:
     """Three plans; EXECUTE observes the original prepared statement's plan choice."""
     import psycopg
     from psycopg import sql as composition
 
     plans = []
+    full_plans = []
     for _ in range(3):
         if name is None:
             with connection.connection.cursor() as cursor:
@@ -263,6 +296,9 @@ def explain(
         plans.append(
             {"planning_ms": plan["Planning Time"], "execution_ms": plan.get("Execution Time")}
         )
+        if plans_path is not None:
+            full_plans.append(plan)
+            write_json(plans_path, {"samples": full_plans})
     return {
         "planning_ms": median(item["planning_ms"] for item in plans),
         "execution_ms": median(item["execution_ms"] for item in plans) if analyze else None,
@@ -270,7 +306,9 @@ def explain(
     }
 
 
-def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
+def measure_statement(
+    connection: Any, sql: str, params: Any, *, plans_path: Path | None = None
+) -> dict[str, Any]:
     """First execute and steady state after ten executions on one persistent connection."""
     connection.close()
     connection.ensure_connection()
@@ -288,10 +326,12 @@ def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
     row.update(first_ms=times[0], steady_ms=median(times[-3:]), execution_samples_ms=times)
     state = row.get("prepared_after_13")
     if state:
-        row["steady_explain"] = explain(connection, sql, params, state["name"])
+        row["steady_explain"] = explain(
+            connection, sql, params, state["name"], plans_path=plans_path
+        )
     else:
         # Raw EXPLAIN is separately planned; it does not measure prepared-plan reuse.
-        row["unprepared_explain"] = explain(connection, sql, params)
+        row["unprepared_explain"] = explain(connection, sql, params, plans_path=plans_path)
         row["steady_explain"] = row["unprepared_explain"]
     row["uses_generic_plan"] = bool(state and state["generic_plans"])
     return row
@@ -307,30 +347,58 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
         "operation": name,
     }
     try:
-        cold, statements = capture(bench, label, name, arguments.actor)
+        cold, statements = capture(
+            bench, label, name, arguments.actor, execute_sqlite=arguments.execute_sqlite
+        )
         row["cold"] = cold
         row["sql"] = [sql_metrics(sql, params) for sql, params in statements]
         write_json(path, row)
         if "error" not in cold:
-            warm, _ = capture(bench, label, name, arguments.actor)
+            warm, _ = capture(
+                bench, label, name, arguments.actor, execute_sqlite=arguments.execute_sqlite
+            )
             row["warm"] = warm
         row["database"] = []
         write_json(path, row)
         for index, (sql, params) in enumerate(statements):
+            plans_path = path.with_suffix(f".{index}.plans.json") if arguments.save_plans else None
             if arguments.save_sql:
                 path.with_suffix(f".{index}.sql").write_text(sql + "\n")
             if connection.vendor == "postgresql":
                 try:
                     if "error" in cold:
                         row["database"].append(
-                            {"planning_only": explain(connection, sql, params, analyze=False)}
+                            {
+                                "planning_only": explain(
+                                    connection, sql, params, analyze=False, plans_path=plans_path
+                                )
+                            }
+                        )
+                    elif arguments.operation_plans:
+                        state = prepared(sql, connection.alias)
+                        row["database"].append(
+                            {
+                                "operation_connection": True,
+                                "prepared": state,
+                                "steady_explain": explain(
+                                    connection,
+                                    sql,
+                                    params,
+                                    state["name"] if state else None,
+                                    plans_path=plans_path,
+                                ),
+                            }
                         )
                     else:
-                        row["database"].append(measure_statement(connection, sql, params))
+                        row["database"].append(
+                            measure_statement(connection, sql, params, plans_path=plans_path)
+                        )
                 except Exception as error:
                     failure: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
                     try:
-                        failure["planning_only"] = explain(connection, sql, params, analyze=False)
+                        failure["planning_only"] = explain(
+                            connection, sql, params, analyze=False, plans_path=plans_path
+                        )
                     except Exception as plan_error:
                         failure["planning_error"] = str(plan_error)
                     row["database"].append(failure)
@@ -343,6 +411,14 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
                 except Exception as error:
                     row["reference_limit"] = {"status": "failed", "error": str(error)}
             write_json(path, row)
+        plans = [entry.get("steady_explain", {}) for entry in row["database"]]
+        row["operation_plan_totals"] = {
+            "planning_ms": sum(plan.get("planning_ms", 0) for plan in plans),
+            "execution_ms": sum(plan.get("execution_ms", 0) or 0 for plan in plans),
+            "explained_statements": sum(bool(plan) for plan in plans),
+            "captured_statements": len(statements),
+        }
+        write_json(path, row)
     except Exception as error:
         row["error"] = f"{type(error).__name__}: {error}"
         write_json(path, row)
@@ -355,6 +431,7 @@ def run(bench: Any, arguments: Any) -> None:
     import django
     from django.conf import settings
     from django.contrib.contenttypes.fields import GenericForeignKey
+    from django.contrib.contenttypes.models import ContentType
     from django.db import connections
 
     from rebac import __version__
@@ -398,11 +475,15 @@ def run(bench: Any, arguments: Any) -> None:
         "generic_presence": presence,
         "actor": arguments.actor,
         "scope": "none",
+        "operation_plans": arguments.operation_plans,
         "jobs": arguments.jobs,
+        "save_plans": arguments.save_plans,
         "empty_held_timeout": arguments.empty_held_timeout,
         "statement_cache": CACHE_UNAVAILABLE,
         "compile_metric": "wall minus cursor.execute time; includes dispatch/fetch/decode; upper bound",
-        "sqlite": "compile only; first permission statement per call; nested list SQL also executed",
+        "sqlite": "cold and warm API calls executed"
+        if arguments.execute_sqlite
+        else "compile only; first permission statement per call; nested list SQL also executed",
         "command": sys.argv,
     }
     write_json(output / "metadata.json", metadata)
@@ -420,6 +501,32 @@ def run(bench: Any, arguments: Any) -> None:
     names = arguments.operations.split(",")
     if set(names) - set(OPERATIONS):
         raise ValueError(f"operations must be drawn from {OPERATIONS}")
+    bench.cost_parents = {}
+    if set(names) & set(PARENT_OPERATIONS):
+        for label in labels:
+            described = getattr(bench.profile, "COST_PARENTS", {}).get(label)
+            if described is None:
+                raise ValueError(f"No parent-read scenario for {label}")
+            parent_label, relation, field, content_type_field = described
+            parent = bench.models[parent_label]
+            conditions = (
+                {
+                    content_type_field: ContentType.objects.db_manager(bench.using)
+                    .get_for_model(parent)
+                    .pk
+                }
+                if content_type_field
+                else {}
+            )
+            ids = list(
+                parent._base_manager.using(bench.using)
+                .order_by("pk")
+                .values_list("pk", flat=True)[:20]
+            )
+            bench.cost_parents[label] = parent, ids, relation, conditions, field
+    # --build warms this Django cache while later cells attach to an existing
+    # fixture. Every operation child must inherit the same cold metadata state.
+    ContentType.objects.clear_cache()
     # fork inherits the SQLite fixture, and an untouched permission-statement
     # cache. PostgreSQL connections must never be shared across a fork.
     if connection.vendor != "sqlite":

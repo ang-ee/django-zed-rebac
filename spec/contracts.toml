@@ -533,7 +533,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
 [SEM.builtin-name-shadowing]
-statement = "Inside an expression `anonymous` and `authenticated` are the built-in terms even where the definition declares a permission of that name; that permission is reached only by a check of its name or an arrow to it."
+statement = "Schema admission and ORM writes refuse relations named `anonymous` or `authenticated`. Legacy stored namesakes remain loadable and are reported by E029; expressions retain the built-in actor-state meaning, including bounded-walk proofs. A stored member is reached only by a check of its name or an arrow to it."
 source = "docs/ARCHITECTURE.md § Conceptual model"
 surfaces = ["check", "queryset"]
 oracle = "documented"
@@ -5488,6 +5488,31 @@ dimensions = ["vendor"]
 priority = "P3"
 notes = "Inside an evaluator scope, constant-arm witness and profile statements are documented extras."
 
+[COST.same-shape-union]
+statement = "In a compiled scope, thirty direct stored relations in one union with identical resource type, complete allowed-subject shapes and expiration handling compile to one relationship lookup with relation IN, plus the recursive subject-set seed and step reads. Only relations named by exactly one union arm across the program are eligible, counting every declared target of polymorphic arrows; relations shared by different unions retain their own shared id sets. Grouping follows each relation's profile pruning, also inside exclusions; recursive components, tagged arms, reflexive seeds, built-in names and aliases stay separate, as do logical relation identities and caches. Row conditions (REBAC_ROW_SCOPE) keep one EXISTS per relation."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "check", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding", "scope"]
+priority = "P3"
+notes = "SQL shape applies only when the compiled scope is used; row scope and the optional bounded walk can answer through other paths. Semantic comparisons remain unconditional."
+
+[COST.converted-id-set]
+statement = "On PostgreSQL, only an id-set CTE requested by the statement's model candidates and projecting converted tuple resource identities is materialized, so a semi-join uses its projected column instead of repeating the guard per candidate and tuple pair. Nested arrow targets and identity bridges retain the planner's default. Both storage layouts and ungrouped relations follow the same rule."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
+[COST.pg-wire-id-once]
+statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once; positive typed point lookups project the known endpoint without another join. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. SQLite and MySQL retain their SQL shapes."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "check", "held", "lookup_subjects"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
 [COST.check-statements]
 statement = "A check costs one lower-bound statement; a second (upper bound) only when a caveat or recursion is in reach and the lower bound fails; a third only when a recursion is in reach and the upper bound holds."
 source = "docs/ARCHITECTURE.md § Operations"
@@ -5513,7 +5538,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.held-many-shared]
-statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, independent of the rows in it."
+statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, plus one exact type read per 500 ids for generic backings. Field-gate page materialization pays per chunk, not per type vector."
 source = "docs/ARCHITECTURE.md § The unified check API"
 surfaces = ["held", "field_visibility"]
 oracle = "documented"
@@ -5528,6 +5553,14 @@ oracle = "documented"
 dimensions = ["vendor"]
 priority = "P3"
 
+[COST.exact-generic-pruning]
+statement = "Read predicates omit only positive generic arms excluded by mandatory literal content-type constraints with known metadata, or outside the union of declared targets present in bounded held/batch candidates, including every backing of a generic=true relation on each column. Full presence keeps the ordinary scope unchanged; sparse presence uses one bounded scope per chunk without a vector witness. The proof never applies to a traversed row, preserves NULL and undeclared-type independent grants, and is disabled in write owners. Identity-only querysets issue no content-type read."
+source = "docs/ARCHITECTURE.md § Inline permission scopes"
+surfaces = ["queryset", "held", "bulk"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P3"
+
 [COST.recursive-size-data-independent]
 statement = "The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data, and does not depend on the number of users or rows."
 source = "docs/ARCHITECTURE.md § Reference and semantics suites (Structural); docs/ZED.md § Set operations in recursion"
@@ -5537,8 +5570,8 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.distinct-id-sets]
-statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them."
-source = "docs/ARCHITECTURE.md § Inline permission scopes"
+statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them. PostgreSQL places single-use frozen id sets at their reference, within the placement adapter's limits; shared sets, explicit materialization choices, application CTEs and policy fences keep their definitions."
+source = "docs/ARCHITECTURE.md § Inline permission scopes; § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor"]

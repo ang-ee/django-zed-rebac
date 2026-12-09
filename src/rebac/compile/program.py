@@ -8,6 +8,7 @@ together.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -32,6 +33,38 @@ from ..schema.graph import Dependency, Key, dispatch_graph, strongly_connected_c
 __all__ = ["CompileProgram", "Key", "program_errors"]
 
 
+def _single_union_uses(schema: Schema) -> frozenset[Key]:
+    """Relations named by one union arm, without another arrow target use.
+
+    This is policy metadata, independent of the actor or a compiled statement.
+    Different unions must retain a shared relation's own id set rather than
+    each hiding another read inside a differently grouped operand.
+    """
+    uses: Counter[Key] = Counter()
+
+    def visit(type_: str, expr: PermExpr, union: bool = False) -> None:
+        if isinstance(expr, PermBinOp):
+            visit(type_, expr.left, expr.op == "+")
+            visit(type_, expr.right, expr.op == "+")
+        elif isinstance(expr, PermRef) and union and not is_builtin_reference(expr.name):
+            uses[(type_, expr.name)] += 1
+        elif isinstance(expr, PermArrow):
+            definition = schema.get_definition(type_)
+            assert definition is not None
+            relation = next((r for r in definition.relations if r.name == expr.via), None)
+            if relation is not None:
+                # A generic field arrow reaches every declared type, just like
+                # its per-type spelling. Counting only its first backing would
+                # hide a shared target relation inside a grouped union.
+                for target in sorted({allowed.type for allowed in relation.allowed_subjects}):
+                    uses[(target, expr.target)] += 1
+
+    for definition in schema.definitions:
+        for permission in definition.permissions:
+            visit(definition.resource_type, permission.expression)
+    return frozenset(key for key, count in uses.items() if count == 1)
+
+
 @dataclass(frozen=True, slots=True)
 class CompileProgram:
     """Validated, schema-sized dependencies and recursive components."""
@@ -44,6 +77,7 @@ class CompileProgram:
     alias_cycles: frozenset[Key]
     tagged: TaggedComposition | None = None
     stored_sets: frozenset[Key] = frozenset()
+    single_union_uses: frozenset[Key] = frozenset()
     _lineages: dict[Key, ResolvedLineageBacking | None] = field(default_factory=dict, compare=False)
     _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
@@ -99,6 +133,7 @@ class CompileProgram:
             frozenset(alias_cycles),
             tagged,
             stored_sets=frozenset(stored_sets),
+            single_union_uses=_single_union_uses(schema),
         )
 
     def inherited_targets(self, root: Key) -> tuple[Key, ...]:

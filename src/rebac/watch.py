@@ -358,6 +358,11 @@ _open: ContextVar[Mapping[str, GatePolicy | None]] = ContextVar(
 )
 
 
+def in_model_write(using: str) -> bool:
+    """Whether this alias is inside an owning write, including its read gates."""
+    return using in _open.get()
+
+
 def reset() -> None:
     with _lock:
         _policies.clear()

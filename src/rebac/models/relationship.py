@@ -145,8 +145,12 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
     def frontier_fields(self, *, upper_bound: bool) -> tuple[str, ...]:
         return ("resource_type", "resource_id", "relation")
 
-    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
-        rows = cast(models.QuerySet[Any], cast(Any, self).wire_projection())
+    def _read_projection(
+        self, condition: Q | None = None, *, identity_probes: bool = False
+    ) -> models.QuerySet[Any]:
+        rows = cast(
+            models.QuerySet[Any], cast(Any, self).wire_projection(identity_probes=identity_probes)
+        )
         return rows.filter(condition) if condition is not None else rows
 
     def _wire_entering(
@@ -895,13 +899,37 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
             return (*wire, "resource_fk_id")
         return wire
 
-    def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
-        rows = self.wire_projection(identity_probes=connections[self.db].vendor == "postgresql")
+    def _read_projection(
+        self, condition: Q | None = None, *, identity_probes: bool = False
+    ) -> models.QuerySet[Any]:
+        # Join each unknown endpoint once. A positive typed point probe already
+        # establishes its endpoint: projecting those values avoids a redundant
+        # join and its planning cost. Recursive seeds/steps and caveat candidates
+        # request bounded identity probes, including at empty-table estimates.
+        identities: dict[str, BaseExpression | F] = {}
         if condition is not None:
-            return rows.filter(self._native_endpoints(condition))
-        return rows
+            condition = self._native_endpoints(
+                condition,
+                identities=identities if connections[self.db].vendor == "postgresql" else None,
+            )
+        if connections[self.db].vendor == "postgresql" and (
+            identity_probes or "resource_id" in identities
+        ):
+            # A typed resource point must not scan every unknown subject at
+            # cold estimates. Keep its known endpoint values and bound the
+            # remaining metadata reads, as for recursive seeds.
+            for name, probe in self._wire_identity_probes().items():
+                identities.setdefault(name, probe)
+        rows = self._wire_projection(**identities).values(*WIRE_PROJECTION_FIELDS)
+        return rows.filter(condition) if condition is not None else rows
 
-    def _native_endpoints(self, condition: Q, *, recheck: bool = False) -> Q:
+    def _native_endpoints(
+        self,
+        condition: Q,
+        *,
+        recheck: bool = False,
+        identities: dict[str, BaseExpression | F] | None = None,
+    ) -> Q:
         """Replace constant wire endpoints with complete typed identity probes.
 
         Each probe's WHERE implies both wire equalities: they compare the same
@@ -914,7 +942,9 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         recheck = recheck or condition.negated or condition.connector != Q.AND
         result = condition.copy()
         result.children = [
-            self._native_endpoints(child, recheck=recheck) if isinstance(child, Q) else child
+            self._native_endpoints(child, recheck=recheck, identities=identities)
+            if isinstance(child, Q)
+            else child
             for child in condition.children
         ]
         if condition.negated or condition.connector != Q.AND:
@@ -946,6 +976,11 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
                         for child in result.children
                         if not (isinstance(child, tuple) and child[0] in names)
                     ]
+                    if identities is not None:
+                        identities[f"{prefix}_type"] = models.Value(type_)
+                        identities[f"{prefix}_id"] = (
+                            models.Value(id_) if isinstance(id_, str) else cast(BaseExpression, id_)
+                        )
                 result &= Q(**{f"{prefix}_fk_id": models.Subquery(point)})
         return result
 

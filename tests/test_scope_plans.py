@@ -706,7 +706,14 @@ def test_deep_registry_upper_bound_probes_frontier(analyzed, settings, tmp_path)
     output.write_text(json.dumps(plans, indent=2) + "\n")
     steps = [step for plan in plans for step in upper_steps(plan) if "Actual Loops" in step]
     assert any(
-        node.get("Node Type") == "WorkTable Scan" and node["Actual Loops"] >= count
+        node.get("Node Type") == "Recursive Union" and node.get("Actual Rows") == count
+        for plan in plans
+        for node in _nodes(plan["Plan"])
+    ), "the closure must return the entire chain, including its seed"
+    # One seed plus count - 1 entering edges reaches the root. A single-use
+    # point scope may stop there without requesting a final empty iteration.
+    assert any(
+        node.get("Node Type") == "WorkTable Scan" and node["Actual Loops"] >= count - 1
         for step in steps
         for node in _nodes(step)
     ), "the guard must traverse the entire deep upper-bound chain"

@@ -3,7 +3,24 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
-## [Unreleased] — 0.50
+## [Unreleased]
+
+### Security
+
+- Every release before 0.50 allowed a schema change to remove a declared subject
+  type while relationships of that type still existed. Those relationships could
+  silently stop counting, widening access through exclusions or restrictions.
+  The policy-write owner now refuses, as SpiceDB does, naming the relation,
+  subject shape and count. Plain types, subject sets, wildcards and caveat bindings
+  are checked. No confirmation flag bypasses this rule; delete or move the
+  matching relationships first. Pre-existing undeclared shapes do not block.
+
+- In 0.36.0 through 0.42.4, the experimental bounded walk (off by default) in
+  `"prove"` mode could over-grant `held` / `held_many` through a union containing
+  a stored relation named `anonymous` or `authenticated`. Positive proofs now
+  preserve these built-ins' actor-state meaning. The compiled path never had
+  this bug. `sync` never admitted such relations; since 0.42.4, `set_schema`,
+  `install_schema` and ORM writes refuse them too, and E029 reports legacy rows.
 
 ### Added
 
@@ -24,16 +41,6 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   one target. E009 checks the generic marker's model
   fit and refuses multi-hop generic paths. Unmarked multi-type backings remain
   refused by schema validation and `rebac sync`.
-
-### Security
-
-- Every release before 0.50 allowed a schema change to remove a declared subject
-  type while relationships of that type still existed. Those relationships could
-  silently stop counting, widening access through exclusions or restrictions.
-  The policy-write owner now refuses, as SpiceDB does, naming the relation,
-  subject shape and count. Plain types, subject sets, wildcards and caveat bindings
-  are checked. No confirmation flag bypasses this rule; delete or move the
-  matching relationships first. Pre-existing undeclared shapes do not block.
 
 ### Changed
 
@@ -76,6 +83,63 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   declarations: the entire schema load and every read fail. Upgrade every
   process before publishing a marker. Generic edges still cannot be retargeted
   under an actor: delete and recreate them. No runtime tuple exporter is added.
+
+- In compiled scopes, direct stored relations with identical subject shapes and
+  expiration handling in one union share a relationship lookup, including inside
+  exclusions. Only relations named by one union arm across the program, counting
+  every declared polymorphic arrow target, are grouped; shared relations keep
+  their own id sets. Each relation retains its own profile pruning and logical identity; recursive
+  components, tagged arms, reflexive seeds, built-in names and permission aliases
+  stay separate. Row conditions (`REBAC_ROW_SCOPE`) keep one `EXISTS` per relation;
+  the optional bounded walk keeps its own proof path.
+- PostgreSQL places single-use compiled id sets at their reference, reducing
+  planning work from repeated CTE expansion. Shared sets, candidate conversion
+  fences, policy fences and application CTEs keep their definitions. SQLite and
+  MySQL keep their existing statement assembly.
+- PostgreSQL materializes a compiled candidate id set that converts tuple resource
+  identities, preventing repeated conversion guards inside semi-joins. Nested
+  arrow targets and identity bridges retain the planner's default. This applies
+  to both layouts and to ungrouped relations too.
+- PostgreSQL ordinary registry reads join each endpoint once, so identity
+  conversion guards read columns instead of repeated scalar probes. Positive
+  typed point lookups project their known endpoints without another join. Semi-joins
+  reject converted references and unfenced converted sets through equality without
+  a second conversion for a NULL test; other plain columns keep `IN` membership
+  and reject NULL at the projected
+  id set. Materialized candidate sets retain the single guarded projection. Canonical
+  validation and the opt-in `REBAC_TRUSTED_IDS` setting are unchanged. SQLite
+  and MySQL retain their SQL shapes.
+
+- **#117: exact generic read pruning.** Queryset scopes omit positive generic
+  arms excluded by mandatory literal content-type filters, using already known
+  ContentType metadata without another statement. Bounded `held`/`held_many`
+  reads use one scope per chunk, narrowed to the union of present declared
+  targets; full presence keeps the ordinary scope unchanged. NULL and
+  undeclared types retain independent grants; traversed rows and exclusions
+  keep their full predicates. Write selection and gates remain unpruned.
+
+### Fixed
+
+- Literal NULL content-type filters recognize Django's related-field `isnull`
+  lookup and omit all positive generic target arms while retaining independent
+  grants.
+- Recursive stored-set seeds and typed resource-point reads retain bounded
+  PostgreSQL registry identity probes after empty-table statistics.
+
+### Upgrade notes
+
+- Sync refuses to remove an allowed subject shape while matching relationships
+  exist, matching SpiceDB. Delete or move those relationships first; no flag
+  bypasses this refusal.
+- `rebac sync --check` now needs a writable primary connection and apply's
+  privileges: it performs the real write in a savepoint and rolls it back.
+- Review restrictive overrides before retiring names. Confirm an intentional
+  loss with `--allow-stale-overrides` or the outermost
+  `schema_changes(allow_stale_overrides=True)` block.
+- Expired restrictive overrides remain guarded against later policy changes.
+  Delete them or explicitly confirm losing their previously present reach.
+- PostgreSQL single-use id-set placement and the candidate-only conversion fence
+  change SQL text and frozen query/plan fingerprints, without changing answers.
 
 ## [0.42.4] — 2026-12-08
 

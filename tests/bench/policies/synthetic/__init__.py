@@ -90,6 +90,17 @@ def generate() -> tuple[dict[str, Any], str]:
             ],
         )
     for width in WIDTHS:
+        for index in range(width):
+            models[f"cost.Target{index:02d}"]["fields"].append(
+                dict(
+                    name=f"generic_{width}_children",
+                    kind="generic_relation",
+                    to=f"cost.Generic{width}",
+                    content_type_field="content_type",
+                    object_id_field="object_id",
+                    related_query_name=None,
+                )
+            )
         resource = f"cost/generic_{width}"
         model(
             f"Generic{width}",
@@ -120,7 +131,11 @@ def generate() -> tuple[dict[str, Any], str]:
             f"Nested{width}",
             nested,
             [
-                foreign("child", f"cost.Generic{width}", null=True),
+                foreign("child", f"cost.Generic{width}", null=True)
+                | {
+                    "related_name": f"nested_{width}_children",
+                    "related_query_name": f"nested_{width}_children",
+                },
                 foreign("parent", f"cost.Nested{width}", null=True),
             ],
         )
