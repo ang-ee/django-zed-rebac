@@ -2371,8 +2371,8 @@ the resource foreign key and join it to the next tuple's subject foreign key,
 always joining the subject relation too. Equal foreign keys identify the same
 `RebacResource` row, so the layout's wire projection takes the incoming subject's
 type and id from the frontier. PostgreSQL reads the new resource identity through
-a scalar primary-key probe; its lower-bound seeds and point reads use that same
-layout-owned metadata projection. Constant typed seeds and point reads also
+a scalar primary-key probe; ordinary seeds and point reads join their endpoints
+as described under Statement shape. Constant typed seeds and point reads also
 probe their native endpoint by the complete registry type/id key. Empty estimates
 cannot turn those lookups into repeated scans of the identity table.
 
@@ -2455,15 +2455,25 @@ bounds select the same objects.
   compares its projected column without repeating the guard for each candidate
   and tuple pair. This applies to both storage layouts, including a single
   ungrouped relation. Wire-id sets and other vendors retain their existing form.
-- **A disjunction over a row is one `id IN (UNION of id sets)`.** Each arm is
+- **PostgreSQL reads each ordinary registry endpoint through one join.**
+  The wire type and id share that endpoint's `RebacResource` row, so the
+  canonical conversion guard reads a column rather than repeating scalar
+  primary-key probes. Recursive entering edges and candidate-caveat reads keep
+  their bounded probe plans. Conversion still belongs to the identity codec;
+  malformed and out-of-range stored ids never name a native model row.
+- **A disjunction over a row is one semi-join against a union of id sets.** Each arm is
   a queryset of the model's identities and the arms are united, so no `OR` is
   left above a subquery of the row's model. At an identity that is not a row
   (a tuple column, a parameter) the arms are joined with `OR`.
 - **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
   or eligible direct-relation group.
   `NOT IN` is never emitted.
-- **Membership is two-valued.** An `IN` arm is `ref IS NOT NULL AND ref IN
-  (…)`, and the id set excludes `NULL`. Where `ref` is a point check's resource
+- **Membership is two-valued.** PostgreSQL uses an `EXISTS` semi-join against
+  the id set's projected column: equality rejects NULL on either side without
+  separately evaluating a conversion to test it for NULL. Converted id sets
+  therefore retain their NULL results, computed once inside their materialized
+  CTE. Other vendors keep `ref IS NOT NULL AND ref IN (…)`, with NULL excluded
+  from the id set. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.

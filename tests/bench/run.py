@@ -107,6 +107,11 @@ def main() -> None:
     cost.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
     cost.add_argument("--save-sql", action="store_true")
     cost.add_argument(
+        "--save-plans",
+        action="store_true",
+        help="retain PostgreSQL EXPLAIN plan nodes in each sample",
+    )
+    cost.add_argument(
         "--execute-sqlite",
         action="store_true",
         help="execute SQLite cold and warm API reads instead of stopping at compilation",

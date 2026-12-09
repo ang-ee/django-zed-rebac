@@ -189,7 +189,9 @@ Measurements are JSON in the required `--output` directory, never policy files:
   Client binding uses raw EXPLAIN; server binding uses EXPLAIN EXECUTE of the
   actual prepared statement. `pg_prepared_statements` custom/generic counters after
   executions 1, 10 and 13 show the real plan choice; preparing does not imply a
-  generic plan. Replay keeps the original SQL and parameters.
+  generic plan. Replay keeps the original SQL and parameters. `--save-plans`
+  also retains the plan nodes from those same EXPLAIN samples, including actual
+  rows and loops, for a focused regression diagnosis; no extra query is run.
 - SQLite: compile metrics up to the first permission statement, plus actual
   execution of each synthetic nested list for the reference-limit diagnostic.
   Cheap metadata/point-type preparation still executes. Report the SQLite

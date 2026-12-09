@@ -231,7 +231,13 @@ def prepared(sql: str, using: str) -> dict[str, Any] | None:
 
 
 def explain(
-    connection: Any, sql: str, params: Any, name: str | None = None, *, analyze: bool = True
+    connection: Any,
+    sql: str,
+    params: Any,
+    name: str | None = None,
+    *,
+    analyze: bool = True,
+    save_plans: bool = False,
 ) -> dict[str, Any]:
     """Three plans; EXECUTE observes the original prepared statement's plan choice."""
     import psycopg
@@ -264,9 +270,10 @@ def explain(
             with psycopg.ClientCursor(connection.connection) as cursor:
                 cursor.execute(statement, params)
                 plan = cursor.fetchone()[0][0]
-        plans.append(
-            {"planning_ms": plan["Planning Time"], "execution_ms": plan.get("Execution Time")}
-        )
+        sample = {"planning_ms": plan["Planning Time"], "execution_ms": plan.get("Execution Time")}
+        if save_plans:
+            sample["plan"] = plan["Plan"]
+        plans.append(sample)
     return {
         "planning_ms": median(item["planning_ms"] for item in plans),
         "execution_ms": median(item["execution_ms"] for item in plans) if analyze else None,
@@ -274,7 +281,9 @@ def explain(
     }
 
 
-def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
+def measure_statement(
+    connection: Any, sql: str, params: Any, *, save_plans: bool = False
+) -> dict[str, Any]:
     """First execute and steady state after ten executions on one persistent connection."""
     connection.close()
     connection.ensure_connection()
@@ -292,10 +301,12 @@ def measure_statement(connection: Any, sql: str, params: Any) -> dict[str, Any]:
     row.update(first_ms=times[0], steady_ms=median(times[-3:]), execution_samples_ms=times)
     state = row.get("prepared_after_13")
     if state:
-        row["steady_explain"] = explain(connection, sql, params, state["name"])
+        row["steady_explain"] = explain(
+            connection, sql, params, state["name"], save_plans=save_plans
+        )
     else:
         # Raw EXPLAIN is separately planned; it does not measure prepared-plan reuse.
-        row["unprepared_explain"] = explain(connection, sql, params)
+        row["unprepared_explain"] = explain(connection, sql, params, save_plans=save_plans)
         row["steady_explain"] = row["unprepared_explain"]
     row["uses_generic_plan"] = bool(state and state["generic_plans"])
     return row
@@ -331,14 +342,28 @@ def worker(bench: Any, label: str, name: str, arguments: Any, path: Path) -> Non
                 try:
                     if "error" in cold:
                         row["database"].append(
-                            {"planning_only": explain(connection, sql, params, analyze=False)}
+                            {
+                                "planning_only": explain(
+                                    connection,
+                                    sql,
+                                    params,
+                                    analyze=False,
+                                    save_plans=arguments.save_plans,
+                                )
+                            }
                         )
                     else:
-                        row["database"].append(measure_statement(connection, sql, params))
+                        row["database"].append(
+                            measure_statement(
+                                connection, sql, params, save_plans=arguments.save_plans
+                            )
+                        )
                 except Exception as error:
                     failure: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
                     try:
-                        failure["planning_only"] = explain(connection, sql, params, analyze=False)
+                        failure["planning_only"] = explain(
+                            connection, sql, params, analyze=False, save_plans=arguments.save_plans
+                        )
                     except Exception as plan_error:
                         failure["planning_error"] = str(plan_error)
                     row["database"].append(failure)
@@ -407,6 +432,7 @@ def run(bench: Any, arguments: Any) -> None:
         "actor": arguments.actor,
         "scope": "none",
         "jobs": arguments.jobs,
+        "save_plans": arguments.save_plans,
         "empty_held_timeout": arguments.empty_held_timeout,
         "statement_cache": CACHE_UNAVAILABLE,
         "compile_metric": "wall minus cursor.execute time; includes dispatch/fetch/decode; upper bound",

@@ -6,8 +6,8 @@ and exclusions without a corresponding model row.
 
 Three rules shape every statement:
 
-* a disjunction over a row is one ``id IN (union of id sets)``, never ``OR``
-  over subqueries, and a negated disjunction is a conjunction of ``NOT
+* a disjunction over a row is one semi-join against a union of id sets, never
+  ``OR`` over subqueries, and a negated disjunction is a conjunction of ``NOT
   EXISTS``;
 * an arm over a multi-valued path is its own subquery, so two arms never share
   a join;
@@ -577,7 +577,16 @@ class Compiler:
         materialized: bool = False,
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
-        return _and(_not_null(expr), Q(In(expr, self._ids(rows, materialized=materialized))))
+        if connections[self.using].vendor != "postgresql":
+            return _and(_not_null(expr), Q(In(expr, self._ids(rows, materialized=materialized))))
+        ids = self._ids(rows, materialized=materialized)
+        # Equality inside EXISTS rejects NULL on either side, including a
+        # failed conversion. The guard occurs once, rather than again in
+        # an IS NOT NULL test, and stays two-valued under negation too.
+        selected = ids.query.selected
+        assert selected is not None and len(selected) == 1
+        column = next(iter(selected))
+        return Q(Exists(ids.filter(Exact(F(column), _one_level_out(expr)))))
 
     # ---------- The actor's id, as a value or as a placeholder ----------
 
@@ -2627,7 +2636,8 @@ class Compiler:
             if subject_model is not None:
                 model, identity = subject_model
         if at.key is None or model is None:
-            rows = rows.exclude(resource_id__isnull=True)
+            if connections[self.using].vendor != "postgresql":
+                rows = rows.exclude(resource_id__isnull=True)
             if last is not None:
                 rows = rows.filter(last)
             return rows.order_by().values("resource_id")
@@ -2635,7 +2645,9 @@ class Compiler:
         _, identity_field = model_identity_fields(model, identity)
         converted = rows.annotate(
             _rebac_native_id=identity_codec(model, identity).to_column("resource_id")
-        ).exclude(_rebac_native_id__isnull=True)
+        )
+        if connections[self.using].vendor != "postgresql":
+            converted = converted.exclude(_rebac_native_id__isnull=True)
         if last is not None:
             converted = converted.filter(last)
         if at.key is identity_field:

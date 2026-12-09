@@ -873,7 +873,11 @@ class RelationshipRegistryQuerySet(_RelationshipReferencesQuerySet["Relationship
         return wire
 
     def _read_projection(self, condition: Q | None = None) -> models.QuerySet[Any]:
-        rows = self.wire_projection(identity_probes=connections[self.db].vendor == "postgresql")
+        # Ordinary id sets materialize their converted resource identity on
+        # PostgreSQL. Join each endpoint once so its guard reads columns, not
+        # a scalar PK probe at every reference. Recursive steps and caveat
+        # candidates request their bounded identity probes separately.
+        rows = self.wire_projection()
         if condition is not None:
             return rows.filter(self._native_endpoints(condition))
         return rows

@@ -16,6 +16,12 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 - PostgreSQL materializes compiled id sets that project converted tuple resource
   identities, preventing repeated conversion guards inside semi-joins. This
   applies to both layouts and to ungrouped relations too.
+- PostgreSQL ordinary registry reads join each endpoint once, so identity
+  conversion guards read columns instead of repeated scalar probes. Semi-joins
+  reject NULL through equality without a second conversion for a NULL test;
+  materialized resource id sets retain the single guarded projection. Canonical
+  validation and the opt-in `REBAC_TRUSTED_IDS` setting are unchanged. SQLite
+  and MySQL retain their SQL shapes.
 
 ### Fixed
 
