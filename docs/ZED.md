@@ -843,14 +843,30 @@ by `tighten`, `disable` or `recaveat` overrides, including expired rows, followi
 and arrows transitively. `--allow-stale-overrides` explicitly confirms that loss.
 Already missing names do not become new losses. Expired restrictions remain
 guarded; delete them or confirm to retire their reach. Creating an active override or reactivating
-one requires its target row and all local names to exist. Missing arrow
+one requires its target row and all local names to exist. Expired overrides defer applicability validation until reactivation; malformed
+syntax may still be refused during policy inspection. Editing an override intentionally replaces
+its old restriction; active replacements must be applicable. Missing arrow
 targets contribute nothing on those types; the other arms keep restricting and
 do not produce W010. Adding a subject type without the target is allowed.
 The guard also covers owned ORM writes; `schema_changes(allow_stale_overrides=True)`
 provides the same confirmation. Reach is compared through the composed policy,
-even if a removed dependency still has a stored row. Removing a declared subject
-type with existing relationships always refuses, including with that flag: delete
-or move those relationships first. Raw SQL,
+even if a removed dependency still has a stored row; replacing a target row with
+identical text also refuses. Removing a stored subject shape (plain type,
+subject set (including a fixed id), wildcard or caveat binding) refuses if its tuples are not
+covered by a remaining shape. Dropping expiration refuses while any expiring
+tuple remains, expired or not, reporting total and already-expired counts. This
+is intentionally stricter than SpiceDB, which accepts an expired-only remainder
+then treats those tuples as live. Delete them or use `--prune-stale --yes` before
+removing the trait so access cannot differ after that migration; non-expiring
+tuples survive this retirement. Removing a generic arm, including a single-type GFK
+backing's type, counts old-filter-matching declaring rows with that content type
+and a non-NULL object id, even for dangling targets. Other live backing kinds are
+not counted by this type-removal guard. Delete/move tuples or clear/move pointers
+first; no confirmation bypasses it. Adding a backing to a stored relation also
+requires deleting its tuples, or `--prune-stale --yes` to retire them. A force
+sync cannot delete a relation whose tuples remain: prune them or delete them first.
+Check trials fire model signals even though database writes roll back; use
+`transaction.on_commit()` for external effects. Raw SQL,
 historical/unowned queryset deletion and fixture paths bypassing the owner are
 outside it; see the policy-write contract in ARCHITECTURE.
 Review and replace them before retiring names. Upgrade all processes before

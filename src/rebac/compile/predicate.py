@@ -596,13 +596,13 @@ class Compiler:
         converted: bool = False,
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
-        if connections[self.using].vendor != "postgresql":
-            return _and(_not_null(expr), Q(In(expr, self._ids(rows, materialized=materialized))))
         ids = self._ids(rows, materialized=materialized)
         selected = ids.query.selected
         assert selected is not None and len(selected) == 1
         column = next(iter(selected))
-        if isinstance(expr, (F, Col)) and (not converted or materialized):
+        if connections[self.using].vendor != "postgresql" or (
+            isinstance(expr, (F, Col)) and (not converted or materialized)
+        ):
             # Plain columns need no conversion guard. Keep IN's hashable set
             # and avoid pulling every nested endpoint join into the planner's
             # join search. Reject NULL at the projected column, after any
@@ -1920,7 +1920,6 @@ class Compiler:
                 or key in self.program.recursive
                 or key in self.witnessed
                 or visits.get(key, 0)
-                or id(arm) in self._folded
                 or self._reflexive_key(key)
             ):
                 continue
@@ -1987,20 +1986,11 @@ class Compiler:
             else:
                 # A polymorphic arrow is the same union as its per-type spelling.
                 # Give each type to this union, without an intervening id set.
-                relation = self._multi_field_arrow(definition, arm)
-                if relation is not None and not self._tagged_inside(arm):
-                    assert isinstance(arm, PermArrow)
-                    parts.extend(
-                        self._field_parts(
-                            definition,
-                            relation,
-                            at,
-                            bound,
-                            {**visits, _HOPS: visits.get(_HOPS, 0) + 1},
-                            arm.target,
-                            depth_possible,
-                        )
-                    )
+                arrow_parts = self._arrow_parts(
+                    definition, arm, at, bound, visits, depth_possible=depth_possible
+                )
+                if arrow_parts is not None:
+                    parts.extend(arrow_parts)
                     if any(part is _TRUE for part in parts):
                         return [_TRUE]
                     continue
@@ -2054,6 +2044,7 @@ class Compiler:
         if at.row and model_for_resource_type(at.resource_type) is None:
             return _TRUE
         inner = at if at.row else At(at.resource_type, _one_level_out(at.ref), at.key, False)
+        positives: list[Q] | None
         if isinstance(expr, _StoredUnion):
             positives = [
                 self._relation(
@@ -2061,19 +2052,10 @@ class Compiler:
                 )
             ]
         else:
-            relation = self._multi_field_arrow(definition, expr)
-            if relation is not None and not self._tagged_inside(expr):
-                assert isinstance(expr, PermArrow)
-                positives = self._field_parts(
-                    definition,
-                    relation,
-                    inner,
-                    bound,
-                    {**visits, _HOPS: visits.get(_HOPS, 0) + 1},
-                    expr.target,
-                    depth_possible,
-                )
-            else:
+            positives = self._arrow_parts(
+                definition, expr, inner, bound, visits, depth_possible=depth_possible
+            )
+            if positives is None:
                 positives = [
                     self._expression(
                         definition, expr, inner, bound, visits, depth_possible=depth_possible
@@ -2119,31 +2101,34 @@ class Compiler:
 
     # ---------- Relations ----------
 
-    @staticmethod
-    def _multi_field_arrow(definition: Definition, expr: PermExpr) -> Relation | None:
-        if not isinstance(expr, PermArrow):
-            return None
-        return next(
-            (
-                relation
-                for relation in definition.relations
-                if relation.name == expr.via
-                and isinstance(relation.backing, FieldBinding)
-                and len(relation.allowed_subjects) > 1
-            ),
-            None,
-        )
-
-    def _field_parts(
+    def _arrow_parts(
         self,
         definition: Definition,
-        relation: Relation,
+        expr: PermExpr | Relation | _StoredUnion,
         at: At,
         bound: Bound,
         visits: Mapping[Key, int],
-        target: str | None,
+        *,
+        target: str | None = None,
         depth_possible: bool,
-    ) -> list[Q]:
+    ) -> list[Q] | None:
+        """A field relation's arms, or an untagged polymorphic arrow flattened into its owner.
+
+        Following the relation counts one hop, shared by all concrete types.
+        Tagged expressions retain their own memo/visit boundary.
+        """
+        if isinstance(expr, PermArrow) and not self._tagged_inside(expr):
+            relation = next((r for r in definition.relations if r.name == expr.via), None)
+            if relation is None or len(relation.allowed_subjects) <= 1:
+                return None
+            target = expr.target
+        elif isinstance(expr, Relation):
+            relation = expr
+        else:
+            return None
+        if not isinstance(relation.backing, FieldBinding):
+            return None
+        visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
         try:
             resolved = _resolve_field_backing(definition, relation)
         except ValueError as exc:
@@ -2166,6 +2151,11 @@ class Compiler:
         target: str | None = None,
         depth_possible: bool,
     ) -> Q:
+        parts = self._arrow_parts(
+            definition, relation, at, bound, visits, target=target, depth_possible=depth_possible
+        )
+        if parts is not None:
+            return self._union(at, parts)
         # Following a relation moves to its subjects: one hop.
         visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
         if isinstance(relation, _StoredUnion):
@@ -2173,11 +2163,6 @@ class Compiler:
             # hop is shared, but no group's result enters a member's memo/visits.
             return self._stored_relation(
                 definition, relation, at, bound, visits, target, depth_possible
-            )
-        if isinstance(relation.backing, FieldBinding):
-            return self._union(
-                at,
-                self._field_parts(definition, relation, at, bound, visits, target, depth_possible),
             )
         if isinstance(relation.backing, ConstBinding):
             resolved_const = resolve_const_backing(definition, relation)
@@ -2777,8 +2762,6 @@ class Compiler:
             if subject_model is not None:
                 model, identity = subject_model
         if at.key is None or model is None:
-            if connections[self.using].vendor != "postgresql":
-                rows = rows.exclude(resource_id__isnull=True)
             if last is not None:
                 rows = rows.filter(last)
             return rows.order_by().values("resource_id"), False
@@ -2787,8 +2770,6 @@ class Compiler:
         converted = rows.annotate(
             _rebac_native_id=identity_codec(model, identity).to_column("resource_id")
         )
-        if connections[self.using].vendor != "postgresql":
-            converted = converted.exclude(_rebac_native_id__isnull=True)
         if last is not None:
             converted = converted.filter(last)
         if at.key is identity_field:

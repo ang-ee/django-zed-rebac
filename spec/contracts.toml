@@ -1172,7 +1172,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
 [SURF.embedded-same-rows]
-statement = "A queryset embedded in another statement (filter, exclude, annotation, alias, aggregate filter, order_by, Case/When, Window, FilteredRelation, set operand, `__in`, Subquery, Exists, deep copy) reads the same rows as when it is evaluated directly under the same decision."
+statement = "A queryset embedded in another statement (filter, exclude, annotation, alias, aggregate filter, order_by, Case/When, Window, FilteredRelation, set operand, `__in`, Subquery, Exists, django-cte body, deep copy), or consumed directly through its query compiler, reads the same rows as direct evaluation under the same decision or refuses without an actor. A REBAC set root owns its operands; a REBAC operand under a plain root retains its own scope."
 source = "docs/ARCHITECTURE.md § Manager and queryset surface"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -5506,7 +5506,7 @@ dimensions = ["vendor", "layout", "binding"]
 priority = "P3"
 
 [COST.pg-wire-id-once]
-statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once; positive typed point lookups project the known endpoint without another join. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. SQLite and MySQL retain their SQL shapes."
+statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once. A positive typed resource point projects its known resource endpoint without a join and reads unknown subject metadata through scalar primary-key probes after bounding tuple rows; recursive seeds, entering edges and caveat candidates use the same bounded probes. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. NULL rejection belongs to membership on every vendor."
 source = "docs/ARCHITECTURE.md § Statement shape"
 surfaces = ["queryset", "check", "held", "lookup_subjects"]
 oracle = "documented"
@@ -5570,7 +5570,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.distinct-id-sets]
-statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them. PostgreSQL places single-use frozen id sets at their reference, within the placement adapter's limits; shared sets, explicit materialization choices, application CTEs and policy fences keep their definitions."
+statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them. PostgreSQL places single-use frozen id sets at their reference, independent of SQLite's cursor and text-copy limits; shared sets, explicit materialization choices, application CTEs and policy fences keep their definitions. Forward/self references, ambiguous parameters and redefined names still refuse placement."
 source = "docs/ARCHITECTURE.md § Inline permission scopes; § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -5941,7 +5941,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.sync-override-preflight]
-statement = "The shared policy-write owner compares restrictive override reach through the composed policy before and after, including expired restrictions, keyed by override/type/name. Losing reach refuses without confirmation even if rows remain stored; previously missing reach does not become a fresh loss. Sync passes --allow-stale-overrides to the owner and reports new unapplicable rows as W010 plus a stale count. Check and refusals roll back only owned changes and leave caller transactions usable. Reach survives unrelated corrupt backings. Forced package moves preserve target rows."
+statement = "The shared policy-write owner compares restrictive override reach through the composed policy before and after, including expired restrictions, keyed by override/type/name. Losing reach refuses without confirmation even if rows remain stored; previously missing reach does not become a fresh loss. Sync passes --allow-stale-overrides to the owner and reports new unapplicable rows as W010 plus a stale count. Check and refusals roll back only owned changes and leave caller transactions usable. Reach survives unrelated corrupt backings. Forced package moves preserve target rows. Replacing permission or caveat target rows with equal-valued rows refuses. Editing an override arm intentionally releases its old reach and validates its replacement; other unchanged restrictions stay guarded. Expired overrides defer applicability validation until reactivation; malformed syntax may still refuse during inspection."
 source = "docs/ARCHITECTURE.md § sync lifecycle"
 priority = "P1"
 surfaces = ["sync", "system_check"]
@@ -5949,7 +5949,7 @@ oracle = "documented"
 dimensions = ["vendor", "layout"]
 
 [SCHEMA.subject-type-removal]
-statement = "The policy-write owner refuses removing a declared subject shape while matching relationships remain, naming relation, shape and count, as SpiceDB does. Plain types, subject sets, wildcards and caveat bindings are distinct. No override confirmation bypasses this rule. Previously undeclared shapes do not block."
+statement = "The policy-write owner refuses removal of stored subject shapes unless remaining shapes cover their tuples: plain types, subject sets (including fixed ids), wildcards and caveat bindings. Dropping expiration refuses while any expiring tuple remains, naming total and already-expired counts; delete them or use prune-stale, which preserves non-expiring tuples. This deliberately exceeds SpiceDB, which accepts expired-only tuples then treats them as live. GFK type removal counts old-filter-matching declaring rows with that content type and a non-NULL object id, including dangling targets; other live backings are not counted. Adding a backing refuses while stored tuples remain; prune-stale can retire these tuples. Refusals name relation, shape where applicable, and count; deleting a relation names its deletion. No override confirmation bypasses this rule. Previously undeclared shapes do not block. The relationship write alias must host both policy and tuples."
 source = "docs/ARCHITECTURE.md § SchemaOverride"
 priority = "P1"
 surfaces = ["sync", "schema_api"]

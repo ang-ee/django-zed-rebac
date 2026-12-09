@@ -126,6 +126,17 @@ def _queries(actor=ADMIN, *, embedded=False):
     }
 
 
+def test_postgres_single_use_placement_ignores_sqlite_copy_limits(monkeypatch):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL single-use placement")
+    _policy()
+    query = _queries(MEMBER)["listing"].scoped().query
+    ordinary = query.sql_with_params()
+    monkeypatch.setattr(ctes, "_CURSOR_CEILING", 0)
+    monkeypatch.setattr(ctes, "_IN_PLACE_SIZE", 0)
+    assert query.sql_with_params() == ordinary
+
+
 def _nodes(node):
     yield node
     for child in node.get("Plans", ()):
@@ -653,11 +664,11 @@ def test_deep_registry_upper_bound_probes_frontier(analyzed, settings, tmp_path)
         else:
             yield node
 
-    def upper_steps(plan):
+    def upper_unions(plan):
         # A decision can embed lower and upper closures in the same statement.
         # Only the registry upper bound carries the native resource key.
         return [
-            node["Plans"][1]
+            node
             for node in _nodes(plan["Plan"])
             if node.get("Node Type") == "Recursive Union"
             and any(
@@ -666,6 +677,9 @@ def test_deep_registry_upper_bound_probes_frontier(analyzed, settings, tmp_path)
                 for work in _nodes(node["Plans"][1])
             )
         ]
+
+    def upper_steps(plan):
+        return [node["Plans"][1] for node in upper_unions(plan)]
 
     def capture(execute, sql, params, many, context):
         if sql.startswith("WITH RECURSIVE") and 'AS "resource_fk_id"' in sql:
@@ -705,11 +719,9 @@ def test_deep_registry_upper_bound_probes_frontier(analyzed, settings, tmp_path)
             plans.append(cursor.fetchone()[0][0])
     output.write_text(json.dumps(plans, indent=2) + "\n")
     steps = [step for plan in plans for step in upper_steps(plan) if "Actual Loops" in step]
-    assert any(
-        node.get("Node Type") == "Recursive Union" and node.get("Actual Rows") == count
-        for plan in plans
-        for node in _nodes(plan["Plan"])
-    ), "the closure must return the entire chain, including its seed"
+    assert any(node.get("Actual Rows") == count for plan in plans for node in upper_unions(plan)), (
+        "the closure must return the entire chain, including its seed"
+    )
     # One seed plus count - 1 entering edges reaches the root. A single-use
     # point scope may stop there without requesting a final empty iteration.
     assert any(

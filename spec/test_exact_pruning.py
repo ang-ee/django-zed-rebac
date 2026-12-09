@@ -649,12 +649,15 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
                 )
             assert found == {"read": wanted, "alias": wanted}
             # One exact read and one shared decision, even with NULL and an
-            # undeclared type. The decision keeps precisely the present arms.
+            # undeclared type, on the compiled path. The optional bounded walk
+            # can prove the candidates without that statement. Oracle answers
+            # remain unconditional, as in the other bounded shape tests above.
             decisions = [sql for sql, _ in statements if GenericEdge._meta.db_table in sql]
-            assert len(decisions) == 2
-            decision = decisions[-1]
-            for kind, model in targets.items():
-                assert (model._meta.db_table in decision) == (kind in kept)
+            compiled = settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}
+            if compiled:
+                assert len(decisions) == 2
+                for kind, model in targets.items():
+                    assert (model._meta.db_table in decisions[-1]) == (kind in kept)
             if presence == "full":
                 # The public ordinary scope, in the same Boolean projection as
                 # a bounded read, is the pre-pruning statement. Compare raw SQL,
@@ -681,7 +684,8 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
                 statements.clear()
                 with connection.execute_wrapper(capture):
                     assert {str(pk) for pk, allowed in ordinary if allowed} == wanted
-                assert statements[-1][0] == decision
+                if compiled:
+                    assert statements[-1][0] == decisions[-1]
             selected = ids(GenericEdge._base_manager.filter(restriction))
             predicate = backend().queryset_filter(
                 model=GenericEdge, subject=actor, action="read", using="default"

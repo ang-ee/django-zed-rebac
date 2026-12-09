@@ -16,6 +16,11 @@ from .overrides import SchemaOverride
 RESTRICTIVE = frozenset(
     {SchemaOverride.KIND_TIGHTEN, SchemaOverride.KIND_DISABLE, SchemaOverride.KIND_RECAVEAT}
 )
+_ARM_FIELDS = ("kind", "target_ct_id", "target_pk", "expression")
+
+
+def _same_arm(before: SchemaOverride, after: SchemaOverride) -> bool:
+    return all(getattr(before, key) == getattr(after, key) for key in _ARM_FIELDS)
 
 
 @dataclass
@@ -92,15 +97,17 @@ class PolicyState:
 
     def only_releases(self, after: PolicyState) -> bool:
         """Deleting/expiring overrides alone is an intentional policy edit."""
-        if self.stored.schema != after.stored.schema or self.stored.errors != after.stored.errors:
+        if (
+            self.stored.schema != after.stored.schema
+            or self.stored.errors != after.stored.errors
+            or self.stored.permission_targets != after.stored.permission_targets
+            or self.stored.caveat_targets != after.stored.caveat_targets
+        ):
             return False
         before = {row.pk: row for row in self.overrides}
         for row in after.overrides:
             old = before.get(row.pk)
-            if old is None or any(
-                getattr(old, key) != getattr(row, key)
-                for key in ("kind", "target_ct_id", "target_pk", "expression")
-            ):
+            if old is None or not _same_arm(old, row):
                 return False
             if old.expires_at != row.expires_at and after.active(row):
                 return False
@@ -109,7 +116,14 @@ class PolicyState:
     def compare(self, after: PolicyState, report: PolicyWriteReport) -> None:
         if self.only_releases(after):
             return
-        retained = {row.pk for row in after.overrides if row.kind in RESTRICTIVE}
+        previous = {row.pk: row for row in self.overrides}
+        # Editing an arm intentionally releases it, like delete plus create.
+        # The write owner validates the new arm's applicability separately.
+        retained = {
+            row.pk
+            for row in after.overrides
+            if row.kind in RESTRICTIVE and row.pk in previous and _same_arm(previous[row.pk], row)
+        }
         report.uninspectable = [
             f"Override {pk}: {error}" for pk, error in sorted(self.errors.items()) if pk in retained
         ]

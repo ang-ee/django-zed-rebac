@@ -1310,7 +1310,9 @@ effective_expr = (baseline_expr + extends) AND tightens
 An override is applicable when its target row exists and every name local to
 its own expression exists in the target definition (including arrow sources).
 Creating an active override, or re-activating one, with a missing target or local name raises
-`SchemaError`. The loader ignores such stored overrides and `rebac.W010` names
+`SchemaError`. Expired overrides defer applicability validation until reactivation; malformed
+expression syntax can still be refused during policy inspection.
+The loader ignores such stored overrides and `rebac.W010` names
 them. An arrow target missing on some or all subject types does **not** make an
 override unapplicable: each missing arm contributes nothing, as in SpiceDB.
 Partial restrictions keep applying on the types where their arrows resolve.
@@ -1328,9 +1330,12 @@ without an arrow target does not remove existing reach.
 
 `schema_changes(allow_stale_overrides=True)` explicitly confirms reach loss;
 `rebac sync --allow-stale-overrides` maps to this same owner keyword. Deleting an
-override or expiring it alone is always permitted. An expired row remains guarded
+override or expiring it alone is always permitted. Editing its kind, target or
+expression is intentional too: the old restriction is released and the new one
+is validated for applicability, without protecting the edited row's old reach.
+Other unchanged restrictions remain protected. An expired row remains guarded
 against later policy changes: delete it or confirm before retiring its reach.
-The loader owns stored-subject decoding and the backing-free policy snapshot.
+The loader owns stored-subject and backing decoding for the policy snapshot.
 Malformed subjects raise `SchemaError` on reads. An uninspectable restriction
 requires explicit confirmation for repair; it never silently becomes an empty
 before-state. A forced repair sync can use the confirmation flag. Removing or
@@ -1338,11 +1343,27 @@ expiring an override remains possible even with corrupt reached subjects.
 
 The same owner enforces SpiceDB's subject-type removal rule independently of
 overrides: a declared subject shape cannot be removed while matching stored
-relationships remain. Plain types, subject sets, wildcards and caveat bindings
-are distinct shapes. The refusal names the relation, shape and count. No flag
-bypasses it: delete or move the relationships first, including within the same
-owned transaction. Pre-existing relationships of an undeclared shape do not
-block a write that removes no matching declaration.
+relationships remain and no remaining shape covers them. Plain types, subject sets (including fixed ids), wildcards and caveat bindings are checked. Dropping `with expiration`
+refuses while any expiring tuple remains, expired or not, reporting the total
+and already-expired counts. This is intentionally stricter than SpiceDB: it
+accepts removal when only expired tuples remain, then treats those tuples as
+live. Requiring deletion first prevents different access after that migration.
+Delete the expiring tuples or use `--prune-stale --yes`, which retires them while
+preserving non-expiring tuples on the relation.
+Removing an entire relation with stored tuples says `Cannot delete relation`.
+For multi-type generic and single-type GenericForeignKey backings, removing a
+type also counts declaring-model rows matching the old backing's filters and
+content type, with a non-NULL object id (even a dangling target). Other kinds of
+live backing are not counted by this type-removal guard. Adding any backing to
+a stored relation refuses while stored tuples remain. The refusal names the
+relation, shape where applicable, and count. No confirmation flag bypasses it:
+delete or move the tuples, or clear/move generic pointers first, including within
+the same owned transaction. `sync --prune-stale --yes` can retire a removed
+relation's stored tuples, those of a relation gaining a backing, or expiring
+tuples when expiration is removed; it never clears application pointers. Previously undeclared shapes do not block unrelated
+writes. The owner reads tuples on their write router's alias and refuses a
+policy change requiring these checks on a different alias or one that does not
+host the relationship model.
 
 These guards cover ordinary schema-model and queryset writers, `schema_changes()`
 and shell calls through those owners. Historical data-migration models, raw SQL,
@@ -2679,7 +2700,8 @@ bounds select the same objects.
   column. Candidate conversion is therefore computed once inside its materialized
   CTE. Keeping plain membership as `IN` also preserves hashed subplans without
   expanding nested endpoint joins into the planner's join search. Other vendors
-  keep their existing NULL exclusions and membership form. Where `ref` is a point check's resource
+  use the same membership owner to reject NULL at the projected set column;
+  constructing a tuple identity set does not decide NULL membership. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
@@ -4348,13 +4370,19 @@ Embedded in another statement, in any position (a `filter()` or `exclude()`
 condition, an annotation or `alias()`, an aggregate's `filter=`, `order_by()`, a
 `Case`/`When`, a `Window`, a `FilteredRelation` condition, an operand of a set
 combination, `values()` over an annotation, the right of an `In` lookup, as a
-`Subquery()`, an `Exists()`, a lookup on the queryset or on its `query`, or a deep
+`Subquery()`, an `Exists()`, a django-cte body, a lookup on the queryset or on its `query`, or a deep
 copy), a queryset that pins nothing of its own (no `scoped()`, `with_actor()` or
 `sudo()` on it) is decided by each statement that compiles it, by the same rule.
 Where that statement decides as the scope it carries was decided, the scope is
 compiled as it is; otherwise it is resolved again into the statement, as Django
 resolves a condition again when it compiles, its scope built for the statement's
 decision and checked for the gated fields it reads with that decision's actor.
+The native `QuerySet.query` property applies Django's deferred filters and
+captures the queryset owner's pins. Consuming that query through its compiler,
+including direct `sql_with_params()` or a CTE that bypasses expression resolution,
+applies the same decision or refuses. Merely constructing a queryset requires no
+actor. A REBAC set-operation root owns all its operands; a REBAC operand of a
+plain queryset retains its own scope. This needs no third-party CTE patch.
 It is resolved from copies of its conditions (the lookups of its `where`, and those
 inside its annotations): Django assigns a lookup's sides in place when it resolves
 a where tree, on lookups a clone shares with the query it was cloned from, and the
@@ -4362,8 +4390,7 @@ copies keep the statement the queryset is embedded in as it was, whoever compile
 it. The router is asked once for each embedded queryset where the statement
 compiles; the field check before the statement compiles compares only the actor
 and the bypass, to know whether to leave the check to the compile. A statement
-with nothing embedded does no more work: the decisions are compared only where an
-embedded queryset renders. One object embedded two ways, or read and embedded,
+whose root is already decided reuses that scope at compilation. One object embedded two ways, or read and embedded,
 reads the same rows, whatever the enclosing queryset's own decision, and a
 statement decided again sends, byte for byte, the statement built under its
 reader. With no actor and no bypass in force, strict mode refuses the statement
@@ -5538,7 +5565,8 @@ For each AppConfig that declares rebac_schema:
      query per package counts the tuples of every such stale relation. An
      admin-edited managed row and an unmanaged row (a consumer's own
      addition) are kept and reported too. An ordinary sync deletes no tuple;
-     --force-overwrite deletes every stale child, and --prune-stale retires
+     --force-overwrite attempts to delete every stale child, but the owner
+     refuses if its stored tuples remain; --prune-stale retires
      the managed ones with the tuples naming them. A stale relation that only
      another definition's kept permission names, as an arrow's target
      (`parent->x`), is pruned: the policy still validates and that arm grants
@@ -5551,14 +5579,17 @@ For each AppConfig that declares rebac_schema:
   7. Publish a fresh `SchemaGeneration.revision`, in the same transaction as
      the schema writes, and reset the in-process backend.
   8. Validate the composed policy (baseline and overrides) once, under the
-     policy lock; a refused policy raises `SchemaError` and rolls the sync
-     back.
+     policy lock; a refused policy rolls the sync back and the command reports
+     `CommandError` (the ORM owner raises `SchemaError`).
 ```
 
 A deployment that runs plain `rebac sync` receives every changed declaration
 on rows nobody edited. Both apply and `--check` execute the same write inside a
 savepoint under the policy lock. The policy owner compares restrictive reach
 before and after that write; sync has no separate prediction or stranding rule.
+The trial fires Django `Schema*` model signals for the writes that emit them,
+even under `--check`. Database effects roll back; signal handlers should defer
+external effects with `transaction.on_commit()`.
 
 Each newly unapplicable override is reported on stderr as
 `rebac.W010: Override N (kind) would lose its target or a local expression reference.`
@@ -5770,10 +5801,10 @@ against one shared PostgreSQL server. Scenarios commit before observation and fl
 afterwards; every oracle example and shrink has an isolated bearer token.
 PostgreSQL JIT is disabled in the specification connection options. Real
 server-side binding tests parameter inference; no test-side SQL pattern scanner
-stands in for that run. Test database creation alone disables automatic
-preparation for Django migration DDL containing multiple commands; server cursors
-remain selected and `prepare_threshold=0` is restored on existing and future
-connections before test observations. The scale suite measures client-binding plans only.
+stands in for that run. Only the spec app's migrations disable automatic
+preparation for their multi-command Django DDL. Contrib and rebac migrations
+retain `prepare_threshold=0`; it is restored after each spec migration and
+remains enabled for all test observations. The scale suite measures client-binding plans only.
 
 Hypothesis profiles and their per-test timeouts have one definition in
 `spec/conftest.py`: `dev` uses 8 examples / 900 seconds, `pr` 64 / 1,800 seconds,
@@ -6016,6 +6047,10 @@ other. A mismatch shrinks to a counterexample and remains a failure.
   - permission names as stored subject-set suffixes (`viewer: group#view`) are
     refused even though SpiceDB accepts them. Use a concrete relation and an arrow
     to the permission. Reflexive permission-qualified checks are supported;
+  - expiration-trait removal refuses while any expiring tuple remains, including
+    expired rows. SpiceDB accepts an expired-only remainder and reinterprets
+    those rows as live. Requiring deletion first avoids different decisions
+    after the migration (`spec/test_sync_stranding.py::test_expiration_removal_matches_spicedb`);
   - expiring schema overrides (compared as two effective schemas, before and
     after the deadline);
   - `check_new` (no SpiceDB equivalent);
