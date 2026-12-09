@@ -20,3 +20,18 @@ MAIN_TYPES = (
 )
 DEFAULT_OPTIONAL = 100
 SCENARIOS = {}
+COST_PARENTS = {
+    **{
+        f"cost.Generic{n}": (
+            "cost.Target00",
+            f"generic_{n}_children",
+            "object_id",
+            "content_type_id",
+        )
+        for n in WIDTHS
+    },
+    **{
+        f"cost.Nested{n}": (f"cost.Generic{n}", f"nested_{n}_children", "child_id", None)
+        for n in WIDTHS
+    },
+}

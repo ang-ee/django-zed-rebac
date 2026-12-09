@@ -43,7 +43,6 @@ def test_complete_registry_probes_imply_wire_equalities(settings, tmp_path):
         subject_type="width/person",
         subject_id="alice",
     )
-    keys = dict(owner.wire_projection(identity_probes=True).values_list("resource_id", "pk"))
     cases = (
         ("complete", complete, ["one"], ("resource", "subject"), False),
         (
@@ -121,25 +120,26 @@ def test_complete_registry_probes_imply_wire_equalities(settings, tmp_path):
         ),
     )
     for name, condition, expected, probes, rechecks in cases:
-        rows = owner._read_projection(condition).order_by("pk").values("pk")
-        reference = (
-            owner.wire_projection(identity_probes=True)
-            .filter(condition)
-            .order_by("pk")
-            .values("pk")
-        )
+        rows = owner._read_projection(condition).order_by("pk")
+        reference = owner.wire_projection(identity_probes=True).filter(condition).order_by("pk")
         sql, params = rows.query.sql_with_params()
         (tmp_path / f"{name}.json").write_text(json.dumps({"sql": sql, "params": params}))
-        assert list(rows) == list(reference) == [{"pk": keys[key]} for key in expected], name
-        # PostgreSQL rechecks read wire metadata through scalar PK probes;
-        # other vendors read the same columns through the endpoint joins.
-        pattern = (
+        assert list(rows) == list(reference), name
+        assert [row["resource_id"] for row in rows] == expected, name
+        if connection.vendor != "postgresql":
+            continue
+        # Observe the entire wire projection. Selecting only pk would silently
+        # trim the endpoint reads that this guard is meant to constrain.
+        typed_resource = "resource" in probes and not rechecks
+        scalar_subject = typed_resource and "subject" not in probes
+        joins = 0 if typed_resource else 2 - ("subject" in probes and not rechecks)
+        assert sql.count('JOIN "rebac_rebacresource"') == joins, (name, sql)
+        scalar_reads = re.findall(
             r'SELECT [^ ]+\."(?:resource_type|resource_id)"(?: AS "[^"]+")? '
-            r'FROM "rebac_rebacresource"'
-            if connection.vendor == "postgresql"
-            else r'(?:"rebac_rebacresource"|"?T\d+"?)\."(?:resource_type|resource_id)"'
+            r'FROM "rebac_rebacresource"',
+            sql,
         )
-        assert bool(re.search(pattern, sql)) == rechecks, (name, sql)
+        assert len(scalar_reads) == (2 if scalar_subject else 0), (name, sql)
         for endpoint in ("resource", "subject"):
             assert (f'"{endpoint}_fk_id" = (SELECT' in sql) == (endpoint in probes), (name, sql)
 
@@ -176,6 +176,61 @@ def _capture_probe(node, native_fields):
         assert "length(" in columns[0], node
         for column, field in zip(columns[1:], native_fields, strict=True):
             assert re.search(rf"(?<![\w]){field}(?![\w])", column), node
+
+
+def test_negated_recheck_with_zero_statistics(settings, tmp_path):
+    """An ordinary joined recheck stays bounded by its selected tuple key."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL plan and statistics guard")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "registry"
+    install_schema("""
+        definition cost/person {}
+        definition cost/group { relation member: cost/person }
+    """)
+    model = active_relationship_model()
+    count = 3_000
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            for table in (model._meta.db_table, "rebac_rebacresource"):
+                cursor.execute(f"ANALYZE {connection.ops.quote_name(table)}")
+                cursor.execute("SELECT reltuples FROM pg_class WHERE relname = %s", [table])
+                assert cursor.fetchone()[0] == 0
+        refs = RebacResource.upsert_refs_bulk(
+            [("cost/group", "root"), *(("cost/person", str(i)) for i in range(count))]
+        )
+        inserted = model._base_manager.bulk_create(
+            [
+                model(
+                    resource_fk_id=refs[("cost/group", "root")],
+                    relation="member",
+                    subject_fk_id=refs[("cost/person", str(i))],
+                )
+                for i in range(count)
+            ]
+        )
+        condition = Q(pk=inserted[0].pk) & ~Q(
+            resource_type="cost/group", resource_id="root", subject_id="missing"
+        )
+        rows = model.objects.all()._read_projection(condition)
+        sql, params = rows.query.sql_with_params()
+        assert sql.count('JOIN "rebac_rebacresource"') == 2
+        with connection.cursor() as cursor:
+            cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+            plan = cursor.fetchone()[0][0]
+            for node in _nodes(plan["Plan"]):
+                if node.get("Relation Name") == "rebac_rebacresource":
+                    _identity_probe(node)
+            cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
+            plan = cursor.fetchone()[0][0]
+        (tmp_path / "negated-recheck.json").write_text(json.dumps(plan, indent=2) + "\n")
+        visits = sum(
+            (node.get("Actual Rows", 0) + node.get("Rows Removed by Filter", 0))
+            * node.get("Actual Loops", 0)
+            for node in _nodes(plan["Plan"])
+            if "Scan" in node["Node Type"]
+        )
+        assert visits <= 10, ("one tuple recheck scanned unrelated endpoints", plan)
+        assert [(row["resource_id"], row["subject_id"]) for row in rows] == [("root", "0")]
 
 
 @pytest.mark.parametrize("storage", ["registry", "denormalized"])

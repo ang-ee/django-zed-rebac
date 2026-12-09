@@ -78,6 +78,7 @@ from .schema.ast import (
     PermNil,
     PermRef,
     Relation,
+    is_builtin_reference,
 )
 from .structural import _union_arms
 from .types import SubjectRef
@@ -715,6 +716,10 @@ class _Walk:
             if not left:
                 break
             if isinstance(arm, PermRef):
+                if permission is not None and is_builtin_reference(arm.name):
+                    # Actor-state terms cannot prove a stored grant under a
+                    # namesake relation. The compiled statement decides them.
+                    continue
                 relation = relations.get(arm.name)
                 if relation is not None:
                     found |= self._relation(definition, relation, left)
@@ -782,8 +787,7 @@ class _Walk:
         """
         if backing_obstacle(definition, relation) is not None:
             return None  # where it does not resolve, the compiler reports it
-        resolved = resolve_field_backing(definition, relation)
-        assert resolved is not None
+        (resolved,) = resolve_field_backing(definition, relation)
         source = _integer_identity(resolved.source_model)
         assert source is not None
         return resolved, source
@@ -861,11 +865,14 @@ class _Walk:
 def backing_obstacle(definition: Definition, relation: Relation) -> str | None:
     """Why the walk does not read a field backing; ``None`` when it does (``_Walk._backed``)."""
     try:
-        resolved = resolve_field_backing(definition, relation)
+        arms = resolve_field_backing(definition, relation)
     except ValueError:
         return "a backing that does not resolve"
-    if resolved is None:
+    if not arms:
         return "a backing that does not resolve"
+    if len(arms) != 1:
+        return "several subject types"
+    (resolved,) = arms
     if resolved.generic is not None:
         return "a generic foreign key"
     if "__" in resolved.path:

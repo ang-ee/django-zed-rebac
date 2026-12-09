@@ -38,8 +38,7 @@ class RebacIdentity(BasePermission):  # type: ignore[misc]  # untyped third-part
     """Install the resolved DRF identity; leave admission to the application's policy."""
 
     def has_permission(self, request: Any, view: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
-        if enforcing():
-            _subject_from_request(request)
+        _subject_from_request(request)
         return True
 
 
@@ -62,9 +61,9 @@ class RebacPermission(RebacIdentity):
     # pyright infers BasePermission's `return True` body as `Literal[True]`;
     # widening to `bool` is the correct override, not an incompatibility.
     def has_permission(self, request: Any, view: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        subject = _subject_from_request(request)
         if not enforcing():
             return True
-        subject = _subject_from_request(request)
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
             return False
@@ -87,9 +86,9 @@ class RebacPermission(RebacIdentity):
         )
 
     def has_object_permission(self, request: Any, view: Any, obj: Any) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        subject = _subject_from_request(request)
         if not enforcing():
             return True
-        subject = _subject_from_request(request)
         rebac_action = self._action_for_view(request, view)
         if rebac_action is None:
             return False

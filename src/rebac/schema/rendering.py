@@ -71,7 +71,7 @@ def _render_relation(relation: Relation, *, include_backing: bool) -> str:
         return line
     if isinstance(backing, ConstBinding) and not backing.filters:
         return f"{line} // rebac:const={backing.target_id}"
-    if isinstance(backing, FieldBinding) and not backing.filters:
+    if isinstance(backing, FieldBinding) and not backing.filters and not backing.generic:
         return f"{line} // rebac:field={backing.path}"
     if isinstance(backing, (FieldBinding, AttributeBinding, ConstBinding, LineageBinding)):
         # The directive name carries the kind; the JSON body is the codec shape

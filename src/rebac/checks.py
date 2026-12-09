@@ -88,15 +88,12 @@ def _type_hint(entry: _WronglyTyped) -> str:
     return f"Write {entry.name} as {entry.expected} in the settings module; {convert}"
 
 
-@_register(ids=("rebac.E029", "rebac.W023"))
-def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
-    """E029: installed schema sources do not form a valid effective schema.
+def _source_check_schemas(
+    issues: list[checks.CheckMessage],
+) -> tuple[list[Schema], list[Schema]]:
+    """One installed-source traversal and stored load for W023 and W024."""
+    from .schema.ast import Schema
 
-    Resolve every installed app even when Django limits checks to one app:
-    a fragment may depend on definitions owned by a different app.
-    Stored policy is checked once here; dependent checks defer a refused schema.
-    """
-    issues: list[checks.CheckMessage] = []
     installed = InstalledSources()
     try:
         for refusal in installed.refusals():
@@ -111,23 +108,41 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
             )
     except OSError as error:
         issues.append(checks.Error(f"Cannot read schema source: {error}", id="rebac.E029"))
-    schemas = [source.schema for source in installed.sources]
+    schemas = [
+        Schema(
+            definitions=[d for source in installed.sources for d in source.schema.definitions],
+            caveats=[c for source in installed.sources for c in source.schema.caveats],
+        )
+    ]
+    # Legacy identifier warnings survive other source refusals. Arrow diagnostics
+    # need the complete valid source graph, so cannot use a refused partial load.
+    arrow_schemas = [] if issues else schemas.copy()
     # Sync may repair a refused stored schema, but compatible legacy names in
     # stored policy should still warn, including a source-less sync --check.
     stored = _schema_for_checks(None if _repairing_schema.get() else issues)
     if stored is not None:
         schemas.append(stored)
+        arrow_schemas.append(stored)
+    return schemas, arrow_schemas
+
+
+@_register(ids=("rebac.E029", "rebac.W023", "rebac.W024"))
+def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """Validate composed sources once; report identifier and arrow diagnostics."""
+    issues: list[checks.CheckMessage] = []
+    schemas, arrow_schemas = _source_check_schemas(issues)
     issues.extend(
         checks.Warning(
             message,
             hint="Rename policy and stored relationship references together before a future "
-            "version refuses these names; 0.42.4 keeps accepting legacy identifiers.",
+            "version refuses these names; this version keeps accepting legacy identifiers.",
             id="rebac.W023",
         )
         for message in sorted(
             {message for schema in schemas for message in identifier_warnings(schema)}
         )
     )
+    issues.extend(_arrow_target_warnings(arrow_schemas))
     return issues
 
 
@@ -217,7 +232,7 @@ def _schema_for_checks(issues: list[checks.CheckMessage] | None = None) -> Schem
                                 "baseline rows and deletes every stale row in the selected "
                                 "packages, including unmanaged relations and permissions. Plain "
                                 "sync may preserve them. Runtime reads keep their previous "
-                                "behavior in 0.42.4. If storage also needs repair, migrate-storage "
+                                "behavior in this version. If storage also needs repair, migrate-storage "
                                 "defers stored E029; repair storage first."
                             ),
                             id="rebac.E029",
@@ -542,6 +557,42 @@ def check_field_read_mode_setting(
             )
         )
     return issues
+
+
+class _ArrowTargetWarning(checks.Warning):
+    def is_silenced(self) -> bool:
+        from django.conf import settings
+
+        keys = {f"{self.id}:{self.obj}", f"{self.id}:{str(self.obj).partition('->')[0]}"}
+        return super().is_silenced() or bool(keys.intersection(settings.SILENCED_SYSTEM_CHECKS))
+
+
+def _arrow_target_warnings(schemas: list[Schema]) -> list[checks.CheckMessage]:
+    """Missing arrow targets are empty arms in baseline policy, for every kind."""
+    from .schema.parser import missing_arrow_targets
+
+    found: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
+    for schema in schemas:
+        for definition in schema.definitions:
+            for permission in definition.permissions:
+                for via, target, missing in sorted(
+                    missing_arrow_targets(schema, definition, permission.expression)
+                ):
+                    types, permissions = found.setdefault(
+                        (definition.resource_type, via, target), (set(), set())
+                    )
+                    types.add(missing)
+                    permissions.add(permission.name)
+    return [
+        _ArrowTargetWarning(
+            f"{via}->{target} has no target on {', '.join(sorted(types))}; "
+            f"used by permissions {', '.join(sorted(permissions))}.",
+            obj=f"{resource_type}#{via}->{target}",
+            hint="These subject types contribute nothing through this arrow (SpiceDB semantics).",
+            id="rebac.W024",
+        )
+        for (resource_type, via, target), (types, permissions) in sorted(found.items())
+    ]
 
 
 @_register(
@@ -1354,13 +1405,14 @@ def check_default_managers(app_configs: Any = None, **kwargs: Any) -> list[check
 def check_stale_override_references(
     app_configs: Any = None, **kwargs: Any
 ) -> list[checks.CheckMessage]:
-    """W010: a stored override no longer names a baseline relation/permission."""
-    from django.db import DEFAULT_DB_ALIAS, connections
+    """W010: an active override has a missing target row or local expression name."""
+    from django.db import DEFAULT_DB_ALIAS
 
     from .backends import backend
-    from .composition import split_stale_overrides
-    from .models import SchemaOverride
+    from .composition import stored_stale_overrides
 
+    if _repairing_schema.get():
+        return []  # Sync reports new strandings and a summary itself.
     try:
         active = backend()
     except ValueError:
@@ -1369,20 +1421,12 @@ def check_stale_override_references(
     if active._schema_is_manual:
         return []
     try:
-        if active._read_schema_revision(connections[DEFAULT_DB_ALIAS]) is None:
-            return []
-        loaded = active._load_schema_from_db(DEFAULT_DB_ALIAS, overrides=())
-        rows = list(
-            SchemaOverride.objects.using(DEFAULT_DB_ALIAS)
-            .select_related("target_ct")
-            .order_by("pk")
-        )
-        _valid, stale = split_stale_overrides(loaded[0], rows)
+        stale = stored_stale_overrides(DEFAULT_DB_ALIAS)
     except DatabaseError, RuntimeError, SchemaError:
         return []
     return [
         checks.Warning(
-            f"Stored override {row.pk} references a name removed from the baseline; ignored.",
+            f"Stored override {row.pk} has a missing target row or local expression name; ignored.",
             id="rebac.W010",
             hint="Update or delete the stale SchemaOverride row.",
         )

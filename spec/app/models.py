@@ -83,9 +83,40 @@ class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
     label = models.CharField(max_length=32, default="")
+    content_type = models.ForeignKey(ContentType, null=True, on_delete=models.SET_NULL)
+    object_id = models.PositiveBigIntegerField(null=True)
+    generic_parent = GenericForeignKey("content_type", "object_id")
 
     class Meta:
         rebac_resource_type = "spec/doc"
+
+
+@rebac_subject(type="alias/generic_target", id_attr="pk")
+class GenericAliasTarget(RebacMixin):
+    """Only the generic model-fit case needs two namespaces for one model."""
+
+    class Meta:
+        rebac_resource_type = "generic/target"
+
+
+class GenericEdge(RebacMixin):
+    """Two independent polymorphic columns and a same-type traversal."""
+
+    content_type = models.ForeignKey(
+        ContentType, null=True, on_delete=models.CASCADE, related_name="+"
+    )
+    object_id = models.PositiveBigIntegerField(null=True)
+    target = GenericForeignKey("content_type", "object_id")
+    other_content_type = models.ForeignKey(
+        ContentType, null=True, on_delete=models.CASCADE, related_name="+"
+    )
+    other_object_id = models.PositiveBigIntegerField(null=True)
+    other = GenericForeignKey("other_content_type", "other_object_id")
+    previous = models.ForeignKey("self", null=True, on_delete=models.SET_NULL, related_name="+")
+    label = models.CharField(max_length=32, default="")
+
+    class Meta:
+        rebac_resource_type = "spec/genericedge"
 
 
 @rebac_subject(type="spec/key", id_attr="pk")

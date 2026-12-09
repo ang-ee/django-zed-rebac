@@ -138,8 +138,7 @@ def watched_for(schema: Schema) -> Mapping[str, WatchSpec]:
     for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
         type_ = definition.resource_type
         for relation in sorted(definition.relations, key=lambda r: r.name):
-            field = resolve_field_backing(definition, relation)
-            if field is not None:
+            for field in resolve_field_backing(definition, relation):
                 watches.identity(field.source_model, field.source_id_attr, type_)
                 watches.identity(field.target_model, field.target_id_attr, type_)
                 watches.path(field.source_model, field.path, type_)
@@ -173,13 +172,13 @@ def generic_columns(schema: Schema) -> Mapping[str, frozenset[str]]:
     found: dict[str, set[str]] = {}
     for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
         for relation in sorted(definition.relations, key=lambda r: r.name):
-            field = resolve_field_backing(definition, relation)
-            if field is None or field.generic is None:
-                continue
-            names = found.setdefault(field.source_model._meta.label_lower, set())
-            for name in (field.generic.ct_field, field.generic.fk_field):
-                column = field.source_model._meta.get_field(name)
-                names.update({column.name, getattr(column, "attname", column.name)})
+            for field in resolve_field_backing(definition, relation):
+                if field.generic is None:
+                    continue
+                names = found.setdefault(field.source_model._meta.label_lower, set())
+                for name in (field.generic.ct_field, field.generic.fk_field):
+                    column = field.source_model._meta.get_field(name)
+                    names.update({column.name, getattr(column, "attname", column.name)})
     return MappingProxyType({label: frozenset(names) for label, names in found.items()})
 
 
@@ -239,8 +238,7 @@ def codec_fields(schema: Schema) -> tuple[tuple[type[models.Model], str], ...]:
                     target = model_for_subject_type(allowed.type)
                     if target is not None:
                         add(*target)
-            field = resolve_field_backing(definition, relation)
-            if field is not None:
+            for field in resolve_field_backing(definition, relation):
                 add(field.source_model, field.source_id_attr)
                 add(field.target_model, field.target_id_attr)
             attribute = resolve_attribute_backing(definition, relation)
@@ -358,6 +356,11 @@ _policies: OrderedDict[int, tuple[Schema, GatePolicy]] = OrderedDict()
 _open: ContextVar[Mapping[str, GatePolicy | None]] = ContextVar(
     "rebac_model_writes", default=MappingProxyType({})
 )
+
+
+def in_model_write(using: str) -> bool:
+    """Whether this alias is inside an owning write, including its read gates."""
+    return using in _open.get()
 
 
 def reset() -> None:

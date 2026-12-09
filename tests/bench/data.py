@@ -196,16 +196,17 @@ class Bench:
                 backing = relation.backing
                 try:
                     if isinstance(backing, FieldBinding):
-                        resolved = resolve_field_backing(definition, relation)
-                        if resolved is None:
-                            continue
-                        for lookup, value in resolved.filters.items():
-                            column(resolved.source_model, lookup, value)
-                        if resolved.generic is not None and resolved.target_model in self.labels:
-                            key = (self.labels[resolved.source_model], resolved.generic.name)
-                            target = self.labels[resolved.target_model]
-                            if target not in generic.setdefault(key, []):
-                                generic[key].append(target)
+                        for resolved in resolve_field_backing(definition, relation):
+                            for lookup, value in resolved.filters.items():
+                                column(resolved.source_model, lookup, value)
+                            if (
+                                resolved.generic is not None
+                                and resolved.target_model in self.labels
+                            ):
+                                key = (self.labels[resolved.source_model], resolved.generic.name)
+                                target = self.labels[resolved.target_model]
+                                if target not in generic.setdefault(key, []):
+                                    generic[key].append(target)
                     elif isinstance(backing, ConstBinding):
                         constant = resolve_const_backing(definition, relation)
                         if constant is not None:

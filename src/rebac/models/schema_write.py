@@ -16,8 +16,13 @@ from .generation import SchemaGeneration, schema_write_atomic
 
 if TYPE_CHECKING:
     from .overrides import SchemaOverride
+    from .policy_reach import PolicyWriteReport
 
 _owners: ContextVar[dict[str, bool] | None] = ContextVar("rebac_schema_owners", default=None)
+
+
+class PolicyWriteRefused(SchemaError):
+    """An owned write failed a before/after policy protection."""
 
 
 def schema_audit_decision(using: str) -> bool:
@@ -56,7 +61,13 @@ def _stored_policy_errors(using: str) -> tuple[list[str], list[str]] | None:
 
 @contextmanager
 def schema_index_write(
-    using: str, *, audit_target: str = "policy", publish: bool = False, auditing: bool | None = None
+    using: str,
+    *,
+    audit_target: str = "policy",
+    publish: bool = False,
+    auditing: bool | None = None,
+    allow_stale_overrides: bool = False,
+    report: PolicyWriteReport | None = None,
 ) -> Iterator[bool]:
     """One transaction that owns policy writes on ``using``.
 
@@ -72,16 +83,42 @@ def schema_index_write(
         with schema_write_atomic(using):
             yield owners[using]
         return
+    from django.utils import timezone
+
+    from .policy_reach import PolicyState, PolicyWriteReport
+    from .policy_subjects import removed_subject_errors
+
     auditing = audit_enabled(auditing)
+    report = report if report is not None else PolicyWriteReport()
     with schema_write_atomic(using):
         SchemaGeneration.objects.lock(using)
         before = SchemaGeneration.objects.revision(using)
+        at = timezone.now()
+        restrictions = PolicyState.read(using, at=at)
+        report.before_stale = sum(restrictions.active(row) for row in restrictions.stale)
         before_errors = _stored_policy_errors(using)
         token = _owners.set({**owners, using: auditing})
         try:
             yield auditing
         finally:
             _owners.reset(token)
+        resulting = PolicyState.read(using, at=at)
+        if errors := removed_subject_errors(restrictions.stored, resulting.stored, using, at=at):
+            raise PolicyWriteRefused("; ".join(errors))
+        restrictions.compare(resulting, report)
+        if report.uninspectable and not allow_stale_overrides:
+            raise PolicyWriteRefused(
+                "Cannot inspect restriction reach: "
+                + "; ".join(report.uninspectable)
+                + ". Confirm repair with schema_changes(allow_stale_overrides=True)."
+            )
+        if report.lost and not allow_stale_overrides:
+            losses = ", ".join(f"{pk}: {type_}#{name}" for pk, type_, name in report.lost)
+            raise PolicyWriteRefused(
+                f"Policy write would newly strand restrictive override(s) {losses}; "
+                "all changes rolled back. Update them first or explicitly confirm "
+                "with schema_changes(allow_stale_overrides=True)."
+            )
         if (
             before_errors is not None
             and not before_errors[1]
@@ -120,7 +157,9 @@ def schema_index_write(
 
 
 @contextmanager
-def schema_changes(using: str | None = None) -> Iterator[None]:
+def schema_changes(
+    using: str | None = None, *, allow_stale_overrides: bool = False
+) -> Iterator[None]:
     """Group stored-schema writes into one transaction and one validation.
 
     The block is one transaction on ``using`` (the relationship write alias by
@@ -131,17 +170,29 @@ def schema_changes(using: str | None = None) -> Iterator[None]:
     from . import active_relationship_model
 
     alias = using or router.db_for_write(active_relationship_model())
-    with schema_index_write(alias):
+    with schema_index_write(alias, allow_stale_overrides=allow_stale_overrides):
         yield
 
 
 def _validate_override_rows(using: str, rows: Iterable[SchemaOverride]) -> None:
     """Reject invalid new arms while allowing old stale arms to be ignored on reads."""
-    from ..backends.local import LocalBackend
-    from ..composition import compose
+    from django.utils import timezone
 
+    from ..backends.local import LocalBackend
+    from ..composition import compose, split_stale_overrides
+
+    now = timezone.now()
+    active = [row for row in rows if row.expires_at is None or row.expires_at > now]
+    if not active:
+        return
     baseline, _deadline = LocalBackend()._load_schema_from_db(using, overrides=())
-    compose(baseline, rows)
+    valid, stale = split_stale_overrides(baseline, active)
+    if stale:
+        ids = ", ".join(str(row.pk) for row in stale)
+        raise SchemaError(
+            f"Override(s) {ids} cannot apply: missing target row or undefined local expression name."
+        )
+    compose(baseline, valid)
 
 
 class SchemaQuerySet[T: models.Model](models.QuerySet[T]):

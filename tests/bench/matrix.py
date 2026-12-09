@@ -18,6 +18,103 @@ from time import perf_counter
 from urllib.parse import urlsplit, urlunsplit
 
 
+def parent_reads(arguments: object) -> None:
+    """Parent reads and root controls; one operation process at a time."""
+    import psycopg
+    from psycopg import sql
+
+    if not arguments.pg18:
+        raise ValueError("--parent-matrix requires the dedicated --pg18 server")
+    output = Path(arguments.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    parts = urlsplit(arguments.pg18)
+    admin = urlunsplit(parts._replace(path="/postgres"))
+    digest = hashlib.sha256(str(output).encode()).hexdigest()[:8]
+    types = {
+        "synthetic": "cost/generic_4,cost/generic_16,cost/nested_4,cost/nested_16",
+        "angee": "messaging/part",
+    }
+    policies = arguments.policies.split(",")
+    sizes = arguments.sizes.split(",")
+    layouts = arguments.layouts.split(",")
+    bindings = arguments.bindings.split(",")
+    for name, values, allowed in (
+        ("policies", policies, tuple(sorted(types))),
+        ("sizes", sizes, ("small", "medium")),
+        ("layouts", layouts, ("denormalized", "registry")),
+        ("bindings", bindings, ("client", "server")),
+    ):
+        if set(values) - set(allowed) or len(set(values)) != len(values):
+            raise ValueError(f"--{name} must contain {', '.join(allowed)}, without duplicates")
+    for policy, size, layout in product(policies, sizes, layouts):
+        database = f"bench_l51_{digest}_{policy}_{size}_{layout}"
+        with psycopg.connect(admin, autocommit=True) as connection:
+            connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        try:
+            build = True
+            for binding in bindings:
+                destination = output / policy / size / layout / binding
+                destination.mkdir(parents=True, exist_ok=True)
+                command = [
+                    sys.executable,
+                    "-m",
+                    "tests.bench.run",
+                    "cost",
+                    "--output",
+                    str(destination),
+                    "--size",
+                    size,
+                    "--presence",
+                    "full",
+                    "--types",
+                    types[policy],
+                    "--actor",
+                    arguments.actor,
+                    "--jobs",
+                    "1",
+                    "--operation-plans",
+                    "--operations",
+                    "parent_list,parent_count,parent_prefetch,root_list,root_count",
+                    "--operation-timeout",
+                    str(arguments.operation_timeout),
+                ]
+                if build:
+                    command.append("--build")
+                environment = {
+                    "DJANGO_SETTINGS_MODULE": "tests.settings_bench",
+                    "REBAC_BENCH_POLICY": policy,
+                    "REBAC_BENCH_STORAGE": layout,
+                    "REBAC_TEST_POSTGRES_BINDING": binding,
+                    "REBAC_TEST_POSTGRES_URL": urlunsplit(parts._replace(path=f"/{database}")),
+                    "REBAC_BENCH_TIMEOUT": os.environ.get("REBAC_BENCH_TIMEOUT", "15s"),
+                }
+                (destination / "command.json").write_text(
+                    json.dumps(
+                        {"argv": command, "env": environment},
+                        sort_keys=True,
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                print(f"parent-read cell: {destination}", flush=True)
+                with (destination / "run.log").open("w") as log:
+                    result = subprocess.run(
+                        command, env=os.environ | environment, stdout=log, stderr=subprocess.STDOUT
+                    )
+                (destination / "exit-code.txt").write_text(f"{result.returncode}\n")
+                if result.returncode:
+                    raise RuntimeError(f"Cost fixture failed: {destination / 'run.log'}")
+                build = False
+        finally:
+            with psycopg.connect(
+                admin, autocommit=True, options="-c statement_timeout=15s"
+            ) as connection:
+                connection.execute(
+                    sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database))
+                )
+
+
 def run(arguments: object) -> None:
     import psycopg
     from psycopg import sql

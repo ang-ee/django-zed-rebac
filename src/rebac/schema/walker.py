@@ -27,6 +27,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from django.db.models import Q
+
 from ..errors import PermissionDepthExceeded
 from ..types import SubjectRef
 from .ast import (
@@ -285,18 +287,42 @@ def relationship_row_allowed_by_relation(relation: Relation, row: object) -> boo
     )
 
 
-def _subject_matches_allowed(allowed: AllowedSubject, subject: SubjectRef) -> bool:
-    if subject.subject_type != allowed.type:
-        return False
+def subject_shape_q(allowed: AllowedSubject, *, caveated: bool = True) -> Q:
+    """One shape predicate, shared by tuple validation and policy-write queries.
+
+    Only exact conjunctions and their negation are emitted, so the same terms
+    can match an in-memory subject without a database round trip.
+    """
+    predicate = Q(subject_type=allowed.type, optional_subject_relation=allowed.relation)
+    if caveated:
+        predicate &= Q(caveat_name=allowed.with_caveat)
     if allowed.wildcard:
-        return subject.subject_id == "*" and subject.optional_relation == ""
-    if subject.subject_id == "*":
-        return False
-    if allowed.id and subject.subject_id != allowed.id:
-        return False
-    if allowed.relation:
-        return subject.optional_relation == allowed.relation
-    return subject.optional_relation == ""
+        return predicate & Q(subject_id="*", optional_subject_relation="")
+    predicate &= ~Q(subject_id="*")
+    if allowed.id:
+        predicate &= Q(subject_id=allowed.id)
+    return predicate
+
+
+def _subject_matches_allowed(allowed: AllowedSubject, subject: SubjectRef) -> bool:
+    values = {
+        "subject_type": subject.subject_type,
+        "subject_id": subject.subject_id,
+        "optional_subject_relation": subject.optional_relation,
+    }
+
+    def matches(predicate: Q) -> bool:
+        for term in predicate.children:
+            if isinstance(term, Q):
+                matched = matches(term)
+            else:
+                assert isinstance(term, tuple)
+                matched = values[term[0]] == term[1]
+            if not matched:
+                return predicate.negated
+        return not predicate.negated
+
+    return matches(subject_shape_q(allowed, caveated=False))
 
 
 def builtin_actor_matches(name: str, subject: SubjectRef) -> bool:

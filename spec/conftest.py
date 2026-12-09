@@ -181,9 +181,12 @@ def pytest_terminal_summary(terminalreporter):
 def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
     """Keep local matrix shards isolated even after a timed-out predecessor.
 
-    pytest-django has already applied its worker suffix. Only test database
-    names change; the two configured authorization stores remain distinct.
+    pytest-django has already applied its worker suffix. The two configured
+    authorization stores remain distinct. Only spec-app migrations suspend
+    preparation; contrib and rebac migrations retain the configured threshold.
     """
+    from django.db.migrations import Migration
+
     if group := pytestconfig.getoption("group", None):
         configuration = hashlib.sha256(settings.SPEC_DIMENSIONS.encode()).hexdigest()[:8]
         for database in settings.DATABASES.values():
@@ -191,9 +194,33 @@ def django_db_modify_db_settings(django_db_modify_db_settings, pytestconfig):
                 name = database["TEST"]["NAME"]
                 database["TEST"]["NAME"] = f"{name}_{configuration}_s{group}"
 
+    def spec_ddl(method):
+        def run(migration, state, schema_editor, *args, **kwargs):
+            connection = schema_editor.connection
+            raw = connection.connection
+            suspend = (
+                migration.app_label == "spec_app"
+                and connection.vendor == "postgresql"
+                and raw.prepare_threshold == 0
+            )
+            if suspend:
+                raw.prepare_threshold = None
+            try:
+                return method(migration, state, schema_editor, *args, **kwargs)
+            finally:
+                if suspend:
+                    raw.prepare_threshold = 0
+
+        return run
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Migration, "apply", spec_ddl(Migration.apply))
+        patch.setattr(Migration, "unapply", spec_ddl(Migration.unapply))
+        yield
+
 
 @pytest.fixture(scope="session")
-def django_db_setup(django_db_setup, django_db_blocker):
+def django_db_setup(django_db_setup, django_db_blocker, django_db_modify_db_settings):
     """Keep autovacuum's timing out of the specification's results.
 
     Autovacuum analyzes a table once enough rows changed. A table an earlier

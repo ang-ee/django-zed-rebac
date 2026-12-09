@@ -12,7 +12,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -181,11 +181,19 @@ def assemble(
     """
     if not body[0]:
         return body
+    if definitions and connection.vendor == "postgresql":
+        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
     if definitions and counts_cte_copies(connection):
         # The statement around a second binding cannot be rewritten once a
         # nested WITH defines its names again, so that binding never keeps one.
         budget = 0 if second else _CURSOR_BUDGET
-        body, definitions = _in_place(body, definitions, connection.ops.quote_name, budget)
+        body, definitions = _in_place(
+            body,
+            definitions,
+            connection.ops.quote_name,
+            keep=frozenset(item.name for item in definitions if not item.template),
+            budget=budget,
+        )
     if not definitions and not explain:
         if _RECURSION_HINT in body[0]:
             return _recursion_hint(body[0]), body[1]
@@ -242,19 +250,23 @@ def counts_cte_copies(connection: Any) -> bool:
 
 
 def _in_place(
-    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str], budget: int
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    quote: Callable[[str], str],
+    *,
+    keep: frozenset[str],
+    budget: int | None = None,
 ) -> tuple[SQL, tuple[Definition, ...]]:
-    """Write id sets and fences in place from ``budget`` cursors.
+    """Place definitions outside ``keep``; optionally bound SQLite's copied text.
 
     Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, application CTEs otherwise. Values
+    a statement that stays as it is, the explicit keep-set otherwise. Values
     follow the text: a set written at several places binds its values at each.
     """
     texts: tuple[_Text, ...] = (
         *(
-            # Only application CTEs keep their names.
             (
-                quote(item.name) if item.template else None,
+                None if item.name in keep else quote(item.name),
                 item.sql,
                 len(item.params),
             )
@@ -266,21 +278,14 @@ def _in_place(
     if unfolded is None:
         return body, definitions
     cursors, size = unfolded
-    if not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE:
+    if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
         return body, definitions
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
     *applications, (sql, order) = _placed(texts)
     kept = tuple(
-        Definition(
-            item.name,
-            placed_sql,
-            tuple(pool[position] for position in placed_order),
-            item.template,
-            item.materialized,
-            item.independent,
-        )
+        replace(item, sql=placed_sql, params=tuple(pool[position] for position in placed_order))
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if not item.template),
+            (item for item in definitions if item.name in keep),
             applications,
             strict=True,
         )
@@ -303,6 +308,46 @@ def _references(texts: tuple[_Text, ...]) -> tuple[re.Pattern[str], dict[str, in
         ),
         sets,
     )
+
+
+@lru_cache(maxsize=512)
+def _reference_counts(texts: tuple[_Text, ...]) -> tuple[int, ...] | None:
+    token, sets = _references(texts)
+    counts = [0] * len(texts)
+    for _name, sql, _count in texts:
+        for match in token.finditer(sql):
+            if match[2]:
+                counts[sets[match[2]]] += 1
+            elif match[4] and not match[5]:
+                # A nested WITH owns another binding of this name.
+                return None
+    return tuple(counts)
+
+
+def _single_use(
+    body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
+) -> tuple[SQL, tuple[Definition, ...]]:
+    """Place PostgreSQL's single-use id sets before planning expands their chains.
+
+    Only model-candidate conversions request MATERIALIZED during compilation;
+    multiply referenced sets retain the planner's default. Application CTEs,
+    policy fences and explicit materialization choices keep their names.
+    A nested binding that shadows a name keeps its existing placement.
+    """
+    counts = _reference_counts(
+        (
+            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
+            (None, body[0], len(body[1])),
+        )
+    )
+    if counts is None:
+        return body, definitions
+    keep = frozenset(
+        item.name
+        for item, count in zip(definitions, counts[:-1], strict=True)
+        if not item.template or item.independent or item.materialized is not None or count != 1
+    )
+    return _in_place(body, definitions, quote, keep=keep)
 
 
 @lru_cache(maxsize=512)

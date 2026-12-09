@@ -152,9 +152,10 @@ directly in permission expressions. They are schema-level grants, not
 relationship rows and not user-declared definitions. `anonymous`
 matches the canonical anonymous SubjectRef typed by `REBAC_ANONYMOUS_TYPE`
 (default `auth/anonymous:*`); `authenticated` matches any non-anonymous
-resolved subject. Inside an expression the two names are these terms
-even where a definition declares a permission under one of them; that
-permission is read only by a check of its name or an arrow to it. See "Anonymous
+resolved subject. New relations under either name are refused by schema admission
+and ORM writes. Legacy stored namesakes still load, with E029 reporting them;
+inside an expression the names retain their built-in meaning. A stored member
+is read only by a check of its name or an arrow to it. See "Anonymous
 subject — built-in" below for the typing rationale.
 
 The fundamental check operation: `check_access(subject, action, resource, context)` returns one of:
@@ -236,8 +237,9 @@ backing exposes virtual containers derived from a scalar subject column;
 fixed `resource`/`value` bindings own just that container, leaving other IDs
 tuple-backed. The native AST codec owns parsing and schema persistence.
 
-The schema validator rejects backed relations with multiple subject types,
-subject sets, wildcards, specific ids, caveats, or expiration. `rebac.E009`
+The schema validator rejects backed relations with subject sets, wildcards,
+specific ids, caveats, or expiration. Multiple subject types require a field
+backing with `"generic": true`; other backings keep one subject type. `rebac.E009`
 validates every Django path, lookup, and target model. The compiler and the
 write gates share these resolved backings.
 
@@ -281,21 +283,18 @@ warns, best-effort, about case-insensitive attribute collations.
 
 A polymorphic edge model (an attachment, a tag assignment, a binding of a
 page to any record) names its target through a `GenericForeignKey`. A field
-backing may end in a `GenericForeignKey` of the declaring model, and the
-relation keeps exactly one subject type: it holds the edge rows whose content
-type is that type's model. An edge that can point at several types declares
-one relation per type, and its permissions are expressions over them
-([proposal 0016](./proposals/0016-generic-foreign-key-backings.md)):
+backing may name a `GenericForeignKey` of the declaring model. A single-type
+relation holds the edge rows whose content type is that type's model. Since
+0.50, `"generic": true` permits several types in one relation:
 
 ```zed
 definition tags/tag_assignment {
     relation tag:   tags/tag      // rebac:field=tag
-    relation party: parties/party // rebac:field=target
-    relation file:  storage/file  // rebac:field=target
+    relation parent: parties/party | storage/file // rebac:field={"path":"target","generic":true}
 
-    permission create = (party->write + file->write)
-    permission delete = (party->write + file->write)
-    permission read   = (tag->read & (party->read + file->read))
+    permission create = parent->write
+    permission delete = parent->write
+    permission read   = (tag->read & parent->read)
 }
 ```
 
@@ -307,13 +306,35 @@ definition tags/tag_assignment {
   `ObjectRef` an edge stores and names, and `GenericTarget.lookups(model,
   name)` the filter keywords for an edge model's `GenericForeignKey`. A row
   with no typed model in its chain raises `ValueError`.
-- **What the declaration needs** (`rebac.E009` otherwise): one subject type,
-  no subject relation, no wildcard; the type's model is its own canonical
-  model (otherwise edges, stored under its ancestor, would never match); the
+- **What the declaration needs** (`rebac.E009` otherwise): the marked field
+  is a `GenericForeignKey` on the declaring model, never a multi-hop path.
+  Each subject type has no subject relation or wildcard; its model is its own
+  canonical model (otherwise edges, stored under its ancestor, would never match); the
   type's identity is its primary key (the object id stores a primary key and
   nothing joins it to another column); the object id field holds values of
   the primary key's type (integer columns of any width match each other); and
-  filters, if any, name the edge model's own local columns.
+  filters, if any, name the edge model's own local columns. One filter set
+  applies to every arm. Two declared types resolving to the same canonical
+  model are refused. Without the marker, parsing and `rebac sync` refuse
+  multiple subject types, including on plain FK backings.
+- **Arrows.** `parent->p` is the union of the same arrow over separate
+  per-type relations with identical paths and filters. Untagged arrows compile
+  to byte-identical SQL and parameters for scope, point, constant, accessible
+  and bounded `held`/`held_many` statements when the per-type arms follow the
+  multi relation's declaration order. `lookup_subjects` has equal answers and
+  the same statement multiset, but its residual traversal may reorder queries.
+  Override-tagged arrows and bare relation references take a nested union path;
+  their answers agree, but byte identity is not promised. As in SpiceDB, a type
+  with no relation or permission named `p` contributes nothing. `rebac.W024`
+  warns when the target is missing on some or all subject types, for every
+  relation kind, across composed installed sources and stored policy. It emits
+  one warning per relation/target, listing the affected permissions; it does not
+  refuse the policy. Silence one target with
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:tags/tag_assignment#parent->p"]`.
+  The relation-only key `"rebac.W024:tags/tag_assignment#parent"` remains a wider
+  silence for every target through that relation; `"rebac.W024"` silences the check. An unknown content type also
+  contributes nothing. Keep per-type relations when targets, filters or
+  selected subsets differ.
 - **Reads.** At an edge row the relation over `T` is the content type of `T`'s
   model and an object id among the primary keys of `T`'s rows that hold the
   target permission. Nothing constrains the object id, so the predicate reads
@@ -340,6 +361,17 @@ definition tags/tag_assignment {
   edges that named the deleted row, as tuples do when an identity is reused.
   Delete edges with their target (a `GenericRelation` on the target model
   cascades them) when primary keys can be reused.
+
+**Upgrading to the multi-type form.** `permission_sources()` reports the one
+relation and its arrow, instead of the retired per-type names. Stored overrides
+naming those retired relations stop narrowing: `rebac.W010` warns and
+`rebac sync --check` lists every active override newly stranded by the real sync
+and rolls all changes back. Apply refuses new `tighten`, `disable` or `recaveat`
+strandings unless `--allow-stale-overrides` explicitly acknowledges that loss.
+Review and replace them before retiring the names. 0.42.x and earlier refuse any
+stored `"generic"` key, even on a single-type relation, and fail the entire
+schema load and every read; upgrade every reader before publishing a marker. This is a
+schema change, with no runtime backing-to-tuples exporter.
 
 #### Backings are `LocalBackend`-only until the projector ships
 
@@ -712,6 +744,7 @@ from rebac import (
 )
 
 from rebac.field_visibility import omitted_fields, redacted_fields        # fields redacted on a loaded instance
+from rebac.relation_loading import relation_actor    # observe a queryset's related reader, not permission
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
@@ -770,15 +803,16 @@ the expected and the actual answer (a check's `PermissionResult`, so a
 conditional answer reads as one). Tables are Python data; there is no file
 format.
 
-`rebac.schema_changes(using=None)` groups writes to stored schema rows
+`rebac.schema_changes(using=None, *, allow_stale_overrides=False)` groups writes to stored schema rows
 (`SchemaDefinition`, `SchemaRelation`, `SchemaPermission`, `SchemaCaveat`,
 `SchemaOverride`). Each such write on its own locks the policy, publishes a
 revision and validates the composed policy. Inside the block the writes share
 one transaction on `using` (the relationship write alias by default) and the
 policy lock is held until the block exits; the composed policy is validated
 once, at the exit of the outermost block, and an exception rolls the writes
-back. Blocks nest: an inner one joins the outer one. It applies to the stored
-schema of `LocalBackend`.
+back. Blocks nest: an inner one joins the outer one. Set reach-loss confirmation
+on the outermost block; nested blocks share its decision. It applies to the
+stored schema of `LocalBackend`.
 
 `rebac.memberships` owns direct `member`-tuple creation, exact identity
 revocation and enumeration for any container type. `rebac.roles` composes it
@@ -1274,15 +1308,69 @@ effective_expr = (baseline_expr + extends) AND tightens
                                  with caveats merged from recaveats
 ```
 
-Every relation or permission newly named by an override expression must already
-exist in the target definition. Composition and override writes reject newly
-introduced undefined names with `SchemaError`, including undefined arrow
-sources. A pre-existing undefined reference in the baseline remains a baseline
-error; composition does not add a second failure for it.
-When a later baseline removes a name referenced by a stored override, that
-override is ignored during composition and `rebac.W010` identifies the stale
-row. Other valid overrides continue to apply; operators should update or delete
-the stale row.
+An override is applicable when its target row exists and every name local to
+its own expression exists in the target definition (including arrow sources).
+Creating an active override, or re-activating one, with a missing target or local name raises
+`SchemaError`. Expired overrides defer applicability validation until reactivation; malformed
+expression syntax can still be refused during policy inspection.
+The loader ignores such stored overrides and `rebac.W010` names
+them. An arrow target missing on some or all subject types does **not** make an
+override unapplicable: each missing arm contributes nothing, as in SpiceDB.
+Partial restrictions keep applying on the types where their arrows resolve.
+
+The policy-write owner protects `tighten`, `disable` and `recaveat` restrictions,
+including expired rows: expiry suspends enforcement, but an administrator can
+reactivate the row. Under the generation lock, the owner compares each override's
+reach through the composed policy before and after the write. A lost
+`(override id, type, name)` refuses with `SchemaError`, even when that name's row
+remains stored. Named permissions, arrow targets and arrow sources use the shared
+dispatch graph; per-name closures are memoized within each snapshot. The target's
+identity is protected too. Already missing names do not become fresh losses;
+an already-stale row's target can still be newly removed. Adding a subject type
+without an arrow target does not remove existing reach.
+
+`schema_changes(allow_stale_overrides=True)` explicitly confirms reach loss;
+`rebac sync --allow-stale-overrides` maps to this same owner keyword. Deleting an
+override or expiring it alone is always permitted. Editing its kind, target or
+expression is intentional too: the old restriction is released and the new one
+is validated for applicability, without protecting the edited row's old reach.
+Other unchanged restrictions remain protected. An expired row remains guarded
+against later policy changes: delete it or confirm before retiring its reach.
+The loader owns stored-subject and backing decoding for the policy snapshot.
+Malformed subjects raise `SchemaError` on reads. An uninspectable restriction
+requires explicit confirmation for repair; it never silently becomes an empty
+before-state. A forced repair sync can use the confirmation flag. Removing or
+expiring an override remains possible even with corrupt reached subjects.
+
+The same owner enforces SpiceDB's subject-type removal rule independently of
+overrides: a declared subject shape cannot be removed while matching stored
+relationships remain and no remaining shape covers them. Plain types, subject sets (including fixed ids), wildcards and caveat bindings are checked. Dropping `with expiration`
+refuses while any expiring tuple remains, expired or not, reporting the total
+and already-expired counts. This is intentionally stricter than SpiceDB: it
+accepts removal when only expired tuples remain, then treats those tuples as
+live. Requiring deletion first prevents different access after that migration.
+Delete the expiring tuples or use `--prune-stale --yes`, which retires them while
+preserving non-expiring tuples on the relation.
+Removing an entire relation with stored tuples says `Cannot delete relation`.
+For multi-type generic and single-type GenericForeignKey backings, removing a
+type also counts declaring-model rows matching the old backing's filters and
+content type, with a non-NULL object id (even a dangling target). Other kinds of
+live backing are not counted by this type-removal guard. Adding any backing to
+a stored relation refuses while stored tuples remain. The refusal names the
+relation, shape where applicable, and count. No confirmation flag bypasses it:
+delete or move the tuples, or clear/move generic pointers first, including within
+the same owned transaction. `sync --prune-stale --yes` can retire a removed
+relation's stored tuples, those of a relation gaining a backing, or expiring
+tuples when expiration is removed; it never clears application pointers. Previously undeclared shapes do not block unrelated
+writes. The owner reads tuples on their write router's alias and refuses a
+policy change requiring these checks on a different alias or one that does not
+host the relationship model.
+
+These guards cover ordinary schema-model and queryset writers, `schema_changes()`
+and shell calls through those owners. Historical data-migration models, raw SQL,
+plain unowned querysets and `loaddata` bypass the owner and are outside these
+guarantees. Ordinary schema-model queryset deletion does enter the owner.
+Fixture loads still require a valid effective policy before serving.
 
 #### Effective schema loading and generation
 
@@ -1782,7 +1870,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E006` | Error | `REBAC_LOCAL_BACKEND_STORAGE` is exactly `"denormalized"` or `"registry"`; any other value raises at every query. |
 | `rebac.E007` | Error | `REBAC_ZOOKIE_TRANSPORT` is `"none"`, `"header"`, or `"session"`. |
 | `rebac.E008` | Error | `REBAC_FIELD_READ_MODE` is not one of `"allow"`, `"redact"`, `"omit"`, or `"raise"`. |
-| `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than the declared subject type; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
+| `rebac.E009` | Error | A field-, attribute-, const- or lineage-backed relation cannot be resolved: missing Django model, identity field, relation path, attribute or filter lookup; a path that ends on a different model than a declared subject type; a generic marker on anything other than a GenericForeignKey on the declaring model, incompatible per-type primary keys, or two generic subject types naming the same canonical model; a filter or attribute that names a database-generated column (`GeneratedField`); a const-backed relation whose target type has no schema definition; or a lineage relation whose path, parent or scope column does not fit ([Lineage-backed relations](#lineage-backed-relations)) or which an arrow follows to a recursive permission. A read whose permission reaches such a relation raises `SchemaError` citing this ID; permissions that do not reach it are still decided. |
 | `rebac.W020` | Warning | A lineage parent or scope FK uses a value-writing or DO_NOTHING delete handler; owned ORM updates refuse inconsistent survivors, but database-side scope changes are not validated. CASCADE and DB_CASCADE do not warn. |
 | `rebac.W021` | Warning | An explicit lineage segment lacks effective scope/path uniqueness on an alias allowed by the migration router (UniqueConstraint or unique_together); nullable scopes need database-supported NULL-equal semantics. |
 | `rebac.E010` | Error | Const-backed arrows form a schema evaluation cycle. The const-arrow validation also bounds the proposed-object preflight; the compiler's support for positive data cycles does not relax this schema restriction. |
@@ -1807,7 +1895,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W006` | Warning | `REBAC_ZOOKIE_TRANSPORT = "session"` without `django.contrib.sessions`. |
 | `rebac.W008` | Warning | `REBAC_FIELD_READ_MODE = "raise"` currently degrades to `"redact"` until descriptor-based protected fields land. |
 | `rebac.W009` | Warning | A text attribute-backed column declares a case-insensitive collation (`*_ci`, or the MySQL default), so SQL scoping and Python checks could disagree on container ids. Best-effort detection. |
-| `rebac.W010` | Warning | A stored override references a relation or permission removed from the current baseline; that override is ignored until updated or deleted. |
+| `rebac.W010` | Warning | An active stored override has a missing target row or local expression reference and is ignored until repaired. Missing arrow targets use empty-arm semantics, not W010. Sync reports newly unapplicable rows and a count of existing ones. |
 | `rebac.W011` | Warning | `REBAC_ENABLED` is `False`: no permission is checked, and every caller reads and writes every row. |
 | `rebac.W015` | Retired | Not reused. |
 | `rebac.W016` | Warning | The stored policy is behind the installed apps: it holds backed relations an earlier `rebac sync` wrote, which the apps no longer declare as stored and which do not fit the current models (a type renamed or retired, a backing column moved), or it lacks a `Meta.rebac_subject_relation` the apps declare. `rebac.E009` and `rebac.E011` are not raised for these; what the apps declare in their place is checked instead. Until `rebac sync` runs, a read that reaches such a relation raises `SchemaError`. A relation an administrator edited or created, and one stored as the apps declare it, are checked as they are. |
@@ -1816,6 +1904,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W019` | Warning | Names each `REBAC_AUDIT_BYPASSES` or `REBAC_AUDIT_DENIALS` switch read as True (including malformed values, which also report E028) that has no effect because `REBAC_AUDIT_ENABLED = False`. |
 | `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
+| `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation in composed installed sources or stored policy. One warning per relation/target lists affected permissions, deduplicated across both schemas. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. Silence one target with `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation->target"]`; the relation-only form silences every target through that relation. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -1864,6 +1953,12 @@ class YourAppConfig(AppConfig):
 
 `REBAC_ENABLED = False` switches enforcement off for the whole process ([proposal 0021](./proposals/0021-unenforced-deployments.md)). It is a deployment's statement that it has one trusted user, or a way to measure an application's own queries; it is not a bypass, and nothing about it is per request. `False` stops the deciding only: the library still stores relationships and synchronises the policy.
 
+Enforcement decides what is checked, never who is asking. HTTP and Channels
+still install the requester. `current_actor()` reports that identity, and
+`effective_actor()` returns the pinned reader (otherwise the ambient actor)
+with `is_unscoped=True`. Identity alone must never be used as a scoping decision;
+callers must also inspect the bypass flag.
+
 | Surface | With `REBAC_ENABLED = False` |
 |---|---|
 | Querysets (`with_actor`, ambient actor, no actor) | No scope is added, whatever actor is pinned; a strict call without an actor does not raise. |
@@ -1881,7 +1976,7 @@ class YourAppConfig(AppConfig):
 
 No permission statement is issued on any of these paths, and no bypass audit row is written: there is no bypass to give a reason for. The library says so instead: `rebac.W011` in the system checks, and one `WARNING` on the `rebac` logger when the application starts.
 
-**Superuser bypass.** Preserved by default for operational ergonomics. When `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
+**Superuser bypass.** Preserved by default for operational ergonomics. With enforcement on, when `REBAC_SUPERUSER_BYPASS = True` (default) and the user is an *active* superuser, two surfaces short-circuit:
 
 1. `RebacBackend.has_perm(user, perm[, obj])` returns `True` immediately (this section's existing behaviour). Used by Django admin's "can the user see this row / use this app" probes.
 2. `ActorMiddleware` opens a `sudo(reason="superuser-bypass")` bracket for the request lifetime only when its resolver returns the active superuser's own subject, so ambient querysets such as `Model.objects.all()` bypass row scoping. An explicit `Model.objects.with_actor(superuser)` remains scoped to that actor, as does `RebacFilterBackend`; an explicit actor takes priority over ambient sudo.
@@ -2471,8 +2566,8 @@ the resource foreign key and join it to the next tuple's subject foreign key,
 always joining the subject relation too. Equal foreign keys identify the same
 `RebacResource` row, so the layout's wire projection takes the incoming subject's
 type and id from the frontier. PostgreSQL reads the new resource identity through
-a scalar primary-key probe; its lower-bound seeds and point reads use that same
-layout-owned metadata projection. Constant typed seeds and point reads also
+a scalar primary-key probe; ordinary seeds and point reads join their endpoints
+as described under Statement shape. Constant typed seeds and point reads also
 probe their native endpoint by the complete registry type/id key. Empty estimates
 cannot turn those lookups into repeated scans of the identity table.
 
@@ -2536,17 +2631,102 @@ bounds select the same objects.
 
 #### Statement shape
 
-- **A disjunction over a row is one `id IN (UNION of id sets)`.** Each arm is
+- **PostgreSQL lifts row-independent fixed-target checks into id sets.**
+  Equal compiled SQL and parameters share one definition, with the explicit
+  candidate-conversion materialization choice also part of its identity.
+  Field-arrow target sets with equal SQL already used this sharing before the
+  fixed-target lift. Fixed-target checks
+  reuse an `EXISTS` body's constant projection, or select the policy singleton
+  for a compound predicate, never a universe of resource rows. The predicate
+  memo still owns bounds, recursion paths, polarity, convergence and wildcard
+  constraints before registration. Equal resulting SQL and parameters can share
+  across those contexts and across actors, including wildcard bodies with no
+  actor parameter. Target tags and deadlines retain their SQL and parameter
+  identity. Atomic registration compares the whole dependency binding; an
+  incompatible binding keeps its nested definitions. Placement declines when
+  a nested definition shadows a name, leaving its binding intact.
+  Source filters and override guards stay at each use. Correlated actor
+  projections and recursive components retain their existing shapes. The
+  predicate memo, witnesses, profiles, reach choices and policy fences keep
+  their existing decisions. SQLite and MySQL retain their SQL unchanged.
+- **In a compiled scope, direct stored relations of one union share a lookup
+  when their shapes match.** The key is the resource type, the complete allowed-subject
+  shapes (including caveat names and wildcards), and `with_expiration`. Each relation's
+  actor-profile pruning runs first; only equal surviving shapes share
+  `relation__in=(...)`. A relation is eligible only when exactly one union arm
+  in the program names it, counting every declared target of a polymorphic
+  arrow too. Relations shared by
+  different unions retain their own shared id sets. This eligibility is computed
+  once for the program. Fully pruned relations contribute no lookup. This also
+  applies to a union inside an exclusion, with its existing bound and polarity.
+  Recursive stored components, tagged arms, reflexive subject-set seeds,
+  built-in names and permission aliases stay separate. Logical relation identities,
+  memo keys, caches, own witnesses, reach questions and introspection do not change:
+  `(a + b) & a` still denies an actor holding only `b`. Thirty same-shape
+  direct relations compile to one direct relationship lookup, plus any
+  recursive subject-set seed and step reads. This is SQL generation only;
+  the optional bounded walk keeps its own proof path. Row conditions (`REBAC_ROW_SCOPE`)
+  keep one `EXISTS` per relation instead of applying this grouping.
+- **One PostgreSQL assembly rule owns placement and materialization.** A tuple
+  identity conversion requests `MATERIALIZED` only for the statement's model
+  candidates (`At.candidates`), in either layout and for ungrouped relations too.
+  Its projected column avoids repeating the guard in the enclosing semi-join.
+  Only this model-candidate conversion requests `MATERIALIZED`. Shared targets
+  retain the planner's default, which already materializes a multiply referenced
+  CTE on PostgreSQL. Singly referenced ordinary id sets are written at their reference
+  using their frozen Django SQL and parameter positions. Explicit materialization
+  choices, application CTEs and policy fences retain their definitions through
+  an explicit keep-set. Nested conversions and identity bridges acquire no
+  fence merely for converting identities: single-use chains are placed before
+  planning, avoiding repeated expansion without reinstating a fence at every
+  arrow depth. PostgreSQL placement does not multiply text and is not subject
+  to SQLite's copy-size limits; ambiguous bindings or dependencies retain their
+  named definitions. Other vendors keep their existing assembly rules.
+- **PostgreSQL reads each ordinary registry endpoint through one join.**
+  The wire type and id share that endpoint's `RebacResource` row, so the
+  canonical conversion guard reads a column rather than repeating scalar
+  primary-key probes. A positive typed point lookup already establishes its
+  endpoint; that endpoint is projected from the known values without another
+  join. When the resource is such a typed point, its unknown subject endpoint
+  retains bounded scalar primary-key probes at empty-table estimates. Other
+  endpoints constrained only under disjunction or negation still join.
+  Recursive seeds, entering edges and candidate-caveat reads keep
+  their bounded probe plans even after empty-table statistics. Conversion still belongs to the identity codec;
+  malformed and out-of-range stored ids never name a native model row.
+- **A disjunction over a row is one semi-join against a union of id sets.** Each arm is
   a queryset of the model's identities and the arms are united, so no `OR` is
   left above a subquery of the row's model. At an identity that is not a row
   (a tuple column, a parameter) the arms are joined with `OR`.
-- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm.
+- **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
+  or eligible direct-relation group.
   `NOT IN` is never emitted.
-- **Membership is two-valued.** An `IN` arm is `ref IS NOT NULL AND ref IN
-  (…)`, and the id set excludes `NULL`. Where `ref` is a point check's resource
+- **Membership is two-valued.** PostgreSQL uses an `EXISTS` semi-join for
+  converted references and unfenced converted id sets: equality rejects NULL
+  without separately evaluating the conversion to test it for NULL. Other plain column references keep
+  `ref IS NOT NULL AND ref IN (…)`, with NULL rejected at the id set's projected
+  column. Candidate conversion is therefore computed once inside its materialized
+  CTE. Keeping plain membership as `IN` also preserves hashed subplans without
+  expanding nested endpoint joins into the planner's join search. Other vendors
+  use the same membership owner to reject NULL at the projected set column;
+  constructing a tuple identity set does not decide NULL membership. Where `ref` is a point check's resource
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
+- **A scope in a correlated PostgreSQL consumer subquery keeps its set hashable.**
+  When Django reports referenced outer columns and the scope's operand is a
+  non-null column on a base table or inner join, its membership in the compiled
+  permission ids is wrapped in `COALESCE((ref IN (…)), FALSE)`. This prevents
+  semi-join pullup from repeatedly scanning an uncorrelated permission set inside
+  the consumer's loop. Hashing depends on the estimated set fitting
+  `work_mem × hash_mem_multiplier`; above that limit a plain SubPlan can rescan
+  the set and be worse than the semi-join, even in a correlated query.
+  Nullable operands, outer-joined columns and other expressions retain bare
+  membership, including SQL NULL under projection and negation. Uncorrelated
+  subqueries (including Django's count and prefetch inner queries), top-level
+  scopes, point and fixed-object statements, and other vendors retain their SQL.
+  The scope still pins its actor, bounds, candidates, policy fence and override
+  context. Its compiled permission body, conversion guards and CTE placement
+  are unchanged. An all-row scope still tests its policy fence with `EXISTS`.
 - **An arm over a multi-valued path is its own subquery.** A path or filter
   that crosses a reverse or many-to-many relation never shares its join with
   another arm. An arm over a single-valued path is inlined into the caller's
@@ -2565,7 +2745,9 @@ with two deliberate exceptions, in both of which the SQL is Django's own:
    expression embeds the body and registers its definitions with the selecting statement
    (see [Kept statements and the policy fence](#kept-statements-and-the-policy-fence)).
    django-cte assembles the definitions into the outer prefix (see
-   [Inline permission scopes](#inline-permission-scopes)).
+   [Inline permission scopes](#inline-permission-scopes)). PostgreSQL single-use
+   id sets are written at their reference using those same compiled bodies and
+   ordered parameters; shared sets and fences retain their named definitions.
 2. **The identity conversion's guard.** `codec.to_wire()` and
    `codec.to_column()` wrap an expression in a validity check that reads it
    about ten times and depends only on the identity field, the direction and
@@ -2603,7 +2785,8 @@ resolves a selection from a name, not the id set, inside every enclosing
 re-resolve its id sets at every level. A statement therefore grows with the
 number of distinct id sets in reach, not with the number of paths to them.
 A kept template is independent of the actor's id; sharing in the final statement
-also depends on whether its embeddings bind the same actor. An id set that reads
+depends on equal bound parameters across its whole dependency binding. Equal
+bindings can share across actors. An id set that reads
 a CTE of the query it sits in (a recursive closure's own rows) stays in place.
 
 REBAC queryset SELECT roots collect the uncorrelated id sets of embedded
@@ -2842,6 +3025,45 @@ statement binds its identities as parameters, in a number of slots rounded up
 to the next power of two (1, 2, 4, … 256), the spare slots repeating the last
 identity. It is kept like the general scope, one statement per slot count, so a
 repeated read by id compiles nothing.
+
+Generic arms can also be omitted when the selecting query's mandatory,
+non-negated AND path fixes a GenericForeignKey content-type column to literal
+values (`exact`, `in`, or `isnull=True`). The proof applies only to the same
+table alias as the scoped identity. It reads no rows: content-type literals
+are resolved from Django's already populated ContentType cache on that alias;
+an unknown mapping keeps the ordinary scope. Expressions, subqueries, OR and
+negated constraints provide no proof. Identity-only constraints keep the
+bounded statement above and never fetch content types.
+
+Only positive generic arms are omitted, never an exclusion's operands below
+its negative boundary. For a static proof or an exact point, this is defence
+in depth: an excluded arm is false at that exact row in either polarity,
+and a negation reuses that row only through its correlated identity. For a
+prepared batch, positive-only omission also keeps the result a lower bound
+if a row changes after its type was read. An intersection keeps both operands. The compiler
+distinguishes the narrowed row in its predicate memo, so a same-type row
+reached through another relation receives the full predicate. NULL and
+undeclared content types leave independent grants such as `viewer` intact.
+The original WHERE remains in the selecting statement; there is no presence
+probe or table-wide content-type cache. The kept template includes the sorted
+column/type choices, within the existing 512-entry limit.
+
+`held()` and `held_many()` already receive bounded candidate ids. For generic
+backings they read those rows' content types and their natural keys together,
+in one exact read per 500 candidates. For each column, present targets are
+intersected with every declared target the permission reaches on that column,
+including every arm of a `"generic": true` relation; NULL and
+undeclared types contribute no targets. If every declared target is present
+on every column, the ordinary scope and its kept template are unchanged.
+Otherwise, one bounded scope per chunk of at most 256 candidates omits the
+positive arms outside that union of present targets. There is no split by
+type vector and no vector witness. A retargeted row can lose a pruned arm,
+but a live independent grant such as `viewer` still applies. This is a lower
+bound on the decision statement's truth, not a snapshot of the preparation.
+Rows missing at preparation retain the bulk point fallback; a row deleted
+after preparation does not retry through it. Equal permissions still share
+one decision. Non-generic reads keep their existing scoped chunks. Write
+owners, including their SELECT-based selection and gates, do not prune.
 
 A policy revision fence closes a scope after a new revision is published.
 A scope built without an actor fails closed. Parametric permission embeddings
@@ -3789,7 +4011,13 @@ when the owner started is being repaired and is not validated again. Existing
 built-in collisions do not waive compilation or admit new collisions. Whether the
 policy's backings resolve against the current models is a system check
 (`rebac.E009`), not a condition of writing a row, so a stored policy can be
-repaired while it disagrees with the models.
+repaired while it disagrees with the models. The separate restriction-reach guard
+always runs, even during such repairs: policy reach of restrictive overrides,
+including expired rows, cannot disappear without confirmation (see SchemaOverride).
+A refusal rolls back the owner's savepoint and leaves a caller's outer transaction
+usable.
+With manual autocommit disabled on SQLite, the caller must start a physical
+transaction before calling the relationship writer.
 
 **What a gate locks, and what it does not.** One gate takes a lock: the gate
 on a column the policy reads locks the rows whose stored values it compares
@@ -4164,13 +4392,19 @@ Embedded in another statement, in any position (a `filter()` or `exclude()`
 condition, an annotation or `alias()`, an aggregate's `filter=`, `order_by()`, a
 `Case`/`When`, a `Window`, a `FilteredRelation` condition, an operand of a set
 combination, `values()` over an annotation, the right of an `In` lookup, as a
-`Subquery()`, an `Exists()`, a lookup on the queryset or on its `query`, or a deep
+`Subquery()`, an `Exists()`, a django-cte body, a lookup on the queryset or on its `query`, or a deep
 copy), a queryset that pins nothing of its own (no `scoped()`, `with_actor()` or
 `sudo()` on it) is decided by each statement that compiles it, by the same rule.
 Where that statement decides as the scope it carries was decided, the scope is
 compiled as it is; otherwise it is resolved again into the statement, as Django
 resolves a condition again when it compiles, its scope built for the statement's
 decision and checked for the gated fields it reads with that decision's actor.
+The native `QuerySet.query` property applies Django's deferred filters and
+captures the queryset owner's pins. Consuming that query through its compiler,
+including direct `sql_with_params()` or a CTE that bypasses expression resolution,
+applies the same decision or refuses. Merely constructing a queryset requires no
+actor. A REBAC set-operation root owns all its operands; a REBAC operand of a
+plain queryset retains its own scope. This needs no third-party CTE patch.
 It is resolved from copies of its conditions (the lookups of its `where`, and those
 inside its annotations): Django assigns a lookup's sides in place when it resolves
 a where tree, on lookups a clone shares with the query it was cloned from, and the
@@ -4178,8 +4412,7 @@ copies keep the statement the queryset is embedded in as it was, whoever compile
 it. The router is asked once for each embedded queryset where the statement
 compiles; the field check before the statement compiles compares only the actor
 and the bypass, to know whether to leave the check to the compile. A statement
-with nothing embedded does no more work: the decisions are compared only where an
-embedded queryset renders. One object embedded two ways, or read and embedded,
+whose root is already decided reuses that scope at compilation. One object embedded two ways, or read and embedded,
 reads the same rows, whatever the enclosing queryset's own decision, and a
 statement decided again sends, byte for byte, the statement built under its
 reader. With no actor and no bypass in force, strict mode refuses the statement
@@ -4332,12 +4565,19 @@ non-strict no-actor fallthrough. In default observer mode a strict no-actor
 state returns `(None, False)` rather than raising; materialisation and write
 gates call the strict path and raise `MissingActorError`.
 
+With enforcement off, it instead returns `(reader, True)`: row and relation
+operations prefer their pinned actor, then the ambient actor, even under sudo;
+ambient operations ignore pins. Without either identity it returns `(None, True)`.
+`rebac.relation_loading.relation_actor(queryset)` observes that relation reader
+without deciding permission or issuing queries. It reports identity only; use
+`effective_actor()` when the caller also needs the bypass decision.
+
 `rebac.actors.resolve()` owns the shared precedence and strict-mode error for
 row, relation, and ambient operations. Querysets handle aggregate fail-closed
 and bypass-audit timing; instances handle insertion scope and, when auditing is
 enabled, emit their own lazy bypass audit after resolving an explicit instance sudo.
 
-Resolution order:
+Resolution order when enforcement is on:
 
 1. **Per-queryset or per-instance sudo**, set via `.sudo(reason=...)`. Bypasses scoping; logs a structured audit event when `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`.
 2. **Per-queryset or per-instance actor**, set via `.with_actor(actor)` / `.as_user(user)` / `.as_agent(agent, on_behalf_of=u)`. Stored on the queryset or instance — not on a ContextVar — so it survives chaining and DOESN'T leak across queryset boundaries. A related manager transfers its source instance's pin to its own fresh queryset after an explicit queryset pin.
@@ -4703,8 +4943,10 @@ The engine computes visibility per row, not with a blanket `.defer()`. The
 materialisation pass calls the backend's `held_many()` with the fetched rows'
 ids and every declared `read__<field>` action. Fields whose gates are one
 unmodified permission expression share its decision; distinct expressions are
-decided separately, each by one statement per chunk of candidate ids,
-independent of the number of rows in it. A row whose resource id is not in a
+decided separately, each by one statement per chunk of candidate ids, plus
+an exact type read for generic backings as described above. A page with a
+generic field gate pays once per chunk, regardless of its number of type
+vectors. A row whose resource id is not in a
 field's held set has that field redacted. This preserves cases where Alice may
 read `title` on her own row but not on Bob's row in the same queryset.
 
@@ -4808,9 +5050,14 @@ and sudo is cleared, including inherited ambient authority. Inner middleware and
 strict and non-strict mode. Middleware outside `ActorMiddleware` must provide
 its own actor when reading protected rows.
 
-When `REBAC_ENABLED=False`, the middleware passes through without actor resolution,
-actor/sudo changes, evaluator or Zookie scopes. The DRF permission and filter
-hooks likewise pass through without resolving or installing an identity.
+When `REBAC_ENABLED=False`, the same request entry and view boundaries still
+resolve and install identity, including DRF's post-authentication permission
+hook. Unintegrated DRF views remain anonymous. Reads and permission gates stay
+unrestricted, and the filter backend adds no scope. Automatic superuser sudo
+is unnecessary and is not entered, so identity resolution emits no bypass audit.
+Fresh evaluator and Zookie scopes isolate each request and restore any outer
+state on exit, including exceptions and cancellation. These scopes do no database
+work at entry; Zookie header/session transport is skipped while enforcement is off.
 
 The superuser request bypass applies only when the configured actor resolver
 returns that active superuser's own subject. A resolver returning an agent,
@@ -5352,7 +5599,8 @@ For each AppConfig that declares rebac_schema:
      query per package counts the tuples of every such stale relation. An
      admin-edited managed row and an unmanaged row (a consumer's own
      addition) are kept and reported too. An ordinary sync deletes no tuple;
-     --force-overwrite deletes every stale child, and --prune-stale retires
+     --force-overwrite attempts to delete every stale child, but the owner
+     refuses if its stored tuples remain; --prune-stale retires
      the managed ones with the tuples naming them. A stale relation that only
      another definition's kept permission names, as an arrow's target
      (`parent->x`), is pruned: the policy still validates and that arm grants
@@ -5365,16 +5613,47 @@ For each AppConfig that declares rebac_schema:
   7. Publish a fresh `SchemaGeneration.revision`, in the same transaction as
      the schema writes, and reset the in-process backend.
   8. Validate the composed policy (baseline and overrides) once, under the
-     policy lock; a refused policy raises `SchemaError` and rolls the sync
-     back.
+     policy lock; a refused policy rolls the sync back and the command reports
+     `CommandError` (the ORM owner raises `SchemaError`).
 ```
 
-A deployment that runs plain `rebac sync` therefore receives every changed
-declaration on the rows nobody edited, and its output lists exactly the rows
-that still need a decision. `--check` writes nothing. It reports a pending
-change as drift too, a changed declaration as `(declaration changed; sync
-applies)` and a prunable child as `(no longer declared; sync prunes)`, beside
-the admin edits, and exits non-zero for either.
+A deployment that runs plain `rebac sync` receives every changed declaration
+on rows nobody edited. Both apply and `--check` execute the same write inside a
+savepoint under the policy lock. The policy owner compares restrictive reach
+before and after that write; sync has no separate prediction or stranding rule.
+The trial fires Django `Schema*` model signals for the writes that emit them,
+even under `--check`. Database effects roll back; signal handlers should defer
+external effects with `transaction.on_commit()`.
+
+Each newly unapplicable override is reported on stderr as
+`rebac.W010: Override N (kind) would lose its target or a local expression reference.`
+One stdout summary, `Already-stale overrides before sync: N.`, counts existing
+unapplicable rows. Losing policy reach of a `tighten`, `disable` or `recaveat`,
+including an expired one, requires `--allow-stale-overrides`; neither
+`--yes` nor `--force-overwrite` confirms that loss. The refusal names each override
+and lost `type#name`, including names behind named permissions. Arrow-target loss
+alone is not W010: the override remains applicable, with the missing arm empty.
+The flag acknowledges that loss; it does not delete the override. Later syncs
+that lose no further policy reach, including `--prune-stale --yes`, succeed
+without repeating the flag. An already-stale override can still lose another
+previously present name, which requires fresh confirmation.
+
+`--check` and refusals roll back schema, relationship, ownership, audit and
+generation changes, including creation of a missing generation row. Inside a
+caller's `atomic()` or manually managed transaction, only the command's own
+savepoint is rolled back: earlier writes remain and the transaction stays usable.
+An accepted apply commits only its own transaction. Check uses the apply row
+messages (`~ updated`, `- pruned`, and retirement counts) for changes it rolls
+back. It exits non-zero when apply would refuse, with the same reason, or when
+drift exists; otherwise it prints `OK — no drift.` and succeeds. Apply prints
+`Sync complete.` only after acceptance.
+
+This transactional check requires a **writable primary connection**, with the
+same write privileges as apply. PostgreSQL read-only transactions
+report `cannot execute SELECT FOR UPDATE in a read-only transaction`; hot
+standbys cannot serve this check either. A role lacking the required table privileges reports `permission denied`.
+The policy owner creates the generation row if absent, so concurrent writers
+still serialize. Check rolls that creation back as well.
 
 An ordinary sync never prunes a definition or a caveat the source no longer
 declares, edited or not. Deleting a definition cascades to every relation and
@@ -5383,6 +5662,10 @@ tuples of its type naming nothing; a caveat still conditions the tuples that
 carry its name and any kept relation that allows it. Neither can be decided
 row by row as a child is, so both wait for `--prune-stale`, which retires them
 with those tuples, or `--force-overwrite`.
+
+Package moves under either `--force-overwrite` or `--prune-stale` transfer
+ownership while preserving the definition, permission and caveat row identities,
+so overrides retain their targets.
 
 The whole sync is one policy write: it locks the `SchemaGeneration` row
 before it reads or writes a schema row and holds the lock until it commits.
@@ -5402,8 +5685,7 @@ records whether or not `--force-overwrite` is given, and never selects live
 `no_update` rows or unmanaged policy on its own; `--force-overwrite` alone
 still deletes stale children including unmanaged ones, and with both flags the
 tuples of an unmanaged stale relation are retired too. A stale child row is
-reported as "retired by --prune-stale" when a managed record owns it (in
-`--check`, "--prune-stale retires"), and as "unmanaged; --force-overwrite to
+reported as "retired by --prune-stale" when a managed record owns it, and as "unmanaged; --force-overwrite to
 delete" otherwise. Explicitly retiring a managed parent definition uses
 Django's native cascade for its children, including unmanaged children; their
 foreign keys cannot survive without the parent. This matches existing forced
@@ -5431,7 +5713,7 @@ divergence, listed under § SpiceDB conformance suite: SpiceDB's `WriteSchema`
 refuses to drop a relation while relationships use it.
 
 `--prune-stale` requires confirmation or `--yes`. `--check` requires neither,
-reports retirement as drift and writes nothing. Ordinary sync behavior is
+reports retirement as drift and rolls all writes back. Ordinary sync behavior is
 unchanged; `--force-overwrite` retains its separate overwrite and stale-child
 behavior. Use both flags only when replacing edited live policy is also intended.
 
@@ -5553,7 +5835,10 @@ against one shared PostgreSQL server. Scenarios commit before observation and fl
 afterwards; every oracle example and shrink has an isolated bearer token.
 PostgreSQL JIT is disabled in the specification connection options. Real
 server-side binding tests parameter inference; no test-side SQL pattern scanner
-stands in for that run. The scale suite measures client-binding plans only.
+stands in for that run. Only the spec app's migrations disable automatic
+preparation for their multi-command Django DDL. Contrib and rebac migrations
+retain `prepare_threshold=0`; it is restored after each spec migration and
+remains enabled for all test observations. The scale suite measures client-binding plans only.
 
 Hypothesis profiles and their per-test timeouts have one definition in
 `spec/conftest.py`: `dev` uses 8 examples / 900 seconds, `pr` 64 / 1,800 seconds,
@@ -5796,6 +6081,10 @@ other. A mismatch shrinks to a counterexample and remains a failure.
   - permission names as stored subject-set suffixes (`viewer: group#view`) are
     refused even though SpiceDB accepts them. Use a concrete relation and an arrow
     to the permission. Reflexive permission-qualified checks are supported;
+  - expiration-trait removal refuses while any expiring tuple remains, including
+    expired rows. SpiceDB accepts an expired-only remainder and reinterprets
+    those rows as live. Requiring deletion first avoids different decisions
+    after the migration (`spec/test_sync_stranding.py::test_expiration_removal_matches_spicedb`);
   - expiring schema overrides (compared as two effective schemas, before and
     after the deadline);
   - `check_new` (no SpiceDB equivalent);

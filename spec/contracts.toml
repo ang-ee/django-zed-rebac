@@ -533,7 +533,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
 [SEM.builtin-name-shadowing]
-statement = "Inside an expression `anonymous` and `authenticated` are the built-in terms even where the definition declares a permission of that name; that permission is reached only by a check of its name or an arrow to it."
+statement = "Schema admission and ORM writes refuse relations named `anonymous` or `authenticated`. Legacy stored namesakes remain loadable and are reported by E029; expressions retain the built-in actor-state meaning, including bounded-walk proofs. A stored member is reached only by a check of its name or an arrow to it."
 source = "docs/ARCHITECTURE.md § Conceptual model"
 surfaces = ["check", "queryset"]
 oracle = "documented"
@@ -1172,7 +1172,7 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
 [SURF.embedded-same-rows]
-statement = "A queryset embedded in another statement (filter, exclude, annotation, alias, aggregate filter, order_by, Case/When, Window, FilteredRelation, set operand, `__in`, Subquery, Exists, deep copy) reads the same rows as when it is evaluated directly under the same decision."
+statement = "A queryset embedded in another statement (filter, exclude, annotation, alias, aggregate filter, order_by, Case/When, Window, FilteredRelation, set operand, `__in`, Subquery, Exists, django-cte body, deep copy), or consumed directly through its query compiler, reads the same rows as direct evaluation under the same decision or refuses without an actor. A REBAC set root owns its operands; a REBAC operand under a plain root retains its own scope."
 source = "docs/ARCHITECTURE.md § Manager and queryset surface"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -1560,7 +1560,7 @@ dimensions = ["vendor", "layout", "scope"]
 priority = "P1"
 
 [ENF.resolution-order]
-statement = "The effective actor is resolved in order: per-queryset or per-instance sudo; pinned actor; ambient sudo/system_context; current_actor(); then strict-mode handling."
+statement = "With enforcement on, the effective actor is resolved in order: per-queryset or per-instance sudo; pinned actor; ambient sudo/system_context; current_actor(); then strict-mode handling."
 source = "docs/ARCHITECTURE.md § Three actor-resolution paths"
 surfaces = ["queryset", "instance_check", "write_gate"]
 oracle = "documented"
@@ -2531,6 +2531,14 @@ oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P1"
 
+[ENF.disabled-identity]
+statement = "With REBAC_ENABLED=False HTTP and Channels retain requester identity; ordinary sync/async HTTP resolves at process_view, DRF only after authentication in its identity hook. effective_actor returns the pinned row/relation reader, otherwise the ambient actor, with bypass True; ambient operations ignore pins. relation_actor observes that reader without checking permissions. Request exit restores outer identity, sudo, evaluator and Zookie state; automatic superuser sudo and Zookie transport remain off."
+source = "docs/ARCHITECTURE.md § Unenforced deployments, § Three actor-resolution paths, § Middleware; docs/ZED.md § DRF viewsets"
+surfaces = ["middleware", "drf", "queryset", "instance_check", "graphql"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
 [ENF.disabled-stamps]
 statement = "With REBAC_ENABLED=False fetched rows are still stamped with their reader (instance.actor())."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
@@ -2580,7 +2588,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.disabled-other-gates]
-statement = "With REBAC_ENABLED=False check_new, @require_permission, has_perm, has_module_perms, the DRF permission class and the MCP tool gate allow without an actor; the GraphQL adapter and DRF filter backend are unrestricted; the middleware and the DRF permission and filter hooks pass through without resolving or installing an identity."
+statement = "With REBAC_ENABLED=False check_new, @require_permission, has_perm, has_module_perms, the DRF permission class and the MCP tool gate allow without an actor; the GraphQL adapter and DRF filter backend are unrestricted; middleware and DRF identity hooks still resolve and install the requester at their usual view boundary."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
 surfaces = ["check_new", "instance_check", "auth_backend", "drf", "mcp", "graphql"]
 oracle = "documented"
@@ -3270,7 +3278,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRITE.override-undefined-name]
-statement = "Writing an override whose expression newly names a relation, permission or arrow source the target definition lacks raises SchemaError; a pre-existing undefined baseline reference adds no second failure."
+statement = "Writing an active override whose own expression names a relation, permission or arrow source the target definition lacks raises SchemaError, even if the baseline already has an undefined reference."
 source = "docs/ARCHITECTURE.md § SchemaOverride"
 surfaces = ["relationship_api", "schema_api"]
 oracle = "documented"
@@ -3278,7 +3286,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [WRITE.override-stale]
-statement = "An override naming something a later baseline removed is ignored in composition and reported by rebac.W010, while other overrides keep applying."
+statement = "Only a missing target row or local expression reference makes an active override unapplicable and reported by rebac.W010. Partial arrows remain applicable and contribute nothing on missing target types. Override creation and reactivation reject unapplicable rows."
 source = "docs/ARCHITECTURE.md § SchemaOverride"
 surfaces = ["check", "system_check"]
 oracle = "documented"
@@ -3992,7 +4000,7 @@ priority = "P3"
 notes = "Resolved: nothing reads the headers. DOC-LAG: docs/ZED.md § Anti-patterns 7 still calls them required."
 
 [SCHEMA.backed-relation-shape]
-statement = "A field-, attribute- or const-backed relation with more than one subject type, a subject set, a wildcard, a specific id, a caveat or expiration is refused by schema validation."
+statement = "A backed relation with a subject set, wildcard, specific id, caveat or expiration is refused by schema validation. Multiple subject types require a field backing with generic=true; all other backings require one subject type."
 source = "docs/ARCHITECTURE.md § Field-backed structural relations; docs/ZED.md § Schema language quick reference"
 surfaces = ["schema_api", "command"]
 oracle = "documented"
@@ -4068,7 +4076,7 @@ priority = "P2"
 notes = "DOC-LAG: docs/ZED.md still says cycles between apps are rejected at build time."
 
 [SCHEMA.builtin-names]
-statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in 0.42.4. Subsequent ORM edits must still compile and cannot introduce new collisions."
+statement = "Schemas must not declare `definition anonymous`, `definition authenticated`, relations of those names, or tuples whose subject type is a built-in actor term. Relations colliding with built-in subject references are refused by source validation, set_schema and ORM writes. Already-stored collisions report E029 with an exact repair hint but retain runtime load behavior in this release. Subsequent ORM edits must still compile and cannot introduce new collisions."
 source = "docs/ZED.md § Schema language quick reference (built-in actor terms)"
 surfaces = ["schema_api", "relationship_api"]
 oracle = "documented"
@@ -4248,7 +4256,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [SCHEMA.sync-check]
-statement = "`sync --check` writes nothing, reports admin edits, changed declarations `(declaration changed; sync applies)` and prunable children `(no longer declared; sync prunes)`, and exits non-zero for any of them."
+statement = "`sync --check` executes the real write under the policy lock, reports apply row messages and rolls back all changes. It requires a writable primary; a missing generation row is created to serialize writers and rolled back too. It exits non-zero on drift or when apply would refuse, with the same refusal reason."
 source = "docs/ARCHITECTURE.md § sync lifecycle"
 surfaces = ["command"]
 oracle = "documented"
@@ -4296,7 +4304,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [SCHEMA.prune-stale-confirm]
-statement = "--prune-stale requires confirmation or --yes; `--prune-stale --check` needs neither, reports retirement as drift and writes nothing."
+statement = "--prune-stale requires confirmation or --yes; `--prune-stale --check` needs neither, reports retirement as drift and rolls all writes back."
 source = "docs/ARCHITECTURE.md § Explicit retirement of package-owned policy"
 surfaces = ["command"]
 oracle = "documented"
@@ -4678,7 +4686,7 @@ dimensions = ["vendor"]
 priority = "P2"
 
 [SCHEMA.W010]
-statement = "rebac.W010 is reported for a stored override referencing a relation or permission the current baseline removed."
+statement = "rebac.W010 is reported for an active stored override with a missing target row or local expression name; partial arrow targets alone do not make it stale."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks"
 surfaces = ["system_check"]
 oracle = "documented"
@@ -5488,6 +5496,39 @@ dimensions = ["vendor"]
 priority = "P3"
 notes = "Inside an evaluator scope, constant-arm witness and profile statements are documented extras."
 
+[COST.same-shape-union]
+statement = "In a compiled scope, thirty direct stored relations in one union with identical resource type, complete allowed-subject shapes and expiration handling compile to one relationship lookup with relation IN, plus the recursive subject-set seed and step reads. Only relations named by exactly one union arm across the program are eligible, counting every declared target of polymorphic arrows; relations shared by different unions retain their own shared id sets. Grouping follows each relation's profile pruning, also inside exclusions; recursive components, tagged arms, reflexive seeds, built-in names and aliases stay separate, as do logical relation identities and caches. Row conditions (REBAC_ROW_SCOPE) keep one EXISTS per relation."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "check", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding", "scope"]
+priority = "P3"
+notes = "SQL shape applies only when the compiled scope is used; row scope and the optional bounded walk can answer through other paths. Semantic comparisons remain unconditional."
+
+[COST.converted-id-set]
+statement = "On PostgreSQL, only an id-set CTE requested by the statement's model candidates and projecting converted tuple resource identities is materialized, so a semi-join uses its projected column instead of repeating the guard per candidate and tuple pair. Nested arrow targets and identity bridges retain the planner's default. Both storage layouts and ungrouped relations follow the same rule."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "held"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
+[COST.correlated-membership]
+statement = "A permission scope in a PostgreSQL consumer subquery wraps its membership in compiled permission ids in COALESCE(..., FALSE) only when Django reports referenced outer columns and the operand is a non-null column on a base table or inner join. Nullable operands, outer-joined columns and other expressions retain bare membership, including NULL under negation and projection. Uncorrelated subqueries (including count and prefetch inner queries), top-level scopes, point probes and other vendors retain their SQL. The wrapper permits a hashed SubPlan when the estimated set fits work_mem times hash_mem_multiplier; above that limit its rescanning SubPlan can be worse than a semi-join even when correlated. Actors, candidate bounds, fences, override context and compiled bodies are unchanged."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
+[COST.pg-wire-id-once]
+statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once. A positive typed resource point projects its known resource endpoint without a join and reads unknown subject metadata through scalar primary-key probes after bounding tuple rows; recursive seeds, entering edges and caveat candidates use the same bounded probes. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. NULL rejection belongs to membership on every vendor."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset", "check", "held", "lookup_subjects"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding"]
+priority = "P3"
+
 [COST.check-statements]
 statement = "A check costs one lower-bound statement; a second (upper bound) only when a caveat or recursion is in reach and the lower bound fails; a third only when a recursion is in reach and the upper bound holds."
 source = "docs/ARCHITECTURE.md § Operations"
@@ -5513,7 +5554,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.held-many-shared]
-statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, independent of the rows in it."
+statement = "held_many decides equal unmodified permissions once, and each distinct expression with one statement per chunk of candidate ids, plus one exact type read per 500 ids for generic backings. Field-gate page materialization pays per chunk, not per type vector."
 source = "docs/ARCHITECTURE.md § The unified check API"
 surfaces = ["held", "field_visibility"]
 oracle = "documented"
@@ -5528,6 +5569,14 @@ oracle = "documented"
 dimensions = ["vendor"]
 priority = "P3"
 
+[COST.exact-generic-pruning]
+statement = "Read predicates omit only positive generic arms excluded by mandatory literal content-type constraints with known metadata, or outside the union of declared targets present in bounded held/batch candidates, including every backing of a generic=true relation on each column. Full presence keeps the ordinary scope unchanged; sparse presence uses one bounded scope per chunk without a vector witness. The proof never applies to a traversed row, preserves NULL and undeclared-type independent grants, and is disabled in write owners. Identity-only querysets issue no content-type read."
+source = "docs/ARCHITECTURE.md § Inline permission scopes"
+surfaces = ["queryset", "held", "bulk"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P3"
+
 [COST.recursive-size-data-independent]
 statement = "The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data, and does not depend on the number of users or rows."
 source = "docs/ARCHITECTURE.md § Reference and semantics suites (Structural); docs/ZED.md § Set operations in recursion"
@@ -5537,11 +5586,19 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.distinct-id-sets]
-statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them."
-source = "docs/ARCHITECTURE.md § Inline permission scopes"
+statement = "A statement grows with the number of distinct id sets in reach, not the number of paths to them. PostgreSQL places single-use frozen id sets at their reference, independent of SQLite's cursor and text-copy limits; shared sets, explicit materialization choices, application CTEs and policy fences keep their definitions. Forward/self references, ambiguous parameters and redefined names still refuse placement."
+source = "docs/ARCHITECTURE.md § Inline permission scopes; § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor"]
+priority = "P3"
+
+[COST.shared-subscopes]
+statement = "On PostgreSQL, row-independent nonrecursive fixed-target checks are lifted into id sets. Equal SQL and parameters share one definition, with the model-candidate conversion's materialization choice also part of its identity, as field-arrow target sets already did. Multiply referenced sets retain a named definition with the planner's default; ordinary single-use sets remain inline. Only model-candidate conversions request MATERIALIZED. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "binding", "mechanisms"]
 priority = "P3"
 
 [COST.profile-one-statement]
@@ -5866,3 +5923,51 @@ surfaces = ["schema_api"]
 oracle = "spicedb"
 dimensions = []
 priority = "P1"
+
+[SEM.gfk-multi-type]
+statement = "A generic=true field relation over distinct canonical models is the union of the same per-type backings with shared source filters, including missing arrow targets, missing target rows and unknown content types."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["check", "queryset", "lookup_resources", "lookup_subjects", "write_gate"]
+oracle = "spicedb"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
+priority = "P1"
+
+[SEM.gfk-sql-identity]
+statement = "An untagged generic multi-type arrow compiles to byte-identical SQL and parameters to the complete per-type union in declaration order for scope, point, constant, accessible and held/held_many statements. lookup_subjects has equal answers and the same statement multiset, possibly reordered. Override-tagged arrows and bare relation references promise equal answers, not byte identity."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["check", "queryset", "lookup_resources", "lookup_subjects"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.gfk-model]
+statement = "E009 requires generic=true to name a GenericForeignKey on the declaring model, validates every arm's canonical model and primary-key compatibility, and refuses two types resolving to the same canonical model atomically."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["schema_api", "system_check", "command"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.arrow-target-warning]
+statement = "W024 warns when an arrow target is absent on some or all subject types, for every relation kind, in composed installed sources and stored policy. One warning per relation/target lists the permissions and deduplicates both schemas; SILENCED_SYSTEM_CHECKS may silence rebac.W024:namespace/type#relation->target, or every target through a relation with the relation-only key. W023 and W024 share one installed-source traversal. Missing targets contribute nothing and do not refuse the policy."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks"
+surfaces = ["system_check", "check"]
+oracle = "spicedb"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[SCHEMA.sync-override-preflight]
+statement = "The shared policy-write owner compares restrictive override reach through the composed policy before and after, including expired restrictions, keyed by override/type/name. Losing reach refuses without confirmation even if rows remain stored; previously missing reach does not become a fresh loss. Sync passes --allow-stale-overrides to the owner and reports new unapplicable rows as W010 plus a stale count. Check and refusals roll back only owned changes and leave caller transactions usable. Reach survives unrelated corrupt backings. Forced package moves preserve target rows. Replacing permission or caveat target rows with equal-valued rows refuses. Editing an override arm intentionally releases its old reach and validates its replacement; other unchanged restrictions stay guarded. Expired overrides defer applicability validation until reactivation; malformed syntax may still refuse during inspection."
+source = "docs/ARCHITECTURE.md § sync lifecycle"
+priority = "P1"
+surfaces = ["sync", "system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+
+[SCHEMA.subject-type-removal]
+statement = "The policy-write owner refuses removal of stored subject shapes unless remaining shapes cover their tuples: plain types, subject sets (including fixed ids), wildcards and caveat bindings. Dropping expiration refuses while any expiring tuple remains, naming total and already-expired counts; delete them or use prune-stale, which preserves non-expiring tuples. This deliberately exceeds SpiceDB, which accepts expired-only tuples then treats them as live. GFK type removal counts old-filter-matching declaring rows with that content type and a non-NULL object id, including dangling targets; other live backings are not counted. Adding a backing refuses while stored tuples remain; prune-stale can retire these tuples. Refusals name relation, shape where applicable, and count; deleting a relation names its deletion. No override confirmation bypasses this rule. Previously undeclared shapes do not block. The relationship write alias must host both policy and tuples."
+source = "docs/ARCHITECTURE.md § SchemaOverride"
+priority = "P1"
+surfaces = ["sync", "schema_api"]
+oracle = "spicedb"
+dimensions = ["vendor", "layout"]

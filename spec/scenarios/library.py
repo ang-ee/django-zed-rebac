@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.db import connections, transaction
 
@@ -49,6 +50,17 @@ def materialize(scenario: Scenario, *, using="default"):
                             links["parent_id"] = row.parent
                         if row.type == "spec/doc" and row.folder is not None:
                             links["folder_id"] = row.folder
+                        if row.generic_parent is not None:
+                            target = row.generic_parent
+                            model = (
+                                get_user_model()
+                                if target.type == "auth/user"
+                                else MODELS[target.type]
+                            )
+                            links["content_type_id"] = (
+                                ContentType.objects.db_manager(using).get_for_model(model).pk
+                            )
+                            links["object_id"] = target.id
                         if links:
                             MODELS[row.type].objects.filter(pk=int(row.id)).update(**links)
                 # Backed edges are deliberately absent: their only local source

@@ -48,6 +48,10 @@ if TYPE_CHECKING:
 
 __all__ = ["compose"]
 
+type OverrideGroups = tuple[
+    dict[tuple[str, str, str], list[SchemaOverride]], dict[str, list[SchemaOverride]]
+]
+
 
 @dataclass(frozen=True)
 class ArmTag:
@@ -65,11 +69,15 @@ class TaggedComposition:
 # ---------- Public entry point ----------
 
 
-def compose(baseline: Schema, overrides: Iterable[SchemaOverride]) -> Schema:
-    return compose_tagged(baseline, overrides).schema
+def compose(
+    baseline: Schema, overrides: Iterable[SchemaOverride], *, groups: OverrideGroups | None = None
+) -> Schema:
+    return compose_tagged(baseline, overrides, groups=groups).schema
 
 
-def compose_tagged(baseline: Schema, overrides: Iterable[SchemaOverride]) -> TaggedComposition:
+def compose_tagged(
+    baseline: Schema, overrides: Iterable[SchemaOverride], *, groups: OverrideGroups | None = None
+) -> TaggedComposition:
     """Apply override rows to a baseline schema, returning a new Schema.
 
     Pure: does NOT mutate ``baseline``. The returned Schema has fresh
@@ -97,7 +105,7 @@ def compose_tagged(baseline: Schema, overrides: Iterable[SchemaOverride]) -> Tag
             sites,
         )
 
-    perm_groups, caveat_groups = _group_overrides(rows)
+    perm_groups, caveat_groups = groups if groups is not None else group_overrides(rows)
 
     # Compose permissions per definition.
     new_definitions: list[Definition] = []
@@ -154,14 +162,17 @@ def compose_tagged(baseline: Schema, overrides: Iterable[SchemaOverride]) -> Tag
 
 
 def split_stale_overrides(
-    baseline: Schema, overrides: list[SchemaOverride]
+    baseline: Schema, overrides: list[SchemaOverride], *, groups: OverrideGroups | None = None
 ) -> tuple[list[SchemaOverride], list[SchemaOverride]]:
-    """Ignore stored arms whose names disappeared from the current baseline."""
-    groups, _caveats = _group_overrides(overrides)
-    stale: set[int] = set()
-    for (_kind, resource_type, permission_name), rows in groups.items():
+    """Ignore only missing targets or local names; partial arrows still apply."""
+    perm_groups, caveats = groups if groups is not None else group_overrides(overrides)
+    grouped = {id(row) for rows in (*perm_groups.values(), *caveats.values()) for row in rows}
+    # The loader drops dangling/unknown targets too: they are stranded, not valid.
+    stale = {id(row) for row in overrides if id(row) not in grouped}
+    for (_kind, resource_type, permission_name), rows in perm_groups.items():
         definition = baseline.get_definition(resource_type)
-        if definition is None:
+        if definition is None or baseline.get_permission(resource_type, permission_name) is None:
+            stale.update(id(row) for row in rows)
             continue
         for row in rows:
             expression = parse_permission_expression(row.expression)
@@ -171,36 +182,47 @@ def split_stale_overrides(
                 tuple(
                     Permission(
                         perm.name,
-                        expression if perm.name == permission_name else perm.expression,
+                        expression if perm.name == permission_name else PermNil(),
                     )
                     for perm in definition.permissions
                 ),
             )
-            before = Counter(reference_issues(Schema(definitions=[definition])))
-            after = Counter(reference_issues(Schema(definitions=[candidate])))
-            if after - before:
+            if reference_issues(Schema(definitions=[candidate])):
                 stale.add(id(row))
+    for name, rows in caveats.items():
+        if baseline.get_caveat(name) is None:
+            stale.update(id(row) for row in rows)
     return (
         [row for row in overrides if id(row) not in stale],
         [row for row in overrides if id(row) in stale],
     )
 
 
+def stored_stale_overrides(using: str) -> list[SchemaOverride]:
+    """Active unapplicable rows, even when unrelated policy metadata is corrupt."""
+    from django.utils import timezone
+
+    from .models.policy_reach import PolicyState
+
+    state = PolicyState.read(using, at=timezone.now())
+    return [row for row in state.stale if state.active(row)]
+
+
 def recaveat_targets(overrides: Iterable[SchemaOverride]) -> frozenset[str]:
     """The names of the caveats that recaveat overrides redefine."""
     rows = list(overrides)
-    return frozenset(_group_overrides(rows)[1]) if rows else frozenset()
+    return frozenset(group_overrides(rows)[1]) if rows else frozenset()
 
 
 # ---------- Grouping ----------
 
 
-def _group_overrides(
+def group_overrides(
     rows: list[SchemaOverride],
-) -> tuple[
-    dict[tuple[str, str, str], list[SchemaOverride]],
-    dict[str, list[SchemaOverride]],
-]:
+    *,
+    permission_targets: dict[int, tuple[str, str]] | None = None,
+    caveat_targets: dict[int, str] | None = None,
+) -> OverrideGroups:
     """Bucket overrides by their target.
 
     Returns two dicts:
@@ -237,9 +259,9 @@ def _group_overrides(
         elif label == caveat_ct_label:
             caveat_pks.add(row.target_pk)
 
-    perm_lookup: dict[int, tuple[str, str]] = {}
+    perm_lookup = permission_targets if permission_targets is not None else {}
     using = rows[0]._state.db if rows else None
-    if perm_pks:
+    if perm_pks and permission_targets is None:
         for sp in (
             SchemaPermission.objects.using(using)
             .filter(pk__in=perm_pks)
@@ -247,8 +269,8 @@ def _group_overrides(
         ):
             perm_lookup[sp.pk] = (sp.definition.resource_type, sp.name)
 
-    caveat_lookup: dict[int, str] = {}
-    if caveat_pks:
+    caveat_lookup = caveat_targets if caveat_targets is not None else {}
+    if caveat_pks and caveat_targets is None:
         for sc in SchemaCaveat.objects.using(using).filter(pk__in=caveat_pks):
             caveat_lookup[sc.pk] = sc.name
 

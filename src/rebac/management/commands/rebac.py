@@ -351,7 +351,9 @@ class Command(BaseCommand):
 
         p_sync = sub.add_parser("sync", help="Load permissions.zed files into Schema* tables")
         p_sync.add_argument(
-            "--check", action="store_true", help="CI gate: detect drift; no writes."
+            "--check",
+            action="store_true",
+            help="CI gate: apply and roll back to detect drift/refusals; needs a writable primary.",
         )
         p_sync.add_argument(
             "--force-overwrite",
@@ -364,6 +366,11 @@ class Command(BaseCommand):
             help="Retire stale package-owned policy without overwriting live edits.",
         )
         p_sync.add_argument("--package", help="Limit to one package")
+        p_sync.add_argument(
+            "--allow-stale-overrides",
+            action="store_true",
+            help="Confirm new tighten/disable/recaveat strandings caused by this sync.",
+        )
         p_sync.add_argument("--yes", action="store_true", help="Skip confirmation")
         p_sync.add_argument("--database", default=None, choices=tuple(connections))
 
@@ -509,8 +516,12 @@ class Command(BaseCommand):
             # twice when Django has already run the ordinary system checks.
             from ...checks import check_schema_sources
 
-            for issue in check_schema_sources():
-                if issue.id == "rebac.W023" and not issue.is_silenced():
+            diagnostics = check_schema_sources()
+            for issue in diagnostics:
+                if (
+                    issue.id in {"rebac.W010", "rebac.W023", "rebac.W024"}
+                    and not issue.is_silenced()
+                ):
                     self.stderr.write(self.style.WARNING(str(issue)))
         if cmd == "sync":
             self._handle_sync(options)
@@ -823,10 +834,13 @@ class Command(BaseCommand):
     # ---------- sync ----------
 
     def _handle_sync(self, options: dict[str, Any]) -> None:
-        from django.db import router
+        from django.db import router, transaction
 
+        from ...backends import reset_backend
         from ...models import SchemaDefinition
-        from ...models.generation import schema_write_atomic
+        from ...models.generation import SchemaGeneration, schema_write_atomic
+        from ...models.policy_reach import PolicyWriteReport
+        from ...models.schema_write import schema_index_write
 
         check_only = options["check"]
         force = options["force_overwrite"]
@@ -860,53 +874,82 @@ class Command(BaseCommand):
             for source in installed.sources
             if not only_package or only_package == source.app_config.name
         ]
-        source_owners: dict[str, str] | None = None
-        if prune_stale:
-            source_owners = {
+        source_owners = (
+            {
                 external_id: source.app_config.name
                 for source in installed.sources
                 for external_id in sorted(_schema_external_ids(source.schema))
             }
+            if force or prune_stale
+            else None
+        )
 
         alias = options.get("database") or router.db_for_write(SchemaDefinition)
-        if check_only:
+        report = PolicyWriteReport()
+        try:
             with schema_write_atomic(alias):
-                self._apply_schema_sources(
-                    sources,
-                    check_only=True,
-                    force=force,
-                    using=alias,
-                    prune_stale=prune_stale,
-                    only_package=only_package,
-                    source_owners=source_owners,
+                # This also creates the row when fixtures loaded policy without it.
+                # Hold this lock outside the trial savepoint until acceptance/rollback.
+                SchemaGeneration.objects.lock(alias)
+                with transaction.atomic(using=alias):
+                    with schema_index_write(
+                        alias,
+                        audit_target="rebac sync",
+                        publish=True,
+                        allow_stale_overrides=options["allow_stale_overrides"],
+                        report=report,
+                    ):
+                        drift = self._apply_schema_sources(
+                            sources,
+                            force=force,
+                            using=alias,
+                            prune_stale=prune_stale,
+                            only_package=only_package,
+                            source_owners=source_owners,
+                        )
+                    # Validation and audit use the real resulting state before rollback.
+                    if check_only:
+                        transaction.set_rollback(True, using=alias)
+                if check_only:
+                    # Include a missing lock row's creation in check's rollback.
+                    transaction.set_rollback(True, using=alias)
+        except SchemaError as exc:
+            raise CommandError(
+                str(exc).replace(
+                    "schema_changes(allow_stale_overrides=True)", "--allow-stale-overrides"
                 )
+            ) from exc
+        finally:
+            if report.before_stale is not None:
+                self.stdout.write(f"Already-stale overrides before sync: {report.before_stale}.")
+            for row in report.newly_stale:
+                self.stderr.write(
+                    self.style.WARNING(
+                        f"rebac.W010: Override {row.pk} ({row.kind}) would lose its target "
+                        "or a local expression reference."
+                    )
+                )
+            if options["allow_stale_overrides"]:
+                for issue in report.uninspectable:
+                    self.stderr.write(self.style.WARNING(f"Confirmed uninspectable reach: {issue}"))
+            reset_backend()  # A trial write may have invalidated/read process caches.
+        if check_only:
+            if drift:
+                raise CommandError("Schema drift detected. Run `rebac sync` to apply.")
+            self.stdout.write(self.style.SUCCESS("OK — no drift."))
         else:
-            from ...models.schema_write import schema_index_write
-
-            # One owner: the policy lock is held and the composed policy is
-            # validated once, when every package's rows are written.
-            with schema_index_write(alias, audit_target="rebac sync", publish=True):
-                self._apply_schema_sources(
-                    sources,
-                    check_only=False,
-                    force=force,
-                    using=alias,
-                    prune_stale=prune_stale,
-                    only_package=only_package,
-                    source_owners=source_owners,
-                )
+            self.stdout.write(self.style.SUCCESS("Sync complete."))
 
     def _apply_schema_sources(
         self,
         sources: list[SchemaSource],
         *,
-        check_only: bool,
         force: bool,
         using: str,
         prune_stale: bool = False,
         only_package: str | None = None,
         source_owners: dict[str, str] | None = None,
-    ) -> None:
+    ) -> bool:
         from ...models import SchemaCaveat, SchemaDefinition, SchemaPermission, SchemaRelation
         from ...models.generation import schema_write_atomic
 
@@ -921,12 +964,14 @@ class Command(BaseCommand):
                 expected_external_ids = _schema_external_ids(schema)
                 expected_by_package[package_name] = expected_external_ids
                 batch = _SyncBatch(schema, package=package_name, using=using)
+                # True retires every tuple for a new backing; False retires
+                # only expiring tuples when the relation loses expiration.
+                retired_tuples: dict[tuple[str, str], bool] = {}
                 sync = partial(
                     self._sync_row,
                     batch,
-                    check_only=check_only,
                     force=force,
-                    transfer_ownership=prune_stale,
+                    transfer_ownership=prune_stale or force,
                 )
 
                 # Caveats first (definitions reference them).
@@ -950,6 +995,10 @@ class Command(BaseCommand):
                     if schema_def is None:
                         continue
                     for r in d.relations:
+                        relation_key = {"definition": schema_def, "name": r.name}
+                        old_relation = batch.row(SchemaRelation, relation_key)
+                        was_stored = old_relation is not None and old_relation.backing is None
+                        had_expiration = old_relation is not None and old_relation.with_expiration
                         allowed = [
                             {
                                 "type": s.type,
@@ -968,10 +1017,22 @@ class Command(BaseCommand):
                         }
                         any_drift |= sync(
                             SchemaRelation,
-                            {"definition": schema_def, "name": r.name},
+                            relation_key,
                             payload,
                             _external_id("relation", d.resource_type, r.name),
                         )
+                        if (
+                            was_stored
+                            and old_relation is not None
+                            and old_relation.backing is not None
+                        ):
+                            retired_tuples[d.resource_type, r.name] = True
+                        elif (
+                            had_expiration
+                            and old_relation is not None
+                            and not old_relation.with_expiration
+                        ):
+                            retired_tuples[d.resource_type, r.name] = False
                     for p in d.permissions:
                         any_drift |= sync(
                             SchemaPermission,
@@ -980,17 +1041,38 @@ class Command(BaseCommand):
                             _external_id("permission", d.resource_type, p.name),
                         )
                 batch.flush()
+                if prune_stale and retired_tuples:
+                    from ...models import active_relationship_model
+                    from ...models.schema_write import schema_audit_decision
+                    from ...relationships import _delete_audited
+
+                    model = active_relationship_model()
+                    alias = router.db_for_write(model)
+                    if alias != using or not router.allow_migrate_model(alias, model):
+                        raise CommandError(
+                            "--prune-stale must write policy and relationships on one database "
+                            "that hosts the relationship model."
+                        )
+                    for (type_, name), backing_added in sorted(retired_tuples.items()):
+                        rows = model.objects.using(alias).filter(resource_type=type_, relation=name)
+                        if not backing_added:
+                            rows = rows.filter(expires_at__isnull=False)
+                        count, _ = _delete_audited(rows, auditing=schema_audit_decision(using))
+                        reason = "new backing" if backing_added else "removed expiration"
+                        self.stdout.write(
+                            f"  - {count} relationship(s) retired for {reason} {type_}#{name}"
+                        )
                 any_drift |= self._prune_schema_children(
-                    batch, check_only=check_only, force=force, using=using, retire=prune_stale
+                    batch, force=force, using=using, retire=prune_stale
                 )
 
                 if not prune_stale:
                     drift = self._prune_package_records(
                         package=package_name,
                         keep_external_ids=expected_external_ids,
-                        check_only=check_only,
                         force=force,
                         using=using,
+                        source_owners=source_owners,
                     )
                     any_drift = any_drift or drift
 
@@ -1004,7 +1086,6 @@ class Command(BaseCommand):
                 drift = self._prune_package_records(
                     package=package,
                     keep_external_ids=expected_by_package.get(package, set()),
-                    check_only=check_only,
                     force=force,
                     using=using,
                     source_owners=source_owners,
@@ -1012,17 +1093,7 @@ class Command(BaseCommand):
                 )
                 any_drift = any_drift or drift
 
-        if check_only:
-            if any_drift:
-                raise CommandError("Schema drift detected. Run `rebac sync` to apply.")
-            self.stdout.write(self.style.SUCCESS("OK — no drift."))
-            return
-
-        # The outer owner publishes even when no rows changed.
-        from ...backends import reset_backend
-
-        reset_backend()
-        self.stdout.write(self.style.SUCCESS("Sync complete."))
+        return any_drift
 
     def _sync_row(
         self,
@@ -1032,7 +1103,6 @@ class Command(BaseCommand):
         payload: dict[str, Any],
         external_id: str,
         *,
-        check_only: bool,
         force: bool,
         transfer_ownership: bool = False,
     ) -> bool:
@@ -1048,11 +1118,10 @@ class Command(BaseCommand):
 
         if existing is None:
             # Fresh.
-            if check_only:
-                return True
             batch.claim(batch.create(model_cls, natural_key, payload), external_id, content_hash)
-            return False
+            return True
 
+        transferred = False
         if record is None and transfer_ownership:
             ct = ContentType.objects.db_manager(using).get_for_model(model_cls)
             claims = list(
@@ -1063,28 +1132,25 @@ class Command(BaseCommand):
             if len(claims) > 1:
                 raise CommandError(f"Ambiguous source ownership for {external_id!r}.")
             if claims:
-                if check_only:
-                    return True
                 record = batch.records[external_id] = claims[0]
                 record.package = batch.package
                 record.save(using=using, update_fields=["package"])
+                transferred = True
 
         # Already present. Decide based on the actual row payload, not just
         # the provenance hash: an out-of-band edit can leave the
         # PackageManagedRecord untouched while the live schema row drifts.
         if record is None:
             # Orphan adoption — claim ownership.
-            if check_only:
-                return True
             batch.update(existing, payload)
             batch.claim(existing, external_id, content_hash)
-            return False
+            return True
 
         actual_hash = self._row_hash(existing)
         if actual_hash == content_hash:
-            if record.content_hash != content_hash and not check_only:
+            if record.content_hash != content_hash:
                 batch.refresh(record, content_hash)
-            return False  # no-op
+            return transferred  # An ownership-only move is drift too.
 
         # A row that still holds what the last sync wrote was not edited: the
         # package's declaration changed, and sync applies it. A ``no_update``
@@ -1094,20 +1160,18 @@ class Command(BaseCommand):
         cause = "admin-edited" if edited else "declaration changed"
         if kept and not force:
             batch.kept.append(existing)
-        if check_only or (kept and not force):
-            hint = "--force-overwrite to apply" if kept else "sync applies"
+            hint = "--force-overwrite to apply"
             self.stdout.write(self.style.WARNING(f"  ! drift: {external_id} ({cause}; {hint})"))
             return True
         batch.update(existing, payload)
         batch.refresh(record, content_hash)
         self.stdout.write(f"  ~ updated: {external_id} ({cause})")
-        return False
+        return True
 
     def _prune_schema_children(
         self,
         batch: _SyncBatch,
         *,
-        check_only: bool,
         force: bool,
         using: str = "default",
         retire: bool = False,
@@ -1120,7 +1184,7 @@ class Command(BaseCommand):
         ``_kept_children`` names are kept and reported. ``retire``
         (``--prune-stale``) leaves managed rows to the record pass, which also
         deletes the tuples naming a retired relation; forced, they go here.
-        True if a stale row is kept or, under ``check_only``, pending.
+        True if a stale row is kept or pruned.
         """
         from django.contrib.contenttypes.models import ContentType
 
@@ -1137,17 +1201,14 @@ class Command(BaseCommand):
             for model_cls in stale
         }
         kept: dict[Any, str] = {}
-        if check_only or not force:
-            kept = self._kept_children(batch, stale, cts, check_only=check_only, retire=retire)
+        if not force:
+            kept = self._kept_children(batch, stale, cts, retire=retire)
         for row in rows:
-            hint = kept.get(row, "no longer declared; sync prunes" if check_only else "")
+            hint = kept.get(row, "")
             if hint:
                 self.stdout.write(
                     self.style.WARNING(f"  ! drift: stale {type(row).__name__} {row} ({hint})")
                 )
-        if check_only:
-            return True
-
         pruned = {
             model_cls: [row for row in model_rows if row not in kept]
             for model_cls, model_rows in stale.items()
@@ -1171,7 +1232,7 @@ class Command(BaseCommand):
             model_cls.objects.using(using).filter(pk__in=target_pks).delete()
             for row in model_rows:
                 self.stdout.write(f"  - pruned: stale {model_cls.__name__} {row}")
-        return bool(kept)
+        return True
 
     def _kept_children(
         self,
@@ -1179,7 +1240,6 @@ class Command(BaseCommand):
         stale: dict[Any, list[Any]],
         cts: dict[Any, Any],
         *,
-        check_only: bool,
         retire: bool,
     ) -> dict[Any, str]:
         """The stale rows an unforced sync keeps, each with the reason it reports.
@@ -1216,7 +1276,7 @@ class Command(BaseCommand):
             if row not in edited:
                 kept[row] = "unmanaged; --force-overwrite to delete"
             elif retire:
-                kept[row] = "--prune-stale retires" if check_only else "retired by --prune-stale"
+                kept[row] = "retired by --prune-stale"
             elif edited[row]:
                 kept[row] = "admin-edited; --prune-stale or --force-overwrite to delete"
         if retire:
@@ -1284,7 +1344,6 @@ class Command(BaseCommand):
         *,
         package: str,
         keep_external_ids: set[str],
-        check_only: bool,
         force: bool,
         using: str = "default",
         source_owners: dict[str, str] | None = None,
@@ -1292,9 +1351,9 @@ class Command(BaseCommand):
     ) -> bool:
         """Remove the managed records (and their rows) a package no longer declares.
 
-        ``force`` is ``--force-overwrite``; ``retire`` is ``--prune-stale``, which
-        transfers a record another source now owns and deletes the tuples naming
-        a retired definition, relation or caveat.
+        ``force`` and ``retire`` transfer records another source now owns.
+        ``retire`` (``--prune-stale``) also deletes tuples naming a retired
+        definition, relation or caveat.
         """
         from ...models import PackageManagedRecord
 
@@ -1307,24 +1366,12 @@ class Command(BaseCommand):
         ]
         if not stale:
             return False
-        if check_only or not (force or retire):
+        if not (force or retire):
             for record in stale:
-                owner = source_owners.get(record.external_id) if source_owners else None
-                if owner is not None:
-                    hint = f"--prune-stale transfers to {owner}"
-                elif retire:
-                    hint = "--prune-stale retires" if check_only else "will retire"
-                else:
-                    hint = "--prune-stale or --force-overwrite to delete"
                 self.stdout.write(
                     self.style.WARNING(
-                        f"  ! drift: stale managed row {record.external_id} ({hint})"
-                    )
-                )
-            if retire:
-                self._report_retired_tuples(
-                    self._count_stale_relationships(
-                        self._retired_ids(stale, source_owners), using=using
+                        f"  ! drift: stale managed row {record.external_id} "
+                        "(--prune-stale or --force-overwrite to delete)"
                     )
                 )
             return True
@@ -1448,15 +1495,6 @@ class Command(BaseCommand):
             .annotate(count=Count("pk"))
         )
         return {(row["resource_type"], row["relation"]): row["count"] for row in held}
-
-    @classmethod
-    def _count_stale_relationships(cls, external_ids: set[str], *, using: str) -> dict[str, int]:
-        return {
-            fragment: query.count()
-            for fragment, query in cls._stale_relationship_queries(
-                external_ids, using=using
-            ).items()
-        }
 
     @classmethod
     def _delete_stale_relationships(cls, external_ids: set[str], *, using: str) -> dict[str, int]:

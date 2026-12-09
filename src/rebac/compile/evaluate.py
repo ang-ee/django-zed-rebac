@@ -332,8 +332,7 @@ class _Evaluator:
         result: list[_Edge] = []
         backing = relation.backing
         if isinstance(backing, FieldBinding):
-            resolved = resolve_field_backing(definition, relation)
-            if resolved is not None:
+            for resolved in resolve_field_backing(definition, relation):
                 codec = identity_codec(resolved.target_model, resolved.target_id_attr)
                 target_ids = (
                     resolved.queryset(resource_id=resource.resource_id, using=self.using)
@@ -343,7 +342,7 @@ class _Evaluator:
                 )
                 for value in target_ids.iterator(chunk_size=1000):
                     if value is not None:
-                        allowed = relation.allowed_subjects[0]
+                        allowed = resolved.allowed
                         result.append(
                             _Edge(
                                 SubjectRef.of(

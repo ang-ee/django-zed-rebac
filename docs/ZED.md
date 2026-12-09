@@ -167,8 +167,10 @@ a permission is evaluated. There is no `Relationship` row for it and nothing
 is copied: the column is the only copy of the fact.
 Tuple writes/deletes for that relation
 raise `SchemaError`; update the Django field instead. Field-backed relations
-must point at exactly one concrete resource type: no subject sets, wildcards,
-specific ids, caveats, or expiration. The `rebac.E009` system check verifies
+point at concrete resource types: no subject sets, wildcards, specific ids,
+caveats, or expiration. Multiple types require `"generic": true` on a
+GenericForeignKey backing; other backings name exactly one type. The
+`rebac.E009` system check verifies
 that the named field exists and points at the schema's declared type. The
 `rebac build-zed` output omits the comment directive, so the emitted schema
 remains valid SpiceDB `.zed`.
@@ -796,30 +798,81 @@ def assign_parent(self, new_parent):
 ### Polymorphic edges (attachments, tags, bindings)
 
 An edge model that points at any record through a `GenericForeignKey`
-declares one relation per type it may point at, each backed by the same
-`GenericForeignKey`, and writes its permissions over them. The edge then
-follows its target: attaching needs `write` on the record, listing needs
+can declare one relation over every type it may point at, marked with
+`"generic": true` and backed by that `GenericForeignKey` on the declaring
+model. The edge then follows its target: attaching needs `write` on the record, listing needs
 `read` on it.
 
 ```zed
 definition storage/file_attachment {
     relation file:  storage/file  // rebac:field=file
-    relation party: parties/party // rebac:field=target
-    relation task:  projects/task // rebac:field=target
+    relation parent: parties/party | projects/task // rebac:field={"path":"target","generic":true}
 
-    permission create = (file->read & (party->write + task->write))
-    permission delete = (party->write + task->write)
-    permission read   = (file->read & (party->read + task->read))
+    permission create = (file->read & parent->write)
+    permission delete = parent->write
+    permission read   = (file->read & parent->read)
 }
 ```
 
 - Store targets with `rebac.generic_target(row)`: a proxy is stored as its
   concrete row and a multi-table child as its topmost typed ancestor, so the
   relation names the ancestor's type.
-- A type with no relation has no arm, so an edge to it is refused under an
-  actor. A package that makes its records attachable contributes its
-  relation and its arms to the edge's definition.
+- Each declared type must resolve to a distinct canonical model with a
+  compatible primary key. Shared filters name local columns of the edge model.
+  Multi-hop generic paths are refused (`rebac.E009`). Without `"generic": true`,
+  the parser and `rebac sync` require one subject type per backing.
+- An unknown content type or missing target row contributes nothing. A type
+  missing the arrow target also contributes nothing, following SpiceDB;
+  `rebac.W024` checks composed installed sources and stored policy for missing
+  targets on every relation kind, once per relation/target, listing permissions.
+  Silence an intentional partial relation with
+  `SILENCED_SYSTEM_CHECKS = ["rebac.W024:storage/file_attachment#parent->read"]`.
+  Keep separate per-type relations for different targets, filters or subsets.
+- Literal content-type filters and bounded `held`/`held_many` reads can prune
+  positive arms across all declared types. A batch containing every declared
+  type keeps the ordinary scope; NULL and undeclared types retain independent
+  grants. Excluded arms and write gates keep their full predicates.
 - An edge is not moved under an actor: delete it and create a new one.
+
+When replacing per-type relations, `permission_sources()` reports the single
+relation and arrow. Stored overrides naming retired relations stop narrowing
+(`rebac.W010`); `rebac sync --check` lists overrides the pending source policy
+newly strands, then rolls its writes back. It requires a writable primary.
+The shared policy-write owner refuses removal of previously present names reached
+by `tighten`, `disable` or `recaveat` overrides, including expired rows, following named permissions
+and arrows transitively. `--allow-stale-overrides` explicitly confirms that loss.
+Already missing names do not become new losses. Expired restrictions remain
+guarded; delete them or confirm to retire their reach. Creating an active override or reactivating
+one requires its target row and all local names to exist. Expired overrides defer applicability validation until reactivation; malformed
+syntax may still be refused during policy inspection. Editing an override intentionally replaces
+its old restriction; active replacements must be applicable. Missing arrow
+targets contribute nothing on those types; the other arms keep restricting and
+do not produce W010. Adding a subject type without the target is allowed.
+The guard also covers owned ORM writes; `schema_changes(allow_stale_overrides=True)`
+provides the same confirmation. Reach is compared through the composed policy,
+even if a removed dependency still has a stored row; replacing a target row with
+identical text also refuses. Removing a stored subject shape (plain type,
+subject set (including a fixed id), wildcard or caveat binding) refuses if its tuples are not
+covered by a remaining shape. Dropping expiration refuses while any expiring
+tuple remains, expired or not, reporting total and already-expired counts. This
+is intentionally stricter than SpiceDB, which accepts an expired-only remainder
+then treats those tuples as live. Delete them or use `--prune-stale --yes` before
+removing the trait so access cannot differ after that migration; non-expiring
+tuples survive this retirement. Removing a generic arm, including a single-type GFK
+backing's type, counts old-filter-matching declaring rows with that content type
+and a non-NULL object id, even for dangling targets. Other live backing kinds are
+not counted by this type-removal guard. Delete/move tuples or clear/move pointers
+first; no confirmation bypasses it. Adding a backing to a stored relation also
+requires deleting its tuples, or `--prune-stale --yes` to retire them. A force
+sync cannot delete a relation whose tuples remain: prune them or delete them first.
+Check trials fire model signals even though database writes roll back; use
+`transaction.on_commit()` for external effects. Raw SQL,
+historical/unowned queryset deletion and fixture paths bypassing the owner are
+outside it; see the policy-write contract in ARCHITECTURE.
+Review and replace them before retiring names. Upgrade all processes before
+publishing a marker: 0.42.x and earlier refuse any stored `"generic"` key, even on
+a single-type relation, failing the whole schema load and every read. Backing projection
+for the SpiceDB oracle is test-side only; there is no runtime tuple exporter.
 
 ### Time-bound access
 
@@ -1310,6 +1363,15 @@ user; a custom resolver reading session/cookie state can re-open the session
 identity vulnerability. Explicit queryset actors remain scoped even for superusers.
 A POST that saves no gated model needs application authorization.
 See [the DRF contract](ARCHITECTURE.md#drf).
+
+`REBAC_ENABLED=False` disables checks and scoping, while preserving this identity
+lifetime. Ordinary sync and async views still receive the requester; DRF still
+waits for authentication and a `RebacIdentity` or `RebacPermission` hook.
+Unintegrated DRF views remain anonymous. `current_actor()` and pinned readers
+remain available, and `effective_actor()` reports the reader with bypass `True`.
+Both actor-bound and actor-less reads return every row without permission SQL.
+Identity is not evidence that a read was scoped. Automatic superuser elevation
+and Zookie header/session transport are skipped in this mode.
 
 DRF integration requires no additional schema authoring. The model's `rebac_resource_type` is the source of truth; `RebacPermission` and `RebacFilterBackend` consult the schema:
 

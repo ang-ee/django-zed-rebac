@@ -37,6 +37,7 @@ from .resources import (
     model_resource_type,
 )
 from .schema.ast import (
+    AllowedSubject,
     AttributeBinding,
     ConstBinding,
     Definition,
@@ -96,6 +97,7 @@ class ResolvedFieldBacking(_SourceFilters):
     target_model: type[models.Model]
     field: ModelField
     relation: Relation
+    allowed: AllowedSubject
     target_resource_type: str
     target_id_attr: str
     path: str
@@ -302,13 +304,13 @@ _INTEGER_TYPES = frozenset(
 def _resolve_generic_backing(
     definition: Definition,
     relation: Relation,
+    allowed: AllowedSubject,
     source_model: type[models.Model],
     generic: GenericForeignKey,
     target_model: type[models.Model],
     target_id_attr: str,
 ) -> ResolvedFieldBacking:
     """A relation over one type, read from a GenericForeignKey of the declaring model."""
-    allowed = relation.allowed_subjects[0]
     name = f"GenericForeignKey {source_model.__name__}.{generic.name}"
     if allowed.relation:
         raise ValueError(f"{name} names rows; it cannot back a subject relation")
@@ -347,6 +349,7 @@ def _resolve_generic_backing(
         target_model,
         object_id,
         relation,
+        allowed,
         allowed.type,
         target_id_attr,
         generic.fk_field,
@@ -410,12 +413,17 @@ def proposed_forward_relationships(
         if not isinstance(relation.backing, FieldBinding):
             continue
         resolved = resolve_field_backing(definition, relation)
-        if resolved is None:
+        if not resolved:
             raise ValueError(
                 f"Cannot preflight {definition.resource_type}#{relation.name}: "
                 "its field backing is not resolvable."
             )
-        relationships[relation.name] = _proposed_field_subjects(instance, resolved, using=using)
+        arms = tuple(_proposed_field_subjects(instance, arm, using=using) for arm in resolved)
+        relationships[relation.name] = (
+            None
+            if any(arm is None for arm in arms)
+            else tuple(subject for arm in arms if arm is not None for subject in arm)
+        )
     return relationships
 
 
@@ -478,7 +486,7 @@ def _proposed_field_subjects(
         raise ValueError(
             f"Cannot preflight {label}: the proposed related object has no REBAC identity."
         )
-    allowed = relation.allowed_subjects[0]
+    allowed = resolved.allowed
     return (SubjectRef.of(allowed.type, str(target_id), allowed.relation),)
 
 
@@ -1463,11 +1471,28 @@ def _validate_model_identity(model: type[models.Model], attr: str) -> None:
         raise ValueError(f"{model.__name__} identity {attr!r} must support exact and in lookups")
 
 
-def _resolve_field_backing(definition: Definition, relation: Relation) -> ResolvedFieldBacking:
+def _resolve_field_backing(
+    definition: Definition, relation: Relation
+) -> tuple[ResolvedFieldBacking, ...]:
+    """Resolve every arm atomically; a rejected arm invalidates the declaration."""
     backing = relation.backing
-    if not isinstance(backing, FieldBinding) or len(relation.allowed_subjects) != 1:
-        raise ValueError("field-backed relation must declare exactly one subject type")
-    allowed = relation.allowed_subjects[0]
+    if not isinstance(backing, FieldBinding) or not relation.allowed_subjects:
+        raise ValueError("field-backed relation must declare a subject type")
+    if len(relation.allowed_subjects) != 1 and not backing.generic:
+        raise ValueError('multi-type field backing requires "generic": true')
+    arms = tuple(
+        _resolve_field_arm(definition, relation, allowed) for allowed in relation.allowed_subjects
+    )
+    if len({arm.target_model for arm in arms}) != len(arms):
+        raise ValueError("generic subject types must resolve to distinct canonical models")
+    return arms
+
+
+def _resolve_field_arm(
+    definition: Definition, relation: Relation, allowed: AllowedSubject
+) -> ResolvedFieldBacking:
+    backing = relation.backing
+    assert isinstance(backing, FieldBinding)
     source_model = model_for_resource_type(definition.resource_type)
     target = model_for_subject_type(allowed.type)
     if source_model is None or target is None:
@@ -1491,8 +1516,10 @@ def _resolve_field_backing(definition: Definition, relation: Relation) -> Resolv
     generic = _generic_field(source_model, backing.path)
     if generic is not None:
         return _resolve_generic_backing(
-            definition, relation, source_model, generic, target_model, target_id_attr
+            definition, relation, allowed, source_model, generic, target_model, target_id_attr
         )
+    if backing.generic:
+        raise ValueError('"generic": true requires a GenericForeignKey on the declaring model')
     actual_model, field, path = _relation_path(source_model, backing.path)
     if actual_model._meta.concrete_model is not target_model._meta.concrete_model:
         raise ValueError(
@@ -1501,7 +1528,7 @@ def _resolve_field_backing(definition: Definition, relation: Relation) -> Resolv
         )
     _validate_filters(source_model, backing.filters)
     return ResolvedFieldBacking(
-        source_model, target_model, field, relation, allowed.type, target_id_attr, path
+        source_model, target_model, field, relation, allowed, allowed.type, target_id_attr, path
     )
 
 
@@ -1562,15 +1589,15 @@ def _multi_valued(model: type[models.Model], lookup: str) -> bool:
 
 def resolve_field_backing(
     definition: Definition, relation: Relation
-) -> ResolvedFieldBacking | None:
-    """Resolve a field path, returning None for declarations checks will reject."""
+) -> tuple[ResolvedFieldBacking, ...]:
+    """Resolve all field arms, returning no arms for declarations checks reject."""
 
     if not isinstance(relation.backing, FieldBinding):
-        return None
+        return ()
     try:
         return _resolve_field_backing(definition, relation)
     except ValueError:
-        return None
+        return ()
 
 
 def _resolve_attribute_backing(

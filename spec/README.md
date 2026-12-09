@@ -16,7 +16,7 @@ Install `libmysqlclient` and `pkg-config`, then the Python driver with
 The suite has its own pytest root, settings, Django app and migrations. It imports
 no legacy tests and observes the library only through documented consumer APIs.
 The oracle and grammar import no library code. Ordinary worlds give both engines
-the same generated Zed text; the oracle additionally receives the FK tuples
+the same generated Zed text; the oracle additionally receives the FK and GenericForeignKey tuples
 implied by that world's rows. Built-ins use the explicit translation below.
 
 | Environment | Default | Choices |
@@ -43,6 +43,10 @@ effective values, including other read settings, the runtime SQLite version and
 the declared SpiceDB pin. Display fields and trusted IDs retain their defaults:
 they change delivery or malformed-identity behavior. PostgreSQL JIT is disabled
 through connection options, as row scope requires for practical costs.
+Only the spec app's migrations temporarily disable automatic preparation: its
+Django FK AddField DDL contains several commands in one statement. Contrib and
+rebac migrations keep `prepare_threshold=0` in the server-binding suite, as do
+all permission statements; the threshold is restored after each spec migration.
 
 Profiles and per-test timeouts have one definition in `conftest.py`: dev uses
 8 examples / 900 seconds, pr 64 / 1,800 seconds, nightly 512 / 14,400 seconds.
@@ -252,3 +256,14 @@ whose shared identities (`B`/`a` and `user_2`/`user-1`) cross batch boundaries a
 sort differently under locale and binary collation. They record the database's
 natural order and check committed audits; both physical layouts run the same
 probe. SQLite records serial execution because it has no row locks.
+
+W1 generic worlds contain single-type and marked multi-type relations on the
+declaring model's GenericForeignKey. The test-side projector emits an edge only
+when the generated content type is declared and its target row exists.
+Generated generic arrows also appear directly in compound expressions, with shared
+filters, missing targets and optional recursion over acyclic GFK rows.
+SQL captures compare the exact per-type and multi-type compiled statements for scopes,
+points, constants, bounded checks and accessible resources; subject traversal
+compares statement multisets because query order may differ. No compiler imports
+or SQL normalization participate. Explicit cases cover filters, unknown/empty
+candidates, missing arrow targets, residual caveats and retargeting refusal.

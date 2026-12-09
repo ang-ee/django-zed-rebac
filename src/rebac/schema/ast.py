@@ -58,15 +58,23 @@ class FieldBinding:
     """A Django relation path with source-model predicates.
 
     ``path`` is a Django lookup path from the declaring model to the single
-    allowed subject model (``folder``, ``membership__user``); ``filters`` are
-    source-model lookups applied in the same join.
+    allowed subject model (``folder``, ``membership__user``), or a declaring
+    model's GenericForeignKey when ``generic`` is true; ``filters`` are
+    source-model lookups applied in the same join, shared by all generic arms.
     """
 
     path: str
     filters: tuple[tuple[str, Any], ...] = ()
+    generic: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "filters", tuple(sorted(self.filters, key=lambda item: item[0])))
+
+    def __repr__(self) -> str:
+        # Manual schema revisions include the AST representation. An absent
+        # marker must not change existing revisions, fences or SQL fingerprints.
+        marker = ", generic=True" if self.generic else ""
+        return f"FieldBinding(path={self.path!r}, filters={self.filters!r}{marker})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,12 +247,17 @@ def backing_from_dict(
             raise ValueError("constant backing requires a concrete object ID")
         return ConstBinding(target_id=target, filters=_binding_filters(value.get("filters", {})))
     if kind == "fk":
-        if set(value) - {"kind", "path", "filters"}:
+        if set(value) - {"kind", "path", "filters", "generic"}:
             raise ValueError("unknown field backing fields")
         path = value.get("path")
         if not _is_lookup_path(path):
             raise ValueError("field backing requires a Django relation path")
-        return FieldBinding(path=path, filters=_binding_filters(value.get("filters", {})))
+        generic = value.get("generic", False)
+        if not isinstance(generic, bool):
+            raise ValueError("field backing generic must be a boolean")
+        return FieldBinding(
+            path=path, filters=_binding_filters(value.get("filters", {})), generic=generic
+        )
     if kind == "attribute":
         if set(value) - {"kind", "field", "resource", "value", "filters"}:
             raise ValueError("unknown attribute backing fields")
@@ -296,6 +309,8 @@ def backing_to_dict(
         result: dict[str, Any] = {"kind": "const", "target_id": backing.target_id}
     elif isinstance(backing, FieldBinding):
         result = {"kind": "fk", "path": backing.path}
+        if backing.generic:
+            result["generic"] = True
     elif isinstance(backing, AttributeBinding):
         result = {"kind": "attribute", "field": backing.field}
         if backing.resource is not None:
