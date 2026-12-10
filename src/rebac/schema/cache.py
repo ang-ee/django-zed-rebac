@@ -66,3 +66,34 @@ def schema_operation[**P, R](method: Callable[P, R]) -> Callable[P, R]:
                 operation_scope.reset(token)
 
     return wrapped
+
+
+def schema_compilation[**P](factory: Callable[P, Any]) -> Callable[P, Any]:
+    """Include compiler creation and rendering in the same schema operation.
+
+    Django separates ``get_compiler()`` from ``as_sql()``. A bare compiler
+    owns its preparation pin until its first render, not an ambient context
+    between the calls. An enclosing operation always wins. No pin survives
+    a render (even a failed one), and later renders start fresh operations.
+    The compiler's class-level render owner consumes the pending state; never
+    bind an instance method here, which would shadow later compiler mixins.
+    """
+
+    @wraps(factory)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> Any:
+        pending = SchemaScope() if operation_scope.get() is None else None
+        token = operation_scope.set(pending) if pending is not None else None
+        try:
+            compiler = factory(*args, **kwargs)
+        except BaseException:
+            if pending is not None:
+                pending.clear()
+            raise
+        finally:
+            if token is not None:
+                operation_scope.reset(token)
+
+        compiler._rebac_schema_pending = pending
+        return compiler
+
+    return wrapped

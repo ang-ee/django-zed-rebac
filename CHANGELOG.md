@@ -3,7 +3,61 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.1] - 2026-12-10
+
+### Security
+
+- Field-read guards now inspect a django-cte join's own condition. In 0.50.0
+  and earlier, under the `redact`, `omit` and `raise` field-read modes, a
+  protected queryset joined with `cte.join(rows, ..., field=value)` on a gated
+  column answered `count()` and `exists()` from that condition, so the answers
+  depended on the gated value; iteration, `values()`, `first()`, `aggregate()`
+  and SQL rendering raised `AttributeError` instead. The condition is now
+  refused as `filter(field=value)` is, for local and related gated columns,
+  inner and outer joins, and every consumer; hand-written SQL in a join
+  condition is refused as hand-written SQL. The default `allow` mode does not
+  enforce field gates and is unaffected.
+
+### Fixed
+
+- Lazy queryset compilation shares the enclosing schema operation's validated
+  policy through scope preparation and field-read guards, including subqueries,
+  annotations, CTE bodies and set operands. A bare compile with a warm schema
+  validates the revision once; the pin ends after rendering, including on
+  failure. SQL compilation still scopes or refuses, and every permission
+  statement retains its policy fence.
+- Field-guard ordering inspection no longer prepares another permission scope
+  or reads the actor's grant profile; its inspection compiler refuses SQL
+  rendering and execution, preserving scope-or-refuse for statement compilers.
+- Compiler extensions installed after creation retain their `as_sql` methods.
+  The schema bracket now lives on the compiler class, eliminating the bound
+  method reference cycle and clearing pending pins after successful or failed
+  renders.
+- Joining a django-cte CTE onto a protected queryset no longer raises
+  `AttributeError` in field-read modes other than `allow`. CTE bodies retain
+  their own scope and field guards, and the join condition is guarded (see
+  Security). This crash existed since 0.25.2.
+
+### Clarified
+
+- A bare compiler validates policy at creation. If another process publishes a
+  policy before its first render, the SQL revision fence returns no rows under
+  the old policy. Detecting that publication before rendering would require a
+  second revision read; a fresh compile validates again. Later renders do not
+  reuse the first render's pin.
+
+### API change shipped in 0.50.0 (documented here)
+
+- `rebac.field_backing.resolve_field_backing` returns
+  `tuple[ResolvedFieldBacking, ...]`, including an empty tuple for rejected
+  declarations, instead of `ResolvedFieldBacking | None`. Migrate callers to
+  iterate the resolved arms and treat an empty tuple as the former `None`.
+  The tuple return supports relations with multiple GenericForeignKey targets.
+
 ## [0.50.0] - 2026-12-09
+
+For the `resolve_field_backing` tuple-return API change shipped in this release,
+see the migration note in the 0.50.1 entry above.
 
 ### Security
 
