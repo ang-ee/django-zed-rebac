@@ -1907,6 +1907,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
 | `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
 | `rebac.E032` | Error | Installed sources or the active schema declare `read__<field>` on a resource-bound model where the name resolves to an existing field without a column: forward or reverse many-to-many, reverse FK or one-to-one, GenericRelation or GenericForeignKey. Such declarations provide no field protection; gate concrete backing keys instead. Unresolved names remain ordinary permissions and produce no diagnostic. Concrete field names, attnames, `pk` and inherited fields remain accepted. |
+| `rebac.E033` | Error | An eligible native relation descriptor is missing or was replaced after model preparation: forward FK/ForeignObject, forward or reverse one-to-one with a resource-bound endpoint, or GenericForeignKey (whose target type is dynamic). Keep rebac's prepared descriptor; declare consumer descriptor subclasses before preparation. This check performs no queries. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -4573,7 +4574,7 @@ instead of falling back to ambient scope. Ambient sudo bypass applies only when
 the decorator has no `actor_arg`. Named actor and resource arguments must be
 declared parameters of the callable.
 
-**An instance or queryset sudo pin does NOT propagate through relationship traversal.** A related read keeps a pinned actor when present; otherwise it observes ambient `sudo()` / `system_context()` just like another read in that block. In Odoo, `record.sudo().lines.user_id` carries the record's sudo pin through every traversal. We don't do that — see [§ Lessons from Odoo 19 — footguns we avoid](#lessons-from-odoo-19--footguns-we-avoid).
+**An instance or queryset sudo pin does NOT propagate through relationship traversal.** A scoped related read keeps a pinned actor when present; otherwise it observes ambient `sudo()` / `system_context()` just like another read in that block. Native to-one field redaction uses a traversal-only reader or carrying actor pin, then ambient relation scope. Rows loaded by bypassed querysets retain a distinct native-read bypass marker. An instance sudo pin leaves its carrying reader intact; the reader never pins related writes or checks. In Odoo, `record.sudo().lines.user_id` carries the record's sudo pin through every traversal. We don't do that — see [§ Lessons from Odoo 19 — footguns we avoid](#lessons-from-odoo-19--footguns-we-avoid).
 
 ### Three actor-resolution paths
 
@@ -4906,26 +4907,73 @@ both concrete through keys and every intervening relation key, under the
 same clause and projection rules. Auto-created through models have no
 resource type and therefore no field gates of their own.
 
-**Loading limitations in 0.50.2.** Unconstrained non-null to-one joins
-(`ForeignObject` or `ForeignKey(db_constraint=False)`) can drop rows with dangling
-keys without being treated as clause reads. A `ForeignObject`'s cached related
-object can also expose a redacted local key. Both limitations are unchanged
-from 0.50.1.
+Lazy forward to-one access, including GenericForeignKey, and native to-one
+prefetch use Django's unscoped `_base_manager`, preserving row visibility.
+Reached instances carry a traversal-only reader and field-deny mode and pass
+through the same field-redaction owner as plain `select_related()`. This reader
+continues through ungated intermediates, but does not pin `save()`, `delete()`,
+`check_access()` or related managers. Those retain their 0.50.2 actor resolution.
+Root queryset rows and guarded `rebac_select_related()` paths retain their
+write/check actor pin. Serialization strips both reader and actor authority.
+A reverse one-to-one
+whose forward key is redacted behaves as a missing row: lazy access raises
+`RelatedObjectDoesNotExist`, and native prefetch caches no related instance.
+Refreshing the root clears its relation caches as Django normally does; the
+next lazy read applies the same rule. Redaction also hides a `ForeignObject`
+cache when any local joining column is hidden, including after refresh. A
+GenericForeignKey cache is hidden when either backing key is hidden.
 
-Lazy to-one access and native to-one prefetch
-(forward FK as well as forward or reverse one-to-one) use Django's unscoped
-`_base_manager`. They do
-not apply field gates to the fetched related instance's own columns. A
-root's redacted forward key still prevents traversal from that root, but an
-ungated forward key can load an intermediate instance with unredacted fields.
-Lazy reverse one-to-one access can expose a gated forward key through the
-association itself; native `prefetch_related("reverse_one_to_one")` has the
-same limitation. `refresh_from_db()` clears a hidden reverse cache, so the
-next lazy access has that limitation again. Use `rebac_select_related()`,
-`rebac_prefetch_related()` or explicit actor-scoped `Prefetch` querysets:
-selected instances redact the key, and a scoped reverse prefetch refuses the
-filter on it. The unscoped base manager remains Django's integration boundary;
-0.50.2 does not install lazy read descriptors.
+These hooks extend Django's related-object descriptors, installed during model
+preparation only when either endpoint is resource-bound; every generic descriptor
+is prepared because its target can be a resource-bound model. They do not change
+consumer field classes, the base manager, or related-row permission scope.
+Joined intermediates are stamped before Django prefetches a deeper path;
+redaction follows loading so it cannot corrupt Django's matching keys.
+Caller-supplied `Prefetch` querysets retain their own scope and materialisation.
+Use the explicit REBAC loaders when related-row admission is required.
+`rebac.E033` reports eligible descriptors replaced after preparation, including
+generic and reverse one-to-one descriptors, without querying the database.
+
+Native relation reads prefer the carrying traversal reader or actor pin to
+ambient scope. Other actorless instances, including base-manager, hand-built,
+copied and unpickled instances, resolve the ambient reader like related
+managers. Sudo/system queryset rows carry a distinct loaded-under-bypass marker;
+their native descendants retain that read decision even under an ambient actor.
+That marker is stripped on serialization and does not bypass writes or checks.
+Calling `instance.sudo()` on an actor-bound instance only bypasses operations
+on that instance: related reads keep its reader and ignore `_rebac_sudo_reason`.
+
+`allow`, reads with no resolved actor and bypassed native relation reads add no statements,
+including no schema validation. With enforcement and an actor, schema
+validation reuses the enclosing evaluator or schema operation's revision;
+outside those scopes a warm policy costs one revision read. A reached model
+with no field gates requires no admission query. Otherwise lazy access uses
+the selected-instance redaction cost for one row; native prefetch batches the
+same decision for each level and actor/mode, never once per row. The current
+schema is validated rather than trusting a root instance's old revision.
+These costs apply **per lazy access**: 100 fresh lazy loads of a gated target
+can add 100 admissions and, outside a validated scope, 100 revision reads.
+Loop-heavy code should use `select_related()`, `prefetch_related()` or Django's
+`FETCH_PEERS` to batch loading and field admission. Generic prefetch batches
+separately for each target model, as Django does for its data queries.
+
+Unconstrained to-one joins created solely for instance loading (`ForeignObject`
+and `ForeignKey(db_constraint=False)`) are promoted to LEFT joins at compilation,
+including their descendants, for every RebacQuerySet mode and bypass. A join
+already created by a clause or annotation keeps its original type; adding
+`select_related()` cannot change that clause's answers. No promotion decision
+is retained on the Query for clones to inherit. Dangling keys no
+longer remove roots, and the loaded fields and associations are redacted as
+usual. Unconstrained INNER joins that remain in the statement are clause
+reads even when unused or masked. Explicit clauses and scalar projections
+retain their field-read checks, so promotion does not authorize a lookup
+across a denied key.
+
+**Remaining loading limits.** Native to-one loaders still do not enforce the
+related row's `read` permission. Unbound proxy targets and multi-table parent
+instances built from a child's copied redacted values retain their existing
+limitations. Hidden and absent reverse associations may have different query
+counts; indistinguishable SQL timing/counts are not promised.
 
 Selected SQL that was written by hand (`extra(select=...)`, `RawSQL`, a
 function with a caller-supplied template) can read any column, so it cannot
@@ -4987,7 +5035,8 @@ Django's ordering rules but refuses SQL compilation, rendering and execution.
 Compilers that produce a statement retain the scope-or-refuse rule above.
 The inspection keeps the joins created while resolving ordering, distinct
 fields and selected filtered relations. A live INNER join marked nullable by
-Django, and every live join on a multi-valued path, is also a clause read:
+Django or lacking a database constraint, and every live join on a multi-valued path,
+is also a clause read:
 it can remove or multiply
 rows even when an annotation is masked or an alias is unused. Thus iteration,
 count, aggregate and paginator counts apply the same rule to these joins.
@@ -5114,11 +5163,20 @@ context and therefore treats `CONDITIONAL_PERMISSION` as denied by default;
 `REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL = False` flips conditional fields
 to visible.
 
-Redacted fields are fail-closed on writes. If a caller explicitly saves a
+On root rows and guarded loaded instances, redacted fields are fail-closed on writes.
+If a caller explicitly saves a
 redacted field via `save(update_fields=[...])`, the save_base owner raises
 `PermissionDenied`. A full `save()` on a redacted instance rewrites
 `update_fields` to exclude redacted fields, preventing a display-time `None`
 from overwriting the stored value.
+Native reached instances preserve the older ambient write/check resolution.
+Their unassigned redacted fields are excluded from every save, including an
+explicit `update_fields` list, and from `full_clean()` field validation. An
+explicit assignment after loading, including an assignment of `None`, makes
+that field writable by the ordinary row and field write gates. It is never
+silently dropped. A system/instance bypass may write it; a reader's traversal
+marker alone authorizes no write. The loaded-value/assignment bookkeeping
+stores no hidden value and leaves root-row behavior unchanged.
 Write expressions may use a gated source column only after its `read__<field>`
 check succeeds. A subquery whose base model or a joined model declares gated
 fields is refused in both instance saves and bulk updates: SQL can read rows
@@ -5901,7 +5959,7 @@ Odoo 19's `ir.rule` / `ir.model.access` / `env.su` / `with_user` system covers m
 
 **Odoo behaviour:** `record.sudo().lines.user_id` reads `record`, AND its `lines`, AND each line's `user_id` in sudo, because the `env` propagates across every recordset traversal. Once a developer writes `.sudo()` anywhere, every related read in the same chain bypasses checks. This is the canonical source of "I only sudoed for one thing" privilege-escalation bugs in mature Odoo deployments.
 
-**Our behaviour:** `instance.sudo(reason=...)` flips the bypass flag for *this instance only*. Any FK accessor, reverse-FK manager, M2M traversal, or chained queryset on it re-resolves the actor against the carrying scope (`current_actor()`, or the queryset's pinned actor) — it does NOT inherit the sudo flag. An ambient `with sudo(reason="..."):` block does cover related reads without a pinned actor. Otherwise, call `.sudo(reason="...")` explicitly on the inner queryset; with `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`, the audit log records each bypass independently.
+**Our behaviour:** `instance.sudo(reason=...)` flips the bypass flag for *this instance only*. Native to-one field redaction keeps a traversal-only reader and ignores that sudo flag; other actorless instances use ambient relation scope, while roots loaded by sudo/system querysets retain their native-read bypass marker. The traversal reader does not pin writes, checks or related managers. Scoped related managers and guarded loaders resolve their own actor, preferring a pin to ambient context. An ambient `with sudo(reason="..."):` block covers those scoped related reads without a pin. Otherwise, call `.sudo(reason="...")` explicitly on the inner queryset; with `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`, the audit log records each bypass independently.
 
 **Why:** transitive sudo is a contagion. Cutting it at every relationship boundary forces each bypass to be greppable, auditable, and intentional. The cost is verbosity; the win is "no surprise sudo".
 

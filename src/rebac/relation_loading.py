@@ -9,19 +9,254 @@ from typing import Any, cast
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 from django.db.models import Prefetch, QuerySet
+from django.db.models.fields.related import lazy_related_operation
+from django.db.models.fields.related_descriptors import (
+    ForwardManyToOneDescriptor,
+    ReverseOneToOneDescriptor,
+)
 
 from ._id import resource_id_field_names
 from .actors import resolve
 from .backends import backend
+from .conf import app_settings
 from .errors import MissingActorError, PermissionDenied
 from .field_visibility import (
     apply_field_visibility,
+    effective_field_deny_mode,
     gated_read_fields,
     held_ids,
     redacted_fields,
 )
 from .resources import model_resource_type
+from .schema.cache import schema_operation
 from .types import FieldDenyMode, SubjectRef
+
+
+def _native_relation_scope(instance: models.Model) -> tuple[SubjectRef | None, FieldDenyMode, bool]:
+    """The carrying reader is traversal authority only; instance sudo never travels."""
+    reader = getattr(instance, "_rebac_reader", None)
+    mode = effective_field_deny_mode(
+        getattr(instance, "_rebac_reader_field_deny", None)
+        if reader is not None
+        else getattr(instance, "_rebac_field_deny", None)
+    )
+    if getattr(instance, "_rebac_loaded_bypassed", False):
+        return None, mode, True
+    actor, bypass = resolve(
+        pinned_actor=reader or getattr(instance, "_rebac_actor", None),
+        mode="relation",
+        strict=False,
+        subject_label="Native related read",
+        fail_closed=True,
+    )
+    return actor, mode, bypass and (app_settings.REBAC_ENABLED or actor is None)
+
+
+class _RelatedFieldReads:
+    """Finish Django's native to-one fetches under the carrying instance's actor.
+
+    Django 6.1 routes lazy access (including a cache miss after refresh) through
+    fetch_one, and peer/batched fetching through get_prefetch_querysets. Keep
+    its lookup, router, missing-row behavior and unscoped base manager intact.
+    An instance sudo pin never travels; loaded-bypass markers are read-only.
+    """
+
+    @schema_operation
+    def fetch_one(self, instance: models.Model) -> None:
+        native = cast(Any, self)
+        cast(Any, super()).fetch_one(instance)
+        actor, mode, bypass = _native_relation_scope(instance)
+        if bypass:
+            stamp_selected_related_instances(
+                [instance],
+                root_model=type(instance),
+                paths=(native.field.name,),
+                actor=None,
+                mode=mode,
+                pin=False,
+                bypass=True,
+            )
+        if actor is None or bypass:
+            return
+        try:
+            redact_selected_related_instances(
+                [instance],
+                root_model=type(instance),
+                paths=(native.field.name,),
+                actor=actor,
+                mode=mode,
+            )
+        except Exception:
+            # A failed admission must not leave an unchecked object cached.
+            if native.field.is_cached(instance):
+                native.field.delete_cached_value(instance)
+            raise
+
+    @schema_operation
+    def get_prefetch_querysets(self, instances: list[Any], querysets: Any = None) -> Any:
+        scopes = {id(row): _native_relation_scope(row) for row in instances}
+        result = cast(Any, super()).get_prefetch_querysets(instances, querysets)
+        # Explicit Prefetch querysets own their scope and materialisation.
+        if querysets or not any(
+            actor is not None or bypass for actor, _, bypass in scopes.values()
+        ):
+            return result
+        queryset, related_key, instance_key, single, cache_name, is_descriptor = result
+        related = {related_key(row): row for row in queryset}
+        groups: dict[tuple[SubjectRef | None, FieldDenyMode, bool], list[Any]] = {}
+        instance_keys = {id(row): instance_key(row) for row in instances}
+        for row in instances:
+            groups.setdefault(scopes[id(row)], []).append(row)
+
+        native = cast(Any, self)
+        missing = object()
+        previous = {id(row): native.field.get_cached_value(row, missing) for row in instances}
+        delivered: list[models.Model] = []
+        delivered_keys: dict[int, Any] = {}
+        matching: dict[int, Any] = {}
+        try:
+            for index, ((actor, mode, bypass), roots) in enumerate(groups.items()):
+                copies: dict[Any, models.Model] = {}
+                for root in roots:
+                    key = instance_keys[id(root)]
+                    matching[id(root)] = (index, key)
+                    target = related.get(key)
+                    if target is not None and key not in copies:
+                        if len(groups) > 1:
+                            # One Django prefetch may receive rows carrying different
+                            # actors. Neither their redactions nor their caches can mix.
+                            original = target
+                            target = copy.copy(original)
+                            target.__dict__ = original.__dict__.copy()
+                            target._state = copy.copy(original._state)
+                            target._state.fields_cache = original._state.fields_cache.copy()
+                            if "_rebac_loaded_values" in target.__dict__:
+                                target.__dict__["_rebac_loaded_values"] = dict(
+                                    target.__dict__["_rebac_loaded_values"]
+                                )
+                        copies[key] = target
+                    target = copies.get(key)
+                    native.field.set_cached_value(root, target)
+                    if target is not None:
+                        if isinstance(self, ReverseOneToOneDescriptor):
+                            native.related.field.set_cached_value(target, root)
+                        elif native.field.one_to_one:
+                            native.field.remote_field.set_cached_value(target, root)
+                if bypass:
+                    stamp_selected_related_instances(
+                        roots,
+                        root_model=type(roots[0]),
+                        paths=(native.field.name,),
+                        actor=None,
+                        mode=mode,
+                        pin=False,
+                        bypass=True,
+                    )
+                elif actor is not None:
+                    redact_selected_related_instances(
+                        roots,
+                        root_model=type(roots[0]),
+                        paths=(native.field.name,),
+                        actor=actor,
+                        mode=mode,
+                    )
+                for root in roots:
+                    target = native.field.get_cached_value(root, None)
+                    if (
+                        target is not None
+                        and isinstance(self, ReverseOneToOneDescriptor)
+                        and _hidden_relation(target, native.related.field.name)
+                    ):
+                        # Several root copies can share this child. Django's
+                        # forward setter clears only the child's last backref.
+                        target = None
+                    if target is not None and id(target) not in delivered_keys:
+                        delivered.append(target)
+                        delivered_keys[id(target)] = matching[id(root)]
+        finally:
+            # Django owns assignment, including to_attr. Temporary caches let
+            # the selected-instance owner hide associations before assignment.
+            for root in instances:
+                cached = previous[id(root)]
+                if cached is missing:
+                    if native.field.is_cached(root):
+                        native.field.delete_cached_value(root)
+                else:
+                    native.field.set_cached_value(root, cached)
+        # Keep the queryset's native prefetch metadata for Django's coordinator.
+        if isinstance(queryset, QuerySet):
+            cast(Any, queryset)._result_cache = delivered
+        else:
+            queryset = delivered  # GenericForeignKey supplies a list of several target types.
+        return (
+            queryset,
+            lambda row: delivered_keys[id(row)],
+            lambda row: matching[id(row)],
+            single,
+            cache_name,
+            is_descriptor,
+        )
+
+
+def relation_descriptors(
+    model: type[models.Model],
+) -> Iterable[tuple[type[models.Model], str, Any]]:
+    """Eligible accessors, shared by preparation and the replacement system check."""
+    fields = (*model._meta.local_fields, *model._meta.private_fields)
+    for field in sorted(fields, key=lambda field: field.name):
+        if field in model._meta.private_fields:
+            from django.contrib.contenttypes.fields import GenericForeignKey
+
+            if isinstance(field, GenericForeignKey):
+                # Its target can be any model; eligibility cannot be decided statically.
+                yield model, field.name, getattr(model, field.name, None)
+                continue
+        if not isinstance(field, models.ForeignObject):
+            continue
+        remote = cast(Any, field.remote_field)
+        target = remote.model
+        if isinstance(target, str) or not (
+            model_resource_type(model) or model_resource_type(target)
+        ):
+            continue
+        # GenericRelation has a to-many descriptor, outside this fetch protocol.
+        if field.one_to_many or field.many_to_many:
+            continue
+        yield model, field.name, getattr(model, field.name, None)
+        if field.one_to_one and not remote.hidden:
+            name = remote.get_accessor_name()
+            yield target, name, getattr(target, name, None)
+
+
+def prepare_relation_descriptors(model: type[models.Model]) -> None:
+    """Install at Django's relation-resolution boundary; no policy or database I/O."""
+    descriptor_types: tuple[type[Any], ...] = (
+        ForwardManyToOneDescriptor,
+        ReverseOneToOneDescriptor,
+    )
+    if model._meta.private_fields:
+        from django.contrib.contenttypes.fields import GenericForeignKeyDescriptor
+
+        descriptor_types += (GenericForeignKeyDescriptor,)
+
+    def resolved(source: Any, target: Any = None) -> None:
+        for _, _, descriptor in relation_descriptors(source):
+            if isinstance(descriptor, _RelatedFieldReads) or not isinstance(
+                descriptor,
+                descriptor_types,
+            ):
+                continue
+            # Preserve the consumer subclass and Django's parent-link optimization.
+            cast(Any, descriptor).__class__ = type(
+                f"Rebac{type(descriptor).__name__}",
+                (_RelatedFieldReads, type(descriptor)),
+                {"__module__": __name__},
+            )
+
+    resolved(model)
+    for field in sorted(model._meta.local_fields, key=lambda field: field.name):
+        if isinstance(field, models.ForeignObject):
+            lazy_related_operation(resolved, model, cast(Any, field.remote_field).model)
 
 
 def relation_actor(queryset: Any) -> SubjectRef | None:
@@ -71,7 +306,21 @@ def _hidden_relation(instance: models.Model, name: str) -> bool:
         return bool(names & redacted_fields(instance))
     if isinstance(field, GenericForeignKey):
         names.update((field.ct_field, field.fk_field))
+    names.update(local.name for local in getattr(field, "local_related_fields", ()))
     return bool(names & redacted_fields(instance))
+
+
+def hide_denied_related_instances(instance: models.Model) -> None:
+    """Clear composite/virtual forward caches when a local joining key is hidden."""
+    from django.contrib.contenttypes.fields import GenericForeignKey
+
+    for field in (*instance._meta.fields, *instance._meta.private_fields):
+        if (
+            isinstance(field, (models.ForeignObject, GenericForeignKey))
+            and field.is_cached(instance)
+            and _hidden_relation(instance, field.name)
+        ):
+            field.set_cached_value(instance, None)
 
 
 def hide_denied_prefetch_aliases(instances: Iterable[Any], lookups: Sequence[Any]) -> None:
@@ -108,6 +357,7 @@ def hide_denied_prefetch_aliases(instances: Iterable[Any], lookups: Sequence[Any
             parents = children
 
 
+@schema_operation
 def redact_selected_related_instances(
     instances: Iterable[Any],
     *,
@@ -134,7 +384,11 @@ def redact_selected_related_instances(
             )
     for model, by_id in batches.items():
         rows = [row for copies in by_id.values() for row in copies.values()]
-        apply_field_visibility(rows, model=model, actor=actor, mode=mode)
+        for row in rows:
+            row._rebac_reader = actor  # type: ignore[attr-defined]
+            row._rebac_reader_field_deny = mode  # type: ignore[attr-defined]
+        if app_settings.REBAC_ENABLED:
+            apply_field_visibility(rows, model=model, actor=actor, mode=mode)
     _hide_filtered_aliases(roots, paths, aliases or {}, mode=mode)
 
 
@@ -298,14 +552,16 @@ def stamp_selected_related_instances(
     *,
     root_model: type[models.Model],
     paths: Sequence[str],
-    actor: SubjectRef,
+    actor: SubjectRef | None,
     mode: FieldDenyMode,
     aliases: Mapping[str, str] | None = None,
+    pin: bool = True,
+    bypass: bool = False,
 ) -> None:
     """Stamp selected to-one related objects with their reader, checking nothing.
 
-    For ``REBAC_ENABLED = False``: the rows a join loaded carry the
-    reader the root rows carry.
+    Before native prefetch, and when enforcement is off: joined intermediates
+    carry their reader before Django continues down the relation path.
     """
     batches: dict[type[models.Model], dict[str, dict[int, models.Model]]] = {}
     for instance in instances:
@@ -318,8 +574,15 @@ def stamp_selected_related_instances(
     for rows_by_id in batches.values():
         for copies in rows_by_id.values():
             for row in copies.values():
-                row._rebac_actor = actor  # type: ignore[attr-defined]
-                row._rebac_field_deny = mode  # type: ignore[attr-defined]
+                if bypass:
+                    row._rebac_loaded_bypassed = True  # type: ignore[attr-defined]
+                elif actor is not None:
+                    if pin:
+                        row._rebac_actor = actor  # type: ignore[attr-defined]
+                        row._rebac_field_deny = mode  # type: ignore[attr-defined]
+                    else:
+                        row._rebac_reader = actor  # type: ignore[attr-defined]
+                        row._rebac_reader_field_deny = mode  # type: ignore[attr-defined]
 
 
 def scope_prefetch_lookups(
@@ -581,25 +844,29 @@ def _collect_cached_related(
     batches: dict[type[models.Model], dict[str, dict[int, models.Model]]],
     aliases: Mapping[str, str] | None = None,
 ) -> None:
+    from django.contrib.contenttypes.fields import GenericForeignKey
+
     current: models.Model | None = instance
     current_model = root_model
     for index, part in enumerate(path.split("__")):
         if current is None:
             return
         aliased = (aliases or {}).get(part) if index == 0 else None
-        target = related_model_for_lookup(current_model, aliased or part)
-        if target is None:
+        field = None if aliased else current_model._meta.get_field(part)
+        if (
+            not isinstance(field, GenericForeignKey)
+            and related_model_for_lookup(current_model, aliased or part) is None
+        ):
             return
         cache = current.__dict__ if aliased else current._state.fields_cache
-        if part not in cache:
+        key = part if aliased else cast(Any, field).cache_name
+        if key not in cache:
             return
-        related = cache[part]
+        related = cache[key]
         if related is None or not isinstance(related, models.Model):
             return
-        rebac_type = model_resource_type(type(related))
-        if rebac_type:
-            resource_id = str(getattr(related, _resource_id_attr(type(related))))
-            batches.setdefault(type(related), {}).setdefault(resource_id, {})[id(related)] = related
+        resource_id = str(getattr(related, _resource_id_attr(type(related))))
+        batches.setdefault(type(related), {}).setdefault(resource_id, {})[id(related)] = related
         current = related
         current_model = type(related)
 

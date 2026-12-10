@@ -1336,6 +1336,32 @@ def check_cross_rbac_relations(app_configs: Any = None, **kwargs: Any) -> list[c
     return issues
 
 
+@_register(checks.Tags.models, ids=("rebac.E033",))
+def check_relation_descriptors(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
+    """A later AppConfig must not replace a prepared native relation read gate."""
+    from django.apps import apps
+
+    from .relation_loading import _RelatedFieldReads, relation_descriptors
+
+    models = (
+        (model for config in app_configs for model in config.get_models(include_auto_created=True))
+        if app_configs is not None
+        else apps.get_models(include_auto_created=True)
+    )
+    missing = {}
+    for model in models:
+        for owner, name, descriptor in relation_descriptors(model):
+            if not isinstance(descriptor, _RelatedFieldReads):
+                label = f"{owner._meta.label}.{name}"
+                missing[label] = checks.Error(
+                    f"{label}: the prepared native relation descriptor was replaced or is missing.",
+                    hint="Keep the descriptor prepared by rebac; install consumer descriptor subclasses before model preparation.",
+                    obj=owner,
+                    id="rebac.E033",
+                )
+    return [missing[label] for label in sorted(missing)]
+
+
 @_register(ids=("rebac.E018",))
 def check_tracked_models_setting(
     app_configs: Any = None, **kwargs: Any

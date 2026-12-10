@@ -827,9 +827,11 @@ class RebacMixin(RebacTrackedMixin):
         over it.
       - ``instance.sudo(reason="...")`` — bypass REBAC on this instance only.
         Per CLAUDE.md § 5a the flag is non-transitive: FK / reverse-FK / M2M
-        accessors must not inherit it. (Today no accessor reads the flag, so
-        the invariant holds vacuously; the v1.x FK-accessor scoping work
-        will need to keep ignoring ``_rebac_sudo_reason`` on traversal.)
+        accessors must not inherit it. Native to-one field redaction keeps
+        the traversal reader or carrying actor and ignores ``_rebac_sudo_reason``.
+        Native reached rows carry no new write/check pin. Rows loaded by a
+        sudo/system queryset retain a separate native-read bypass marker;
+        other actorless rows use ambient relation scope.
       - ``instance.unsudo()`` — clear only the instance sudo pin, without
         binding an actor.
       - ``instance.is_sudo()`` / ``instance.actor()`` — introspection.
@@ -839,8 +841,8 @@ class RebacMixin(RebacTrackedMixin):
         the save gates reach for ``save()``, without writing.
 
     Pickle / cross-process posture:
-      ``__getstate__`` strips ``_rebac_actor``, ``_rebac_sudo_reason``, and
-      ``_rebac_loaded_values`` before pickling. Instances crossing
+      ``__getstate__`` strips ``_rebac_actor``, traversal-reader and loaded-bypass
+      markers, ``_rebac_sudo_reason``, and ``_rebac_loaded_values`` before pickling. Instances crossing
       process / wire boundaries (e.g. ``apply_async(args=[instance])``)
       lose their pinned actor and sudo binding; the receiving worker MUST
       re-attach an actor via middleware / Celery hook before saving. This
@@ -879,6 +881,17 @@ class RebacMixin(RebacTrackedMixin):
     class Meta(RebacTrackedMixin.Meta):
         abstract = True
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        state = vars(self)
+        unassigned = state.get("_rebac_unassigned_redactions")
+        if unassigned:
+            field = cast(Any, self._meta)._forward_fields_map.get(name)
+            if field is not None and field.name in unassigned:
+                # Includes explicit None and FK attname assignments. Root rows
+                # never acquire this bookkeeping; their save rule is unchanged.
+                state["_rebac_unassigned_redactions"] = unassigned - {field.name}
+
     def full_clean(
         self,
         exclude: Iterable[str] | None = None,
@@ -890,6 +903,9 @@ class RebacMixin(RebacTrackedMixin):
         See :meth:`_rebac_validation_scope`.
         """
 
+        unassigned = self.__dict__.get("_rebac_unassigned_redactions", ())
+        if unassigned:
+            exclude = set(exclude or ()) | set(unassigned)
         with self._rebac_save_decision():
             super().full_clean(exclude, validate_unique, validate_constraints)
 
@@ -1024,7 +1040,11 @@ class RebacMixin(RebacTrackedMixin):
         if running is not None and running.target is self:
             return None
         label = f"{self._meta.label_lower}.{step}"
-        unwritten = none if self._state.adding else redacted_fields(self)
+        unwritten = (
+            none
+            if self._state.adding
+            else self.__dict__.get("_rebac_unassigned_redactions", redacted_fields(self))
+        )
         actor, unscoped = self.effective_actor()
         if unscoped:
             self._audit_bypass_once()
@@ -1384,8 +1404,8 @@ class RebacMixin(RebacTrackedMixin):
         """Strip per-instance REBAC binding before pickling.
 
         Removes ``_rebac_actor``, ``_rebac_sudo_reason``, the bypass audit
-        entry, and ``_rebac_loaded_values`` so a pickled instance cannot smuggle a
-        trusted actor across a process boundary. The receiving end must
+        entry, traversal-reader/loaded-bypass markers, and ``_rebac_loaded_values``
+        so a pickled instance cannot smuggle a trusted actor across a process boundary. The receiving end must
         re-attach an actor via middleware / Celery hook (see CLAUDE.md
         § 5 — actor lives on the queryset / instance, not in a ContextVar
         that survives pickling).
@@ -1398,6 +1418,9 @@ class RebacMixin(RebacTrackedMixin):
             state.pop("_rebac_loaded_values", None)
             state.pop("_rebac_loaded_from", None)
             state.pop("_rebac_field_deny", None)
+            state.pop("_rebac_reader", None)
+            state.pop("_rebac_reader_field_deny", None)
+            state.pop("_rebac_loaded_bypassed", None)
             state.pop(_SAVE_VERDICT, None)
         return state
 
@@ -1417,6 +1440,10 @@ class RebacMixin(RebacTrackedMixin):
         from .actors import to_subject_ref
 
         self._rebac_actor = actor if isinstance(actor, SubjectRef) else to_subject_ref(actor)
+        state = vars(self)
+        state.pop("_rebac_reader", None)
+        state.pop("_rebac_reader_field_deny", None)
+        state.pop("_rebac_loaded_bypassed", None)
         self._rebac_sudo_reason = None
         self._rebac_bypass_entry = _BypassEntry()
         return self
@@ -1671,6 +1698,22 @@ class RebacMixin(RebacTrackedMixin):
         from .watch import model_write
 
         alias = using or router.db_for_write(type(self), instance=self)
+        unassigned = self.__dict__.get("_rebac_unassigned_redactions")
+        if not self._state.adding and unassigned is not None:
+            if update_fields is None:
+                update_fields = self._rebac_update_fields_excluding(
+                    unassigned, compare=_snapshot_covers(type(self), self, alias)
+                )
+            else:
+                update_fields = [
+                    name
+                    for name in _normalise_update_field_names(
+                        sender=type(self), update_fields=update_fields
+                    )
+                    if name not in unassigned
+                ]
+            if not update_fields:
+                return
         if raw:
             return super().save_base(raw, force_insert, force_update, alias, update_fields)
         try:
@@ -1705,8 +1748,9 @@ class RebacMixin(RebacTrackedMixin):
     def _rebac_save(self, *args: Any, **kwargs: Any) -> None:
         """Keep new resource instances insert-only and exclude redacted update fields.
 
-        Explicit ``save(update_fields=[...])`` remains visible to the save_base
-        owner, which fails closed if a redacted field is named.
+        Root/guarded explicit redacted writes keep their fail-closed rule.
+        Native reached rows exclude only unassigned placeholders; assignments
+        are decided by the ordinary write gates in save_base.
         """
         if self._state.adding and model_resource_type(self):
             if kwargs.get("force_update") or kwargs.get("update_fields") is not None:
@@ -1733,7 +1777,8 @@ class RebacMixin(RebacTrackedMixin):
             if redacted:
                 alias = kwargs.get("using") or router.db_for_write(type(self), instance=self)
                 kwargs["update_fields"] = self._rebac_update_fields_excluding(
-                    redacted, compare=_snapshot_covers(type(self), self, alias)
+                    self.__dict__.get("_rebac_unassigned_redactions", redacted),
+                    compare=_snapshot_covers(type(self), self, alias),
                 )
         super().save(*args, **kwargs)
 
@@ -1748,12 +1793,18 @@ class RebacMixin(RebacTrackedMixin):
         """
         names: list[str] = []
         loaded: dict[str, Any] | None = getattr(self, "_rebac_loaded_values", None)
+        native = self.__dict__.get("_rebac_unassigned_redactions")
         if not compare:
             loaded = None
         for field in type(self)._meta.concrete_fields:
             if field.primary_key:
                 continue
             if field.name in excluded or field.attname in excluded:
+                continue
+            if native is not None and field.name in redacted_fields(self):
+                # An assigned redacted field has no comparable loaded value;
+                # even assigning the placeholder value explicitly must count.
+                names.append(field.name)
                 continue
             if loaded is not None:
                 if field.attname not in loaded:
@@ -2043,6 +2094,8 @@ def _enforce_redacted_field_writes(
     update_fields: Iterable[str] | None,
 ) -> None:
     redacted = redacted_fields(instance)
+    if "_rebac_unassigned_redactions" in vars(instance):
+        redacted &= instance._rebac_unassigned_redactions
     if not redacted or update_fields is None:
         return
     requested = set(_normalise_update_field_names(sender=sender, update_fields=update_fields))

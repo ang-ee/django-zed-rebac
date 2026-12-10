@@ -2629,6 +2629,54 @@ oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 
+[ENF.native-to-one-field-reads]
+statement = "Native FK, one-to-one and GenericForeignKey loads carry a traversal reader and redact reached fields without scoping base-manager rows. Reverse one-to-one hides a denied forward key; refresh does not reopen it. Actorless instances resolve ambient relation scope; bypass-loaded rows retain their native read bypass. Explicit Prefetch querysets keep their own scope."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-reader-write-separation]
+statement = "Native reached and plain select_related instances carry a traversal-only reader, never a new write/check actor pin. Save, delete, check_access and related managers retain 0.50.2 resolution. Root and guarded-loader pins remain. Serialization strips reader and bypass authority."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "model_level", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-redacted-save]
+statement = "A native reached instance never writes an unassigned redacted placeholder, including explicit update_fields, direct save_base, full_clean and form/serializer saves. Explicit assignments, including None, are not silently dropped: normal write gates decide them. Root and guarded-loader redacted-write rules are unchanged."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["model_level", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-descriptors-intact]
+statement = "rebac.E033 reports a missing or replaced eligible native relation descriptor, including GenericForeignKey and reverse one-to-one. Checking descriptor ownership performs no database queries."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks"
+surfaces = ["system_checks"]
+oracle = "documented"
+dimensions = ["vendor"]
+priority = "P1"
+
+[ENF.unconstrained-to-one]
+statement = "Only unconstrained to-one joins created by select_related are promoted to LEFT joins, for every RebacQuerySet mode and bypass; reused clause/annotation joins keep their type. No promotion flag survives on Query clones. Remaining unconstrained INNER joins are clause reads. ForeignObject caches are hidden when any local joining column is redacted."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[COST.native-to-one-field-reads]
+statement = "Native to-one loads add no statement in allow mode, without a resolved reader, or under bypass. Enforcing loads reuse an enclosing evaluator/operation revision, otherwise cost one warm revision read per independent access. Ungated targets need no admission. Native prefetch batches by level, target model and actor/mode. Lazy loops multiply per-access costs."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
 [ENF.field-omit]
 statement = "In `omit`, denied fields are redacted as in `redact` and additionally named by rebac.field_visibility.omitted_fields(instance) -> frozenset[str], which answers without a query, so serializers can drop the key."
 source = "docs/ARCHITECTURE.md § Field-level read gates; CHANGELOG.md Unreleased"

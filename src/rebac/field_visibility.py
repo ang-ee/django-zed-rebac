@@ -330,6 +330,18 @@ def mark_denied_fields(
     redacted = set(redacted_fields(instance))
     redacted.update(field_set)
     instance._rebac_redacted_fields = frozenset(redacted)  # type: ignore[attr-defined]
+    if (
+        getattr(instance, "_rebac_reader", None) is not None
+        and getattr(instance, "_rebac_actor", None) is None
+    ) or "_rebac_unassigned_redactions" in vars(instance):
+        # Native reached rows keep ambient write authority. Remember placeholders,
+        # never their hidden values; RebacMixin observes subsequent assignments.
+        unassigned: set[str] = set(getattr(instance, "_rebac_unassigned_redactions", ()))
+        unassigned.update(field_set)
+        instance._rebac_unassigned_redactions = frozenset(unassigned)  # type: ignore[attr-defined]
+    from .relation_loading import hide_denied_related_instances
+
+    hide_denied_related_instances(instance)
     if mode == "omit":
         omitted = set(getattr(instance, "_rebac_omitted_fields", frozenset()) or frozenset())
         omitted.update(field_set)

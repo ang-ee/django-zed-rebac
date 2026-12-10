@@ -203,9 +203,11 @@ def connect_subject_model(model: type[Model]) -> None:
 def _register_model(model: type[Model]) -> None:
     from .actors import _subject_registry
     from .mixins import RebacTrackedMixin
+    from .relation_loading import prepare_relation_descriptors
 
     if model._meta.abstract:
         return
+    prepare_relation_descriptors(model)
     # Owned classes connect in RebacModelBase after metadata is installed.
     if not issubclass(model, RebacTrackedMixin) and tracked_model(model):
         if model not in _tracked:

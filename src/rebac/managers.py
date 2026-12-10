@@ -212,7 +212,33 @@ def _emit_executed_bypasses(reasons: dict[tuple[_BypassEntry, str], None]) -> No
         _emit_embedded(entry, reason)
 
 
-class _BypassAuditCompilerMixin(ctes.CompilerMixin):
+class _RelatedSelectionCompiler(ctes.CompilerMixin):
+    """Keep unconstrained instance selections from testing hidden key existence."""
+
+    def get_related_selections(self, select: Any, *args: Any, **kwargs: Any) -> Any:
+        query = cast(Any, self).query
+        before = set(query.alias_map)
+        result = cast(Any, super()).get_related_selections(select, *args, **kwargs)
+        if isinstance(query, _RebacQuery):
+            for alias, join in tuple(query.alias_map.items()):
+                field = getattr(join, "join_field", None)
+                field = getattr(field, "field", field)
+                if (
+                    alias not in before
+                    and getattr(join, "join_type", None) == "INNER JOIN"
+                    and isinstance(field, models.ForeignObject)
+                    and not getattr(field, "db_constraint", False)
+                ):
+                    query.alias_map[alias] = cast(Any, join).promote()
+                    query.promote_joins(
+                        child
+                        for child, nested in query.alias_map.items()
+                        if getattr(nested, "parent_alias", None) == alias
+                    )
+        return result
+
+
+class _BypassAuditCompilerMixin(_RelatedSelectionCompiler):
     """Audit execution outside the statement collector and CTE renderer."""
 
     _jit_mixin_prefix = "RebacAudit"
@@ -721,7 +747,7 @@ def _hidden_from(
     )
 
 
-class _FieldInspectionCompiler(ctes.CompilerMixin):
+class _FieldInspectionCompiler(_RelatedSelectionCompiler):
     """Resolve clauses with Django's compiler, without producing any SQL.
 
     Field guards inspect a copy stripped of the permission predicate. Such
@@ -741,9 +767,9 @@ class _FieldInspectionCompiler(ctes.CompilerMixin):
 def _remaining_join_reads(query: Query) -> Iterable[Col]:
     """Live FROM joins that remove or multiply rows, even without a selected value.
 
-    A to-one LEFT JOIN or non-null INNER JOIN used only to load an instance
+    A to-one LEFT JOIN or constrained non-null INNER JOIN used to load an instance
     preserves its root's cardinality; its keys belong to the projection.
-    Nullable INNER joins and multi-valued paths affect every consumer.
+    Nullable or unconstrained INNER joins and multi-valued paths affect every consumer.
     A target pk is only an alias reference here: the column walker attributes
     the actual compared keys and extra restrictions of that path.
     """
@@ -753,8 +779,10 @@ def _remaining_join_reads(query: Query) -> Iterable[Col]:
         pairs = getattr(join, "join_fields", ())
         if not pairs:
             continue
-        affects_rows = getattr(join, "join_type", None) == "INNER JOIN" and bool(
-            getattr(join, "nullable", True)
+        relation = getattr(join, "join_field", None)
+        forward = getattr(relation, "field", relation)
+        affects_rows = getattr(join, "join_type", None) == "INNER JOIN" and (
+            getattr(join, "nullable", True) or not getattr(forward, "db_constraint", False)
         )
         current = join
         while getattr(current, "parent_alias", None) is not None:
@@ -1898,7 +1926,8 @@ class RebacQuerySet(models.QuerySet[_M]):
         the row reads it everywhere and is not refused.
         """
         alias = using or self.db
-        for nested in _nested_queries(self.query if query is None else query):
+        query = self.query if query is None else query
+        for nested in _nested_queries(query):
             # One decided for another decision than the statement makes is checked
             # where the statement compiles, once decided again there.
             if not (isinstance(nested, _RebacQuery) and nested._decided_elsewhere(using=alias)):
@@ -1907,7 +1936,6 @@ class RebacQuerySet(models.QuerySet[_M]):
             return
         if runtime_field_deny_mode(self._effective_field_mode()) == "allow":
             return
-        query = self.query if query is None else query
         if query.model is None:
             return
         expressions, literal = _clause_expressions(
@@ -2114,7 +2142,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         # The context is not kept past the first rows: nothing after them compiles.
         del called
         while chunk:
-            self._stamp(chunk, actor, sudo)
+            self._stamp(chunk, actor, sudo, related)
             native = cast(Any, self)
             if native._prefetch_related_lookups:
                 models.prefetch_related_objects(chunk, *native._prefetch_related_lookups)
@@ -2126,7 +2154,13 @@ class RebacQuerySet(models.QuerySet[_M]):
             yield from chunk
             chunk = list(islice(rows, size))
 
-    def _stamp(self, rows: Iterable[Any], actor: SubjectRef | None, sudo: bool) -> None:
+    def _stamp(
+        self,
+        rows: Iterable[Any],
+        actor: SubjectRef | None,
+        sudo: bool,
+        related: tuple[SubjectRef | None, bool] | None = None,
+    ) -> None:
         """Pin the queryset's actor on its materialised rows.
 
         With nothing enforced the rows are still stamped with their reader: code
@@ -2136,12 +2170,16 @@ class RebacQuerySet(models.QuerySet[_M]):
         if not _enforcing() and not self.is_sudo():
             # resolve() kept the reader, including an iterator's call-time actor.
             sudo = False
-        if actor is None or sudo:
-            return
         for inst in rows:
             if isinstance(inst, models.Model):
-                inst._rebac_actor = actor  # type: ignore[attr-defined]
-                inst._rebac_field_deny = self._rebac_field_deny  # type: ignore[attr-defined]
+                inst._rebac_loaded_bypassed = sudo  # type: ignore[attr-defined]
+                if actor is not None and not sudo:
+                    inst._rebac_actor = actor  # type: ignore[attr-defined]
+                    inst._rebac_field_deny = self._rebac_field_deny  # type: ignore[attr-defined]
+        if self.query.select_related or self._rebac_select_related_guards:
+            self._guard_selected_related_reads(
+                rows, related, root_scope=(actor, sudo), stamp_only=True
+            )
 
     def _selected_related_scope(self) -> tuple[SubjectRef | None, bool]:
         if self._rebac_select_related_guards:
@@ -2157,6 +2195,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         scope: tuple[SubjectRef | None, bool] | None = None,
         *,
         root_scope: tuple[SubjectRef | None, bool] | None = None,
+        stamp_only: bool = False,
     ) -> None:
         """Finish native and guarded paths under their separately captured decisions."""
         from .relation_loading import (
@@ -2182,19 +2221,6 @@ class RebacQuerySet(models.QuerySet[_M]):
             name: relation.relation_name
             for name, relation in cast(Any, self.query)._filtered_relations.items()
         }
-        if not _enforcing():
-            # Nothing to guard; the joined rows are stamped with their reader as the root's are.
-            reader = None if self.is_sudo() else actor
-            if reader is not None:
-                stamp_selected_related_instances(
-                    rows,
-                    root_model=self.model,
-                    paths=self._rebac_select_related_guards,
-                    actor=reader,
-                    mode=self._effective_field_mode(),
-                    aliases=aliases,
-                )
-            return
         paths = selected_related_paths(self.model, self.query.select_related, aliases=aliases)
         guarded = tuple(
             path
@@ -2205,9 +2231,23 @@ class RebacQuerySet(models.QuerySet[_M]):
             )
         )
         native = tuple(path for path in paths if path not in guarded)
+        if stamp_only or not _enforcing():
+            for selected, reader, elevated, pin in (
+                (native, root_actor, root_bypass, False),
+                (guarded, actor, bypass, True),
+            ):
+                stamp_selected_related_instances(
+                    rows,
+                    root_model=self.model,
+                    paths=selected,
+                    actor=reader,
+                    mode=self._effective_field_mode(),
+                    aliases=aliases,
+                    pin=pin,
+                    bypass=elevated and (_enforcing() or self.is_sudo()),
+                )
+            return
         if (root_actor, root_bypass) == (actor, bypass):
-            # Keep one field-visibility batch per model when both paths make
-            # the same decision, as they do on an ordinary actor read.
             native, guarded = paths, ()
         for selected, reader, elevated in (
             (native, root_actor, root_bypass),
@@ -2311,7 +2351,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         async def finish(rows: list[Any]) -> None:
             # Stamped before their prefetches: a related manager reads the
             # pinned root actor, as in _fetch_all and iterator().
-            self._stamp(rows, actor, sudo)
+            self._stamp(rows, actor, sudo, related)
             if lookups:
                 await models.aprefetch_related_objects(rows, *lookups)
             if redact:
@@ -2447,6 +2487,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         obj._rebac_sudo_reason = None  # type: ignore[attr-defined]
         with insertion_scope(obj, actor, unscoped):
             obj.save(force_insert=True, using=self.db)
+        obj._rebac_loaded_bypassed = unscoped and (_enforcing() or self.is_sudo())  # type: ignore[attr-defined]
         return obj
 
     def get_or_create(
@@ -2578,8 +2619,9 @@ class RebacQuerySet(models.QuerySet[_M]):
         )
         for lineage in lineages:
             lineage.validate_written([row.pk for row in rows if row.pk is not None], using=self.db)
-        if actor is not None and not unscoped:
-            for row in rows:
+        for row in rows:
+            row._rebac_loaded_bypassed = unscoped and (_enforcing() or self.is_sudo())  # type: ignore[attr-defined]
+            if actor is not None and not unscoped:
                 row._rebac_actor = actor  # type: ignore[attr-defined]
                 row._rebac_sudo_reason = None  # type: ignore[attr-defined]
         return rows

@@ -25,6 +25,7 @@ from django.db.models import (
     Subquery,
     Value,
 )
+from django.db.models.functions import Coalesce
 from django.db.models.sql.constants import LOUTER
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import RemovedInDjango2028Warning
@@ -49,12 +50,15 @@ from rebac.field_visibility import omitted_fields, redacted_fields
 from rebac.models import SchemaDefinition, SchemaPermission
 from rebac.testing import install_schema
 from spec.app.models import (
+    CodedFolder,
+    CodeRef,
     Doc,
     FieldCollection,
     FieldLink,
     Folder,
     FolderProfile,
     GenericEdge,
+    LooseRef,
     WriteAttachment,
     WriteShelf,
 )
@@ -1824,3 +1828,156 @@ def test_async_iteration_validates_revision_once(stored_query_world, settings):
         found = async_to_sync(collect)()
     assert {str(pk) for pk in found} == expected
     assert revision_reads(captured) == 1
+
+
+@pytest.fixture
+def unconstrained_world():
+
+    schema = """
+definition auth/user {}
+definition spec/folder { permission read = authenticated }
+definition spec/codedfolder { permission read = authenticated }
+definition spec/coderef {
+    relation reader: auth/user
+    permission read = authenticated
+    permission read__code = reader
+}
+definition spec/looseref {
+    relation reader: auth/user
+    permission read = authenticated
+    permission read__folder = reader
+}
+"""
+    with security_world(schema):
+        with system_context(reason="unconstrained relation fixture"):
+            Folder.objects.create(pk=1)
+            CodedFolder.objects.create(pk=1, code="present")
+            CodeRef.objects.create(pk=1, code="present")
+            CodeRef.objects.create(pk=2, code="missing")
+            LooseRef.objects.create(pk=1, folder_id=1)
+            LooseRef.objects.create(pk=2, folder_id=999)
+        write_relationships(
+            [
+                RelationshipTuple(ObjectRef(resource_type, "1"), "reader", ACTOR)
+                for resource_type in ("spec/coderef", "spec/looseref")
+            ]
+        )
+        yield schema
+
+
+@pytest.mark.contract("ENF.unconstrained-to-one", "ENF.field-clause-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("kind", ["foreign-object", "foreign-key"])
+@pytest.mark.parametrize("consumer", ["count", "exists", "list", "select-related"])
+def test_unconstrained_to_one_cannot_test_hidden_keys(
+    unconstrained_world, settings, mode, kind, consumer, django_assert_num_queries
+):
+
+    settings.REBAC_FIELD_READ_MODE = mode
+    model, relation, field = (
+        (CodeRef, "coded", "code") if kind == "foreign-object" else (LooseRef, "folder", "folder")
+    )
+    for matched in (False, True):
+        with system_context(reason="move hidden unconstrained key"):
+            model.objects.filter(pk=2).update(
+                **(
+                    {"code": "present" if matched else "missing"}
+                    if kind == "foreign-object"
+                    else {"folder_id": 1 if matched else 999}
+                )
+            )
+        base = model.objects.with_actor(ACTOR).order_by("pk")
+        selected = base.select_related(relation)
+        assert selected.count() == 2
+        assert selected.filter(pk=2).exists()
+        if consumer == "select-related":
+            for loader in ("select_related", "rebac_select_related"):
+                rows = list(getattr(base, loader)(relation))
+                assert [row.pk for row in rows] == [1, 2]
+                with django_assert_num_queries(0):
+                    assert getattr(rows[0], relation).pk == 1
+                    assert (
+                        getattr(rows[1], "code" if kind == "foreign-object" else "folder_id")
+                        is None
+                    )
+                    assert getattr(rows[1], relation, None) is None
+                    assert field in redacted_fields(rows[1])
+                    assert (field in omitted_fields(rows[1])) == (mode == "omit")
+        else:
+            # Keep an unconstrained INNER join live after its alias is masked.
+            aliased = base.alias(unused=F(f"{relation}__parent"))
+            with pytest.raises(PermissionDenied):
+                consume_review_rows(aliased, consumer)
+
+
+@pytest.mark.contract("ENF.unconstrained-to-one", "ENF.refresh-keeps-redaction")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_foreign_object_hidden_cache_and_refresh(
+    unconstrained_world, settings, mode, django_assert_num_queries
+):
+
+    settings.REBAC_FIELD_READ_MODE = mode
+    with system_context(reason="match the hidden virtual key"):
+        CodeRef.objects.filter(pk=2).update(code="present")
+    root = CodeRef.objects.with_actor(ACTOR).select_related("coded").get(pk=2)
+    with django_assert_num_queries(0):
+        assert root.code is None
+        assert getattr(root, "coded", None) is None
+        assert root._state.fields_cache.get("coded") is None
+    root.refresh_from_db(from_queryset=CodeRef._base_manager.select_related("coded"))
+    with django_assert_num_queries(0):
+        assert root.code is None
+        assert getattr(root, "coded", None) is None
+        assert root._state.fields_cache.get("coded") is None
+
+
+@pytest.mark.contract("ENF.unconstrained-to-one", "SURF.evaluation-forms")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise", "allow"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_relation_review_selection_keeps_shared_join(unconstrained_world, settings, mode, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    install_schema(unconstrained_world.replace("permission read__folder = reader", ""))
+    rows = (
+        LooseRef.objects.with_actor(ACTOR)
+        .annotate(p=Coalesce("folder__parent_id", Value(0)))
+        .filter(p=0)
+        .order_by("pk")
+    )
+    assert rows.count() == 1
+    assert [row.pk for row in consume_review_rows(rows, consumer)] == [1]
+    selected = rows.select_related("folder")
+    assert selected.count() == 1
+    assert [row.pk for row in consume_review_rows(selected, consumer)] == [1]
+    assert len(selected) == selected.count() == 1
+    assert [row.pk for row in selected.sudo(reason="shared join control")] == [1]
+
+
+@pytest.mark.contract("ENF.unconstrained-to-one", "SURF.evaluation-forms")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise", "allow"])
+@pytest.mark.parametrize("kind", ["foreign-object", "foreign-key"])
+def test_relation_review_selection_membership_and_clones(unconstrained_world, settings, mode, kind):
+    settings.REBAC_FIELD_READ_MODE = mode
+    model, relation = (CodeRef, "coded") if kind == "foreign-object" else (LooseRef, "folder")
+    original = model.objects.with_actor(ACTOR).select_related(relation).order_by("pk")
+    variants = [
+        original,
+        model.objects.sudo(reason="fresh bypass").select_related(relation).order_by("pk"),
+        model.objects.with_actor(ACTOR)
+        .on_field_deny("allow")
+        .select_related(relation)
+        .order_by("pk"),
+    ]
+    for rows in variants:
+        assert rows.count() == 2
+        assert [row.pk for row in rows] == [1, 2]
+    for clone in (
+        original.sudo(reason="clone after evaluation"),
+        original.on_field_deny("allow"),
+        original.system_context(reason="system clone"),
+        original.all(),
+    ):
+        assert clone.count() == 2
+        assert [row.pk for row in clone] == [1, 2]
+    with system_context(reason="ambient fresh selection"):
+        fresh = model.objects.select_related(relation).order_by("pk")
+        assert fresh.count() == len(fresh) == 2
