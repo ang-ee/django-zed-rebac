@@ -1390,6 +1390,25 @@ Retry exhaustion uses one uncached load checked against the revision before
 and after; a changing fallback fails closed.
 Within a scope, repeated pinned schema reads and eligible evaluator-cache hits
 issue no queries. There is no revision SELECT on each cache lookup.
+SQL compiler creation and its first render are one operation too: lazy scope
+preparation and render-time field guards share the validated snapshot. A bare
+compiler keeps that operation's pin locally until its first render finishes
+(including a failed render), without leaving an ambient operation open between
+the calls. An enclosing operation takes precedence; later renders open a new
+operation. With a warm schema, a bare lazy compile reads the revision once.
+It must validate even without execution: callers can execute the returned SQL
+directly. The policy validated at creation determines the row predicate and,
+absent local invalidation or an enclosing operation with a newer snapshot,
+the first render's field guards. A publication in another process between creation and
+render is detected by the statement's revision fence: it returns no rows under
+the old policy. Detecting that publication before rendering would require a
+second revision read, including when the revision has not changed. A fresh
+compile validates again; a later render that prepares nested scopes also reads
+the revision again, without reusing the first render's pin.
+The compiler holds pending scope state, not an instance-bound rendering method:
+compiler extensions added after creation still participate in method resolution.
+Cold loads retain the before/after validation described above. Compilation never
+removes the policy fence or permits an unscoped statement.
 A Django queryset materialization (`_fetch_all()`, `iterator()`) is one operation: its projected-field guards,
 statement compilation and nested prefetches share the validated snapshot;
 `aiterator()` validates per statement, as an async generator has no single
@@ -4871,6 +4890,18 @@ existence test and a delete drop it, an update keeps an explicit ordering
 (MySQL emits it), a count and an aggregate keep it on a sliced or
 `distinct(*fields)` query only, and a grouped query drops a model's default
 ordering. `order_by()` with no arguments clears a default ordering.
+
+The guard's ordering inspection resolves expressions on a copy without
+preparing another permission scope or actor grant profile. Its compiler uses
+Django's ordering rules but refuses SQL compilation, rendering and execution.
+Compilers that produce a statement retain the scope-or-refuse rule above.
+
+A CTE join's condition is one of the clauses the guard reads, like `where`:
+a gated column in `cte.join(rows, ..., field=value)`, on the joined model or
+across a relation, is refused as `filter(field=value)` is, in every consumer.
+The join contributes no Django model fields to the guard's recognition of
+ORM-generated prefetch keys. Its body still owns its actor scope and field-read
+guards when that body compiles; joining it does not exempt a gated projection.
 
 A queryset used as a subquery (`Subquery()`, `Exists()`, a lookup such as
 `pk__in=queryset`) is checked for what it selects, filters, groups and orders

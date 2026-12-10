@@ -23,7 +23,7 @@ from contextvars import Context, ContextVar, copy_context
 from enum import Enum, auto
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Self, TypeVar, cast, overload
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldDoesNotExist
@@ -61,7 +61,7 @@ from .field_visibility import (
     warn_raise_mode_degrades,
 )
 from .resources import model_resource_type
-from .schema.cache import schema_operation
+from .schema.cache import SchemaScope, operation_scope, schema_compilation, schema_operation
 from .types import FieldDenyMode, ObjectRef, SubjectRef
 
 _M = TypeVar("_M", bound=models.Model)
@@ -218,8 +218,17 @@ class _BypassAuditCompilerMixin(ctes.CompilerMixin):
     _jit_mixin_prefix = "RebacAudit"
     _rebac_audit_top_level: bool
     _rebac_audit_rendered_sql: bool
+    _rebac_schema_pending: SchemaScope | None = None
 
     def as_sql(self, *args: Any, **kwargs: Any) -> Any:
+        # Consume creation's pin through the native MRO, so compiler mixins
+        # installed after get_compiler() retain their own as_sql entry point.
+        # Only this render can use the pending pin, even if rendering fails.
+        scope, self._rebac_schema_pending = self._rebac_schema_pending, None
+        scope_token = None
+        if operation_scope.get() is None:
+            scope = scope or SchemaScope()
+            scope_token = operation_scope.set(scope)
         compiler = cast(Any, self)
         compile_only = self._rebac_audit_top_level and _executing_bypass_audits.get() is None
         marker = _executing_bypass_audits.set(_CompileOnly.ACTIVE) if compile_only else None
@@ -240,6 +249,10 @@ class _BypassAuditCompilerMixin(ctes.CompilerMixin):
         finally:
             if marker is not None:
                 _executing_bypass_audits.reset(marker)
+            if scope is not None:
+                scope.clear()
+            if scope_token is not None:
+                operation_scope.reset(scope_token)
 
     def execute_sql(self, *args: Any, **kwargs: Any) -> Any:
         self._rebac_audit_rendered_sql = False
@@ -367,6 +380,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
             and not _is_sudo_ambient()
         )
 
+    @schema_compilation
     def get_compiler(self, *args: Any, **kwargs: Any) -> Any:
         # QuerySet.query is also consumed without resolve_expression(): CTE
         # bodies, a plain queryset's set operands, and direct SQL compilation.
@@ -380,6 +394,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
             return super(_RebacQuery, prepared).get_compiler(*args, **kwargs)
         return super().get_compiler(*args, **kwargs)
 
+    @schema_operation
     def as_sql(self, compiler: Any, connection: Any) -> Any:
         if self._decided_elsewhere(using=connection.alias):
             # Resolved again into the statement being compiled, as Django resolves
@@ -633,8 +648,8 @@ def _clause_expressions(
     """What a query filters, groups, orders and deduplicates on, as Django compiles it.
 
     For the query and every operand of its set combinations: the ``where``
-    clause with the conditions of the filtered relations it joins, the
-    explicit ``GROUP BY``, the ``distinct(*fields)`` columns and the ordering,
+    clause with the conditions of the filtered relations and CTE joins it
+    joins, the explicit ``GROUP BY``, the ``distinct(*fields)`` columns and the ordering,
     all without the library's own scope.  ``clears_ordering`` is how the
     operation treats the query's ordering, as ``Query.clear_ordering(force=)``:
     ``True`` drops it (an existence test, a write), ``False`` keeps it only on
@@ -660,6 +675,11 @@ def _clause_expressions(
             )
             if condition is not None:
                 expressions.append(condition)
+            # A django-cte join carries its own condition, resolved like a
+            # where clause: it filters on the joined model's columns as well.
+            on_clause = getattr(join, "on_clause", None)
+            if on_clause is not None:
+                expressions.append(on_clause)
         resolving = part.clone()
         expressions.extend(resolving.resolve_ref(name) for name in part.distinct_fields)
     return expressions, any(_has_opaque_write_expression(e) for e in expressions)
@@ -691,6 +711,23 @@ def _hidden_from(
     )
 
 
+class _FieldInspectionCompiler(ctes.CompilerMixin):
+    """Resolve clauses with Django's compiler, without producing any SQL.
+
+    Field guards inspect a copy stripped of the permission predicate. Such
+    a copy must neither prepare that predicate again nor become a way to
+    render or execute an unscoped statement.
+    """
+
+    _jit_mixin_prefix = "RebacFieldInspection"
+
+    def as_sql(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise PermissionDenied("A field-guard inspection compiler cannot produce or execute SQL.")
+
+    execute_sql = as_sql
+    compile = as_sql
+
+
 def _compiled_ordering(query: Query, using: str) -> list[Any]:
     """The ordering Django's compiler emits for a query.
 
@@ -700,7 +737,12 @@ def _compiled_ordering(query: Query, using: str) -> list[Any]:
     terms are resolved as ``SQLCompiler.get_order_by`` resolves them, without
     compiling them: a subquery may still refer to its outer query.
     """
-    compiler = query.clone().get_compiler(using)
+    connection = connections[using]
+    # Construct the vendor's compiler directly for expression inspection,
+    # rather than asking the stripped query's execution owner to scope it.
+    # The outer mixin refuses every SQL-producing entry point before use.
+    compiler = connection.ops.compiler(query.compiler)(query.clone(), connection, using)
+    compiler = ctes.outer_compiler_mixin(compiler, _FieldInspectionCompiler, root=False)
     ordering = [
         expression.resolve_expression(compiler.query, allow_joins=True, reuse=None)
         for expression, _ in compiler._order_by_pairs()
@@ -829,7 +871,9 @@ def _hand_written_selection(query: Query, using: str) -> bool:
         relation: Any = getattr(join, "join_field", None)
         if relation is None or join.table_alias != join.table_name:
             continue
-        for model in (relation.related_model, relation.model):
+        # CTE join metadata has no Django model. Its body owns its field
+        # guards when compiled, and contributes no ORM prefetch-key columns.
+        for model in (getattr(relation, "related_model", None), getattr(relation, "model", None)):
             if not isinstance(model, type) or not issubclass(model, models.Model):
                 continue
             if model._meta.db_table != join.table_name:
@@ -1079,6 +1123,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             resolved._rebac_pending_bypass_audit = pending
         return resolved
 
+    @schema_operation
     def explain(self, *, format: str | None = None, **options: Any) -> str:
         scoped = self._clone()
         reading = scoped._reading(scoped._apply_scope_in_place())
@@ -2046,6 +2091,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         field_mode = self._effective_field_mode()
         generator: Iterator[Any] = iter(())
 
+        @schema_operation
         def first_slice() -> tuple[bool, list[Any]]:
             # Everything up to the first rows is decided where aiterator() was
             # called, as iterator() decides it at its call: the scope, the audit,
@@ -2100,6 +2146,7 @@ class RebacQuerySet(models.QuerySet[_M]):
 
     # ----- Counts / existence respect scope too -----
 
+    @schema_operation
     def count(self) -> int:
         if self._result_cache is not None:
             return len(self._result_cache)
@@ -2109,6 +2156,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         reading._guard_counted_reads(*self.effective_actor(strict=True), clears_ordering=False)
         return super(RebacQuerySet, reading).count()
 
+    @schema_operation
     def exists(self) -> bool:
         if self._result_cache is not None:
             return bool(self._result_cache)
@@ -2128,6 +2176,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         else:
             self._guard_clause_field_reads(actor, sudo, clears_ordering=clears_ordering)
 
+    @schema_operation
     def aggregate(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Aggregate over the actor's scope, not the whole table.
 
