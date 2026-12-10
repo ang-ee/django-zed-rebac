@@ -30,6 +30,7 @@ from django.db import connections, models
 from django.db.models import Exists, Expression, F, OuterRef, Q, QuerySet, Value
 from django.db.models.expressions import BaseExpression, Col
 from django.db.models.fields.related_lookups import RelatedExact, RelatedIn
+from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact, In, IntegerFieldExact, IsNull, LessThan
 from django_cte import CTE, with_cte
 
@@ -103,6 +104,8 @@ class At:
     key: models.Field[Any, Any] | None
     row: bool
     candidates: bool = False
+    # A unique model row bounded by the selecting statement, on PostgreSQL.
+    restricted: bool = False
 
 
 class CaveatVerdicts(Protocol):
@@ -2074,7 +2077,11 @@ class Compiler:
             rows = (
                 model._base_manager.using(self.using)
                 .filter(**{identity: OuterRef(identity)})
-                .filter(positive)
+                .filter(
+                    Q(Coalesce(positive, False, output_field=models.BooleanField()))
+                    if at.restricted
+                    else positive
+                )
             )
         else:
             from ..models.generation import SchemaGeneration
@@ -2092,7 +2099,7 @@ class Compiler:
         if len(kept) == 1:
             return kept[0]
         model = model_for_resource_type(at.resource_type)
-        if not at.row or model is None:
+        if not at.row or model is None or at.restricted:
             return _or(*kept)
         identity = resource_id_attr(model)
         source = model._base_manager.using(self.using)
@@ -2304,7 +2311,11 @@ class Compiler:
         # only a single-valued lookup may be inlined into the caller's filter.
         if at.row and resolved.single_valued:
             return source_q
-        rows = resolved.source_model._base_manager.using(self.using).filter(source_q)
+        rows = resolved.source_model._base_manager.using(self.using).filter(
+            Q(Coalesce(source_q, False, output_field=models.BooleanField()))
+            if at.restricted
+            else source_q
+        )
         return self._model_membership(at, rows, resolved.source_model, resolved.source_id_attr)
 
     def _lineage_relation(
@@ -2808,6 +2819,11 @@ class Compiler:
             return self._in(converted, native)
         _, canonical = model_identity_fields(model, identity)
         if at.key is canonical:
+            if at.restricted:
+                # The root row is already restricted. Keep multi-valued arms
+                # separate, but probe this source identity instead of enumerating
+                # every readable source row before matching the candidate.
+                return Q(Exists(rows.filter(Exact(F(identity), _one_level_out(at.ref)))))
             return self._in(at.ref, native)
         bridge = model._base_manager.using(self.using).filter(
             **{f"{identity}__in": self._ids(native)}

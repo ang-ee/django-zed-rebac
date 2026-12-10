@@ -23,6 +23,7 @@ from django.db.models import Case, Count, Exists, Expression, F, Q, Subquery, Va
 from django.db.models.expressions import Col, ColPairs
 from django.db.models.fields.related_lookups import RelatedExact, RelatedIn, RelatedIsNull
 from django.db.models.fields.tuple_lookups import TupleIn
+from django.db.models.functions import Coalesce
 from django.db.models.lookups import (
     Exact,
     GreaterThanOrEqual,
@@ -104,6 +105,11 @@ _LIMIT = 512
 # The most literal identities a scoped read is bounded to; a longer list uses
 # the general scope (the size crossover, and the vendors' bind limits).
 _CANDIDATE_LIMIT = 256
+# Per-row probes have a different default-JIT crossover from identity slots.
+# Four leaves headroom for recursive field paths; parent lists bound fan-out
+# only indirectly, so retain the measured small-prefetch exception separately.
+_ROW_PROBE_LIMIT = 4
+_PARENT_PROBE_LIMIT = 8
 # Bound the literal content-type proof independently of candidate slot counts.
 _TYPE_LITERAL_LIMIT = 256
 # Items of a bulk check compiled together, and the SQL text one statement of
@@ -1788,6 +1794,7 @@ def _scope_statement(
     even_exclusion_facts: bool = False,
     writing: bool = False,
     generic_types: TypeChoices = (),
+    candidate_ref: Col | None = None,
 ) -> _Kept | bool:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -1812,9 +1819,20 @@ def _scope_statement(
     label = model._meta.label_lower
     fold = key if witness is False else None
     materialize = writing and not connections[operation.using].features.update_can_self_select
+    identity = resource_id_attr(model)
+    identity_field, _ = model_identity_fields(model, identity)
+    restricted = (
+        connections[operation.using].vendor == "postgresql"
+        and identity_field.unique
+        and not writing
+        and not in_model_write(operation.using)
+        and candidate_ref is not None
+    )
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         at = _model_at(model)
+        if restricted:
+            at = replace(at, restricted=True)
         point = PointRow(at.ref, (), generic_types) if generic_types else None
         compiler = operation.compiler(
             verdicts,
@@ -1834,23 +1852,43 @@ def _scope_statement(
         rows = model._base_manager.using(operation.using)
         if slots is not None:
             # A plain ``In``: a related identity's lookup would coerce the slots to ints.
-            identity = resource_id_attr(model)
             _field, scalar = model_identity_fields(model, identity)
             rows = rows.filter(
                 In(F(identity), [_Param(slot, scalar) for slot in _CANDIDATES[:slots]])
             )
         # The row predicate goes last: it holds the nested subqueries.
-        selected = (
-            rows.filter(Q(Exists(gate)) & predicate).order_by().values(resource_id_attr(model))
-        )
+        if candidate_ref is not None:
+            # Block semi-join pullup inside the indexed candidate probe. Target
+            # memberships stay uncorrelated and may be hashed once per statement.
+            predicate = Q(Coalesce(predicate, False, output_field=models.BooleanField()))
+        selected = rows.filter(Q(Exists(gate)) & predicate).order_by().values(identity)
         if carrying_aliases is not None:
             local = set(selected.query.alias_map)
             names = local | carrying_aliases
+            # change_aliases removes and appends each renamed FROM item. A
+            # candidate predicate can add joins, so rename its entire FROM
+            # sequence in Django's order to keep the base table before them.
+            renamed = (
+                list(selected.query.alias_map)
+                if candidate_ref is not None
+                else sorted(local & carrying_aliases)
+            )
             aliases: dict[str | None, str] = {
                 alias: safe_name(f"rebac_projected_resource_{index}", names)
-                for index, alias in enumerate(sorted(local & carrying_aliases))
+                for index, alias in enumerate(renamed)
             }
             selected.query.change_aliases(aliases)
+        if candidate_ref is not None:
+            # Add the external column after renaming the local aliases; otherwise
+            # a same-table scope would rename both sides into a tautology.
+            selected = (
+                selected.filter(Exact(F(identity), candidate_ref))
+                .annotate(_rebac_candidate_count=Count("*"))
+                .values("_rebac_candidate_count")
+            )
+            # Grouping by the selected unique identity preserves row existence.
+            # The aggregate projection prevents PostgreSQL from replacing this
+            # correlated EXISTS with an AlternativeSubPlan over the whole model.
         if materialize:
             # MySQL must not merge the resource-table read into its UPDATE or
             # DELETE target. DISTINCT keeps this id set materialized, including
@@ -1864,7 +1902,21 @@ def _scope_statement(
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
-        + ((generic_types,) if generic_types else ()),
+        + (("restricted",) if restricted else ())
+        + ((generic_types,) if generic_types else ())
+        + (
+            (
+                (
+                    "candidate_row",
+                    candidate_ref.alias,
+                    candidate_ref.target.model._meta.label_lower,
+                    candidate_ref.target.name,
+                    tuple(sorted(carrying_aliases or ())),
+                ),
+            )
+            if candidate_ref is not None
+            else ()
+        ),
         verdicts,
         build,
         allow_keep=allow_keep,
@@ -2073,6 +2125,67 @@ class _Scope(Expression):
             if self.operation is None and not writing and not in_model_write(self.using)
             else ()
         )
+        candidate_ref = None
+        restricted_membership = False
+        identity_field, _ = model_identity_fields(self.model, resource_id_attr(self.model))
+        if (
+            connection.vendor == "postgresql"
+            and self.operation is None
+            and not writing
+            and not in_model_write(self.using)
+            and type(self.lhs) is Col
+            and self.lhs.target is identity_field
+            and identity_field.unique
+            and not identity_field.null
+            and self.lhs.alias in compiler.query.alias_map
+            and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
+        ):
+            # A restriction is only a reason to prefer an indexed candidate
+            # probe, never an authorization fact. Do not copy consumer filters
+            # or correlated values into a kept permission statement.
+            pending = [compiler.query.where]
+            while pending:
+                node = pending.pop()
+                if type(node) is WhereNode:
+                    if node.connector == "AND" and not node.negated:
+                        pending.extend(node.children)
+                elif (
+                    type(node) in (Exact, IntegerFieldExact, RelatedExact, In, RelatedIn)
+                    and type(node.lhs) is Col
+                    and node.lhs.alias == self.lhs.alias
+                ):
+                    restricted_membership = True
+                    rhs = node.rhs
+                    field = node.lhs.target
+                    unique = field.unique and not field.null
+                    if (
+                        type(node) in (Exact, IntegerFieldExact, RelatedExact)
+                        and (
+                            (unique and type(rhs) in (int, str))
+                            or (type(rhs) is Col and rhs.alias in compiler.query.external_aliases)
+                        )
+                    ) or (
+                        type(node) in (In, RelatedIn)
+                        and (type(rhs) is list or type(rhs) is tuple)
+                        and all(type(value) in (int, str) for value in rhs)
+                        and (
+                            (unique and len(rhs) <= _ROW_PROBE_LIMIT)
+                            or (
+                                type(node) is RelatedIn
+                                and not unique
+                                and isinstance(field, models.ForeignKey)
+                                and model_resource_type(field.related_model) is not None
+                                and len(rhs) <= _PARENT_PROBE_LIMIT
+                            )
+                        )
+                    ):
+                        candidate_ref = self.lhs
+                        break
+        carrying_aliases = (
+            set(compiler.query.alias_map) | set(compiler.query.external_aliases)
+            if candidate_ref is not None
+            else None
+        )
         compiled = _scope_statement(
             operation,
             self.model,
@@ -2085,25 +2198,33 @@ class _Scope(Expression):
             allow_keep=self.operation is None,
             writing=writing,
             generic_types=generic_types,
+            candidate_ref=candidate_ref,
+            carrying_aliases=carrying_aliases,
         )
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
             return "(1 = 0)", ()
         sql, params = compiled.render(operation.bound(compiled.params, candidates=identities or ()))
-        if compiled.every:
+        if compiled.every or candidate_ref is not None:
             return f"EXISTS {sql}", params
         lhs_sql, lhs_params = compiler.compile(self.lhs)
         membership = f"({lhs_sql} IN {sql})"
         if (
             connection.vendor == "postgresql"
             and compiler.query.subquery
-            and compiler.query.get_external_cols()
+            and (
+                compiler.query.get_external_cols()
+                or (restricted_membership and connection.pg_version >= 180000)
+            )
             and isinstance(self.lhs, Col)
             and not self.lhs.target.null
             and self.lhs.alias in compiler.query.alias_map
             and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
         ):
-            # Keep the scope set hashable inside a correlated consumer loop.
+            # PostgreSQL 18 can parameterize this nested set without an OuterRef.
+            # Earlier versions retain their measured cheaper base shape.
+            # Never wrap top-level scope membership: its
+            # semi-join must remain available when the set exceeds hash memory.
             # Only a non-NULL operand can keep its answer under COALESCE.
             membership = f"COALESCE({membership}, FALSE)"
         return membership, (*lhs_params, *params)

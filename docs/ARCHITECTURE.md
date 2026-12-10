@@ -2717,7 +2717,11 @@ bounds select the same objects.
 - **A disjunction over a row is one semi-join against a union of id sets.** Each arm is
   a queryset of the model's identities and the arms are united, so no `OR` is
   left above a subquery of the row's model. At an identity that is not a row
-  (a tuple column, a parameter) the arms are joined with `OR`.
+  (a tuple column, a parameter) the arms are joined with `OR`. PostgreSQL
+  restricted model candidates with a unique identity also keep `OR` on the
+  candidate row: enumerating the model in every union arm would discard the
+  candidate restriction. Arrow targets remain shared id sets; a multi-valued
+  source path checks the candidate's identity in its own `EXISTS`.
 - **A negated disjunction is a conjunction of `NOT EXISTS`**, one per arm
   or eligible direct-relation group.
   `NOT IN` is never emitted.
@@ -2733,21 +2737,45 @@ bounds select the same objects.
   id, a parameter bound to an `ObjectRef`'s id, which is never `None`, the test
   is decided while compiling and not sent: PostgreSQL cannot type a parameter
   tested for NULL under server-side binding.
-- **A scope in a correlated PostgreSQL consumer subquery keeps its set hashable.**
-  When Django reports referenced outer columns and the scope's operand is a
-  non-null column on a base table or inner join, its membership in the compiled
-  permission ids is wrapped in `COALESCE((ref IN (…)), FALSE)`. This prevents
-  semi-join pullup from repeatedly scanning an uncorrelated permission set inside
-  the consumer's loop. Hashing depends on the estimated set fitting
-  `work_mem × hash_mem_multiplier`; above that limit a plain SubPlan can rescan
-  the set and be worse than the semi-join, even in a correlated query.
-  Nullable operands, outer-joined columns and other expressions retain bare
-  membership, including SQL NULL under projection and negation. Uncorrelated
-  subqueries (including Django's count and prefetch inner queries), top-level
-  scopes, point and fixed-object statements, and other vendors retain their SQL.
-  The scope still pins its actor, bounds, candidates, policy fence and override
-  context. Its compiled permission body, conversion guards and CTE placement
-  are unchanged. An all-row scope still tests its policy fence with `EXISTS`.
+- **Small PostgreSQL scopes can check the candidate row by identity.** The
+  scoped identity must be non-null and unique, on a base table or inner join.
+  A mandatory integer/string equality or literal `IN` qualifies only on that
+  identity or another unique, non-null field of the same alias. The probe limit
+  is four literals, separate from the 256-identity slot limit: default-JIT
+  measurements of recursive field paths cross the JIT threshold at sixteen,
+  with eight already close to it. Larger identity lists keep the existing slot
+  shape, including its union of model ids. An equality to a column qualifies
+  only when its alias is in Django's `external_aliases`, not merely different
+  from the scoped alias. This keeps genuinely correlated child reads indexed.
+  One measured exception admits `RelatedIn` over at most eight parent ids for
+  a foreign key to a mapped resource. It bounds parents, not child fan-out;
+  ordinary nonunique literal filters, including content-type selectors, retain
+  the base shape. The exception wins with default JIT in both broad- and
+  selective-actor fixtures, although the broad child probe itself may use JIT.
+  The lookup is a planning hint, never a proof of permission. The probe checks
+  the same unique row, retaining the fence, bounds, actor, overrides and
+  generic-type proof. It keeps row disjunctions and separate multi-valued source
+  probes; arrow targets remain shared id sets. Django's
+  `Coalesce(predicate, False)` keeps target memberships from being pulled into
+  parameterized semi-joins inside candidate and exclusion probes. Grouping by
+  the unique candidate identity and projecting `Count("*")` preserves existence
+  and prevents an AlternativeSubPlan over the whole source model. No nested
+  target gains `MATERIALIZED`. The template key includes the carrying aliases
+  and candidate column; local aliases are renamed before adding that column.
+  No permission SQL is parsed or rewritten for this specialization.
+  **Top-level scope membership is never wrapped in COALESCE.** Its semi-join
+  can still spill or reorder when the readable set exceeds hash memory. A
+  correlated subquery, or on PostgreSQL 18+ a subquery with a mandatory
+  equality/IN restriction on the scoped alias, retains hashable
+  `COALESCE(ref IN ids, FALSE)` membership
+  when no candidate probe applies. The latter is needed for a repeated nested
+  scope that PostgreSQL 18 otherwise parameterizes despite having no OuterRef.
+  PostgreSQL 16 measurements favor its base semi-join; older versions retain it.
+  Hashing inside those subqueries still depends on the estimated set fitting
+  `work_mem × hash_mem_multiplier`; this does not change the top-level plan.
+  Nullable or nonunique identities, outer-joined columns, other expressions,
+  write owners and other vendors retain their existing paths. An all-row
+  permission still tests only its policy fence. SQLite SQL is unchanged.
 - **An arm over a multi-valued path is its own subquery.** A path or filter
   that crosses a reverse or many-to-many relation never shares its join with
   another arm. An arm over a single-valued path is inlined into the caller's

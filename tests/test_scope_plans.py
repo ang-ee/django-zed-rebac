@@ -15,8 +15,9 @@ from statistics import median
 from time import perf_counter
 
 import pytest
+from django.contrib.contenttypes.models import ContentType
 from django.db import OperationalError, connection, transaction
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, F, OuterRef, Subquery
 from django.utils import timezone
 
 from rebac import (
@@ -25,6 +26,7 @@ from rebac import (
     RelationshipTuple,
     SubjectRef,
     evaluator_scope,
+    system_context,
     to_object_ref,
 )
 from rebac.compile import ctes
@@ -38,7 +40,7 @@ from tests.scope_scale_limits import (
     assert_rescan_failure,
     known_limitation,
 )
-from tests.testapp.models import Folder, Post, ScopeMessage, ScopePart, ScopeThread
+from tests.testapp.models import Attachment, Folder, Post, ScopeMessage, ScopePart, ScopeThread
 
 pytestmark = pytest.mark.django_db
 ADMIN = SubjectRef.of("auth/user", "admin")
@@ -750,6 +752,253 @@ def _analyze():
                 SchemaGeneration,
             ):
                 cursor.execute(f"ANALYZE {connection.ops.quote_name(model._meta.db_table)}")
+
+
+def _scope_read_cost_fixture(messages=16_000, parts=112_000, *, sparse=False):
+    """Shared row unions, with a seven-row parent selection over a large child table."""
+    schema = """
+        definition auth/user {}
+        definition scope/thread {
+            relation first: auth/user // rebac:const={"target_id":"member","filters":{"label":"first"}}
+            relation second: auth/user // rebac:const={"target_id":"member","filters":{"label":"second"}}
+            permission read = first
+            permission inspect = second
+        }
+        definition scope/message {
+            relation thread: scope/thread // rebac:field=thread
+            permission read = (thread->read + thread->inspect)
+        }
+        definition scope/part {
+            relation message: scope/message // rebac:field=message
+            relation thread: scope/thread // rebac:field=message__thread
+            permission read = (message->read + thread->inspect)
+        }
+        definition blog/post { permission read = authenticated }
+        definition test/attachment {
+            relation parent: scope/message | blog/post // rebac:field={"path":"target","generic":true}
+            permission read = parent->read
+        }
+    """
+    if sparse:
+        schema = schema.replace(
+            "permission read = (thread->read + thread->inspect)",
+            "relation viewer: auth/user\n"
+            "permission read = ((thread->read + thread->inspect) + viewer)",
+        )
+    local = install_schema(schema)
+    ScopeThread._base_manager.bulk_create(
+        [ScopeThread(id=n, label="first" if n % 2 else "second") for n in range(1, messages + 1)],
+        batch_size=1000,
+    )
+    ScopeMessage._base_manager.bulk_create(
+        [ScopeMessage(id=n, thread_id=n) for n in range(1, messages + 1)], batch_size=1000
+    )
+    ScopePart._base_manager.bulk_create(
+        [
+            ScopePart(id=n, message_id=1 + (n - 1) % messages, fragment_id=n)
+            for n in range(1, parts + 1)
+        ],
+        batch_size=1000,
+    )
+    content_type = ContentType.objects.get_for_model(ScopeMessage)
+    ContentType.objects.get_for_model(Post)
+    # Match a broad installed-model catalogue. Analyze it explicitly: otherwise
+    # autovacuum can change the generic-arm estimate midway through paired runs.
+    ContentType.objects.bulk_create(
+        [
+            ContentType(app_label="scope_cost", model=f"unused{n}")
+            for n in range(max(0, 170 - ContentType.objects.count()))
+        ]
+    )
+    Attachment._base_manager.bulk_create(
+        [Attachment(id=n, content_type=content_type, object_id=n) for n in range(1, messages + 1)],
+        batch_size=1000,
+    )
+    if sparse:
+        local.write_relationships(
+            [
+                RelationshipTuple(
+                    ObjectRef("scope/message", str(n)), "viewer", SubjectRef.of("auth/user", "few")
+                )
+                for n in range(500, messages, 800)
+            ]
+        )
+    _analyze()
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(f"ANALYZE {connection.ops.quote_name(Attachment._meta.db_table)}")
+            cursor.execute(f"ANALYZE {connection.ops.quote_name(ContentType._meta.db_table)}")
+    return local
+
+
+def _scope_read_cost_queries():
+    """A repeated list/count scope, a selective child read and its correlated embedding."""
+    admitted = Attachment.objects.with_actor(MEMBER).filter(object_id__in=range(1, 2786))
+    root = Attachment.objects.with_actor(MEMBER).filter(pk__in=admitted.values("pk"))
+    children = ScopePart.objects.with_actor(MEMBER).filter(message_id__in=range(1, 8))
+    count = (
+        ScopePart.objects.with_actor(MEMBER)
+        .filter(message_id=OuterRef("pk"))
+        .order_by()
+        .values("message_id")
+        .annotate(total=Count("pk"))
+        .values("total")
+    )
+    return {
+        "root_list": root.order_by("pk").values("pk")[:50],
+        "root_count": root,
+        "prefetch": children.order_by("pk").values("pk"),
+        "nested_prefetch": ScopeMessage.objects.with_actor(MEMBER)
+        .filter(pk__in=range(1, 8))
+        .annotate(total=Subquery(count))
+        .order_by("pk")
+        .values("pk", "total"),
+    }
+
+
+@pytest.mark.scale
+def test_restricted_scope_read_cost(settings, tmp_path):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL candidate and shared-set plans")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "denormalized"
+    _scope_read_cost_fixture()
+    for name, rows in _scope_read_cost_queries().items():
+        # The count has the same admission predicate; explain its identity projection.
+        plan = json.loads(rows.explain(analyze=True, buffers=True, format="json"))[0]
+        (tmp_path / f"{name}.json").write_text(json.dumps(plan, indent=2) + "\n")
+        nodes = list(_nodes(plan["Plan"]))
+        scans = [node for node in nodes if node["Node Type"] == "CTE Scan"]
+        assert all(node["Actual Loops"] <= 1 for node in scans), scans
+        if name in {"prefetch", "nested_prefetch"}:
+            part_visits = sum(
+                (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+                for node in nodes
+                if node.get("Relation Name") == ScopePart._meta.db_table
+            )
+            assert part_visits < 1000, part_visits
+            probes = [
+                node
+                for node in nodes
+                if node.get("Relation Name") == ScopePart._meta.db_table
+                and node.get("Alias", "").startswith("rebac_projected_resource_")
+            ]
+            assert len(probes) == 1 and probes[0]["Actual Loops"] == 49, probes
+        if name == "root_count":
+            assert rows.count() == 2785
+        else:
+            found = list(rows)
+            assert len(found) == {"root_list": 50, "prefetch": 49, "nested_prefetch": 7}[name]
+            if name == "nested_prefetch":
+                assert all(row["total"] == 7 for row in found)
+
+
+@pytest.mark.scale
+def test_top_level_scope_above_hash_memory(settings, tmp_path):
+    """The base semi-join remains available when a readable set cannot be hashed."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL hash memory and semi-joins")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "denormalized"
+    _scope_read_cost_fixture()
+    rows = ScopePart.objects.with_actor(MEMBER).filter(message_id__in=range(1, 258))
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute("SET LOCAL work_mem = '64kB'")
+        cursor.execute("SET LOCAL jit = on")
+        cursor.execute("SET LOCAL statement_timeout = '10s'")
+        plan = json.loads(rows.explain(analyze=True, buffers=True, format="json"))[0]
+        (tmp_path / "above-hash-memory.json").write_text(json.dumps(plan, indent=2) + "\n")
+        nodes = list(_nodes(plan["Plan"]))
+        # The old wrapper produced Materialize SubPlan loops=1799. A top-level
+        # semi-join reads the set once, even if its hash/sort must spill.
+        assert not [
+            node
+            for node in nodes
+            if node.get("Parent Relationship") == "SubPlan" and node["Actual Loops"] > 1
+        ], nodes
+        assert any(node.get("Join Type") in {"Semi", "Inner"} for node in nodes)
+        assert rows.count() == 1799
+
+
+@pytest.mark.scale
+def test_scope_probe_trigger_and_default_jit(settings, tmp_path):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL bounded candidate probes")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "denormalized"
+    _scope_read_cost_fixture(sparse=True)
+    content_type = ContentType.objects.get_for_model(ScopeMessage)
+    for actor in (MEMBER, SubjectRef.of("auth/user", "few")):
+        attachments = Attachment.objects.with_actor(actor)
+        messages = ScopeMessage.objects.with_actor(actor)
+        parts = ScopePart.objects.with_actor(actor)
+        ordinary = (
+            attachments.filter(label=""),
+            attachments.filter(content_type_id=content_type.pk),
+            attachments.filter(content_type_id__in=[content_type.pk]),
+            attachments.filter(object_id=F("pk")),
+            parts.filter(fragment_id=F("message__thread_id")),
+            parts.filter(fragment_id__in=range(1, 5)),
+            parts.filter(message_id__in=range(1, 10)),
+            messages.filter(pk__in=range(1, 6)),
+            messages.filter(pk__in=range(1, 257)),
+        )
+        for rows in ordinary:
+            sql, _params = rows.scoped().query.sql_with_params()
+            assert "rebac_projected_resource_" not in sql, sql
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("SET LOCAL jit = on")
+            selected = messages.filter(pk__in=range(1, 5))
+            sql, _params = selected.scoped().query.sql_with_params()
+            assert "rebac_projected_resource_" in sql
+            plan = json.loads(selected.explain(analyze=True, buffers=True, format="json"))[0]
+            (tmp_path / f"identity-limit-{actor.subject_id}.json").write_text(
+                json.dumps(plan, indent=2) + "\n"
+            )
+            assert "JIT" not in plan, plan.get("JIT")
+            assert selected.count() == (4 if actor == MEMBER else 0)
+
+
+@pytest.mark.scale
+def test_recursive_scope_probe_default_jit_limit(settings, tmp_path):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL recursive candidate cost")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "denormalized"
+    local = install_schema("""
+        definition auth/user {}
+        definition blog/folder {
+            relation viewer: auth/user
+            relation grand: blog/folder // rebac:field=parent__parent
+            permission read = (viewer + grand->read)
+        }
+    """)
+    folders = [
+        Folder(id=n, name="f", parent_id=None if (n - 1) % 10 == 0 else n - 1)
+        for n in range(1, 20_001)
+    ]
+    with system_context(reason="recursive scope cost fixture"):
+        Folder._base_manager.bulk_create([row for row in folders if row.parent_id is None])
+        Folder._base_manager.bulk_create([row for row in folders if row.parent_id is not None])
+        local.write_relationships(
+            [
+                RelationshipTuple(ObjectRef("blog/folder", str(n)), "viewer", MEMBER)
+                for n in range(1, 20_001, 50)
+            ]
+        )
+    _analyze()
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute(f"ANALYZE {connection.ops.quote_name(Folder._meta.db_table)}")
+        cursor.execute("SET LOCAL jit = on")
+        rows = Folder.objects.with_actor(MEMBER)
+        for name, selected, probe in (
+            ("limit", rows.filter(pk__in=range(1, 5)), True),
+            ("above", rows.filter(pk__in=range(1, 6)), False),
+            ("256", rows.filter(pk__in=range(1, 257)), False),
+            ("name", rows.filter(name="f"), False),
+            ("boolean", rows.filter(is_active=True), False),
+        ):
+            sql, _params = selected.scoped().query.sql_with_params()
+            assert ("rebac_projected_resource_" in sql) is probe
+            plan = json.loads(selected.explain(analyze=True, buffers=True, format="json"))[0]
+            (tmp_path / f"recursive-{name}.json").write_text(json.dumps(plan, indent=2) + "\n")
+            assert "JIT" not in plan, plan.get("JIT")
 
 
 @pytest.mark.parametrize("storage", ["denormalized", "registry"])
