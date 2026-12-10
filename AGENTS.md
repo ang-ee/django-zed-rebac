@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E030`, `rebac.W001` … `rebac.W021` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E033`, `rebac.W001` … `rebac.W024` (with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -218,6 +218,17 @@ because `env` propagates through every traversal. We don't:
   FK accessor / reverse-FK manager / M2M / chained queryset on it re-resolves
   the actor against the carrying scope (`current_actor()` or the queryset's
   pinned actor) — it does NOT inherit the sudo flag.
+- Native FK, one-to-one and GenericForeignKey loads carry a traversal-only
+  reader, separate from the write/check pin. Plain selected and native-loaded
+  instances retain 0.50.2 write/check and related-manager actor resolution;
+  guarded `rebac_select_related()` paths keep their actor pin. Actorless
+  instances use ambient relation scope. Rows loaded by sudo/system querysets
+  carry a separate read-bypass marker, so their native traversal stays
+  bypassed under an ambient actor. Serialization strips both markers.
+- A native reached instance never writes an unassigned redacted placeholder.
+  Explicit assignments, including `None`, go through the ordinary write gates
+  and are never silently removed from a save. Root-row redacted-save behavior
+  is unchanged. `rebac.E033` detects replaced eligible relation descriptors.
 - An ambient `with sudo(reason="..."):` block covers related rows when no
   actor is pinned. Outside that block, the inner queryset must call
   `.sudo(reason="...")` for its own bypass. With master and bypass auditing on, the audit

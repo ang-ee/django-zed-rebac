@@ -2284,7 +2284,7 @@ notes = "LIMIT, narrowed in 0.42.0: owner-collected and third-party deletes now 
 # --- relation loading ----------------------------------------------------------------
 
 [ENF.select-related-guard]
-statement = "rebac_select_related() raises PermissionDenied when the actor cannot read a joined REBAC-bound row, before the object can serialize."
+statement = "rebac_select_related() raises PermissionDenied when the actor cannot read a joined REBAC-bound row, before the object can serialize. Admission uses the evaluator's bounded per-id held decisions, sharing eligible answers across siblings, nested prefetches and later reads in that scope, batching only undecided ids and stamping every copy. Outside a scope, in uncovered transactions, for live-backed types, expiring relations or schemas with caveats, each guard decides afresh. Library writes invalidate reuse. Bypass and relation-actor rules are unchanged."
 source = "docs/ARCHITECTURE.md § Manager and queryset surface"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -2627,6 +2627,54 @@ source = "docs/ARCHITECTURE.md § Field-level read gates"
 surfaces = ["field_visibility"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+
+[ENF.native-to-one-field-reads]
+statement = "Native FK, one-to-one and GenericForeignKey loads carry a traversal reader and redact reached fields without scoping base-manager rows. Reverse one-to-one hides a denied forward key; refresh does not reopen it. Actorless instances resolve ambient relation scope; bypass-loaded rows retain their native read bypass. Explicit Prefetch querysets keep their own scope."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-reader-write-separation]
+statement = "Native reached and plain select_related instances carry a traversal-only reader, never a new write/check actor pin. Save, delete, check_access and related managers retain 0.50.2 resolution. Root and guarded-loader pins remain. Serialization strips reader and bypass authority."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "model_level", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-redacted-save]
+statement = "A native reached instance never writes an unassigned redacted placeholder, including explicit update_fields, direct save_base, full_clean and form/serializer saves. Explicit assignments, including None, are not silently dropped: normal write gates decide them. Root and guarded-loader redacted-write rules are unchanged."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["model_level", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
+priority = "P1"
+
+[ENF.native-descriptors-intact]
+statement = "rebac.E033 reports a missing or replaced eligible native relation descriptor, including GenericForeignKey and reverse one-to-one. Checking descriptor ownership performs no database queries."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks"
+surfaces = ["system_checks"]
+oracle = "documented"
+dimensions = ["vendor"]
+priority = "P1"
+
+[ENF.unconstrained-to-one]
+statement = "Only unconstrained to-one joins created by select_related are promoted to LEFT joins, for every RebacQuerySet mode and bypass; reused clause/annotation joins keep their type. No promotion flag survives on Query clones. Remaining unconstrained INNER joins are clause reads. ForeignObject caches are hidden when any local joining column is redacted."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["queryset", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[COST.native-to-one-field-reads]
+statement = "Native to-one loads add no statement in allow mode, without a resolved reader, or under bypass. Enforcing loads reuse an enclosing evaluator/operation revision, otherwise cost one warm revision read per independent access. Ungated targets need no admission. Native prefetch batches by level, target model and actor/mode. Lazy loops multiply per-access costs."
+source = "docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope"]
 priority = "P1"
 
 [ENF.field-omit]
@@ -5530,7 +5578,7 @@ dimensions = ["vendor", "layout", "binding"]
 priority = "P3"
 
 [COST.correlated-membership]
-statement = "A permission scope in a PostgreSQL consumer subquery wraps its membership in compiled permission ids in COALESCE(..., FALSE) only when Django reports referenced outer columns and the operand is a non-null column on a base table or inner join. Nullable operands, outer-joined columns and other expressions retain bare membership, including NULL under negation and projection. Uncorrelated subqueries (including count and prefetch inner queries), top-level scopes, point probes and other vendors retain their SQL. The wrapper permits a hashed SubPlan when the estimated set fits work_mem times hash_mem_multiplier; above that limit its rescanning SubPlan can be worse than a semi-join even when correlated. Actors, candidate bounds, fences, override context and compiled bodies are unchanged."
+statement = "A PostgreSQL scope at a non-null unique model identity on a base table or inner join can probe candidates only for mandatory integer/string literals on the identity or another unique non-null field (at most four values), an equality to a genuine external alias, or RelatedIn over at most eight parent ids of a mapped resource. The probe and slot limits are separate; larger identity lists and nonunique literal filters retain the base shape. Top-level membership is never wrapped in COALESCE; correlated subqueries and, on PostgreSQL 18+, subqueries with a mandatory equality/IN on the scoped alias can keep hashable membership. Candidate row disjunctions, separate multi-valued source probes and Coalesce(predicate, False) retain their bounds. Grouping by the unique identity with Count preserves existence and prevents a whole-model AlternativeSubPlan. Restrictions only select a plan and never authorize. Templates distinguish carrying aliases and the candidate column; inner aliases are renamed before adding it. Nullable or nonunique identities, outer-joined columns, other expressions, writes and other vendors retain their paths. Hashing within subqueries depends on work_mem times hash_mem_multiplier; no nested target gains MATERIALIZED. Actors, fences, generic-type proofs and overrides are unchanged."
 source = "docs/ARCHITECTURE.md § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"

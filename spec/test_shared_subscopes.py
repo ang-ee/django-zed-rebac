@@ -96,7 +96,14 @@ def test_scoped_membership_inside_correlated_subquery(oracle_channel):
                 projection = head[head.rindex('SELECT "spec_app_folder"."id"') :]
                 annotation = projection[projection.index("(SELECT ") :]
                 assert '"folder_id" = ("spec_app_folder"."id")' in annotation
-                assert re.search(r'COALESCE\(\("[^\"]+"\."[^\"]+" IN \(SELECT ', annotation)
+                assert "EXISTS(SELECT" in annotation or "EXISTS (SELECT" in annotation
+                assert "COALESCE(" in annotation
+                # The permission now probes the candidate by its identity;
+                # shared target memberships remain behind the Coalesce boundary.
+                assert re.search(
+                    r'"rebac_projected_resource_\d+"\."id" = \("[^"]+"\."id"\)',
+                    annotation,
+                )
 
 
 @pytest.mark.contract("COST.correlated-membership")

@@ -162,6 +162,40 @@ def scoped(actor, action):
     return GenericEdge.objects.with_actor(SubjectRef.of("spec/person", actor)).with_action(action)
 
 
+@pytest.mark.contract(
+    "COST.correlated-membership", "COST.exact-generic-pruning", "SURF.queryset-row-equals-check"
+)
+def test_restricted_candidates_reuse_scopes_at_different_aliases(oracle_channel):
+    with materialized(oracle_channel) as (oracle, _types, _folder), library.observation_scope():
+        candidates = list(
+            GenericEdge._base_manager.filter(object_id=1).values_list("pk", flat=True)
+        )
+        for actor in ("alice", "bob", "alice"):
+            for action in ACTIONS:
+                wanted = expected(oracle, actor, action, candidates)
+                selected = scoped(actor, action).filter(object_id=1)
+                nested = scoped(actor, action).filter(pk__in=selected.values("pk"))
+                correlated = GenericEdge._base_manager.filter(
+                    Exists(selected.filter(pk=OuterRef("pk")))
+                )
+                twice = GenericEdge._base_manager.filter(
+                    Exists(correlated.filter(pk=OuterRef("pk")))
+                )
+                for rows in (selected, nested, correlated, twice):
+                    assert ids(rows) == wanted, (actor, action)
+                    assert rows.count() == len(wanted)
+                bounded = selected.filter(pk__in=candidates[:4])
+                assert ids(bounded) == wanted & set(map(str, candidates[:4]))
+                predicate = backend().queryset_filter(
+                    model=GenericEdge,
+                    subject=SubjectRef.of("spec/person", actor),
+                    action=action,
+                    using="default",
+                )
+                rejected = GenericEdge._base_manager.filter(object_id=1).exclude(predicate)
+                assert ids(rejected) == set(map(str, candidates)) - wanted
+
+
 def ids(rows):
     return {str(pk) for pk in rows.values_list("pk", flat=True)}
 

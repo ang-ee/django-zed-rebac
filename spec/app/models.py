@@ -89,6 +89,29 @@ class CodedFolder(RebacMixin, models.Model):
         rebac_resource_type = "spec/codedfolder"
 
 
+class CodeRef(RebacMixin):
+    code = models.CharField(max_length=20, default="")
+    coded = models.ForeignObject(
+        CodedFolder,
+        on_delete=models.DO_NOTHING,
+        from_fields=["code"],
+        to_fields=["code"],
+        related_name="+",
+    )
+
+    class Meta:
+        rebac_resource_type = "spec/coderef"
+
+
+class LooseRef(RebacMixin):
+    folder = models.ForeignKey(
+        Folder, on_delete=models.DO_NOTHING, db_constraint=False, related_name="+"
+    )
+
+    class Meta:
+        rebac_resource_type = "spec/looseref"
+
+
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
