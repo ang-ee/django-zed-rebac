@@ -3,6 +3,90 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.3] - 2026-12-10
+
+### Security
+
+- Native relation loads now apply field-read gates. In 0.50.2 and earlier,
+  lazy to-one access (`doc.folder`), Django's native to-one prefetch
+  (`prefetch_related("folder")` without a queryset), lazy and natively
+  prefetched reverse one-to-one access, and GenericForeignKey loads returned
+  the reached instance with its gated fields unredacted, and a reverse
+  one-to-one association could disclose a denied forward key, including after
+  `refresh_from_db()` cleared a hidden cache. These paths now go through
+  Django's related-object fetch protocol (`fetch_one()` and
+  `get_prefetch_querysets()`) and apply the same `redact`, `omit` and `raise`
+  outcomes as `select_related()`. A hidden reverse one-to-one association
+  behaves as if no row existed. A traversal-only reader carries the decision
+  to later hops; it confers no write authority.
+- Actorless instances (base manager, hand-built, copied or unpickled) resolve
+  the ambient reader for native relation loads, as related managers already
+  did. Rows loaded by a sudo/system queryset keep a native-read bypass marker
+  until serialization; `instance.sudo()` does not propagate to related loads.
+- Unconstrained to-one joins (`ForeignObject`, `ForeignKey(db_constraint=False)`)
+  could disclose whether a gated key matched a row by dropping roots with
+  dangling keys. Remaining unconstrained INNER joins are now checked as
+  clause reads. Hidden local `ForeignObject` columns, or either
+  GenericForeignKey backing key, hide the cached association and its prefetch
+  aliases.
+- New system check `rebac.E033` reports a forward, reverse one-to-one or
+  generic relation descriptor that another application replaced after rebac
+  installed its protection.
+
+### Performance
+
+- PostgreSQL scopes probe a small candidate set by index instead of
+  materializing the whole readable set: an equality or `IN` of at most four
+  values on a unique non-null column, a genuinely correlated outer column, or
+  a foreign-key `IN` over at most eight mapped parents (the shape of a small
+  `prefetch_related`). Broad filters and longer lists keep their previous SQL.
+  Top-level scopes keep their semi-join, so a readable set larger than hash
+  memory degrades as before. On PostgreSQL 18, nested scopes keep their shared
+  id sets hashable, avoiding a plan that rescanned a materialized id set once
+  per outer row. Permission answers, policy fences and SQLite SQL are
+  unchanged.
+- Guarded `select_related` admissions share the evaluator's bounded per-id
+  held decisions with field visibility. Inside an evaluator scope, sibling and
+  nested prefetch lists, held-row completion and later evaluations ask only
+  for ids not yet decided. The existing freshness rules still decide when a
+  decision may be kept: transactions not covered by `read_snapshot()`,
+  live-backed (`rebac:field=`) types, expiring relations and caveats decide
+  per statement, and library relationship writes end reuse.
+
+### Compatibility
+
+- Native reached instances, including plain `select_related()` results, stay
+  unpinned for `save()`, `delete()`, `check_access()` and related managers, as
+  in 0.50.2. Unassigned redacted placeholders on them are never written by any
+  save path; an explicit assignment, including `None`, is saved subject to the
+  usual write gates instead of being dropped. Root rows and guarded
+  `rebac_select_related()` paths keep their actor pins and existing
+  redacted-save rules.
+- Joins that `select_related()` creates over an unconstrained to-one key are
+  promoted to LEFT joins for every `RebacQuerySet`, whatever the field-deny
+  mode or bypass, so a root with a dangling key is returned instead of being
+  dropped. Joins shared with a filter or annotation keep their type and
+  results.
+- Under enforcement, a lazy access outside an evaluator or schema scope adds
+  one policy-revision read, and one admission batch when the reached model has
+  read gates. Inside a scope the revision read is shared. `allow` mode,
+  instances with no reader and bypassed loads add no statement. Use
+  `select_related()`, `prefetch_related()` or Django's `FETCH_PEERS` in loops.
+
+### Known limitations
+
+- Native to-one loads keep Django's unscoped base-manager row visibility:
+  they redact fields but do not apply the reached row's `read` permission.
+  Use the guarded REBAC loaders or an actor-scoped `Prefetch` queryset when
+  related-row admission is required.
+- Unbound proxy targets and multi-table-inheritance parent-link instances
+  built from a child's redacted values keep their earlier behaviour. A hidden
+  and an absent reverse one-to-one row can take different numbers of
+  statements.
+- On PostgreSQL 18 the nested-scope change trades a measured 10× gain at 16k
+  rows for about 6% at 96k rows on a large count; a single-row lookup through
+  a recursive parent chain is about 3 ms slower.
+
 ## [0.50.2] - 2026-12-10
 
 ### Security
