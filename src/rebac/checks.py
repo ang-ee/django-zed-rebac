@@ -126,7 +126,7 @@ def _source_check_schemas(
     return schemas, arrow_schemas
 
 
-@_register(ids=("rebac.E029", "rebac.W023", "rebac.W024"))
+@_register(ids=("rebac.E029", "rebac.E032", "rebac.W023", "rebac.W024"))
 def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckMessage]:
     """Validate composed sources once; report identifier and arrow diagnostics."""
     issues: list[checks.CheckMessage] = []
@@ -143,6 +143,54 @@ def check_schema_sources(app_configs: Any = None, **kwargs: Any) -> list[checks.
         )
     )
     issues.extend(_arrow_target_warnings(arrow_schemas))
+    issues.extend(_invalid_field_gate_errors(schemas, app_configs))
+    return issues
+
+
+def _invalid_field_gate_errors(
+    schemas: Iterable[Schema], app_configs: Any
+) -> list[checks.CheckMessage]:
+    """Reject gates on virtual fields; unresolved names are ordinary permissions."""
+    from django.apps import apps
+    from django.core.exceptions import FieldDoesNotExist
+
+    from .resources import model_resource_type
+
+    permissions: dict[str, set[str]] = {}
+    for schema in schemas:
+        for definition in schema.definitions:
+            permissions.setdefault(definition.resource_type, set()).update(
+                permission.name for permission in definition.permissions
+            )
+    configs = apps.get_app_configs() if app_configs is None else app_configs
+    issues: list[checks.CheckMessage] = []
+    for model in sorted(
+        (model for config in configs for model in config.get_models()),
+        key=lambda model: model._meta.label_lower,
+    ):
+        resource_type = model_resource_type(model)
+        if resource_type is None:
+            continue
+        declared = permissions.get(resource_type, set())
+        for action in sorted(declared):
+            if not action.startswith("read__"):
+                continue
+            try:
+                field = model._meta.get_field(action.removeprefix("read__"))
+            except FieldDoesNotExist:
+                continue
+            if getattr(field, "column", None) is None:
+                issues.append(
+                    checks.Error(
+                        f"{resource_type}#{action} names a field without a column on "
+                        f"{model._meta.label} "
+                        "and cannot enforce this field-read gate.",
+                        hint="Declare read__<key> gates on concrete backing keys, on the "
+                        "related or through model where applicable, instead of the virtual field.",
+                        obj=model,
+                        id="rebac.E032",
+                    )
+                )
     return issues
 
 

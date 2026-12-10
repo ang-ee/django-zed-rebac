@@ -643,7 +643,11 @@ def _without_query_scope(query: Query) -> Query:
 
 
 def _clause_expressions(
-    query: Query, using: str, *, clears_ordering: bool | None
+    query: Query,
+    using: str,
+    *,
+    clears_ordering: bool | None,
+    reader: SubjectRef | None = None,
 ) -> tuple[list[Any], bool]:
     """What a query filters, groups, orders and deduplicates on, as Django compiles it.
 
@@ -661,28 +665,34 @@ def _clause_expressions(
     if clears_ordering is not None:
         scoped.clear_ordering(force=clears_ordering)
     expressions: list[Any] = []
+    literal = False
     for part in _selections(scoped):
-        expressions.extend(_compiled_ordering(part, using))
-        if part.combinator:
-            # The operands' clauses are compiled, not the combination's own.
-            continue
-        expressions.append(part.where)
-        if isinstance(part.group_by, tuple):
-            expressions.extend(part.group_by)
-        for join in part.alias_map.values():
-            condition = getattr(
-                getattr(join, "filtered_relation", None), "resolved_condition", None
+        clauses = _compiled_ordering(part, using, select_related=clears_ordering is None)
+        if not part.combinator:
+            # A combination compiles only its operands' clauses, plus its ordering.
+            clauses.append(part.where)
+            if isinstance(part.group_by, tuple):
+                clauses.extend(part.group_by)
+            clauses.extend(_remaining_join_reads(part))
+            for join in part.alias_map.values():
+                condition = getattr(
+                    getattr(join, "filtered_relation", None), "resolved_condition", None
+                )
+                if condition is not None:
+                    clauses.append(condition)
+                # django-cte joins have expressions instead of Django join fields.
+                on_clause = getattr(join, "on_clause", None)
+                if on_clause is not None:
+                    clauses.append(on_clause)
+            clauses.extend(part.resolve_ref(name) for name in part.distinct_fields)
+        literal |= any(_has_opaque_write_expression(e) for e in clauses)
+        for clause in clauses:
+            expressions.extend(
+                _expression_columns(
+                    clause, frozenset(part.external_aliases), reader=reader, queries=(part,)
+                )
             )
-            if condition is not None:
-                expressions.append(condition)
-            # A django-cte join carries its own condition, resolved like a
-            # where clause: it filters on the joined model's columns as well.
-            on_clause = getattr(join, "on_clause", None)
-            if on_clause is not None:
-                expressions.append(on_clause)
-        resolving = part.clone()
-        expressions.extend(resolving.resolve_ref(name) for name in part.distinct_fields)
-    return expressions, any(_has_opaque_write_expression(e) for e in expressions)
+    return expressions, literal
 
 
 def _hidden_from(
@@ -728,7 +738,41 @@ class _FieldInspectionCompiler(ctes.CompilerMixin):
     compile = as_sql
 
 
-def _compiled_ordering(query: Query, using: str) -> list[Any]:
+def _remaining_join_reads(query: Query) -> Iterable[Col]:
+    """Live FROM joins that remove or multiply rows, even without a selected value.
+
+    A to-one LEFT JOIN or non-null INNER JOIN used only to load an instance
+    preserves its root's cardinality; its keys belong to the projection.
+    Nullable INNER joins and multi-valued paths affect every consumer.
+    A target pk is only an alias reference here: the column walker attributes
+    the actual compared keys and extra restrictions of that path.
+    """
+    for alias, join in query.alias_map.items():
+        if not query.alias_refcount.get(alias):
+            continue
+        pairs = getattr(join, "join_fields", ())
+        if not pairs:
+            continue
+        affects_rows = getattr(join, "join_type", None) == "INNER JOIN" and bool(
+            getattr(join, "nullable", True)
+        )
+        current = join
+        while getattr(current, "parent_alias", None) is not None:
+            relation = getattr(current, "join_field", None)
+            affects_rows |= bool(
+                getattr(relation, "one_to_many", False)
+                or getattr(relation, "many_to_many", False)
+                # GenericRel stores the to-many shape on its GenericRelation.
+                or getattr(getattr(relation, "field", None), "one_to_many", False)
+            )
+            current = query.alias_map[current.parent_alias]
+        if affects_rows:
+            pk = pairs[0][1].model._meta.pk
+            if pk is not None:
+                yield pk.get_col(alias)
+
+
+def _compiled_ordering(query: Query, using: str, *, select_related: bool = True) -> list[Any]:
     """The ordering Django's compiler emits for a query.
 
     The query's own, else its model's default; an ordering by a relation is
@@ -741,8 +785,14 @@ def _compiled_ordering(query: Query, using: str) -> list[Any]:
     # Construct the vendor's compiler directly for expression inspection,
     # rather than asking the stripped query's execution owner to scope it.
     # The outer mixin refuses every SQL-producing entry point before use.
-    compiler = connection.ops.compiler(query.compiler)(query.clone(), connection, using)
+    # The caller owns this stripped copy. Keep the aliases resolution adds so
+    # the clause inspector can follow an ordering column's entire join path.
+    compiler = connection.ops.compiler(query.compiler)(query, connection, using)
     compiler = ctes.outer_compiler_mixin(compiler, _FieldInspectionCompiler, root=False)
+    if select_related and query.select_related and not query.combinator:
+        # FilteredRelation aliases are joined only here, when Django resolves
+        # related selections. Resolve without compiling their columns or SQL.
+        compiler.get_related_selections([], query.get_select_mask())
     ordering = [
         expression.resolve_expression(compiler.query, allow_joins=True, reuse=None)
         for expression, _ in compiler._order_by_pairs()
@@ -757,6 +807,9 @@ def _expression_columns(
     _inner_aliases: frozenset[str] = frozenset(),
     *,
     reader: SubjectRef | None = None,
+    queries: tuple[Query, ...] = (),
+    _joins: set[tuple[int, str]] | None = None,
+    _nested: bool = False,
 ) -> Iterable[Col]:
     """Columns of the enclosing row that a resolved ORM expression reads.
 
@@ -769,9 +822,46 @@ def _expression_columns(
     columns are the enclosing query's, like a join.  A ``readable()`` value
     built for ``reader`` reads only what that actor may read.
     """
+    if _joins is None:
+        _joins = set()
     if isinstance(expression, Col):
         if expression.alias not in _inner_aliases:
             yield expression
+            owner = next(
+                (query for query in reversed(queries) if expression.alias in query.alias_map),
+                None,
+            )
+            if owner is not None:
+                alias = expression.alias
+                if (id(owner), alias) not in _joins:
+                    _joins.add((id(owner), alias))
+                    join = owner.alias_map[alias]
+                    parent = getattr(join, "parent_alias", None)
+                    if parent is None:
+                        return
+                    # Django 6.1 compiles join_fields; these are the owning
+                    # fields behind both sides of Join.join_cols, also in reverse.
+                    parts = [
+                        field.get_col(table)
+                        for left, right in getattr(join, "join_fields", ())
+                        for field, table in ((left, parent), (right, alias))
+                    ]
+                    relation = getattr(join, "join_field", None)
+                    extra = getattr(relation, "get_extra_restriction", None)
+                    if callable(extra):
+                        parts.append(extra(alias, parent))
+                    for part in parts:
+                        yield from _expression_columns(
+                            part,
+                            _inner_aliases,
+                            reader=reader,
+                            queries=queries,
+                            _joins=_joins,
+                            _nested=_nested,
+                        )
+                    # Recursing through the parent-side key already walks up
+                    # the path. The visited set also stops the right-side key
+                    # from re-entering this same join.
         return
     if (
         reader is not None
@@ -786,7 +876,7 @@ def _expression_columns(
         )
         inner = (
             _inner_aliases
-            if statement_part and not _inner_aliases
+            if statement_part and not _nested
             else _inner_aliases | frozenset(expression.alias_map)
         )
         for part in (
@@ -795,13 +885,28 @@ def _expression_columns(
             *expression.order_by,
             *expression.select,
             *expression.combined_queries,
+            *(_remaining_join_reads(expression) if statement_part and not _nested else ()),
         ):
-            yield from _expression_columns(part, inner, reader=reader)
+            yield from _expression_columns(
+                part,
+                inner,
+                reader=reader,
+                queries=(*queries, expression),
+                _joins=_joins,
+                _nested=_nested or not statement_part,
+            )
         return
     sources = getattr(expression, "get_source_expressions", None)
     if callable(sources):
         for source in cast(Iterable[Any], sources()):
-            yield from _expression_columns(source, _inner_aliases, reader=reader)
+            yield from _expression_columns(
+                source,
+                _inner_aliases,
+                reader=reader,
+                queries=queries,
+                _joins=_joins,
+                _nested=_nested,
+            )
 
 
 def _selections(query: Query) -> Iterator[Query]:
@@ -838,13 +943,31 @@ def _selected_gated(
     outer = frozenset(query.external_aliases) if query is not None else frozenset()
     found: dict[type[models.Model], set[str]] = {}
     for expression in expressions:
-        for column in _expression_columns(expression, outer, reader=reader):
+        for column in _expression_columns(
+            expression, outer, reader=reader, queries=(query,) if query is not None else ()
+        ):
             name = column.target.name
             if name in own and _column_on_model_tables(column, model):
                 found.setdefault(model, set()).add(name)
             elif name in gated_read_fields(column.target.model):
                 found.setdefault(column.target.model, set()).add(name)
     return found
+
+
+def _filtered_selection_keys(query: Query, reader: SubjectRef | None) -> Iterable[Col]:
+    """A multi-hop filtered alias loads no intermediate row to carry redaction."""
+    selected = query.select_related
+    if not isinstance(selected, dict):
+        return
+    inspecting = query.clone()
+    for name, relation in cast(Any, query)._filtered_relations.items():
+        if name in selected and "__" in relation.relation_name:
+            yield from _expression_columns(
+                inspecting.resolve_ref(name),
+                frozenset(query.external_aliases),
+                reader=reader,
+                queries=(inspecting,),
+            )
 
 
 # The name Django's many-to-many prefetch selects its join key under, followed
@@ -1128,7 +1251,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         scoped = self._clone()
         reading = scoped._reading(scoped._apply_scope_in_place())
         scoped._audit_bypass_once()
-        reading._guard_clause_field_reads(*scoped.effective_actor(strict=True))
+        reading._guard_projected_field_reads(*scoped.effective_actor(strict=True))
         return super(RebacQuerySet, reading).explain(format=format, **options)
 
     # Note: a second `_clone` override below combines the actor + scope-flag
@@ -1737,7 +1860,10 @@ class RebacQuerySet(models.QuerySet[_M]):
                     )
             for model, requested in sorted(
                 _selected_gated(
-                    part.model, (*columns, *computed.values()), query, reader=actor
+                    part.model,
+                    (*columns, *computed.values(), *_filtered_selection_keys(part, actor)),
+                    part,
+                    reader=actor,
                 ).items(),
                 key=lambda item: item[0]._meta.label_lower,
             ):
@@ -1784,7 +1910,9 @@ class RebacQuerySet(models.QuerySet[_M]):
         query = self.query if query is None else query
         if query.model is None:
             return
-        expressions, literal = _clause_expressions(query, alias, clears_ordering=clears_ordering)
+        expressions, literal = _clause_expressions(
+            query, alias, clears_ordering=clears_ordering, reader=actor
+        )
         if literal:
             raise PermissionDenied(
                 f"Cannot filter or order by hand-written SQL on {query.model.__name__} under an "
@@ -1792,7 +1920,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 "under sudo(reason=...), or filter through ORM expressions."
             )
         for model, requested in sorted(
-            _selected_gated(query.model, expressions, query, reader=actor).items(),
+            _selected_gated(query.model, expressions, reader=actor).items(),
             key=lambda item: item[0]._meta.label_lower,
         ):
             hidden = _hidden_from(actor, model, requested, alias)
@@ -1812,11 +1940,15 @@ class RebacQuerySet(models.QuerySet[_M]):
         if _relation_scope(self)[1]:
             # An ambient sudo block covers related reads with no pinned actor.
             return
-        paths = {
-            path
-            for guard in self._rebac_select_related_guards
-            for path, _ in protected_lookup_prefixes(self.model, guard)
-        }
+        paths: set[str] = set()
+        for guard in self._rebac_select_related_guards:
+            first, separator, suffix = guard.partition("__")
+            filtered = cast(Any, query)._filtered_relations.get(first)
+            base = filtered.relation_name if filtered is not None else first
+            for path, _ in protected_lookup_prefixes(self.model, base + separator + suffix):
+                paths.add(path)
+                if filtered is not None and (path == base or path.startswith(f"{base}__")):
+                    paths.add(first + path[len(base) :])
         guarded = tuple(f"{path}__" for path in sorted(paths))
         raw_fields = getattr(self, "_fields", None)
         related = {
@@ -1941,8 +2073,6 @@ class RebacQuerySet(models.QuerySet[_M]):
         are resolved when ``iterator()`` is called: consuming the chunks later,
         under another ambient actor or none, changes nothing.
         """
-        from .relation_loading import _relation_scope
-
         native = cast(Any, self)
         if chunk_size is None:
             if native._prefetch_related_lookups:
@@ -1959,7 +2089,11 @@ class RebacQuerySet(models.QuerySet[_M]):
         actor, sudo = self.effective_actor(strict=True)
         self._audit_bypass_once()
         reading._guard_projected_field_reads(actor, sudo)
-        related = _relation_scope(self) if self._rebac_select_related_guards else None
+        related = (
+            self._selected_related_scope()
+            if self.query.select_related or self._rebac_select_related_guards
+            else None
+        )
         chunked = not connections[reading.db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
         size = chunk_size or 2000
         rows = iter(native._iterable_class(reading, chunked_fetch=chunked, chunk_size=size))
@@ -1988,7 +2122,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 apply_field_visibility(
                     chunk, model=self.model, actor=actor, mode=self._effective_field_mode()
                 )
-            self._guard_selected_related_reads(chunk, related)
+            self._guard_selected_related_reads(chunk, related, root_scope=(actor, sudo))
             yield from chunk
             chunk = list(islice(rows, size))
 
@@ -2009,23 +2143,45 @@ class RebacQuerySet(models.QuerySet[_M]):
                 inst._rebac_actor = actor  # type: ignore[attr-defined]
                 inst._rebac_field_deny = self._rebac_field_deny  # type: ignore[attr-defined]
 
+    def _selected_related_scope(self) -> tuple[SubjectRef | None, bool]:
+        if self._rebac_select_related_guards:
+            from .relation_loading import _relation_scope
+
+            return _relation_scope(self)
+        # Native joins are part of the root read, including its bypass.
+        return self.effective_actor(strict=True)
+
     def _guard_selected_related_reads(
         self,
         rows: Iterable[Any] | None = None,
         scope: tuple[SubjectRef | None, bool] | None = None,
+        *,
+        root_scope: tuple[SubjectRef | None, bool] | None = None,
     ) -> None:
-        """Guard selected related rows; ``scope`` is a relation scope resolved earlier."""
-        if not self._rebac_select_related_guards:
-            return
+        """Finish native and guarded paths under their separately captured decisions."""
         from .relation_loading import (
-            _relation_scope,
             guard_selected_related_instances,
+            hide_denied_prefetch_aliases,
+            redact_selected_related_instances,
+            selected_related_paths,
             stamp_selected_related_instances,
         )
 
         if rows is None:
             rows = self._result_cache or ()
-        actor, bypass = scope if scope is not None else _relation_scope(self)
+        lookups = cast(Any, self)._prefetch_related_lookups
+        if not self.query.select_related and not self._rebac_select_related_guards:
+            if lookups:
+                hide_denied_prefetch_aliases(rows, lookups)
+            return
+        actor, bypass = scope if scope is not None else self._selected_related_scope()
+        root_actor, root_bypass = (
+            root_scope if root_scope is not None else self.effective_actor(strict=True)
+        )
+        aliases = {
+            name: relation.relation_name
+            for name, relation in cast(Any, self.query)._filtered_relations.items()
+        }
         if not _enforcing():
             # Nothing to guard; the joined rows are stamped with their reader as the root's are.
             reader = None if self.is_sudo() else actor
@@ -2036,8 +2192,36 @@ class RebacQuerySet(models.QuerySet[_M]):
                     paths=self._rebac_select_related_guards,
                     actor=reader,
                     mode=self._effective_field_mode(),
+                    aliases=aliases,
                 )
             return
+        paths = selected_related_paths(self.model, self.query.select_related, aliases=aliases)
+        guarded = tuple(
+            path
+            for path in paths
+            if any(
+                path == guard or path.startswith(f"{guard}__") or guard.startswith(f"{path}__")
+                for guard in self._rebac_select_related_guards
+            )
+        )
+        native = tuple(path for path in paths if path not in guarded)
+        if (root_actor, root_bypass) == (actor, bypass):
+            # Keep one field-visibility batch per model when both paths make
+            # the same decision, as they do on an ordinary actor read.
+            native, guarded = paths, ()
+        for selected, reader, elevated in (
+            (native, root_actor, root_bypass),
+            (guarded, actor, bypass),
+        ):
+            if selected and reader is not None and not elevated:
+                redact_selected_related_instances(
+                    rows,
+                    root_model=self.model,
+                    paths=selected,
+                    actor=reader,
+                    mode=self._effective_field_mode(),
+                    aliases=aliases,
+                )
         guard_selected_related_instances(
             rows,
             root_model=self.model,
@@ -2045,7 +2229,10 @@ class RebacQuerySet(models.QuerySet[_M]):
             actor=actor,
             bypass=bypass,
             mode=self._effective_field_mode(),
+            aliases=aliases,
         )
+        if lookups:
+            hide_denied_prefetch_aliases(rows, lookups)
 
     # ----- Async iteration: Django's aiterator bypasses the sync overrides -----
 
@@ -2070,12 +2257,14 @@ class RebacQuerySet(models.QuerySet[_M]):
         """
         if chunk_size <= 0:
             raise ValueError("Chunk size must be strictly positive.")
-        from .relation_loading import _relation_scope
-
         # The actors are resolved now, where aiterator() is called: the chunks
         # may be consumed later, under another ambient actor or none.
         decision = self.effective_actor(strict=True)
-        related = _relation_scope(self) if self._rebac_select_related_guards else None
+        related = (
+            self._selected_related_scope()
+            if self.query.select_related or self._rebac_select_related_guards
+            else None
+        )
         return self._aiterate(chunk_size, decision, related, copy_context())
 
     async def _aiterate(
@@ -2130,8 +2319,10 @@ class RebacQuerySet(models.QuerySet[_M]):
                 await sync_to_async(apply_field_visibility)(
                     rows, model=self.model, actor=actor, mode=field_mode
                 )
-            if related is not None:
-                await sync_to_async(self._guard_selected_related_reads)(rows, related)
+            if related is not None or lookups:
+                await sync_to_async(self._guard_selected_related_reads)(
+                    rows, related, root_scope=decision
+                )
 
         redact, chunk = await sync_to_async(_compiling_in(called).run)(first_slice)
         # The context is not kept past the first rows: nothing after them compiles.

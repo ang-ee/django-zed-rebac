@@ -3,6 +3,69 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.2] - 2026-12-10
+
+### Security
+
+- Since field-read gates were introduced, a gate on a relation field was not
+  applied to joins through that field, so lookups across it could return
+  results that depend on the gated key. In `redact`, `omit` and `raise`,
+  traversal now counts as reading the compared fields: both join keys and
+  extra restrictions are inspected in clauses, ordering and scalar projections,
+  including reverse and through-model joins, GenericRelation, django-cte
+  conditions and correlated exclude parts. Live nullable INNER and multi-valued joins
+  are checked even when their annotation is masked or their alias is unused,
+  so counts, aggregates and paginator counts obey the same rule as iteration.
+- `select_related()` redacts loaded instances' fields for nullable and non-null
+  to-one keys alike, including intermediate instances and FilteredRelation
+  aliases. A database-constrained non-null ForeignKey join preserves rows; an
+  unused alias or masked annotation through it is not a clause read. Filtered
+  conditions are inspected before compilation creates their joins. Denied forward keys hide their
+  cached objects. A reverse one-to-one filtered alias is `None` both when its
+  forward key is hidden and when no row matched, so attribute presence does
+  not disclose the link. FK and GenericForeignKey prefetch `to_attr` aliases are
+  hidden when their backing keys are redacted. `explain()`, including
+  `analyze=True`, checks projections so actual distinct counts cannot disclose
+  a refused projection. Native sudo/system querysets retain their own bypass
+  decision for joined-instance redaction; the explicitly guarded
+  `rebac_select_related()` retains its separate relation scope, limited to
+  guarded paths and their descendants when mixed with native selections.
+
+### Compatibility
+
+- A per-row FK gate such as `read__party_b = write` now refuses filtering,
+  ordering, grouping and scalar projection across that key, just as direct
+  key reads were already refused, even if the returned rows would all show
+  it. `readable()` does not accept relation fields. Consumers should remove
+  these traversals from actor-facing filters, grouping and projections; load
+  scoped instances and use their redacted values for display, or change the
+  policy to grant the field independently of the row where that is intended.
+  Trusted work requiring the raw traversal must explicitly use
+  `sudo(reason=...)` / `system_context(reason=...)`; there is no equivalent
+  relation-aware `readable()` expression. The default `allow` mode still opts
+  out of field-read enforcement.
+- New system-check error `rebac.E032` reports `read__<field>` when the name
+  resolves to an existing field without a column on a resource-bound model:
+  forward or reverse many-to-many fields, reverse FK or one-to-one relations,
+  GenericRelation and GenericForeignKey cannot enforce these gates. Gate their
+  concrete backing keys instead. Names that resolve to no field, such as
+  `read__direct`, remain ordinary permissions and produce no diagnostic.
+
+### Known limitations
+
+- Unconstrained non-null to-one joins (`ForeignObject` or
+  `ForeignKey(db_constraint=False)`) can drop rows with dangling keys without
+  being treated as clause reads. A `ForeignObject`'s cached related object can
+  also expose a redacted local key. These limitations are unchanged from 0.50.1.
+- Lazy to-one reads and native to-one prefetch use Django's unscoped base
+  manager. A readable root with an ungated FK can still obtain an intermediate
+  instance whose own fields are unredacted through those paths. Lazy reverse
+  one-to-one access and native reverse one-to-one prefetch can reveal the
+  gated forward key through the association. `refresh_from_db()` clears a
+  hidden reverse cache and reopens that lazy path. Use the REBAC relation
+  loaders or explicit actor-scoped `Prefetch` querysets. This release does not
+  install lazy read descriptors or change the unscoped base-manager contract.
+
 ## [0.50.1] - 2026-12-10
 
 ### Security

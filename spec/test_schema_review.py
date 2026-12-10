@@ -19,14 +19,17 @@ from django.utils import timezone
 
 from rebac import (
     ObjectRef,
+    PermissionResult,
     RelationshipTuple,
     SchemaError,
     SubjectRef,
     backend,
     share_id_sets,
+    system_context,
     write_relationships,
 )
 from rebac.backends import reset_backend
+from rebac.field_visibility import redacted_fields
 from rebac.models import SchemaCaveat, SchemaOverride, SchemaPermission
 from rebac.schema import parse_zed, validate_schema
 from rebac.testing import install_schema
@@ -34,10 +37,164 @@ from spec.app.models import Doc
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import FUTURE, PAST, edge, subject, world
+from spec.security import security_world
 from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
+
+
+@pytest.mark.contract("ENF.field-m2m-check")
+@pytest.mark.parametrize("location", ["active", "source"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_join_review_many_to_many_gate_is_a_check_error(
+    settings, monkeypatch, tmp_path, location, reverse
+):
+    resource_type = "spec/folder" if reverse else "spec/fieldcollection"
+    field = "field_collections" if reverse else "folders"
+    invalid = f"""
+definition auth/user {{}}
+definition {resource_type} {{
+    permission read = authenticated
+    permission read__{field} = nil
+}}
+"""
+    valid = """
+definition auth/user {}
+definition spec/fieldlink {
+    permission read = authenticated
+    permission read__folder = nil
+}
+"""
+    config = apps.get_app_config("spec_app")
+    source = tmp_path / "permissions.zed"
+    with security_world(invalid if location == "active" else valid):
+        if location == "source":
+            source.write_text(invalid)
+            monkeypatch.setattr(config, "rebac_schema", str(source), raising=False)
+        for mode in ("allow", "redact"):
+            settings.REBAC_FIELD_READ_MODE = mode
+            errors = [
+                message
+                for message in checks.run_checks(tags=["rebac"], databases=["default"])
+                if message.id == "rebac.E032"
+            ]
+            assert len(errors) == 1
+            assert isinstance(errors[0], checks.Error)
+            assert f"{resource_type}#read__{field}" in errors[0].msg
+            assert "through" in errors[0].hint and "concrete" in errors[0].hint
+        install_schema(valid)
+        if location == "source":
+            source.write_text(valid)
+        assert not [
+            message
+            for message in checks.run_checks(tags=["rebac"], databases=["default"])
+            if message.id == "rebac.E032"
+        ]
+
+
+@pytest.mark.contract("ENF.field-invalid-check")
+@pytest.mark.parametrize("location", ["active", "source"])
+@pytest.mark.parametrize(
+    ("resource_type", "field", "invalid"),
+    [
+        ("writes/shelf", "attachments", True),
+        ("spec/folder", "doc", True),
+        ("spec/folder", "profile", True),
+        ("spec/doc", "generic_parent", True),
+        ("spec/doc", "no_such_field", False),
+        ("spec/doc", "folder", False),
+        ("spec/doc", "folder_id", False),
+        ("spec/doc", "pk", False),
+        ("tree/child", "name", False),
+    ],
+)
+def test_field_gate_check_only_rejects_existing_virtual_fields(
+    settings, monkeypatch, tmp_path, location, resource_type, field, invalid
+):
+    schema = f"""
+definition auth/user {{}}
+definition {resource_type} {{
+    permission read = authenticated
+    permission read__{field} = nil
+}}
+"""
+    with security_world(schema if location == "active" else "definition auth/user {}"):
+        if location == "source":
+            source = tmp_path / "permissions.zed"
+            source.write_text(schema)
+            monkeypatch.setattr(
+                apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False
+            )
+        for mode in ("allow", "redact"):
+            settings.REBAC_FIELD_READ_MODE = mode
+            errors = [
+                message
+                for message in checks.run_checks(tags=["rebac"], databases=["default"])
+                if message.id == "rebac.E032"
+            ]
+            assert len(errors) == int(invalid)
+            if invalid:
+                assert isinstance(errors[0], checks.Error)
+                assert f"{resource_type}#read__{field}" in errors[0].msg
+                assert "concrete" in errors[0].hint
+
+
+@pytest.mark.contract("ENF.field-invalid-check")
+@pytest.mark.parametrize("location", ["active", "source"])
+@pytest.mark.parametrize("mode", ["allow", "redact", "omit", "raise"])
+def test_unresolved_read_prefix_remains_an_ordinary_permission(
+    settings, monkeypatch, tmp_path, location, mode
+):
+    schema = """
+definition auth/user {}
+definition spec/doc {
+    relation viewer: auth/user
+    relation commenter: auth/user
+    permission comment__direct = commenter
+    permission read__direct = viewer + comment__direct
+    permission read = read__direct
+}
+"""
+    actor = SubjectRef.of("auth/user", "1")
+    settings.REBAC_FIELD_READ_MODE = mode
+    with security_world(schema):
+        if location == "source":
+            source = tmp_path / "permissions.zed"
+            source.write_text(schema)
+            monkeypatch.setattr(
+                apps.get_app_config("spec_app"), "rebac_schema", str(source), raising=False
+            )
+        messages = checks.run_checks(tags=["rebac"], databases=["default"])
+        assert not [message for message in messages if message.id == "rebac.E032"]
+        assert not [message for message in messages if "read__direct" in message.msg]
+
+        with system_context(reason="seed ordinary read-prefix permission test"):
+            for pk in (1, 2, 3):
+                Doc.objects.create(pk=pk, label=f"doc-{pk}")
+        write_relationships(
+            [
+                RelationshipTuple(ObjectRef("spec/doc", "1"), "viewer", actor),
+                RelationshipTuple(ObjectRef("spec/doc", "2"), "commenter", actor),
+            ]
+        )
+        for action in ("read__direct", "read"):
+            for pk, expected in (
+                (1, PermissionResult.HAS_PERMISSION),
+                (2, PermissionResult.HAS_PERMISSION),
+                (3, PermissionResult.NO_PERMISSION),
+            ):
+                assert (
+                    backend()
+                    .check_access(
+                        subject=actor, action=action, resource=ObjectRef("spec/doc", str(pk))
+                    )
+                    .result
+                    == expected
+                )
+            rows = list(Doc.objects.with_actor(actor).with_action(action).order_by("pk"))
+            assert [(row.pk, row.label) for row in rows] == [(1, "doc-1"), (2, "doc-2")]
+            assert all(not redacted_fields(row) for row in rows)
 
 
 @pytest.mark.contract("CONS.policy-fence", "SURF.embedded-same-rows")

@@ -69,6 +69,16 @@ class Folder(RebacMixin, models.Model):
         rebac_resource_type = "spec/folder"
 
 
+class FolderProfile(RebacMixin):
+    label = models.CharField(max_length=32, default="")
+    folder = models.OneToOneField(
+        Folder, null=True, on_delete=models.SET_NULL, related_name="profile"
+    )
+
+    class Meta:
+        rebac_resource_type = "spec/folderprofile"
+
+
 class CodedFolder(RebacMixin, models.Model):
     """The nullable parent target is independent of the resource's identity."""
 
@@ -89,6 +99,22 @@ class Doc(RebacMixin, models.Model):
 
     class Meta:
         rebac_resource_type = "spec/doc"
+
+
+class FieldCollection(RebacMixin):
+    label = models.CharField(max_length=32, default="collection")
+    folders = models.ManyToManyField(Folder, through="FieldLink", related_name="field_collections")
+
+    class Meta:
+        rebac_resource_type = "spec/fieldcollection"
+
+
+class FieldLink(RebacMixin):
+    collection = models.ForeignKey(FieldCollection, on_delete=models.CASCADE)
+    folder = models.ForeignKey(Folder, on_delete=models.CASCADE)
+
+    class Meta:
+        rebac_resource_type = "spec/fieldlink"
 
 
 @rebac_subject(type="alias/generic_target", id_attr="pk")
