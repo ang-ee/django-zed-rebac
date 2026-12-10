@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
 from django.core.exceptions import FieldDoesNotExist
-from django.db import models
+from django.db import models, router
 from django.db.models import Prefetch, QuerySet
 from django.db.models.fields.related import lazy_related_operation
 from django.db.models.fields.related_descriptors import (
@@ -20,6 +20,7 @@ from .actors import resolve
 from .backends import backend
 from .conf import app_settings
 from .errors import MissingActorError, PermissionDenied
+from .evaluator import current_evaluator
 from .field_visibility import (
     apply_field_visibility,
     effective_field_deny_mode,
@@ -478,11 +479,14 @@ def guard_selected_related_instances(
         protected = reached()
 
     active_backend = backend()
+    evaluator = current_evaluator()
     held_by_model: dict[type[models.Model], set[str]] = {}
     for model, rows_by_id in protected.items():
         if showing == "always" and model in shown:
             continue
         action = str(getattr(model._meta, "rebac_default_action", "read"))
+        resource_type = model_resource_type(model)
+        assert resource_type is not None
         # Django creates a separate related instance for each joined root row.
         # IDs are checked once; every in-memory copy of that ID is stamped and redacted.
         # They are checked on the alias the joined rows were read from: the
@@ -492,7 +496,17 @@ def guard_selected_related_instances(
             for alias in {row._state.db for row in copies.values()}:
                 read_on.setdefault(alias, []).append(key)
         held_on = {
-            alias: set(
+            alias: evaluator._held_many(
+                active_backend,
+                subject=actor,
+                model=model,
+                resource_type=resource_type,
+                actions=(action,),
+                ids=keys,
+                using=alias or router.db_for_read(model),
+            )[action]
+            if evaluator is not None
+            else set(
                 held_ids(
                     active_backend,
                     subject=actor,

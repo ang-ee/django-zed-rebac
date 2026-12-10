@@ -4410,7 +4410,22 @@ the new helper.
 `rebac_select_related()` preserves Django's to-one join optimization, then
 checks every selected REBAC-bound related object in batches. If the actor cannot
 read one of those joined rows, the queryset raises `PermissionDenied` before the
-object can serialize. Related-field projections such as
+object can serialize. Admissions use the ambient `PermissionEvaluator`'s bounded
+held-decision cache, shared with field visibility. Eligible decisions are kept
+per target id, backend, schema and relationship generation, database, actor,
+model and action. Sibling lists, nested prefetches, held-row completion and later
+evaluations in that evaluator scope batch only undecided ids; every loaded copy
+is still stamped, redacted and checked for hidden associations.
+Outside an evaluator scope, for live-backed types, expiring relations, schemas
+with caveats, or an uncovered transaction, each guard decides afresh. A valid
+`read_snapshot()` permits transaction-local reuse under the same eligibility
+rules; a library relationship write ends its standing. Library relationship
+writes change the decision generation, and observed policy publications change
+the schema generation. `invalidate()` or a fresh evaluator scope forgets the
+decisions. Eligible answers can survive an out-of-process write until that
+boundary, as the evaluator's existing consistency contract allows. Bypass and
+the separate relation actor of an explicitly sudoed queryset are unchanged.
+Related-field projections such as
 `.values("folder__name")` fail closed because they bypass model-instance
 materialisation and cannot carry the related-object guard. `rebac_prefetch_related()`
 is the to-many counterpart: it keeps Django prefetching, but protected bare
@@ -5165,14 +5180,20 @@ vectors. A row whose resource id is not in a
 field's held set has that field redacted. This preserves cases where Alice may
 read `title` on her own row but not on Bob's row in the same queryset.
 
-An ambient `PermissionEvaluator` memoises these answers, keyed by backend,
-policy generation, actor, model, action, database alias and the exact
-candidate ids. Its LRU bounds both its entries and the candidate ids they hold
-by `REBAC_EVALUATOR_CACHE_SIZE`. It is cleared by `invalidate()` and with the
-evaluator. Eligibility is the check cache's: a live field- or
-attribute-backed type, an expiring relation, an override deadline, an atomic
-block (including `ATOMIC_REQUESTS` and test transactions) and a failed schema
-read decide afresh, and so does any caveat in the schema. An evaluator is not
+An ambient `PermissionEvaluator` memoises these answers in the same held-decision
+cache used by joined-row admission, keyed by backend, schema and relationship
+generation, actor, model, resource type, action, database alias and one candidate
+id. Allowed and denied ids are kept; only undecided ids are batched, with actions
+having the same undecided ids asked together so equal permission expressions
+still share a statement. Each action/id decision consumes one LRU entry, bounded
+by `REBAC_EVALUATOR_CACHE_SIZE`; `visibility_entries` and `visibility_ids` in
+`stats()` both count those decisions. A batch larger than the budget bypasses
+reuse and retention. `invalidate()` clears the cache. Eligibility is the check
+cache's: a live field- or attribute-backed type, an expiring relation and an
+uncovered transaction (including `ATOMIC_REQUESTS` and test transactions) decide
+afresh, and so does any caveat in the schema. A valid `read_snapshot()` is the
+transaction exception; library writes break its standing. Override deadlines
+refresh the schema generation, and schema-read failures propagate. An evaluator is not
 a single consistent read: an eligible field answer can survive a tuple write
 REBAC does not own until invalidation or scope exit.
 

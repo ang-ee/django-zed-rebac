@@ -2284,7 +2284,7 @@ notes = "LIMIT, narrowed in 0.42.0: owner-collected and third-party deletes now 
 # --- relation loading ----------------------------------------------------------------
 
 [ENF.select-related-guard]
-statement = "rebac_select_related() raises PermissionDenied when the actor cannot read a joined REBAC-bound row, before the object can serialize."
+statement = "rebac_select_related() raises PermissionDenied when the actor cannot read a joined REBAC-bound row, before the object can serialize. Admission uses the evaluator's bounded per-id held decisions, sharing eligible answers across siblings, nested prefetches and later reads in that scope, batching only undecided ids and stamping every copy. Outside a scope, in uncovered transactions, for live-backed types, expiring relations or schemas with caveats, each guard decides afresh. Library writes invalidate reuse. Bypass and relation-actor rules are unchanged."
 source = "docs/ARCHITECTURE.md § Manager and queryset surface"
 surfaces = ["queryset"]
 oracle = "documented"

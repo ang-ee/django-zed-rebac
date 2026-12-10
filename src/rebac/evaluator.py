@@ -1,4 +1,4 @@
-"""PermissionEvaluator — per-scope cache for ``check_access`` and field visibility.
+"""PermissionEvaluator — per-scope cache for checks, admission and field visibility.
 
 Solves N+1 permission checks in GraphQL / DRF render paths
 by deduping ``(subject, action, resource, context)`` keys across
@@ -112,7 +112,6 @@ class PermissionEvaluator:
         "_max_size",
         "_profiles",
         "_schema_scope",
-        "_visibility_decision_ids",
         "_visibility_decisions",
     )
 
@@ -131,10 +130,9 @@ class PermissionEvaluator:
             Hashable,
             tuple[tuple[Hashable, ...] | None, tuple[bool, tuple[Hashable, ...] | None] | None],
         ] = {}
-        # Field visibility per actor, model, action and row batch; bounded by
-        # entries and by the candidate ids they hold together.
-        self._visibility_decisions: OrderedDict[tuple[Any, ...], frozenset[str]] = OrderedDict()
-        self._visibility_decision_ids = 0
+        # Joined-row admission and field visibility share per-id decisions.
+        # Each action/id consumes one entry in the bounded LRU.
+        self._visibility_decisions: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
         # The stored relation keys an actor can hold, per backend, database and
         # actor, with the relationship generation it was read at (proposal 0019).
         self._profiles: dict[Hashable, tuple[int, frozenset[tuple[str, str]] | None]] = {}
@@ -206,7 +204,6 @@ class PermissionEvaluator:
         self._constant_reach.clear()
         self._profiles.clear()
         self._visibility_decisions.clear()
-        self._visibility_decision_ids = 0
         self._schema_scope.clear()
 
     @schema_operation
@@ -221,12 +218,13 @@ class PermissionEvaluator:
         ids: Iterable[str],
         using: str,
     ) -> dict[str, set[str]]:
-        """Field visibility of a row batch, memoised under the check cache's eligibility.
+        """Held ids for admission and fields, under the check cache's eligibility.
 
         A batch is remembered only when the check cache could keep an answer
         for its resource type (no transaction, no live-backed type, no expiring
         tuple), the schema declares no caveat and the batch fits the budget.
-        Otherwise it is decided afresh.
+        Otherwise it is decided afresh. Eligible batches reuse both allowed
+        and denied ids; actions with the same undecided ids are asked together.
         """
         names = tuple(dict.fromkeys(actions))
         candidates = tuple(sorted(set(ids)))
@@ -248,35 +246,38 @@ class PermissionEvaluator:
                 ids=candidates,
                 using=using,
             )
-        base_key = (*backend_key, subject, model, resource_type, candidates, using)
+        base_key = (*backend_key, subject, model, resource_type, using)
         answers: dict[str, set[str]] = {}
-        missing: list[str] = []
+        missing: dict[tuple[str, ...], list[str]] = {}
         for name in names:
-            key = (*base_key, name)
-            if key in self._visibility_decisions:
-                self._visibility_decisions.move_to_end(key)
-                answers[name] = set(self._visibility_decisions[key])
-            else:
-                missing.append(name)
-        if missing:
+            answers[name] = set()
+            undecided: list[str] = []
+            for candidate in candidates:
+                key = (*base_key, name, candidate)
+                if key in self._visibility_decisions:
+                    self._visibility_decisions.move_to_end(key)
+                    if self._visibility_decisions[key]:
+                        answers[name].add(candidate)
+                else:
+                    undecided.append(candidate)
+            if undecided:
+                missing.setdefault(tuple(undecided), []).append(name)
+        for pending, pending_names in missing.items():
             found = backend.held_many(
                 subject=subject,
-                actions=missing,
+                actions=pending_names,
                 resource_type=resource_type,
-                ids=candidates,
+                ids=pending,
                 using=using,
             )
-            for name in missing:
-                answers[name] = found[name]
-                self._visibility_decisions[(*base_key, name)] = frozenset(found[name])
-                self._visibility_decision_ids += len(candidates)
-            while (
-                len(self._visibility_decisions) > self._max_size
-                or self._visibility_decision_ids > self._max_size
-            ):
-                # A key ends with the candidates, the alias and the action.
-                oldest, _ = self._visibility_decisions.popitem(last=False)
-                self._visibility_decision_ids -= len(oldest[-3])
+            for name in pending_names:
+                answers[name].update(found[name])
+                for candidate in pending:
+                    key = (*base_key, name, candidate)
+                    self._visibility_decisions[key] = candidate in found[name]
+                    self._visibility_decisions.move_to_end(key)
+                    while len(self._visibility_decisions) > self._max_size:
+                        self._visibility_decisions.popitem(last=False)
         return answers
 
     def _constant_witness_batch(
@@ -406,7 +407,7 @@ class PermissionEvaluator:
             "check_entries": len(self._check_cache),
             "constant_witness_entries": len(self._constant_witnesses),
             "visibility_entries": len(self._visibility_decisions),
-            "visibility_ids": self._visibility_decision_ids,
+            "visibility_ids": len(self._visibility_decisions),
             "max_size": self._max_size,
         }
 
