@@ -2685,6 +2685,22 @@ oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P1"
 
+[ENF.field-m2m-check]
+statement = "rebac.E032 reports read__<m2m> when the name resolves to an existing forward or reverse many-to-many field without a column in installed sources or the active schema, regardless of field-read mode, with a hint to gate the concrete through-model keys."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks; docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["system_check"]
+oracle = "documented"
+dimensions = ["layout"]
+priority = "P1"
+
+[ENF.field-invalid-check]
+statement = "rebac.E032 reports read__<field> on a resource-bound model only when the name resolves to an existing field without a column, including GenericRelation, GenericForeignKey, reverse FK and reverse one-to-one, in installed sources or active policy. Unresolved names such as read__direct produce no diagnostic and keep working as ordinary permissions, including in permission expressions. Concrete names, attnames, pk and inherited fields remain accepted."
+source = "docs/ARCHITECTURE.md § AppConfig and system checks; docs/ARCHITECTURE.md § Field-level read gates"
+surfaces = ["system_check"]
+oracle = "documented"
+dimensions = ["layout"]
+priority = "P1"
+
 [ENF.field-clause-refused]
 statement = "Under redact/omit/raise, a query that filters, excludes, groups, orders (explicit, default or relation ordering) or distinct()s on a gated column of its model, a joined model or a set operand raises PermissionDenied on iteration, get(), count(), exists(), aggregate(), explain() and before update()/delete() select rows."
 source = "docs/ARCHITECTURE.md § Field-level read gates"

@@ -8,12 +8,26 @@ from io import StringIO
 import pytest
 from asgiref.sync import async_to_sync
 from django.apps import apps
+from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
+from django.core.paginator import Paginator
 from django.db import connection, transaction
 from django.db.migrations.state import ProjectState
-from django.db.models import Count, Exists, OuterRef, Prefetch, Subquery, Value
+from django.db.models import (
+    BigIntegerField,
+    Count,
+    Exists,
+    F,
+    FilteredRelation,
+    OuterRef,
+    Prefetch,
+    Q,
+    Subquery,
+    Value,
+)
 from django.db.models.sql.constants import LOUTER
 from django.test.utils import CaptureQueriesContext
+from django.utils.deprecation import RemovedInDjango2028Warning
 from django_cte import CTE, with_cte
 from django_cte.jitmixin import JITMixin, jit_mixin
 
@@ -27,15 +41,27 @@ from rebac import (
     backend,
     evaluator_scope,
     share_id_sets,
+    system_context,
     write_relationships,
 )
 from rebac.backends import reset_backend
 from rebac.field_visibility import omitted_fields, redacted_fields
 from rebac.models import SchemaDefinition, SchemaPermission
-from spec.app.models import Doc, Folder
+from rebac.testing import install_schema
+from spec.app.models import (
+    Doc,
+    FieldCollection,
+    FieldLink,
+    Folder,
+    FolderProfile,
+    GenericEdge,
+    WriteAttachment,
+    WriteShelf,
+)
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import edge, subject, world
+from spec.security import security_world
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
@@ -772,11 +798,941 @@ CONDITION_CONSUMERS = (
 )
 
 
+JOIN_FIELD_SCHEMA = """
+definition auth/user {}
+definition spec/folder {
+    permission read = authenticated
+}
+definition spec/doc {
+    relation reader: auth/user
+    permission read = reader
+    permission read__folder = nil
+}
+"""
+
+
+@pytest.fixture
+def join_field_world():
+    with security_world(JOIN_FIELD_SCHEMA):
+        with system_context(reason="join field fixture"):
+            Folder.objects.create(pk=1)
+            Folder.objects.create(pk=2, parent_id=1)
+            Folder.objects.create(pk=3, parent_id=2)
+            Doc.objects.create(pk=1, folder_id=1)
+            Doc.objects.create(pk=2, folder_id=2)
+        write_relationships([RelationshipTuple(ObjectRef("spec/doc", "1"), "reader", ACTOR)])
+        yield
+
+
+def move_join_doc(folder):
+    with system_context(reason="move join field fixture"):
+        Doc.objects.filter(pk=1).update(folder_id=folder)
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "SURF.embedded-same-rows")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("consumer", CONDITION_CONSUMERS)
+@pytest.mark.parametrize("path", ["forward", "reverse", "two_hop", "cte", "outer_cte", "filtered"])
+def test_relation_join_clauses_read_keys(join_field_world, settings, mode, consumer, path):
+    settings.REBAC_FIELD_READ_MODE = mode
+    for folder in (1, 2):
+        move_join_doc(folder)
+        # Every traversal must refuse exactly as the direct key filter does,
+        # whether the predicate would match this particular row or not.
+        with pytest.raises(PermissionDenied, match=r"gated field.*read__folder.*Doc"):
+            consume_rows(Doc.objects.with_actor(ACTOR).filter(folder=2), consumer)
+        with pytest.raises(PermissionDenied, match=r"gated field.*read__folder.*Doc"):
+            rows = Doc.objects.with_actor(ACTOR)
+            if path == "forward":
+                rows = rows.filter(folder__parent__isnull=False)
+            elif path == "reverse":
+                rows = Folder.objects.with_actor(ACTOR).filter(doc__pk=1)
+            elif path == "two_hop":
+                rows = rows.filter(folder__parent__parent__isnull=True)
+            elif path == "filtered":
+                rows = rows.alias(
+                    chosen=FilteredRelation("folder", condition=Q(folder__parent__isnull=False))
+                ).filter(chosen__pk__isnull=False)
+            else:
+                rows = condition_join(
+                    rows, {"folder__parent__isnull": False}, outer=path == "outer_cte"
+                )
+            consume_rows(rows, consumer)
+        # Exclude's correlated statement part must use the same ownership.
+        with pytest.raises(PermissionDenied, match="read__folder"):
+            consume_rows(Folder.objects.with_actor(ACTOR).exclude(doc__pk=1), consumer)
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-ordering-as-django")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_relation_join_ordering_reads_keys(join_field_world, settings, mode):
+    settings.REBAC_FIELD_READ_MODE = mode
+    for consumer in CONDITION_CONSUMERS:
+        for name in ("folder", "folder__parent", "folder__parent__parent"):
+            rows = Doc.objects.with_actor(ACTOR).order_by(name, "pk")
+            if consumer in {"count", "aggregate"}:
+                rows = rows[:1]  # These operations preserve a sliced query's ordering.
+            if consumer == "exists":
+                assert rows.exists()  # Existence drops ordering, including its joins.
+            else:
+                with pytest.raises(PermissionDenied, match="read__folder"):
+                    consume_rows(rows, consumer)
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "SURF.embedded-same-rows")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("shape", ["exclude", "group", "distinct", "exists", "in", "outerref"])
+def test_relation_join_derived_clauses_read_keys(join_field_world, settings, mode, shape):
+    settings.REBAC_FIELD_READ_MODE = mode
+    for name in ("folder", "folder__parent"):
+        with pytest.raises(PermissionDenied, match="read__folder"):
+            rows = Doc.objects.with_actor(ACTOR)
+            if shape == "exclude":
+                list(rows.exclude(**{f"{name}__isnull": False}))
+            elif shape == "group":
+                rows.values(name).annotate(total=Count("pk")).count()
+            elif shape == "distinct":
+                rows.distinct(name).query.sql_with_params()
+            elif shape == "exists":
+                list(Folder._base_manager.filter(Exists(rows.filter(**{f"{name}__isnull": False}))))
+            elif shape == "in":
+                list(
+                    Doc._base_manager.filter(
+                        pk__in=rows.filter(**{f"{name}__isnull": False}).values("pk")
+                    )
+                )
+            else:
+                # Only the outer query's path reads the gated key; the nested
+                # base-manager query is intentionally unscoped.
+                inner = Folder._base_manager.filter(pk=OuterRef(name))
+                list(rows.filter(Exists(inner)))
+
+
+@pytest.mark.contract("ENF.field-projection-refused", "ENF.field-annotation-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        "values",
+        "values_list",
+        "first",
+        "annotation",
+        "aggregate",
+        "count",
+        "exists",
+        "str",
+        "sql_with_params",
+    ],
+)
+def test_relation_join_projection_reads_keys(join_field_world, settings, mode, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    for folder in (1, 2):
+        move_join_doc(folder)
+        for model, name in (
+            (Doc, "folder"),
+            (Doc, "folder__parent"),
+            (Doc, "folder__parent__parent"),
+            (Folder, "doc__pk"),
+        ):
+            with pytest.raises(PermissionDenied, match="read__folder"):
+                rows = model.objects.with_actor(ACTOR)
+                if consumer == "values_list":
+                    list(rows.values_list("pk", name))
+                elif consumer == "annotation":
+                    list(rows.annotate(key=F(name)))
+                elif consumer == "aggregate":
+                    rows.aggregate(total=Count(name))
+                else:
+                    selected = rows.values("pk", name)
+                    if consumer == "values":
+                        list(selected)
+                    elif consumer == "first":
+                        selected.first()
+                    elif consumer in {"count", "exists"}:
+                        getattr(selected.distinct(), consumer)()
+                    elif consumer == "str":
+                        str(selected.query)
+                    else:
+                        selected.query.sql_with_params()
+        instance = Doc.objects.with_actor(ACTOR).get(pk=1)
+        assert instance.folder_id is None and instance.folder is None
+        assert redacted_fields(instance) == {"folder"}
+        assert omitted_fields(instance) == ({"folder"} if mode == "omit" else set())
+
+
+@pytest.mark.contract(
+    "ENF.field-projection-refused", "ENF.field-omit", "ENF.field-all-rows-not-refused"
+)
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize(
+    "loader",
+    ["select_related", "rebac_select_related", "prefetch_related", "rebac_prefetch_related"],
+)
+def test_relation_join_loading_hides_related_identity(join_field_world, settings, mode, loader):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+    # A scalar has nowhere to carry instance redaction.
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(Doc.objects.with_actor(ACTOR).values("folder__parent"))
+    row = getattr(Doc.objects.with_actor(ACTOR), loader)("folder__parent").get(pk=1)
+    assert row.folder_id is None and row.folder is None
+    assert omitted_fields(row) == ({"folder"} if mode == "omit" else set())
+
+    # An intermediate instance loaded by a join must redact its own key too.
+    nested_schema = JOIN_FIELD_SCHEMA.replace(
+        "permission read__folder = nil", "permission read__folder = reader"
+    ).replace(
+        "permission read = authenticated",
+        "permission read = authenticated\npermission read__parent = nil",
+    )
+    install_schema(nested_schema)
+    rows = Doc.objects.with_actor(ACTOR)
+    if loader == "prefetch_related":
+        # Forward prefetch uses the base manager unless given a scoped queryset.
+        rows = rows.prefetch_related(
+            Prefetch("folder", queryset=Folder.objects.with_actor(ACTOR).prefetch_related("parent"))
+        )
+    else:
+        rows = getattr(rows, loader)("folder__parent")
+    row = rows.get(pk=1)
+    assert row.folder_id == 2 and row.folder.pk == 2
+    assert row.folder.parent_id is None and row.folder.parent is None
+    assert redacted_fields(row.folder) == {"parent"}
+
+    # The per-row reader grant allows instance loading; scalar traversal is
+    # still refused, exactly like reading folder directly, under existing rules.
+    for name in ("folder", "folder__parent"):
+        with pytest.raises(PermissionDenied, match="read__folder"):
+            list(Doc.objects.with_actor(ACTOR).values(name))
+    install_schema(JOIN_FIELD_SCHEMA.replace("permission read__folder = nil", ""))
+    row = getattr(Doc.objects.with_actor(ACTOR), loader)("folder__parent").get(pk=1)
+    assert row.folder.pk == 2 and row.folder.parent.pk == 1
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-all-rows-not-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_relation_join_readable_and_scope_subqueries(join_field_world, settings, mode):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(Doc.objects.with_actor(ACTOR).filter(folder__parent=1))
+    for gate in (
+        "",
+        "permission reader_of_key = authenticated\npermission read__folder = reader_of_key",
+    ):
+        install_schema(JOIN_FIELD_SCHEMA.replace("permission read__folder = nil", gate))
+        rows = Doc.objects.with_actor(ACTOR).filter(folder__parent=1)
+        assert list(rows.values_list("pk", "folder__parent")) == [(1, 1)]
+        assert rows.count() == 1 and rows.exists()
+        assert list(rows.order_by("folder__parent").values_list("pk", flat=True)) == [1]
+        assert list(
+            condition_join(rows, {"folder__parent": 1}, outer=False).values_list("pk", flat=True)
+        ) == [1]
+
+    # The scope itself may read the hidden key through a field-backed arrow;
+    # only caller expressions are inspected, never scope/fence subqueries.
+    install_schema("""
+definition auth/user {}
+definition spec/folder { permission read = authenticated }
+definition spec/doc {
+    relation folder: spec/folder // rebac:field=folder
+    permission read = folder->read
+    permission read__folder = nil
+}
+""")
+    assert list(Doc.objects.with_actor(ACTOR).order_by("pk").values_list("pk", flat=True)) == [1, 2]
+    assert Doc.objects.with_actor(ACTOR).count() == 2
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-raise-degrades")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_relation_join_async_loading_hides_intermediate_key(join_field_world, settings, mode):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+    install_schema(
+        JOIN_FIELD_SCHEMA.replace(
+            "permission read__folder = nil", "permission read__folder = reader"
+        ).replace(
+            "permission read = authenticated",
+            "permission read = authenticated\npermission read__parent = nil",
+        )
+    )
+
+    async def read():
+        return [
+            row
+            async for row in Doc.objects.with_actor(ACTOR)
+            .select_related("folder__parent")
+            .aiterator(chunk_size=1)
+        ]
+
+    (row,) = async_to_sync(read)()
+    assert row.folder.pk == 2
+    assert row.folder.parent_id is None and row.folder.parent is None
+    assert omitted_fields(row.folder) == ({"parent"} if mode == "omit" else set())
+
+    # Synchronous chunks retain the actor at iterator() call time, even when
+    # the consumer advances them outside that actor's ambient bracket.
+    with actor_context(ACTOR):
+        chunks = Doc.objects.select_related("folder__parent").iterator(chunk_size=1)
+    (row,) = list(chunks)
+    assert row.folder.pk == 2
+    assert row.folder.parent_id is None and row.folder.parent is None
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-projection-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("field", ["object_id", "content_type"])
+@pytest.mark.parametrize("consumer", CONDITION_CONSUMERS)
+def test_generic_relation_join_reads_both_keys(settings, mode, field, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    schema = f"""
+definition auth/user {{}}
+definition writes/shelf {{ permission read = authenticated }}
+definition writes/attachment {{
+    permission read = authenticated
+    permission read__{field} = nil
+}}
+"""
+    with security_world(schema):
+        with system_context(reason="generic join fixture"):
+            shelf = WriteShelf.objects.create(pk=1)
+            content_type = ContentType.objects.get_for_model(WriteShelf)
+            WriteAttachment.objects.create(pk=1, content_type=content_type, object_id=shelf.pk)
+        key = 1 if field == "object_id" else content_type.pk
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            consume_rows(WriteAttachment.objects.with_actor(ACTOR).filter(**{field: key}), consumer)
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            consume_rows(WriteShelf.objects.with_actor(ACTOR).filter(attachments__pk=1), consumer)
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            list(WriteShelf.objects.with_actor(ACTOR).values("attachments__pk"))
+        install_schema(schema.replace(f"permission read__{field} = nil", ""))
+        assert list(
+            WriteShelf.objects.with_actor(ACTOR)
+            .filter(attachments__pk=1)
+            .values_list("pk", flat=True)
+        ) == [1]
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-raise-degrades")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_relation_join_prefetch_alias_hides_key(join_field_world, settings, mode, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    rows = Doc.objects.with_actor(ACTOR).prefetch_related(
+        Prefetch("folder", queryset=Folder.objects.with_actor(ACTOR), to_attr="loaded_folder")
+    )
+    if consumer == "aiterator":
+
+        async def read():
+            return [row async for row in rows.aiterator(chunk_size=1)]
+
+        found = async_to_sync(read)()
+    else:
+        found = list(rows.iterator(chunk_size=1) if consumer == "iterator" else rows)
+    (row,) = found
+    assert row.folder_id is None and row.folder is None
+    assert row.loaded_folder is None
+    assert omitted_fields(row) == ({"folder"} if mode == "omit" else set())
+    install_schema(JOIN_FIELD_SCHEMA.replace("permission read__folder = nil", ""))
+    visible = (
+        Doc.objects.with_actor(ACTOR)
+        .prefetch_related(
+            Prefetch("folder", queryset=Folder.objects.with_actor(ACTOR), to_attr="loaded_folder")
+        )
+        .get(pk=1)
+    )
+    assert visible.loaded_folder.pk == visible.folder_id == 1
+    install_schema(
+        JOIN_FIELD_SCHEMA.replace(
+            "permission read__folder = nil", "permission read__folder = reader"
+        ).replace(
+            "permission read = authenticated",
+            "permission read = authenticated\npermission read__parent = nil",
+        )
+    )
+    move_join_doc(2)
+    nested = (
+        Doc.objects.with_actor(ACTOR)
+        .select_related("folder")
+        .prefetch_related(
+            Prefetch(
+                "folder__parent", queryset=Folder.objects.with_actor(ACTOR), to_attr="loaded_parent"
+            )
+        )
+        .get(pk=1)
+    )
+    assert nested.folder.pk == 2 and nested.folder.loaded_parent is None
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-projection-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("direction", ["forward", "reverse"])
+@pytest.mark.parametrize("field", ["collection", "folder"])
+@pytest.mark.parametrize("consumer", CONDITION_CONSUMERS)
+def test_m2m_join_reads_concrete_through_keys(settings, mode, direction, field, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    schema = """
+definition auth/user {}
+definition spec/folder { permission read = authenticated }
+definition spec/fieldcollection {
+    permission read = authenticated
+}
+definition spec/fieldlink { permission read = authenticated }
+"""
+    with security_world(schema):
+        with system_context(reason="many-to-many join fixture"):
+            folder = Folder.objects.create(pk=1)
+            collection = FieldCollection.objects.create(pk=1)
+            FieldLink.objects.create(pk=1, collection=collection, folder=folder)
+        # Ordinary prefetch remains usable before the through key is gated.
+        row = (
+            FieldCollection.objects.with_actor(ACTOR)
+            .prefetch_related(Prefetch("folders", queryset=Folder.objects.with_actor(ACTOR)))
+            .get(pk=1)
+        )
+        assert [folder.pk for folder in row.folders.all()] == [1]
+        install_schema(
+            schema.replace(
+                "definition spec/fieldlink { permission read = authenticated }",
+                f"definition spec/fieldlink {{ permission read = authenticated\npermission read__{field} = nil }}",
+            )
+        )
+        if direction == "forward":
+            model, lookup, value = FieldCollection, "folders__parent__isnull", True
+            projected = "folders__parent"
+        else:
+            model, lookup, value = Folder, "field_collections__label", "collection"
+            projected = "field_collections__label"
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            consume_rows(FieldLink.objects.with_actor(ACTOR).filter(**{field: 1}), consumer)
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            consume_rows(model.objects.with_actor(ACTOR).filter(**{lookup: value}), consumer)
+        with pytest.raises(PermissionDenied, match=f"read__{field}"):
+            list(model.objects.with_actor(ACTOR).values(projected))
+
+
 def condition_join(rows, lookup, *, outer):
     # The CTE body reads nothing protected; only the join condition does.
     cte = CTE(Doc._base_manager.values("pk"), name="condition_join_docs")
     join_type = {"_join_type": LOUTER} if outer else {}
     return with_cte(cte, select=cte.join(rows, pk=cte.col.pk, **lookup, **join_type))
+
+
+def consume_review_rows(rows, consumer):
+    if consumer == "iterator":
+        return list(rows.iterator(chunk_size=1))
+    if consumer == "aiterator":
+
+        async def read():
+            return [row async for row in rows.aiterator(chunk_size=1)]
+
+        return async_to_sync(read)()
+    if consumer == "list":
+        return list(rows)
+    if consumer == "values":
+        return list(rows.values("pk"))
+    if consumer == "paginator":
+        return Paginator(rows.order_by("pk"), 10).count
+    if consumer == "str":
+        return str(rows.query)
+    if consumer == "sql_with_params":
+        return rows.query.sql_with_params()
+    if consumer == "aggregate":
+        return rows.aggregate(total=Count("pk"))
+    return getattr(rows, consumer)()
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-projection-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("gate_on", ["source", "target"])
+@pytest.mark.parametrize("loader", ["select_related", "rebac_select_related"])
+@pytest.mark.parametrize(
+    "consumer", ["list", "first", "iterator", "aiterator", "str", "sql_with_params"]
+)
+def test_join_review_filtered_selection_checks_condition(
+    join_field_world, settings, mode, gate_on, loader, consumer
+):
+    settings.REBAC_FIELD_READ_MODE = mode
+    if gate_on == "target":
+        install_schema(
+            JOIN_FIELD_SCHEMA.replace("permission read__folder = nil", "").replace(
+                "permission read = authenticated",
+                "permission read = authenticated\npermission read__parent = nil",
+            )
+        )
+    lookup = {"folder__pk__isnull": False} if gate_on == "source" else {"folder__parent": 1}
+    expected = "read__folder" if gate_on == "source" else "read__parent"
+    for folder in (1, 2):
+        move_join_doc(folder)
+        rows = getattr(
+            Doc.objects.with_actor(ACTOR)
+            .filter(pk=1)
+            .annotate(chosen=FilteredRelation("folder", condition=Q(**lookup))),
+            loader,
+        )("chosen")
+        with pytest.raises(PermissionDenied, match=expected):
+            consume_review_rows(rows, consumer)
+        # These consumers discard select_related, so no filtered join remains.
+        assert rows.count() == 1
+        assert rows.aggregate(total=Count("pk")) == {"total": 1}
+        assert rows.exists()
+        with pytest.raises(PermissionDenied, match=expected):
+            list(rows.values("chosen__pk"))
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-projection-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("loader", ["select_related", "rebac_select_related"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_join_review_filtered_alias_instance_redaction(
+    join_field_world, settings, mode, loader, consumer, django_assert_num_queries
+):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+
+    def rows(path="chosen"):
+        return getattr(
+            Doc.objects.with_actor(ACTOR)
+            .filter(pk=1)
+            .annotate(chosen=FilteredRelation("folder", condition=Q())),
+            loader,
+        )(path)
+
+    (row,) = consume_review_rows(rows(), consumer)
+    with django_assert_num_queries(0):
+        assert row.folder_id is None and row.chosen is None
+        assert omitted_fields(row) == ({"folder"} if mode == "omit" else set())
+    install_schema(
+        JOIN_FIELD_SCHEMA.replace(
+            "permission read__folder = nil", "permission read__folder = reader"
+        ).replace(
+            "permission read = authenticated",
+            "permission read = authenticated\npermission read__parent = nil",
+        )
+    )
+    (row,) = consume_review_rows(rows("chosen__parent"), consumer)
+    with django_assert_num_queries(0):
+        assert row.chosen.pk == row.folder_id == 2
+        assert row.chosen.parent_id is None and row.chosen.parent is None
+        assert "parent" in redacted_fields(row.chosen)
+
+
+@pytest.mark.contract("ENF.field-projection-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_join_review_multihop_filtered_alias(join_field_world, settings, mode):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(
+            Doc.objects.with_actor(ACTOR)
+            .annotate(far=FilteredRelation("folder__parent", condition=Q()))
+            .select_related("far")
+        )
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-all-rows-not-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_join_review_native_bypass_keeps_its_decision(join_field_world, settings, mode, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    move_join_doc(2)
+    install_schema(
+        JOIN_FIELD_SCHEMA.replace("permission read__folder = nil", "").replace(
+            "permission read = authenticated",
+            "relation field_reader: auth/user\npermission read = authenticated\n"
+            "permission read__parent = field_reader",
+        )
+    )
+    write_relationships([RelationshipTuple(ObjectRef("spec/folder", "2"), "field_reader", ACTOR)])
+    ambient = SubjectRef.of("auth/user", "2")
+    # Native joins use the root decision. The explicitly guarded loader keeps
+    # its older, separate relation scope; a root sudo pin does not cover it.
+    with actor_context(ambient):
+        for strategy in ("sudo", "system_context", "block", "with_actor"):
+            for loader in ("select_related", "rebac_select_related", "prefetch_related"):
+                bracket = (
+                    system_context(reason="review block") if strategy == "block" else nullcontext()
+                )
+                with bracket:
+                    rows = Doc.objects.filter(pk=1)
+                    if strategy in {"sudo", "system_context"}:
+                        rows = getattr(rows, strategy)(reason="review bypass")
+                    elif strategy == "with_actor":
+                        rows = rows.with_actor(ACTOR)
+                    (row,) = consume_review_rows(getattr(rows, loader)("folder"), consumer)
+                    hidden = loader == "rebac_select_related" and strategy in {
+                        "sudo",
+                        "system_context",
+                    }
+                    assert row.folder.parent_id == (None if hidden else 1)
+                    assert ("parent" in redacted_fields(row.folder)) == hidden
+
+
+@pytest.fixture
+def join_review_world(join_field_world):
+    schema = (
+        JOIN_FIELD_SCHEMA
+        + """
+definition spec/fieldcollection { permission read = authenticated }
+definition spec/fieldlink {
+    permission read = authenticated
+    permission read__folder = nil
+}
+definition writes/shelf { permission read = authenticated }
+definition writes/attachment {
+    permission read = authenticated
+    permission read__object_id = nil
+}
+"""
+    )
+    install_schema(schema)
+    with system_context(reason="review FROM fixture"):
+        for key in (1, 2):
+            FieldCollection.objects.create(pk=key)
+            FieldLink.objects.create(pk=key, collection_id=key, folder_id=key)
+            WriteShelf.objects.create(pk=key)
+            WriteAttachment.objects.create(
+                pk=key, content_type=ContentType.objects.get_for_model(WriteShelf), object_id=key
+            )
+    return schema
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "SURF.evaluation-forms")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("shape", ["reverse", "generic", "m2m"])
+@pytest.mark.parametrize(
+    "consumer", ["list", "values", "count", "aggregate", "paginator", "exists", "str"]
+)
+def test_join_review_live_from_join_reads_key(join_review_world, settings, mode, shape, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    model, path, gate_name = {
+        "reverse": (Folder, "doc__pk", "folder"),
+        "generic": (WriteShelf, "attachments__pk", "object_id"),
+        "m2m": (Folder, "field_collections__label", "folder"),
+    }[shape]
+    for masked in (False, True):
+        rows = model.objects.with_actor(ACTOR)
+        rows = rows.annotate(unused=F(path)).values("pk") if masked else rows.alias(unused=F(path))
+        with pytest.raises(PermissionDenied, match=f"read__{gate_name}"):
+            consume_review_rows(rows, consumer)
+    # Retained annotation joins must have the same count/aggregate rule.
+    with pytest.raises(PermissionDenied, match=f"read__{gate_name}"):
+        model.objects.with_actor(ACTOR).annotate(unused=F(path)).count()
+    install_schema(
+        join_review_world.replace("permission read__folder = nil", "").replace(
+            "permission read__object_id = nil", ""
+        )
+    )
+    consume_review_rows(model.objects.with_actor(ACTOR).alias(unused=F(path)), consumer)
+
+
+@pytest.mark.contract("ENF.field-omit", "SURF.evaluation-forms")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize(
+    "consumer", ["list", "values", "count", "aggregate", "paginator", "exists", "str"]
+)
+def test_join_rereview_nonnull_unused_join_preserves_rows(
+    join_review_world, settings, mode, consumer
+):
+    """Replace the 21 inner-join cases: a non-null to-one join preserves rows."""
+    settings.REBAC_FIELD_READ_MODE = mode
+    for masked in (False, True):
+        rows = FieldLink.objects.with_actor(ACTOR)
+        rows = (
+            rows.annotate(unused=F("folder__parent")).values("pk")
+            if masked
+            else rows.alias(unused=F("folder__parent"))
+        )
+        assert consume_review_rows(rows, consumer)
+    assert FieldLink.objects.with_actor(ACTOR).annotate(unused=F("folder__parent")).count() == 2
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(FieldLink.objects.with_actor(ACTOR).values("folder__parent"))
+
+
+def to_one_loading_schema(gate):
+    field = f"permission read__folder = {gate}" if gate else ""
+    return f"""
+definition auth/user {{}}
+definition spec/folder {{ permission read = authenticated }}
+definition spec/fieldcollection {{ permission read = authenticated }}
+definition spec/fieldlink {{
+    relation reader: auth/user
+    permission read = authenticated
+    permission write = authenticated
+    {field}
+}}
+definition spec/doc {{
+    relation reader: auth/user
+    permission read = authenticated
+    permission write = authenticated
+    {field}
+}}
+"""
+
+
+@pytest.fixture
+def to_one_loading_world():
+    with security_world(to_one_loading_schema("")):
+        with system_context(reason="to-one loading fixture"):
+            for key in (1, 2):
+                Folder.objects.create(pk=key)
+                FieldCollection.objects.create(pk=key)
+                FieldLink.objects.create(pk=key, collection_id=1, folder_id=key)
+                Doc.objects.create(pk=key, folder_id=key)
+            Doc.objects.create(pk=3)
+        write_relationships(
+            [
+                RelationshipTuple(ObjectRef(resource_type, "1"), "reader", ACTOR)
+                for resource_type in ("spec/fieldlink", "spec/doc")
+            ]
+        )
+        yield
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-all-rows-not-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("gate", ["nil", "reader", "authenticated", ""])
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator", "page"])
+def test_join_rereview_to_one_loading_redacts_per_row(
+    to_one_loading_world, settings, mode, gate, nullable, consumer, django_assert_num_queries
+):
+    settings.REBAC_FIELD_READ_MODE = mode
+    install_schema(to_one_loading_schema(gate))
+    model = Doc if nullable else FieldLink
+    loaders = ("select_related", "rebac_select_related") + (() if nullable else ("all",))
+    for loader in loaders:
+        rows = model.objects.with_actor(ACTOR).order_by("pk")
+        if loader == "all":
+            with pytest.warns(RemovedInDjango2028Warning, match="select_related"):
+                rows = rows.select_related()
+        else:
+            rows = getattr(rows, loader)("folder")
+        loaded = (
+            list(Paginator(rows, 10).page(1).object_list)
+            if consumer == "page"
+            else consume_review_rows(rows, consumer)
+        )
+        assert [row.pk for row in loaded] == ([1, 2, 3] if nullable else [1, 2])
+        with django_assert_num_queries(0):
+            for row in loaded:
+                denied = gate == "nil" or (gate == "reader" and row.pk != 1)
+                expected = None if denied or row.pk == 3 else row.pk
+                assert row.folder_id == expected
+                assert getattr(getattr(row, "folder", None), "pk", None) == expected
+                assert ("folder" in redacted_fields(row)) == denied
+                assert ("folder" in omitted_fields(row)) == (denied and mode == "omit")
+
+
+@pytest.mark.contract("ENF.field-omit", "SURF.explain-same-scope", "SURF.evaluation-forms")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_join_rereview_to_one_loading_consumers(to_one_loading_world, settings, mode, nullable):
+    settings.REBAC_FIELD_READ_MODE = mode
+    model = Doc if nullable else FieldLink
+    for gate in ("nil", "reader", "authenticated", ""):
+        install_schema(to_one_loading_schema(gate))
+        for loader in ("select_related", "rebac_select_related"):
+            rows = getattr(model.objects.with_actor(ACTOR).filter(pk=1), loader)("folder")
+            assert rows.count() == 1
+            assert rows.exists()
+            assert rows.aggregate(total=Count("pk")) == {"total": 1}
+            assert rows.explain()
+            assert rows.get().folder_id == (None if gate == "nil" else 1)
+            assert rows.first().folder_id == (None if gate == "nil" else 1)
+            assert rows.update(**({"label": "updated"} if nullable else {"collection_id": 2})) == 1
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-all-rows-not-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("loader", ["select_related", "rebac_select_related"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_join_rereview_reverse_alias_presence(
+    join_field_world, settings, mode, loader, consumer, django_assert_num_queries
+):
+    settings.REBAC_FIELD_READ_MODE = mode
+    schema = (
+        JOIN_FIELD_SCHEMA
+        + """
+definition spec/folderprofile {
+    relation reader: auth/user
+    permission read = authenticated
+    permission read__folder = nil
+}
+"""
+    )
+    install_schema(schema)
+    with system_context(reason="reverse filtered alias fixture"):
+        FolderProfile.objects.create(pk=1, folder_id=1)
+        FolderProfile.objects.create(pk=2, folder_id=3)
+    write_relationships([RelationshipTuple(ObjectRef("spec/folderprofile", "1"), "reader", ACTOR)])
+    for gate in ("nil", "reader", "authenticated"):
+        install_schema(schema.replace("read__folder = nil\n}", f"read__folder = {gate}\n}}"))
+        for placement in (1, 2):
+            with system_context(reason="move reverse filtered alias"):
+                FolderProfile.objects.filter(pk=1).update(folder_id=placement)
+            rows = getattr(
+                Folder.objects.with_actor(ACTOR)
+                .annotate(chosen=FilteredRelation("profile", condition=Q()))
+                .order_by("pk"),
+                loader,
+            )("chosen")
+            loaded = consume_review_rows(rows, consumer)
+            with django_assert_num_queries(0):
+                for row in loaded:
+                    assert hasattr(row, "chosen")
+                    expected = (
+                        1
+                        if row.pk == placement and gate != "nil"
+                        else 2
+                        if row.pk == 3 and gate == "authenticated"
+                        else None
+                    )
+                    assert getattr(row.chosen, "pk", None) == expected
+    # Enforcement disabled for this read: retain Django's ordinary alias shape.
+    settings.REBAC_FIELD_READ_MODE = "allow"
+    install_schema(schema)
+    rows = (
+        Folder.objects.with_actor(ACTOR)
+        .annotate(chosen=FilteredRelation("profile", condition=Q()))
+        .select_related("chosen")
+        .order_by("pk")
+    )
+    assert [(row.pk, hasattr(row, "chosen")) for row in rows] == [(1, False), (2, True), (3, True)]
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-all-rows-not-refused")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+def test_join_rereview_mixed_loaders_keep_separate_decisions(settings, mode, consumer):
+    settings.REBAC_FIELD_READ_MODE = mode
+    schema = """
+definition auth/user {}
+definition spec/folder {
+    permission read = authenticated
+    permission read__parent = nil
+}
+definition spec/doc {
+    relation reader: auth/user
+    permission read = authenticated
+    permission read__label = reader
+}
+"""
+    with security_world(schema):
+        with system_context(reason="mixed loaders fixture"):
+            Folder.objects.create(pk=1)
+            Folder.objects.create(pk=2, parent_id=1)
+            Doc.objects.create(pk=1, label="parent-label")
+            Doc.objects.create(pk=2, folder_id=2, parent_id=1, label="child")
+        write_relationships([RelationshipTuple(ObjectRef("spec/doc", "1"), "reader", ACTOR)])
+        with actor_context(SubjectRef.of("auth/user", "2")):
+            for strategy in ("sudo", "system_context", "block", "with_actor"):
+                bracket = (
+                    system_context(reason="mixed loaders block")
+                    if strategy == "block"
+                    else nullcontext()
+                )
+                with bracket:
+                    rows = Doc.objects.filter(pk=2)
+                    if strategy in {"sudo", "system_context"}:
+                        rows = getattr(rows, strategy)(reason="mixed loaders bypass")
+                    elif strategy == "with_actor":
+                        rows = rows.with_actor(ACTOR)
+                    rows = rows.rebac_select_related("folder").select_related("parent")
+                    (row,) = consume_review_rows(rows, consumer)
+                    assert row.parent.label == "parent-label"
+                    assert "label" not in redacted_fields(row.parent)
+                    assert row.folder.parent_id == (1 if strategy == "block" else None)
+                    assert ("parent" in redacted_fields(row.folder)) == (strategy != "block")
+                    assert row.label == (None if strategy == "with_actor" else "child")
+
+
+@pytest.mark.contract("ENF.field-clause-refused", "ENF.field-subquery")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("lookup", ["doc__pk", "doc__folder", "folder__doc__pk"])
+@pytest.mark.parametrize("consumer", ["list", "count"])
+def test_join_review_correlated_exclude_owns_its_parts(
+    join_field_world, settings, mode, lookup, consumer
+):
+    settings.REBAC_FIELD_READ_MODE = mode
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        inner = Folder.objects.with_actor(ACTOR).filter(pk=OuterRef("pk")).exclude(**{lookup: 1})
+        consume_review_rows(Folder.objects.with_actor(ACTOR).filter(Exists(inner)), consumer)
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(Folder.objects.with_actor(ACTOR).exclude(folder__doc__pk=1))
+    # A genuinely independent bypass subquery still owns its own field reads.
+    bypassed = (
+        Folder.objects.sudo(reason="review subquery")
+        .filter(pk=OuterRef("pk"))
+        .exclude(**{lookup: 1})
+    )
+    consume_review_rows(Folder.objects.with_actor(ACTOR).filter(Exists(bypassed)), consumer)
+
+
+@pytest.mark.contract("ENF.field-omit", "ENF.field-raise-degrades")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("consumer", ["list", "iterator", "aiterator"])
+@pytest.mark.parametrize("side", ["target-id", "target-type", "other-id", "other-type"])
+def test_join_review_generic_prefetch_alias_uses_backing_fields(settings, mode, consumer, side):
+    settings.REBAC_FIELD_READ_MODE = mode
+    alternate = side.startswith("other")
+    model = GenericEdge if alternate else WriteAttachment
+    resource_type = "spec/genericedge" if alternate else "writes/attachment"
+    lookup = "other" if alternate else "target"
+    prefix = "other_" if alternate else ""
+    key = prefix + ("object_id" if side.endswith("id") else "content_type")
+    schema = f"""
+definition auth/user {{}}
+definition writes/shelf {{ permission read = authenticated }}
+definition {resource_type} {{
+    permission read = authenticated
+    permission read__{key} = nil
+}}
+"""
+    with security_world(schema):
+        with system_context(reason="review GFK fixture"):
+            shelf = WriteShelf.objects.create(pk=1)
+            model.objects.create(
+                pk=1,
+                **{
+                    prefix + "object_id": shelf.pk,
+                    prefix + "content_type": ContentType.objects.get_for_model(WriteShelf),
+                },
+            )
+        rows = model.objects.with_actor(ACTOR).prefetch_related(Prefetch(lookup, to_attr="loaded"))
+        (row,) = consume_review_rows(rows, consumer)
+        assert key in redacted_fields(row)
+        assert row.loaded is None
+        install_schema(schema.replace(f"permission read__{key} = nil", ""))
+        assert (
+            model.objects.with_actor(ACTOR)
+            .prefetch_related(Prefetch(lookup, to_attr="loaded"))
+            .get(pk=1)
+            .loaded.pk
+            == 1
+        )
+
+
+@pytest.mark.contract("ENF.field-projection-refused", "ENF.field-set-combination")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+def test_join_review_projection_uses_each_operand(join_field_world, settings, mode):
+    settings.REBAC_FIELD_READ_MODE = mode
+    rows = Doc.objects.with_actor(ACTOR)
+    first = rows.values_list("pk", Value(None, output_field=BigIntegerField()))
+    second = rows.values_list("pk", "folder__parent")
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        list(first.union(second))
+
+
+@pytest.mark.contract("ENF.field-projection-refused", "SURF.explain-same-scope")
+@pytest.mark.parametrize("mode", ["redact", "omit", "raise"])
+@pytest.mark.parametrize("field", ["folder", "folder__parent"])
+def test_join_review_explain_checks_distinct_projection(join_field_world, settings, mode, field):
+    settings.REBAC_FIELD_READ_MODE = mode
+    options = {"analyze": True} if connection.vendor == "postgresql" else {}
+    with pytest.raises(PermissionDenied, match="read__folder"):
+        Doc.objects.with_actor(ACTOR).values(field).distinct().explain(**options)
 
 
 @pytest.mark.contract("ENF.field-clause-refused", "SURF.embedded-same-rows")

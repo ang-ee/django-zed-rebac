@@ -1906,6 +1906,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
 | `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
+| `rebac.E032` | Error | Installed sources or the active schema declare `read__<field>` on a resource-bound model where the name resolves to an existing field without a column: forward or reverse many-to-many, reverse FK or one-to-one, GenericRelation or GenericForeignKey. Such declarations provide no field protection; gate concrete backing keys instead. Unresolved names remain ordinary permissions and produce no diagnostic. Concrete field names, attnames, `pk` and inherited fields remain accepted. |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -4785,8 +4786,12 @@ authority from an ambient actor, superuser or sudo.
 
 ### Field-level read gates (`read__<field>`)
 
-Permissions named `read__<field>` are enforced after a queryset has been
-row-scoped and materialised. The schema syntax is unchanged: `read__title`,
+Permissions named `read__<field>` gate a field only when `<field>` resolves to
+a concrete model field. Names that resolve to no field, such as `read__direct`,
+remain ordinary permissions, can be used in permission expressions, and produce
+no diagnostic. Names that resolve to an existing field without a column are
+refused by `rebac.E032` as described below. Field gates are enforced after a
+queryset has been row-scoped and materialised. The schema syntax is unchanged: `read__title`,
 `read__salary`, and `write__title` are ordinary permission names. The shared
 schema accessor `field_gated_actions(definition, verb)` discovers both read and
 write field gates so the two paths cannot drift. Both gates read the installed
@@ -4836,6 +4841,91 @@ layout: when a model involved has a protected field, or `select_related()`
 is used, such a combination is refused unless every operand loads every
 field of the one model, without `only()`, `defer()` or `select_related()`.
 Combine `values()` projections instead.
+
+Traversing a relation counts as reading the fields its joins compare. For
+each join on a selected or clause expression's path, both key columns
+(`Join.join_fields`, the fields behind `join_cols`) and the columns in
+`get_extra_restriction()` are attributed to their owning models. Thus
+`values("folder__parent")` reads the local `folder` key as well as the
+folder's `parent`, and reverse traversal reads the same foreign key on the
+related model. A primary key remains ungated. GenericRelation traversal also
+reads the GenericForeignKey's object-id and content-type columns, including
+the content-type condition Django adds to the join.
+
+Scalar projections through a denied relation are refused in `redact`, `omit`
+and `raise`, exactly like projecting its key directly. Instance loading with
+`select_related()` or `rebac_select_related()` instead redacts each loaded
+model's gated fields, including intermediate relations, for nullable and
+non-null to-one keys alike. A database-constrained non-null FK's INNER join
+preserves the root rows and does not turn ordinary loading into a clause read.
+A denied foreign key and its cached related object both read as absent: exposing the related
+instance's primary key would expose the hidden key. `omit` also marks that
+field for omission; `raise` retains its documented redaction behaviour.
+Reverse to-one caches are hidden when the related row's joining field is
+redacted, by Django's forward-field descriptor. Ordinary `select_related()`
+uses the root queryset's actor and bypass decision for field redaction: a
+sudo or system queryset does not acquire an ambient actor's field redactions.
+It still does not enforce related row permissions; `rebac_select_related()`
+retains its additional relation-scope check, for which a root sudo pin does
+not propagate. Its related rows are still checked and redacted for the
+relation actor. An ambient system/sudo block without an actor pin covers both.
+When native and guarded loaders are mixed, only the guarded paths (including
+their ancestors and descendants) use the relation actor for field redaction;
+the other native paths keep the root decision, including its bypass. Iterators
+capture both decisions when called.
+FilteredRelation joins selected by alias are resolved during inspection,
+before SQL compilation. Their conditions obey the clause rule, including
+their join keys. An alias with no protected clause read follows the same
+instance-redaction rule as its relation, and its loaded instance's own fields
+are redacted too. A selected alias spanning several hops is treated as a
+scalar projection of those keys: intermediate instances need not be loaded
+and cannot carry their per-row redaction.
+A reverse one-to-one alias whose forward key has a field gate is also set to
+`None` when unmatched: attribute presence cannot distinguish an unmatched
+alias from a hidden one. An allowed matched instance remains visible.
+Forward prefetches use Django's keys before instance redaction, then the same
+foreign-key redaction hides their cached related object. A forward
+`Prefetch(..., to_attr="...")` alias is also set to `None` when its source
+key is redacted; these aliases live outside Django's relation caches.
+For a GenericForeignKey, either its `ct_field` or its `fk_field` being
+redacted hides the alias. Reverse prefetches
+that filter on a gated key are refused like any filter on that key. Ungated
+prefetches retain Django's key selection and actor scoping.
+
+A many-to-many field itself has no concrete column: `read__<m2m>` does not
+gate its through table, and `rebac.E032` reports such a declaration as an
+error in installed sources or the active schema. The same check reports
+GenericRelation, GenericForeignKey, reverse FK, reverse one-to-one and other
+existing fields without a column; these declarations likewise provide no field
+protection. Names that resolve to no field are ordinary permissions, with no
+check diagnostic. Concrete field names, attnames, `pk` and inherited fields are
+accepted.
+To protect a through key, declare the field gate on
+the through model's resource type. Traversal in either direction then reads
+both concrete through keys and every intervening relation key, under the
+same clause and projection rules. Auto-created through models have no
+resource type and therefore no field gates of their own.
+
+**Loading limitations in 0.50.2.** Unconstrained non-null to-one joins
+(`ForeignObject` or `ForeignKey(db_constraint=False)`) can drop rows with dangling
+keys without being treated as clause reads. A `ForeignObject`'s cached related
+object can also expose a redacted local key. Both limitations are unchanged
+from 0.50.1.
+
+Lazy to-one access and native to-one prefetch
+(forward FK as well as forward or reverse one-to-one) use Django's unscoped
+`_base_manager`. They do
+not apply field gates to the fetched related instance's own columns. A
+root's redacted forward key still prevents traversal from that root, but an
+ungated forward key can load an intermediate instance with unredacted fields.
+Lazy reverse one-to-one access can expose a gated forward key through the
+association itself; native `prefetch_related("reverse_one_to_one")` has the
+same limitation. `refresh_from_db()` clears a hidden reverse cache, so the
+next lazy access has that limitation again. Use `rebac_select_related()`,
+`rebac_prefetch_related()` or explicit actor-scoped `Prefetch` querysets:
+selected instances redact the key, and a scoped reverse prefetch refuses the
+filter on it. The unscoped base manager remains Django's integration boundary;
+0.50.2 does not install lazy read descriptors.
 
 Selected SQL that was written by hand (`extra(select=...)`, `RawSQL`, a
 function with a caller-supplied template) can read any column, so it cannot
@@ -4895,6 +4985,23 @@ The guard's ordering inspection resolves expressions on a copy without
 preparing another permission scope or actor grant profile. Its compiler uses
 Django's ordering rules but refuses SQL compilation, rendering and execution.
 Compilers that produce a statement retain the scope-or-refuse rule above.
+The inspection keeps the joins created while resolving ordering, distinct
+fields and selected filtered relations. A live INNER join marked nullable by
+Django, and every live join on a multi-valued path, is also a clause read:
+it can remove or multiply
+rows even when an annotation is masked or an alias is unused. Thus iteration,
+count, aggregate and paginator counts apply the same rule to these joins.
+A database-constrained non-null ForeignKey INNER join cannot remove or multiply
+rows. Like a to-one LEFT OUTER join, it remains an instance projection when used only for loading;
+an unused alias or masked annotation through it does not become a clause read.
+An expression that actually reads its keys still obeys the clause/projection
+rule, including conditions on a filtered join.
+The library's scope and fence predicates are
+removed before inspection and do not introduce user field reads.
+An exclude's statement parts remain owned by their query even when that query
+is itself correlated; external aliases do not identify a separate scope.
+`explain()`, including `analyze=True`, inspects projections as well as clauses,
+so the plan's actual row counts cannot disclose a refused distinct projection.
 
 A CTE join's condition is one of the clauses the guard reads, like `where`:
 a gated column in `cte.join(rows, ..., field=value)`, on the joined model or

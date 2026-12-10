@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
 from django.core.exceptions import FieldDoesNotExist
@@ -16,7 +16,9 @@ from .backends import backend
 from .errors import MissingActorError, PermissionDenied
 from .field_visibility import (
     apply_field_visibility,
+    gated_read_fields,
     held_ids,
+    redacted_fields,
 )
 from .resources import model_resource_type
 from .types import FieldDenyMode, SubjectRef
@@ -47,15 +49,132 @@ def selected_related_paths(
     selected: Any,
     *,
     max_depth: int = 5,
+    aliases: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Flatten Django's internal ``query.select_related`` shape into paths."""
     if selected is True:
         return tuple(_default_select_related_paths(model, max_depth=max_depth))
     if isinstance(selected, dict):
         paths: list[str] = []
-        _collect_select_dict_paths(model, selected, prefix="", paths=paths)
+        _collect_select_dict_paths(model, selected, prefix="", paths=paths, aliases=aliases)
         return tuple(dict.fromkeys(paths))
     return ()
+
+
+def _hidden_relation(instance: models.Model, name: str) -> bool:
+    from django.contrib.contenttypes.fields import GenericForeignKey
+
+    names = {name}
+    try:
+        field = instance._meta.get_field(name)
+    except FieldDoesNotExist:
+        return bool(names & redacted_fields(instance))
+    if isinstance(field, GenericForeignKey):
+        names.update((field.ct_field, field.fk_field))
+    return bool(names & redacted_fields(instance))
+
+
+def hide_denied_prefetch_aliases(instances: Iterable[Any], lookups: Sequence[Any]) -> None:
+    """A to_attr alias must not expose the pk of a redacted foreign key.
+
+    Django stores these aliases outside its relation caches, so assigning
+    None through the FK descriptor cannot clear them. Follow only already
+    loaded objects, including cached to-many intermediates; never fetch rows.
+    """
+    roots = [row for row in instances if isinstance(row, models.Model)]
+    for lookup in lookups:
+        if not isinstance(lookup, Prefetch) or lookup.to_attr is None:
+            continue
+        parents = roots
+        parts = lookup.prefetch_through.split("__")
+        for index, name in enumerate(parts):
+            if index == len(parts) - 1:
+                for parent in parents:
+                    if _hidden_relation(parent, name):
+                        setattr(parent, lookup.to_attr, None)
+                break
+            children = []
+            for parent in parents:
+                cached = parent._state.fields_cache.get(name, parent.__dict__.get(name))
+                if cached is None:
+                    cached = getattr(parent, "_prefetched_objects_cache", {}).get(name)
+                if isinstance(cached, models.Model):
+                    children.append(cached)
+                else:
+                    if isinstance(cached, QuerySet):
+                        cached = cast(Any, cached)._result_cache
+                    if isinstance(cached, (list, tuple)):
+                        children.extend(row for row in cached if isinstance(row, models.Model))
+            parents = children
+
+
+def redact_selected_related_instances(
+    instances: Iterable[Any],
+    *,
+    root_model: type[models.Model],
+    paths: Sequence[str],
+    actor: SubjectRef,
+    mode: FieldDenyMode,
+    aliases: Mapping[str, str] | None = None,
+) -> None:
+    """Apply field visibility to ordinary as well as guarded joined instances.
+
+    Redacting a forward key clears its related-object cache through Django's
+    descriptor, including its reverse one-to-one cache. FilteredRelation
+    instances live under an alias outside those caches and need explicit
+    hiding. No row permission is decided here; that remains the guarded loader's job.
+    """
+    roots = [row for row in instances if isinstance(row, models.Model)]
+    _hide_filtered_aliases(roots, paths, aliases or {}, mode=mode)
+    batches: dict[type[models.Model], dict[str, dict[int, models.Model]]] = {}
+    for row in roots:
+        for path in paths:
+            _collect_cached_related(
+                row, root_model=root_model, path=path, batches=batches, aliases=aliases
+            )
+    for model, by_id in batches.items():
+        rows = [row for copies in by_id.values() for row in copies.values()]
+        apply_field_visibility(rows, model=model, actor=actor, mode=mode)
+    _hide_filtered_aliases(roots, paths, aliases or {}, mode=mode)
+
+
+def _hide_filtered_aliases(
+    roots: Iterable[models.Model],
+    paths: Sequence[str],
+    aliases: Mapping[str, str],
+    *,
+    mode: FieldDenyMode,
+) -> None:
+    selected = {path.split("__", 1)[0] for path in paths}
+    for row in roots:
+        for name in sorted(selected & aliases.keys()):
+            relation = aliases[name]
+            if "__" in relation:
+                # Multi-hop aliases are projection-checked: the intermediate
+                # instances need not have been materialised at all.
+                continue
+            field = row._meta.get_field(relation)
+            related = row.__dict__.get(name)
+            forward = getattr(field, "field", None)
+            unmatched = (
+                mode != "allow"
+                and related is None
+                and field.one_to_one
+                and forward is not None
+                and forward.name in gated_read_fields(forward.model)
+            )
+            if (
+                _hidden_relation(row, relation)
+                or (
+                    isinstance(related, models.Model)
+                    and forward is not None
+                    and forward.name in redacted_fields(related)
+                )
+                or unmatched
+            ):
+                # Django leaves unmatched reverse aliases unset. Use the same
+                # shape as a hidden match so hasattr() cannot reveal the link.
+                setattr(row, name, None)
 
 
 def guard_selected_related_instances(
@@ -66,6 +185,7 @@ def guard_selected_related_instances(
     actor: SubjectRef | None,
     bypass: bool = False,
     mode: FieldDenyMode,
+    aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Batch-check selected to-one related objects before callers serialize them."""
     if not paths or bypass:
@@ -77,7 +197,9 @@ def guard_selected_related_instances(
         batches: dict[type[models.Model], dict[str, dict[int, models.Model]]] = {}
         for instance in roots:
             for path in paths:
-                _collect_cached_related(instance, root_model=root_model, path=path, batches=batches)
+                _collect_cached_related(
+                    instance, root_model=root_model, path=path, batches=batches, aliases=aliases
+                )
         return {model: rows for model, rows in batches.items() if model_resource_type(model)}
 
     protected = reached()
@@ -178,6 +300,7 @@ def stamp_selected_related_instances(
     paths: Sequence[str],
     actor: SubjectRef,
     mode: FieldDenyMode,
+    aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Stamp selected to-one related objects with their reader, checking nothing.
 
@@ -189,7 +312,9 @@ def stamp_selected_related_instances(
         if not isinstance(instance, models.Model):
             continue
         for path in paths:
-            _collect_cached_related(instance, root_model=root_model, path=path, batches=batches)
+            _collect_cached_related(
+                instance, root_model=root_model, path=path, batches=batches, aliases=aliases
+            )
     for rows_by_id in batches.values():
         for copies in rows_by_id.values():
             for row in copies.values():
@@ -400,12 +525,13 @@ def _collect_select_dict_paths(
     *,
     prefix: str,
     paths: list[str],
+    aliases: Mapping[str, str] | None = None,
 ) -> None:
     current_model = model
     for name, nested in selected.items():
         path = f"{prefix}__{name}" if prefix else name
         paths.append(path)
-        target = related_model_for_lookup(current_model, name)
+        target = related_model_for_lookup(current_model, (aliases or {}).get(name, name))
         if target is not None and isinstance(nested, dict) and nested:
             _collect_select_dict_paths(target, nested, prefix=path, paths=paths)
 
@@ -453,16 +579,18 @@ def _collect_cached_related(
     root_model: type[models.Model],
     path: str,
     batches: dict[type[models.Model], dict[str, dict[int, models.Model]]],
+    aliases: Mapping[str, str] | None = None,
 ) -> None:
     current: models.Model | None = instance
     current_model = root_model
-    for part in path.split("__"):
+    for index, part in enumerate(path.split("__")):
         if current is None:
             return
-        target = related_model_for_lookup(current_model, part)
+        aliased = (aliases or {}).get(part) if index == 0 else None
+        target = related_model_for_lookup(current_model, aliased or part)
         if target is None:
             return
-        cache = getattr(current._state, "fields_cache", {})
+        cache = current.__dict__ if aliased else current._state.fields_cache
         if part not in cache:
             return
         related = cache[part]
