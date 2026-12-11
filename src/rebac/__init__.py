@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("django-zed-rebac")
 except PackageNotFoundError:
-    __version__ = "0.50.3"
+    __version__ = "0.50.4"
 
 from ._id import resource_id_attr, subject_id_attr
 from .actors import (

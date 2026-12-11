@@ -65,35 +65,41 @@ def _ctx_key(context: dict[str, Any] | None) -> Hashable | None:
     return tuple(sorted((k, type(v), v) for k, v in context.items()))
 
 
-class _BackendKey:
-    """Strong identity key, even for unhashable or value-equal custom backends."""
+class _IdentityKey:
+    """Strong identity for backends and Django's unhashable transaction state."""
 
-    __slots__ = ("backend",)
+    __slots__ = ("value",)
 
-    def __init__(self, backend: LocalBackend) -> None:
-        self.backend = backend
+    def __init__(self, value: object) -> None:
+        self.value = value
 
     def __hash__(self) -> int:
-        return id(self.backend)
+        return id(self.value)
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, _BackendKey) and self.backend is other.backend
+        return isinstance(other, _IdentityKey) and self.value is other.value
 
 
 def _backend_cache_key(
-    backend: LocalBackend, resource_type: str, using: str | None = None
-) -> tuple[_BackendKey, Hashable | None] | None:
+    backend: LocalBackend,
+    resource_type: str,
+    using: str | None = None,
+    *,
+    evaluator: PermissionEvaluator | None = None,
+) -> tuple[_IdentityKey, Hashable | None] | None:
     # LocalBackend refreshes expired or invalidated schema snapshots before
     # a cached permission answer can be reused, and declines caching for
-    # resource types whose evaluation reads live ORM facts.
+    # live ORM facts or transactions unless scope reuse is explicitly enabled.
     value = (
-        backend._cache_generation(resource_type)
+        backend._cache_generation(resource_type, using, evaluator=evaluator)
+        if evaluator is not None
+        else backend._cache_generation(resource_type)
         if using is None
         else backend._cache_generation(resource_type, using)
     )
     if value is None:
         return None
-    return _BackendKey(backend), value
+    return _IdentityKey(backend), value
 
 
 class PermissionEvaluator:
@@ -183,7 +189,7 @@ class PermissionEvaluator:
             return ask(consistency=consistency, at_zookie=at_zookie)
         with on_alias():
             # Whether an answer may be kept depends on that alias's transaction.
-            backend_key = _backend_cache_key(backend, resource.resource_type)
+            backend_key = _backend_cache_key(backend, resource.resource_type, evaluator=self)
         if backend_key is None:
             return ask()
         key = (*backend_key, alias, str(subject), action, str(resource), context_key)
@@ -217,12 +223,13 @@ class PermissionEvaluator:
         actions: Iterable[str],
         ids: Iterable[str],
         using: str,
+        decide: Callable[[Iterable[str], Iterable[str]], dict[str, set[str]]] | None = None,
     ) -> dict[str, set[str]]:
         """Held ids for admission and fields, under the check cache's eligibility.
 
         A batch is remembered only when the check cache could keep an answer
-        for its resource type (no transaction, no live-backed type, no expiring
-        tuple), the schema declares no caveat and the batch fits the budget.
+        for its resource type, the schema declares no caveat and the batch fits
+        the budget. The opt-in widens only that shared eligibility rule.
         Otherwise it is decided afresh. Eligible batches reuse both allowed
         and denied ids; actions with the same undecided ids are asked together.
         """
@@ -232,20 +239,38 @@ class PermissionEvaluator:
             return {}
         if not candidates:
             return {name: set() for name in names}
+        if decide is None:
+            from .conf import app_settings
+
+            # Opt-in public bounded checks enter this same owner with their
+            # existing walk/compiler operation. Do not wrap that operation twice.
+            if app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+                return backend.held_many(
+                    subject=subject,
+                    actions=names,
+                    resource_type=resource_type,
+                    ids=candidates,
+                    using=using,
+                )
+
+        def query(actions: Iterable[str], ids: Iterable[str]) -> dict[str, set[str]]:
+            return backend.held_many(
+                subject=subject,
+                actions=actions,
+                resource_type=resource_type,
+                ids=ids,
+                using=using,
+            )
+
+        operation = decide if decide is not None else query
         # Eligibility is the transaction state of the alias decided on.
         backend_key = (
-            _backend_cache_key(backend, resource_type, using)
+            _backend_cache_key(backend, resource_type, using, evaluator=self)
             if len(candidates) <= self._max_size
             else None
         )
         if backend_key is None or backend._schema_snapshot().schema.caveats:
-            return backend.held_many(
-                subject=subject,
-                actions=names,
-                resource_type=resource_type,
-                ids=candidates,
-                using=using,
-            )
+            return operation(names, candidates)
         base_key = (*backend_key, subject, model, resource_type, using)
         answers: dict[str, set[str]] = {}
         missing: dict[tuple[str, ...], list[str]] = {}
@@ -263,13 +288,7 @@ class PermissionEvaluator:
             if undecided:
                 missing.setdefault(tuple(undecided), []).append(name)
         for pending, pending_names in missing.items():
-            found = backend.held_many(
-                subject=subject,
-                actions=pending_names,
-                resource_type=resource_type,
-                ids=pending,
-                using=using,
-            )
+            found = operation(pending_names, pending)
             for name in pending_names:
                 answers[name].update(found[name])
                 for candidate in pending:
@@ -325,7 +344,7 @@ class PermissionEvaluator:
         pending = []
         cacheable = set()
         for index, (statement, kept) in enumerate(statements):
-            key = (_BackendKey(backend), statement)
+            key = (_IdentityKey(backend), statement)
             try:
                 found = self._constant_witnesses.get(key)
             except TypeError:
@@ -378,7 +397,7 @@ class PermissionEvaluator:
             for index, held in zip(pending, decide(pending), strict=True):
                 statement, kept = statements[index]
                 if index in cacheable:
-                    key = (_BackendKey(backend), statement)
+                    key = (_IdentityKey(backend), statement)
                     previous = self._constant_witnesses.get(key)
                     metadata = self._constant_reach.get(key)
                     own = (
@@ -465,7 +484,12 @@ def evaluator_scope(
     finally:
         evaluator._schema_scope.users -= 1
         if evaluator._schema_scope.users == 0:
-            evaluator._schema_scope.clear()
+            if app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+                # An explicitly supplied evaluator can be installed again.
+                # The opt-in's decisions belong only to this scope lifetime.
+                evaluator.invalidate()
+            else:
+                evaluator._schema_scope.clear()
         try:
             _current_evaluator.reset(token)
         except ValueError:

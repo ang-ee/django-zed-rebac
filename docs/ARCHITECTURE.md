@@ -1772,6 +1772,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
+| `REBAC_EVALUATOR_SCOPE_REUSE` | `False` | `bool` | Opt in to evaluator decision reuse for live-backed types and transactions within one scope. Owned backing writes, unowned backing saves/deletes and library relationship writes invalidate; unowned bulk updates can remain stale until scope exit. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
 | `REBAC_CONSTANT_ARM_REACH` | `False` | `bool` | Experimental. Decide fixed-target Boolean questions during scope preparation; a pinned no folds a granting constant arrow, retaining PostgreSQL's planner bound. Stale answers may narrow a read, never widen it. A qualifying yes selects its live union arm. See [Constant arms in reach](#constant-arms-in-reach). |
@@ -3552,6 +3553,7 @@ selects one live union arm under the equality guards above.
 | `REBAC_EVEN_EXCLUSION_FACTS` | Existing profile and reach facts also apply at lower-bound occurrences under exclusions | UPPER occurrences, convergence inputs, unknown facts, deferred surfaces and every existing yes-selection guard |
 | `REBAC_CHECK_ROW_SCOPE` | A concrete single check with inherited/reach advice first executes the existing model-row scope for its candidate | Own positive answers immediately; ineligible calls and no-advice cases retain the point path; every scope miss recovers through it |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
+| `REBAC_EVALUATOR_SCOPE_REUSE` | The existing bounded evaluator caches also retain decisions about live-backed types and inside transactions; context-free `held`/`held_many` share the admission/field cache | No evaluator scope, expiring relations, any caveat in the schema, unusable policy generation, a connection awaiting rollback, reporting a database error or closed in a transaction; ordinary size bounds and explicit-freshness exclusions still apply |
 | `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
 | `REBAC_DISPLAY_FIELDS` | A joined row is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
@@ -3594,6 +3596,45 @@ selects one live union arm under the equality guards above.
   row's expiry, a caveat that reads the time, an override's) can fall between two of them: a parent admitted, or
   an arm proved, just before it, is used by a statement that runs after it. After an exclusion the walk reads the
   fence again, so a policy revision published under it answers nothing.
+- **Scope reuse is an explicit consistency choice.** `REBAC_EVALUATOR_SCOPE_REUSE = True`
+  lets checks, context-free bounded checks, field visibility and guarded joined-row
+  admissions reuse eligible decisions while their evaluator scope is active,
+  including live-backed policies and transactions. It adds no decision cache and
+  retains the existing LRU bounds. `watch.model_write` ends reuse on successful
+  exit from an owned backing write, including auto-created M2M through saves,
+  creates and deletes, owned queryset updates and owned bulk operations. Explicit
+  listeners cover only backing models from already validated policy generations,
+  for saves/deletes/M2M changes outside that owner and collector cascades; they
+  never query policy revisions or listen to library-internal tables. The existing
+  process-wide generation invalidates transitive dependants and suspended scopes.
+  Library relationship writes still invalidate through that same generation.
+  Unowned `QuerySet.update()`/`bulk_update()` and `bulk_create()` (including
+  upserts), and database-level `DB_CASCADE`/`DB_SET_NULL`/`DB_SET_DEFAULT` changes
+  whose deleted parent is not itself watched, can remain stale until `invalidate()`
+  or scope exit. Python collector cascades/SET updates are covered by the watched
+  backing path or collected model. External commits without an in-process
+  invalidation have the same staleness bound. An older grant can survive those
+  unobserved writes. Keep scopes to one request or check run. Final exit clears
+  the evaluator's caches; a copied context or task continuing after that exit uses
+  default eligibility and cannot refill opt-in decisions. Reinstalling an explicit
+  evaluator opens a new lifetime. Eligibility follows the evaluator storing the
+  answer, not an unrelated ambient evaluator.
+  The setting never caches queryset results: each scoped read still executes its
+  statement. Its constant-arm witnesses also use this eligibility owner, so a kept
+  negative can omit an arm and shrink later SQL; a positive is still checked in
+  SQL. Expiring relations remain excluded. Caveated schemas keep default caching
+  eligibility, without the live-backed or transaction extension.
+- **Rollback ends transaction reuse.** Opt-in keys include each deciding connection,
+  its atomic/savepoint stack and the identity of Django's commit-callback queue.
+  Atomic release/rollback changes the stack; Django replaces the queue on any
+  savepoint rollback (including manually created savepoints), transaction rollback,
+  or completed atomic transaction. Strong identities prevent object-id reuse from
+  reviving entries, including reentry of the same `atomic()` object without an
+  intervening read. Manual savepoint release does not change Django's exposed state
+  and may retain its committed decisions until the next boundary; a later rollback
+  still ends reuse. Database-driver or raw-SQL transaction control is outside this
+  contract: use Django's transaction APIs. No callback, transaction wrapper or
+  database-specific SQL is installed to track the lifetime.
 - **Display fields need a `RebacMixin` model**, whose `save` leaves hidden columns alone.
 
 #### A check asks the row scope first
@@ -4416,8 +4457,10 @@ per target id, backend, schema and relationship generation, database, actor,
 model and action. Sibling lists, nested prefetches, held-row completion and later
 evaluations in that evaluator scope batch only undecided ids; every loaded copy
 is still stamped, redacted and checked for hidden associations.
-Outside an evaluator scope, for live-backed types, expiring relations, schemas
-with caveats, or an uncovered transaction, each guard decides afresh. A valid
+Outside an evaluator scope, each guard decides afresh. By default, live-backed
+types, expiring relations, schemas with caveats and uncovered transactions also
+decide afresh; `REBAC_EVALUATOR_SCOPE_REUSE` explicitly opts live-backed types and
+transactions into reuse, with backing-write invalidation and rollback keys. A valid
 `read_snapshot()` permits transaction-local reuse under the same eligibility
 rules; a library relationship write ends its standing. Library relationship
 writes change the decision generation, and observed policy publications change
@@ -5189,10 +5232,12 @@ still share a statement. Each action/id decision consumes one LRU entry, bounded
 by `REBAC_EVALUATOR_CACHE_SIZE`; `visibility_entries` and `visibility_ids` in
 `stats()` both count those decisions. A batch larger than the budget bypasses
 reuse and retention. `invalidate()` clears the cache. Eligibility is the check
-cache's: a live field- or attribute-backed type, an expiring relation and an
+cache's: by default, a live field- or attribute-backed type, an expiring relation and an
 uncovered transaction (including `ATOMIC_REQUESTS` and test transactions) decide
 afresh, and so does any caveat in the schema. A valid `read_snapshot()` is the
-transaction exception; library writes break its standing. Override deadlines
+transaction exception; library writes break its standing. The explicit
+`REBAC_EVALUATOR_SCOPE_REUSE` opt-in extends live-backed and transaction eligibility
+under the same rollback and write-invalidation rules as checks. Override deadlines
 refresh the schema generation, and schema-read failures propagate. An evaluator is not
 a single consistent read: an eligible field answer can survive a tuple write
 REBAC does not own until invalidation or scope exit.
@@ -5338,7 +5383,7 @@ Cache keys include backend instance identity, including reentrant checks through
 different backends. Context keys preserve scalar types (`True`, `1`, and `1.0` differ).
 Complex context values bypass caching, including nested dictionaries and lists.
 
-LocalBackend declines caching inside a transaction, when the schema declares
+By default, LocalBackend declines caching inside a transaction, when the schema declares
 expiring relationships, or for a resource type some decision of which reads a
 model column (`live_backed_resource_types`, see
 [Schema introspection](#schema-introspection)): a type whose policy follows an
@@ -5351,6 +5396,12 @@ Backend relationship writes and the `post_delete` cascade
 (`mark_relationships_changed()`) invalidate decision generations across local
 backend instances in this process, including evaluators suspended by a nested
 scope.
+
+`REBAC_EVALUATOR_SCOPE_REUSE` opts into the live-backed and transaction exceptions
+described under [Switchable read mechanisms](#switchable-read-mechanisms). The
+default remains unchanged. The opt-in is inactive outside an evaluator scope;
+it does not make direct backend checks a request cache. Context-free public
+`held`/`held_many` use the evaluator's existing held-decision owner when enabled.
 
 The evaluator also remembers, per actor, database alias and statement of a
 permission's constant arms, whether the actor holds each (see
@@ -5406,7 +5457,8 @@ must make the required writes visible on the reading connection.
 The returned token is at least the highest xid allocated by any tuple write
 nested in the call. A read in the same transaction sees a nested tuple write
 as soon as it returns, because the statement reads the tuple table itself and
-the evaluator keeps no decision inside a transaction.
+the evaluator keeps no decision inside a transaction by default; opt-in scope
+reuse invalidates on every library relationship write.
 An ambient LocalBackend token only advances; a later outer
 helper cannot replace a nested helper's higher token with a lower one.
 Backends validate `Zookie.backend` matches their

@@ -3,6 +3,38 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.4] - 2026-12-11
+
+### Performance
+
+- New setting `REBAC_EVALUATOR_SCOPE_REUSE`, off by default. When on, the
+  evaluator keeps its bounded per-id permission decisions for the lifetime of
+  one active evaluator scope (a request, a check run), including for
+  live-backed (`rebac:field=`) permissions and inside transactions, where
+  decisions are otherwise taken per statement. Context-free `held` and
+  `held_many`, guarded `select_related` admissions and field visibility share
+  those decisions and ask only for ids not yet decided. A check run of 60
+  decisions over three live-backed records drops from 61 statements to 4.
+  Kept negative constant-arm witnesses also shrink scoped SQL; queryset
+  results are never cached, and every scoped read still executes.
+
+### Compatibility
+
+- With the setting off, behaviour is unchanged.
+- With it on, reuse ends on library relationship writes and on successful
+  backing writes through rebac's write owner (including auto-created
+  many-to-many through tables and owned queryset or bulk writes), and on ORM
+  saves and deletes of models that back a relation. A decision taken inside a
+  savepoint or transaction is never reused after it rolls back, and a copied
+  context or task that outlives the scope cannot reuse its decisions.
+  Expiring relations stay excluded, and schemas that declare caveats keep the
+  default caching without the extension. Unowned signal-free writes
+  (`QuerySet.update()`, `bulk_update()` or `bulk_create()` on a plain
+  manager), commits by other processes, and database-level cascades whose
+  deleted parent is not watched may stay stale until the scope ends. Keep
+  scopes to one unit of work and use Django's transaction APIs. Enabling the
+  setting adds no statements to unrelated saves or relationship writes.
+
 ## [0.50.3] - 2026-12-10
 
 ### Security

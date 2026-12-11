@@ -1,11 +1,14 @@
 """One transaction for a unit of reading, in which decisions are kept (proposal 0020).
 
 Facts read early in a request (a parent admitted, an actor's grant profile, a
-constant arm decided) are used by statements that run later in it. The library
-keeps no decision inside a transaction, because a rollback could leave it
-stale. ``read_snapshot()`` is the transaction of which the library knows that
+constant arm decided) are used by statements that run later in it. By default,
+the library keeps no decision inside a transaction, because a rollback could
+leave it stale. ``read_snapshot()`` is the transaction of which the library knows that
 cannot happen: nothing it has decided inside can be rolled back, since a
 relationship write through the library ends the snapshot's standing.
+Opt-in evaluator scope reuse instead uses the connection's transaction state
+and write invalidation in ``LocalBackend._cache_generation``; it does not grant
+or depend on this snapshot's standing.
 
 How consistent the reads are with each other under other transactions' commits
 is the transaction's isolation level, which the application chooses: Django's
@@ -67,7 +70,7 @@ def read_snapshot(using: str | None = None) -> Iterator[None]:
     in which this thread has written relationship rows raises
     ``SnapshotUnavailable``: those rows may still roll back. A relationship
     write through the library inside the block ends the snapshot's standing,
-    and the library keeps no decision after it.
+    and by default the library keeps no decision after it.
     """
     from .backends import local
     from .models import active_relationship_model

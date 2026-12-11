@@ -20,6 +20,7 @@ from django.db.models.signals import (
     class_prepared,
     m2m_changed,
     post_delete,
+    post_save,
     pre_delete,
     pre_save,
 )
@@ -207,6 +208,22 @@ def _register_model(model: type[Model]) -> None:
 
     if model._meta.abstract:
         return
+    from .watch import model_is_watched
+
+    watched = app_settings.REBAC_EVALUATOR_SCOPE_REUSE and model_is_watched(None, model)
+    # Only validated backing models get fallback listeners; never library tables.
+    # Owned saves/M2M writes already finish in model_write. Keep post_delete for
+    # collector cascades even when the collector's root is not itself watched.
+    owned = model in _owned or model in _throughs
+    for signal in (post_save, post_delete, m2m_changed):
+        needed = watched and (
+            (signal is post_delete and not model._meta.auto_created)
+            or (signal is not post_delete and not owned)
+        )
+        if needed:
+            _connect(signal, _scope_reuse_changed, model)
+        else:
+            signal.disconnect(sender=model, dispatch_uid=_scope_reuse_changed.__name__)
     prepare_relation_descriptors(model)
     # Owned classes connect in RebacModelBase after metadata is installed.
     if not issubclass(model, RebacTrackedMixin) and tracked_model(model):
@@ -519,6 +536,29 @@ def _model_prepared(sender: type[Model], **kwargs: Any) -> None:
         through = field.remote_field.through
         if isinstance(through, type):
             _register_model(through)
+
+
+def _scope_reuse_changed(
+    sender: type[Model], *, using: str, action: str | None = None, **kwargs: Any
+) -> None:
+    """A completed ORM backing write invalidates the existing decision generation."""
+    if not app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+        return
+    if action is not None and action not in {"post_add", "post_remove", "post_clear"}:
+        return
+    from .watch import _open, model_is_watched
+
+    if not model_is_watched(None, sender):
+        return
+    held = _open.get()
+    if using in held:
+        # A collector or third-party callback can write a watched model even
+        # when the owning write's root is not watched. Its owner finishes once.
+        _open.set({**held, using: (held[using][0], True)})
+    else:
+        from .backends.local import mark_relationships_changed
+
+        mark_relationships_changed(using=using)
 
 
 def _current_watch(
