@@ -295,8 +295,29 @@ def inherited_watch(
 
 
 def model_is_watched(
-    watched: Mapping[str, WatchSpec], model: type[models.Model], names: Iterable[str] | None = None
+    watched: Mapping[str, WatchSpec] | None,
+    model: type[models.Model],
+    names: Iterable[str] | None = None,
 ) -> bool:
+    # None asks only already validated decision generations, without resolving
+    # a backend or reading a policy revision on the written database alias.
+    if watched is None:
+        if any(owner._meta.app_label == "rebac" for owner in model_tables(model)):
+            return False
+        from .backends.local import _backend_registry_lock, _db_loaded_backends
+
+        with _backend_registry_lock:
+            backends = tuple(_db_loaded_backends)
+        for backend in backends:
+            with backend._schema_lock:
+                maps = tuple(
+                    facts.watched
+                    for facts in backend._schema_facts_memo.values()
+                    if facts.watched is not None
+                )
+            if any(model_is_watched(mapping, model, names) for mapping in maps):
+                return True
+        return False
     specs = _inherited_specs(watched, model)
     if names is None:
         return bool(specs)
@@ -352,8 +373,9 @@ class GatePolicy:
 
 _lock = Lock()
 _policies: OrderedDict[int, tuple[Schema, GatePolicy]] = OrderedDict()
-# The gate policy of each alias an outermost ``model_write`` is open on.
-_open: ContextVar[Mapping[str, GatePolicy | None]] = ContextVar(
+# Each open write's gate policy and a completed unowned/collector backing
+# change observed by its signal fallback. The write owner consumes that flag.
+_open: ContextVar[Mapping[str, tuple[GatePolicy | None, bool]]] = ContextVar(
     "rebac_model_writes", default=MappingProxyType({})
 )
 
@@ -425,7 +447,7 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
     if backend is None:
         held = _open.get()
         if using in held:
-            return held[using]
+            return held[using][0]
     from .models import SchemaDefinition
 
     active = backend if backend is not None else active_backend()
@@ -467,15 +489,26 @@ def model_write(
     """One transaction around a source write; yields whether it must be gated.
 
     The value is true when the installed policy reads a column this write can
-    change.  Nothing is maintained afterwards: reads see the columns as they
-    are.
+    change. With scope reuse opted in, successful backing writes invalidate the
+    existing decision generation here, including signal-free through writes.
     """
     held = _open.get()
     policy = gate_policy(using)
-    token = _open.set({**held, using: policy}) if using not in held else None
+    token = _open.set({**held, using: (policy, False)}) if using not in held else None
     try:
         with transaction.atomic(using=using):
             yield policy is not None and model_is_watched(policy.watched, model, names)
+            from .conf import app_settings
+
+            if app_settings.REBAC_EVALUATOR_SCOPE_REUSE and (
+                _open.get()[using][1] or model_is_watched(None, model, names)
+            ):
+                from .backends.local import mark_relationships_changed
+
+                # One owner handles saves, deletes and bulk/through operations.
+                # A denied/rolled-back body does not reach this successful exit.
+                mark_relationships_changed(using=using)
+                _open.set({**_open.get(), using: (policy, False)})
     finally:
         if token is not None:
             _open.reset(token)

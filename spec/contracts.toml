@@ -3483,9 +3483,17 @@ dimensions = []
 priority = "P1"
 
 [CONS.evaluator-ineligible]
-statement = "The evaluator keeps no decision inside a transaction (ATOMIC_REQUESTS and test transactions included), while the schema declares an expiring relation, while an override deadline is ahead, or for a resource type in live_backed_resource_types; those are decided afresh each time."
+statement = "By default, the evaluator keeps no decision inside a transaction (ATOMIC_REQUESTS and test transactions included), while the schema declares an expiring relation, while an override deadline is ahead, or for a resource type in live_backed_resource_types; those are decided afresh each time."
 source = "docs/ARCHITECTURE.md § PermissionEvaluator"
 surfaces = ["evaluator", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P1"
+
+[CONS.evaluator-scope-reuse]
+statement = "REBAC_EVALUATOR_SCOPE_REUSE defaults to False. Enabled inside an evaluator scope, existing bounded caches may keep live-backed and transaction decisions. Context-free held/held_many share the evaluator's per-id owner. Library relationship writes and successful owned backing writes (including auto-created through writes), unowned ORM saves/deletes and M2M changes invalidate. Non-backing and library model writes gain no SQL cost. Only active evaluator lifetimes opt in, including in copied contexts. Django savepoint and transaction rollbacks end reuse, including manual savepoints and reused atomic objects. Expiring relations stay excluded; caveated schemas retain default eligibility. Unowned bulk writes and commits without an in-process invalidation may remain stale until invalidation or a fresh scope. Constant witnesses can shrink scoped SQL, without caching querysets."
+source = "docs/ARCHITECTURE.md § Switchable read mechanisms"
+surfaces = ["evaluator", "queryset", "field_visibility"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P1"

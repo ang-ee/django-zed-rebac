@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,7 +16,7 @@ from datetime import datetime
 from functools import partial
 from itertools import batched
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakSet
 
 from django.core.signals import setting_changed
@@ -57,6 +57,11 @@ from ..types import (
     Zookie,
 )
 
+if TYPE_CHECKING:
+    from ..evaluator import PermissionEvaluator
+    from ..watch import WatchSpec
+
+
 _backend_registry_lock = Lock()
 _db_loaded_backends: WeakSet[LocalBackend] = WeakSet()
 
@@ -67,6 +72,7 @@ class _SchemaFacts:
 
     generation: int
     live_types: frozenset[str] | None = None
+    watched: Mapping[str, WatchSpec] | None = None
 
 
 _relationship_generation = 0
@@ -254,6 +260,12 @@ class LocalBackend:
             self._schema_snapshots.clear()
             self._schema_facts_memo.clear()
             self._schema_generation += 1
+        from ..conf import app_settings
+
+        if app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+            from ..signals import connect_tracked_signals
+
+            connect_tracked_signals()
 
     def schema(self) -> Schema:
         return self._schema_snapshot().schema
@@ -438,25 +450,41 @@ class LocalBackend:
         return SchemaGeneration.objects.revision(connection.alias)
 
     def _cache_generation(
-        self, resource_type: str, using: str | None = None
+        self,
+        resource_type: str,
+        using: str | None = None,
+        *,
+        evaluator: PermissionEvaluator | None = None,
     ) -> tuple[Any, ...] | None:
         """Return a decision generation for ``resource_type``, or ``None`` to bypass caching.
 
-        Decisions are not cached inside a transaction (a rollback would leave
-        stale answers), when relationships can expire without a write, or when
-        a decision about the resource type reads a model column
-        (``live_backed_resource_types``). Expired schema snapshots refresh
-        before a cache key is reused; warm scope hits perform no SQL.
+        By default, transactions and live-backed types cannot keep decisions.
+        Scope reuse opts both in, keyed by the connections' transaction state;
+        expiring relationships and caveated schemas still cannot opt in.
+        Expired schema snapshots refresh before a cache key is reused.
 
         ``using`` is the alias a decision was taken on, when it is not the
-        routed one: a transaction open there forbids keeping it as well.
+        routed one: its transaction participates in eligibility and the key.
         Asked while a check is asked for a row (``_asking_on``), the routed
         alias is that row's.
         """
         from django.db import connections
 
+        from ..conf import app_settings
+        from ..evaluator import _IdentityKey, current_evaluator
         from ..models import SchemaDefinition
 
+        evaluator = evaluator if evaluator is not None else current_evaluator()
+        reuse = (
+            app_settings.REBAC_EVALUATOR_SCOPE_REUSE
+            and evaluator is not None
+            and evaluator._schema_scope.users > 0
+        )
+        # Caveats refuse only the extension, never ordinary default reuse.
+        # Do not move the default transaction rejection behind a schema read.
+        snapshot = self._schema_snapshot() if reuse else None
+        if snapshot is not None and snapshot.schema.caveats:
+            reuse = False
         candidates = [
             connections[self._check_alias()],
             connections[SchemaDefinition.objects.db],
@@ -466,18 +494,26 @@ class LocalBackend:
         from ..snapshot import covers
 
         for candidate in candidates:
+            if reuse:
+                if (
+                    candidate.needs_rollback
+                    or candidate.closed_in_transaction
+                    or candidate.errors_occurred
+                ):
+                    return None
+                continue
             if (
                 candidate.in_atomic_block
                 or (candidate.connection is not None and not candidate.get_autocommit())
             ) and not covers(candidate.alias):
                 # A read snapshot has nothing to roll back: decisions keep inside it.
                 return None
-        snapshot = self._schema_snapshot()
+        snapshot = snapshot if snapshot is not None else self._schema_snapshot()
         if snapshot.generation == -1 or (snapshot.revision is None and not self._schema_is_manual):
             return None
         live_types = self._schema_facts(snapshot).live_types
         assert live_types is not None
-        if resource_type in live_types:
+        if resource_type in live_types and not reuse:
             return None
         if any(
             relation.with_expiration
@@ -485,34 +521,78 @@ class LocalBackend:
             for relation in definition.relations
         ):
             return None
+        if reuse:
+            # Django replaces run_on_commit on *every* savepoint rollback,
+            # including manual savepoints absent from savepoint_ids, and on
+            # outer rollback/atomic commit. Identity also distinguishes repeated
+            # entries of one atomic() object, even without a read between them.
+            # Atomic release changes the stack; manual release commits its work.
+            # Hold identities strongly: recycled ids must never revive a grant.
+            state = tuple(
+                (
+                    candidate.alias,
+                    _IdentityKey(candidate.connection),
+                    (
+                        _IdentityKey(candidate.run_on_commit),
+                        tuple(_IdentityKey(block) for block in candidate.atomic_blocks),
+                        tuple(candidate.savepoint_ids),
+                    )
+                    if candidate.in_atomic_block or not candidate.get_autocommit()
+                    else None,
+                )
+                for candidate in candidates
+            )
+            return snapshot.generation, _relationship_generation, state
         return snapshot.generation, _relationship_generation
 
     def _schema_facts(self, snapshot: SchemaSnapshot) -> _SchemaFacts:
         """Whole-schema facts derived once per schema generation."""
+        from ..conf import app_settings
         from ..schema.introspection import live_backed_resource_types
+        from ..watch import watched_for
 
+        changed = False
         with self._schema_lock:
-            cached = self._schema_facts_memo.get(snapshot.generation)
-            if cached is not None and cached.live_types is not None:
-                return cached
-            facts = cached if cached is not None else _SchemaFacts(snapshot.generation)
-            facts.live_types = live_backed_resource_types(snapshot.schema)
+            facts = self._schema_facts_memo.get(snapshot.generation)
+            if facts is None:
+                facts = _SchemaFacts(snapshot.generation)
+            if facts.live_types is None:
+                facts.live_types = live_backed_resource_types(snapshot.schema)
+            if app_settings.REBAC_EVALUATOR_SCOPE_REUSE and facts.watched is None:
+                facts.watched = watched_for(snapshot.schema)
+                changed = True
             current = (snapshot.generation == self._schema_generation) or any(
                 s.generation == snapshot.generation for s in self._schema_snapshots.values()
             )
             if snapshot.generation != -1 and current:
                 self._schema_facts_memo[snapshot.generation] = facts
-            return facts
+        if changed:
+            from ..signals import connect_tracked_signals
+
+            # Register only after validation, before a decision can be retained.
+            # Reuse the existing sender owner; never read policy during ready().
+            connect_tracked_signals()
+        return facts
 
     def mark_schema_stale(self) -> None:
         """Discard compiled facts and invalidate DB-loaded schema snapshots."""
         # Loaders perform no database I/O under this lock, so a signal holding
         # database write locks can safely evict shared snapshots here.
+        from ..conf import app_settings
+
         with self._schema_lock, self._schema_invalidation_lock:
             self._schema_facts_memo.clear()
             if not self._schema_is_manual:
                 self._schema_invalidation_generation += 1
                 self._schema_snapshots.clear()
+            elif app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+                # If a setting change forgets the watch map, its old decisions
+                # must cease to be eligible before listeners are disconnected.
+                self._schema_generation += 1
+        if app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
+            from ..signals import connect_tracked_signals
+
+            connect_tracked_signals()
 
     def _load_schema_from_db(
         self, using: str, *, overrides: Iterable[Any] | None = None
@@ -777,6 +857,19 @@ class LocalBackend:
         if not _enforcing():
             return {value for value in ids if value}
         alias = using or active_relationship_model().objects.db
+        from ..conf import app_settings
+
+        if app_settings.REBAC_EVALUATOR_SCOPE_REUSE and context is None:
+            from ..evaluator import current_evaluator
+
+            if current_evaluator() is not None:
+                return self.held_many(
+                    subject=subject,
+                    actions=(action,),
+                    resource_type=resource_type,
+                    ids=ids,
+                    using=alias,
+                )[action]
         settled: set[str] = set()
         if walk.enabled():
             # What small lookups on the named rows answer; the compiled statement decides the rest.
@@ -828,12 +921,31 @@ class LocalBackend:
         alias = using or active_relationship_model().objects.db
         if isinstance(actions, str):
             raise TypeError("actions must be an iterable of names, not a bare string")
-        names = tuple(dict.fromkeys(actions))
-        answers: dict[str, set[str]] = {}
-        if walk.enabled() and names:
-            # As ``held``: the walk's answers first, the compiled statement for what is open.
-            ids = tuple(dict.fromkeys(ids))
-            walked = walk.decided_many(
+
+        def decide(actions: Iterable[str], ids: Iterable[str]) -> dict[str, set[str]]:
+            names = tuple(dict.fromkeys(actions))
+            answers: dict[str, set[str]] = {}
+            if walk.enabled() and names:
+                # As ``held``: the walk's answers first, the compiled statement for what is open.
+                ids = tuple(dict.fromkeys(ids))
+                walked = walk.decided_many(
+                    backend=self,
+                    resource_type=resource_type,
+                    actions=names,
+                    actor=subject,
+                    ids=ids,
+                    using=alias,
+                    context=context,
+                )
+                answers = {name: set(walked[name][0]) for name in names}
+                open_ids = {
+                    value for name in names for value in ids if value not in walked[name][1]
+                }
+                names = tuple(name for name in names if not open_ids <= walked[name][1])
+                ids = tuple(value for value in ids if value in open_ids)
+                if not names:
+                    return answers
+            found = held_many(
                 backend=self,
                 resource_type=resource_type,
                 actions=names,
@@ -842,24 +954,30 @@ class LocalBackend:
                 using=alias,
                 context=context,
             )
-            answers = {name: set(walked[name][0]) for name in names}
-            open_ids = {value for name in names for value in ids if value not in walked[name][1]}
-            names = tuple(name for name in names if not open_ids <= walked[name][1])
-            ids = tuple(value for value in ids if value in open_ids)
-            if not names:
-                return answers
-        found = held_many(
-            backend=self,
-            resource_type=resource_type,
-            actions=names,
-            actor=subject,
-            ids=ids,
-            using=alias,
-            context=context,
-        )
-        for name, held_ids in found.items():
-            answers[name] = answers.get(name, set()) | held_ids
-        return answers
+            for name, held_ids in found.items():
+                answers[name] = answers.get(name, set()) | held_ids
+            return answers
+
+        from ..conf import app_settings
+
+        if app_settings.REBAC_EVALUATOR_SCOPE_REUSE and context is None:
+            from ..evaluator import current_evaluator
+            from ..resources import model_for_resource_type
+
+            evaluator = current_evaluator()
+            model = model_for_resource_type(resource_type)
+            if evaluator is not None and model is not None:
+                return evaluator._held_many(
+                    self,
+                    subject=subject,
+                    model=model,
+                    resource_type=resource_type,
+                    actions=actions,
+                    ids=ids,
+                    using=alias,
+                    decide=decide,
+                )
+        return decide(actions, ids)
 
     @_schema_operation
     def grants_all(
@@ -1234,7 +1352,7 @@ class LocalBackend:
 # ---------- Module-level helpers ----------
 
 
-def mark_relationships_changed() -> None:
+def mark_relationships_changed(*, using: str | None = None) -> None:
     """Invalidate cached permission decisions after relationship rows changed.
 
     Backend writes call this themselves. Lifecycle code that changes rows
@@ -1249,7 +1367,7 @@ def mark_relationships_changed() -> None:
     from ..snapshot import broken
 
     # A write inside a read snapshot (SQLite cannot refuse it) ends its standing.
-    broken(active_relationship_model().objects.db)
+    broken(using or active_relationship_model().objects.db)
     from django.db import connections, transaction
 
     written = _uncommitted_transactions()

@@ -146,6 +146,8 @@ _DEFAULTS: dict[str, Any] = {
     # for workloads that genuinely benefit (rare); lower on
     # tight-memory hosts.
     "REBAC_EVALUATOR_CACHE_SIZE": 10_000,
+    # Explicitly accept one scope's decisions about live backings and transactions.
+    "REBAC_EVALUATOR_SCOPE_REUSE": False,
     # Field-level read gate behavior for schema permissions named
     # ``read__<field>``. ``"allow"`` is the additive/default-off posture;
     # ``"raise"`` is accepted for forwards compatibility and degrades to
@@ -282,6 +284,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_LOCAL_BACKEND_STORAGE": _one_of("denormalized", "registry", report="rebac.E006"),
     "REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE": _INT,
     "REBAC_EVALUATOR_CACHE_SIZE": _INT,
+    "REBAC_EVALUATOR_SCOPE_REUSE": _bool(closed=False),
     # Every field gate validates the mode and raises ValueError for any other value.
     "REBAC_FIELD_READ_MODE": _one_of(
         "allow",
@@ -438,7 +441,7 @@ class _AppSettings:
             from ._storage import reset_write_guard
 
             reset_write_guard()
-        if setting in {"REBAC_TRACKED_MODELS", "AUTH_USER_MODEL"}:
+        if setting in {"REBAC_TRACKED_MODELS", "AUTH_USER_MODEL", "REBAC_EVALUATOR_SCOPE_REUSE"}:
             from django.apps import apps
 
             if apps.ready:
