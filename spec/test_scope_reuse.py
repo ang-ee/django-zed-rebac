@@ -767,7 +767,11 @@ definition spec/doc {
         assert rows == [[1], [1], [1]]
         results[enabled] = len(captured), len(captured[-1]["sql"])
     assert results[False][0] == results[True][0]
-    assert results[True][1] < results[False][1]
+    if app_settings.REBAC_ROW_SCOPE:
+        # Row scope compiles the constant arm without the witness decision.
+        assert results[True][1] == results[False][1]
+    else:
+        assert results[True][1] < results[False][1]
     record_property("spec.review_constant_sql_off", repr(results[False]))
     record_property("spec.review_constant_sql_on", repr(results[True]))
 
