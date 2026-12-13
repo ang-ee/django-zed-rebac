@@ -756,6 +756,7 @@ from rebac.errors import LineageValidationError  # Django ValidationError and Re
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
 from rebac.testing import install_schema, assert_decisions   # test helpers: a current schema; a decision table
+from rebac.testing import sweep                             # paired read checks
 ```
 
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
@@ -5797,6 +5798,7 @@ python manage.py rebac sync --prune-stale --check  # read-only retirement/drift 
 python manage.py rebac check                      # doctor: refuses the sources sync would refuse before writing; no writes
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
+python manage.py rebac sweep --model blog.Post --reader auth/user:42 --candidate REBAC_ROW_SCOPE=true --seed 17 --output sweep.json
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON
 python manage.py rebac revoke storage/role:viewer auth/user:42 # print identity deletion count; --strict fails on 0 (--caveat is deprecated)
 python manage.py rebac relationships --resource storage/role:viewer # tuple listing; --subject TYPE:ID[#rel] --relation NAME --limit N
@@ -5804,6 +5806,14 @@ python manage.py rebac unset-ids                  # rows and principals whose id
 python manage.py rebac lineage --check
 python manage.py rebac lineage storage/folder --binding='{"parent":"parent","path":"path","scope":["drive"],"width":12}' --check
 ```
+
+`rebac sweep` runs the [paired read sweep](#paired-read-sweep) against the
+current settings. Repeat `--model app.Model` (default all stored models with a
+resource type), `--reader TYPE:ID[#relation]` and `--candidate NAME=value`
+as needed. Values are JSON or bare strings. The command prints a summary,
+writes the JSON report even on a mismatch and exits nonzero for an incomplete,
+erroring or unequal sweep. With `DEBUG` off it requires
+`--i-know-this-resets-kept-statements`.
 
 `rebac lineage` checks every declared lineage, or the types named, using the
 same data predicate as writes. `--binding` accepts the declaration JSON before
@@ -6150,6 +6160,78 @@ and exceeded its 120-second deadline under load. Library-side refusal and memory
 assertions remain in every profile, including `pr`; elapsed-time bounds apply only in `nightly`, as shared runners can delay
 otherwise correct checks.
 
+### Paired read sweep
+
+`rebac.testing.compare_mechanisms` measures the cost of a caller's read.
+`rebac.testing.sweep` checks equality. Both change process settings and clear
+kept statements. Use them only in tests and benchmarks, never in a running
+application. Keep the data, routing and policy fixed throughout a sweep.
+
+```python
+from rebac.testing import sweep
+
+report = sweep(
+    [Post, Comment], readers, control={}, candidate={"REBAC_ROW_SCOPE": True},
+    actions={Post: ["read", "write"]}, seed=17,
+)
+assert report["equal"]
+```
+
+A cell is one model, action and reader. Readers resolve to subject references.
+With `models=None`, the sweep selects every installed model that stores rows
+and declares a resource type. Omit `actions` or leave a model out of the
+mapping to select every declared permission except a field gate. Read gates
+recognise concrete fields and their aliases. Write gates match field names
+as they do on writes. A permission with a similar prefix on a nonexistent
+field remains a question. Every selected model appears in `models` with its
+label, resource type, actions and database. A model with no cells fails the run,
+including a missing definition or an explicitly empty action list.
+
+Both settings mappings override the same project settings. The sweep refuses
+unknown names, invalid values and sides that resolve identically. It reports
+the values read through `app_settings` on both sides for the union of the
+overridden names. Each model's resource rows, including the unscoped sample
+pool, are read on its own routed read alias. Relationship identities and
+the public point APIs use the relationship read alias.
+
+Each cell runs under both settings, including when a mechanism falls back.
+Each side starts cold after a reset. Warm opens a fresh `evaluator_scope()`
+with the statements left by cold. A final seeded pass shares one evaluator
+across settings changes without a reset. It alternates sides and rotates
+models and readers. A single model or reader cannot alternate, and with just
+two choices strict alternation would tie each to one side. Coverage takes
+precedence at those boundaries. The default seed is zero.
+
+Each visit compares the multiset of scoped wire ids, a distinct projection
+and a fresh `count()`. Duplicate ids or disagreement within a visit fail it.
+The cold control supplies the point samples. Take up to eight ids each from
+the result, other table rows and identities named without a row, exhausting
+small sets. Add a synthetic id outside those sets. Empty strata are
+`absent`. Compare `check_access`, `held`, `held_many` and `check_bulk_permissions`
+separately with the same API on the control. Both check APIs compare the
+complete three-state answer, including missing parameters and reason.
+A tuple can grant access to an identity absent from the table.
+
+The JSON report records the seed, interleaved order, relationship database,
+paired settings and any run issues. A change in the active policy revision
+or the process's relationship generation between start and end fails the run.
+These checks cannot detect every concurrent change to the fixture.
+
+Each cell names its reader, model and action and reports sample strata,
+counts, id differences and exceptions. The sweep hashes sampled and differing
+ids and exception messages before returning. Each reading counts SQL
+statements and UTF-8 bytes across the participating aliases, excluding fixture
+discovery. It also counts statement builds (`compiles`), kept hits (`hits`)
+and the hits on statements used in an earlier reading (`prior_hits`).
+Totals are available per cell and for the whole sweep. For the interleaved
+pass only reuse across steps of that pass qualifies. Hits within a single
+step cannot establish coverage. Without cross-step hits, `interleaved` says
+`not exercised` and the sweep fails. In particular, changing settings can
+invalidate a stored schema's compiled policy even with no explicit reset.
+
+An empty manifest, a missing or duplicate visit, any exception (including
+matching exceptions) or any change from the cold control also fails the sweep.
+
 ### The policy benchmark and retained checks
 
 Only checks without a replacement remain under `tests/`:
@@ -6159,7 +6241,8 @@ Only checks without a replacement remain under `tests/`:
   measurements, including complete identity-probe decision and shape guards.
 - `bench/`, `benchapp/`, `benchmark_scope.py` and `settings_bench.py` retain
   exported policies and generated data. `make bench-smoke` checks the tiny
-  policy against each mechanism, and `make bench-scope` measures the small
+  scenarios and sweeps all stored resource models and their non-field
+  permissions against each mechanism. `make bench-scope` measures the small
   scope benchmark. [The benchmark guide](../tests/bench/README.md) describes
   larger `build`, `read` and `census` runs.
 - `test_schema_generation_vendors.py` keeps PostgreSQL 16 / MySQL 8.4 schema,

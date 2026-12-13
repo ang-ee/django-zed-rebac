@@ -5275,6 +5275,14 @@ oracle = "documented"
 dimensions = ["vendor", "layout"]
 priority = "P2"
 
+[TEST.sweep-detects]
+statement = "rebac.testing.sweep requires valid, distinct effective settings. It covers every selected model cold, warm in a new evaluator and interleaved. Missing cells or visits, duplicates, exceptions, changed policy or relationships, or no kept hits across interleaved steps fail the sweep. Compare id multisets, distinct ids, fresh counts and each point API against its own control, including full three-state checks. Report reuse and hash exception messages. rebac sweep reports failures and exits nonzero."
+source = "docs/ARCHITECTURE.md § Paired read sweep and § Management commands"
+surfaces = ["testing", "command"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "mechanisms"]
+priority = "P2"
+
 [INT.admin-registration]
 statement = "rebac.admin registers the SchemaOverride form and the read-only REBAC models through admin autodiscovery."
 source = "docs/ARCHITECTURE.md § SchemaOverride"

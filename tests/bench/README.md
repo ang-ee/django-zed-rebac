@@ -57,7 +57,9 @@ readable, as the floor the others can be compared with.
 
 `reach` enables `REBAC_CONSTANT_ARM_REACH`: fixed-target no answers fold granting constant arrows;
 qualifying yes answers select a live union arm. `all` includes `reach`, and the smoke comparison runs
-`today,reach,even,even-reach,all`. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
+`today,reach,even,even-reach,all`. Smoke also pairs each candidate with `today` on every
+stored resource model, every non-field permission and all four readers. It reports
+builds, hits and whether interleaved steps reused kept statements. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
 scope after a change, never wider than the ordinary read.
 
 `check-scope` enables `REBAC_CHECK_ROW_SCOPE`, reach and even facts. Compare it with `even-reach`

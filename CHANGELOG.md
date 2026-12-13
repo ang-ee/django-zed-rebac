@@ -3,6 +3,19 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Added
+
+- `rebac.testing.sweep` and `manage.py rebac sweep` compare scoped ids,
+  distinct ids, counts and four point APIs under two configurations. They
+  validate both configurations and compare complete three-state checks.
+  The sweep reports statement builds and hits, opens a fresh evaluator for
+  warm reads and fails if interleaved steps never reuse a kept statement.
+  It also fails on uncovered models or a change in policy revision or
+  relationship generation. Use only on a fixed test or benchmark fixture.
+  The sweep resets kept statements and hashes exception messages.
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance
