@@ -2010,17 +2010,14 @@ class RebacQuerySet(models.QuerySet[_M]):
         Django fills a prefetched related manager without a reader record.
         """
         native = cast(Any, self)
-        reader = None
         try:
             reader = self.effective_actor(strict=True)
-        finally:
-            # A failed resolution also releases our rows. A prefetched
-            # manager has no reader record and keeps its own completion path.
-            if self._result_cache_reader is not None and reader != self._result_cache_reader:
-                self._result_cache = None
-                self._result_cache_reader = None
-                native._prefetch_done = False
-                self._rebac_visibility_applied = False
+        except BaseException:
+            # A failed resolution also releases our rows.
+            self._drop_held_rows()
+            raise
+        if reader != self._result_cache_reader:
+            self._drop_held_rows()
         if self._result_cache is not None:
             self._finish_held_rows(*reader)
             return
@@ -2074,6 +2071,19 @@ class RebacQuerySet(models.QuerySet[_M]):
         self._rebac_visibility_applied = True
         self._result_cache_reader = (actor, sudo)
         self._result_cache = rows
+
+    def _drop_held_rows(self) -> None:
+        """Release rows held for another reader, with their prefetch and visibility state.
+
+        A prefetched related manager's rows have no reader record and keep
+        their own completion path.
+        """
+        if self._result_cache_reader is None:
+            return
+        self._result_cache = None
+        self._result_cache_reader = None
+        cast(Any, self)._prefetch_done = False
+        self._rebac_visibility_applied = False
 
     def _finish_held_rows(self, actor: SubjectRef | None, sudo: bool) -> None:
         """Audit reuse and finish any rows Django's prefetch gave a related manager.
@@ -2391,16 +2401,17 @@ class RebacQuerySet(models.QuerySet[_M]):
 
     # Django can answer these directly from the cache, without calling _fetch_all.
 
+    # Django's signature (``i`` / ``s``), so the override stays compatible.
     @overload
-    def __getitem__(self, key: int, /) -> _M: ...
+    def __getitem__(self, i: int) -> _M: ...
 
     @overload
-    def __getitem__(self, key: slice, /) -> Self: ...
+    def __getitem__(self, s: slice) -> Self: ...
 
-    def __getitem__(self, key: int | slice, /) -> _M | Self:
+    def __getitem__(self, *args: Any, **kwargs: Any) -> Any:
         if self._result_cache is not None:
             self._fetch_all()
-        return super().__getitem__(key)
+        return super().__getitem__(*args, **kwargs)
 
     def contains(self, obj: models.Model) -> bool:
         if self._result_cache is not None:
