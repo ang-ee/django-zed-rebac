@@ -19,7 +19,7 @@ Three rules shape every statement:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -119,6 +119,15 @@ class _StoredUnion:
     relations: tuple[Relation, ...]
     allowed_subjects: tuple[AllowedSubject, ...]
     with_expiration: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredShape:
+    """Live relationship rows at an identity, with subject admission applied last."""
+
+    at: At
+    rows: QuerySet[Any]
+    last: Q | None
 
 
 # ---------- Constants and two-valued connectives ----------
@@ -600,6 +609,16 @@ class Compiler:
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
         ids = self._ids(rows, materialized=materialized)
+        return self._membership(expr, ids, materialized=materialized, converted=converted)
+
+    def _membership(
+        self,
+        expr: Expression | F | OuterRef,
+        ids: QuerySet[Any],
+        *,
+        materialized: bool,
+        converted: bool,
+    ) -> Q:
         selected = ids.query.selected
         assert selected is not None and len(selected) == 1
         column = next(iter(selected))
@@ -2572,6 +2591,28 @@ class Compiler:
         depth_possible: bool,
         only: Sequence[AllowedSubject] | None = None,
     ) -> Q:
+        def follow(key: Key, subject: At) -> Q:
+            return self._holds(key, subject, bound, visits, depth_possible=depth_possible)
+
+        return self._named_membership(
+            self._stored_shape(definition, relation, at, bound, target, follow, only)
+        )
+
+    def _stored_shape(
+        self,
+        definition: Definition,
+        relation: Relation | _StoredUnion,
+        at: At,
+        bound: Bound,
+        target: str | None,
+        follow: Callable[[Key, At], Q],
+        only: Sequence[AllowedSubject] | None = None,
+    ) -> _StoredShape | Q:
+        """Resolve sets and arrows at their wire subject through the caller's traversal.
+
+        A constant or point already has its answer. Only a row lookup needs an
+        emitter to choose how to project and reference its identity rows.
+        """
         if isinstance(relation, _StoredUnion):
             condition = Q(
                 resource_type=definition.resource_type,
@@ -2629,17 +2670,9 @@ class Compiler:
             subject_at = At(allowed_type, F("subject_id"), None, False)
             if kind == "arrow":
                 assert target is not None
-                member = self._holds(
-                    (allowed_type, target), subject_at, bound, visits, depth_possible=depth_possible
-                )
+                member = follow((allowed_type, target), subject_at)
             elif kind == "set":
-                member = self._holds(
-                    (allowed_type, detail),
-                    subject_at,
-                    bound,
-                    visits,
-                    depth_possible=depth_possible,
-                )
+                member = follow((allowed_type, detail), subject_at)
             elif kind == "wildcard":
                 member = _truth(
                     self.shape.type == allowed_type
@@ -2662,7 +2695,7 @@ class Compiler:
             return _FALSE
         if admitted is _BOUND:
             return self._bounded(at)
-        return self._tuple_membership(
+        return self._tuple_shape(
             at, condition, admitted, live=self._live_q(relation.with_expiration, bound)
         )
 
@@ -2738,6 +2771,11 @@ class Compiler:
     def _tuple_membership(
         self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
     ) -> Q:
+        return self._named_membership(self._tuple_shape(at, rows, last, live=live))
+
+    def _tuple_shape(
+        self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
+    ) -> _StoredShape | Q:
         point = at.key is None and _one_object(at.ref)
         if point:
             # A point must supply its positive type condition, not already
@@ -2754,11 +2792,32 @@ class Compiler:
             selected = selected.filter(live)
         if point:
             return Q(Exists(selected.filter(last) if last is not None else selected))
-        ids, converted = self._tuple_identity_rows(at, selected, last)
-        return self._in(at.ref, ids, materialized=at.candidates and converted, converted=converted)
+        return _StoredShape(at, selected, last)
+
+    def _named_membership(self, shape: _StoredShape | Q) -> Q:
+        if isinstance(shape, Q):
+            return shape
+        ids, converted = self._tuple_identity_rows(shape.at, shape.rows, shape.last)
+        return self._in(
+            shape.at.ref, ids, materialized=shape.at.candidates and converted, converted=converted
+        )
+
+    def _inline_membership(self, shape: _StoredShape | Q) -> Q:
+        """A nested lookup, including any identity bridge, with no registered sets."""
+        if isinstance(shape, Q):
+            return shape
+        ids, converted = self._project_identity(shape.at, shape.rows, shape.last, named=False)
+        # Even a candidate conversion is unfenced inline. PostgreSQL needs
+        # the equality form so its conversion guard occurs only once.
+        return self._membership(shape.at.ref, ids, materialized=False, converted=converted)
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None
+    ) -> tuple[QuerySet[Any], bool]:
+        return self._project_identity(at, rows, last, named=True)
+
+    def _project_identity(
+        self, at: At, rows: QuerySet[Any], last: Q | None, *, named: bool
     ) -> tuple[QuerySet[Any], bool]:
         """The resource ids in ``at``'s domain, and whether conversion was needed.
 
@@ -2783,10 +2842,11 @@ class Compiler:
         )
         if last is not None:
             converted = converted.filter(last)
+        native = converted.order_by().values("_rebac_native_id")
         if at.key is identity_field:
-            return cast(QuerySet[Any], converted.order_by().values("_rebac_native_id")), True
+            return cast(QuerySet[Any], native), True
         bridge = model._base_manager.using(self.using).filter(
-            **{f"{identity}__in": self._ids(converted.order_by().values("_rebac_native_id"))}
+            **{f"{identity}__in": self._ids(native) if named else native}
         )
         return cast(QuerySet[Any], bridge.order_by().values(at.key.name)), True
 

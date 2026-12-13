@@ -1,0 +1,812 @@
+"""Stored membership, proposal 0030. The two legacy Django projects run in isolation."""
+
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from django.db import connection
+from django.db.models import Exists, F, OuterRef, Q, Value
+from django.test import override_settings
+
+pytestmark = pytest.mark.contract("KEYS.equal-rows")
+
+
+def _capture(project, layout):
+    """Replay the tiny benchmark or retained plan shapes in a fresh SQLite process."""
+    import django
+
+    os.environ["DJANGO_SETTINGS_MODULE"] = (
+        "tests.settings_bench" if project == "bench" else "tests.settings"
+    )
+    os.environ["REBAC_BENCH_STORAGE"] = layout
+    os.environ.pop("REBAC_TEST_POSTGRES_URL", None)
+    os.environ.pop("REBAC_BENCH_POLICY", None)
+    django.setup()
+    from django.core.management import call_command
+
+    from tests.scope_scale_limits import query_fingerprints
+
+    assert connection.vendor == "sqlite" and connection.settings_dict["NAME"] == ":memory:"
+    for app in ("contenttypes", "auth", "rebac"):
+        call_command("migrate", app, verbosity=0)
+    call_command("migrate", run_syncdb=True, verbosity=0)
+    results = {}
+
+    @contextmanager
+    def record(group):
+        # Hash the raw statement and ordered parameters at dispatch, before
+        # driver adaptation. Keep each pair and each repetition in order.
+        digest = sha256()
+        count = 0
+
+        def capture(execute, sql, params, many, context):
+            nonlocal count
+            if sql.lstrip("(").startswith(("SELECT", "WITH")):
+                pair = query_fingerprints(sql, params or ())
+                digest.update(bytes.fromhex(pair["sql_sha256"]))
+                digest.update(bytes.fromhex(pair["params_sha256"]))
+                count += 1
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(capture):
+            yield
+        assert count and group not in results
+        results[group] = [count, digest.hexdigest()]
+
+    # Fix inputs, never rewrite the SQL or strip a bind from the result.
+    with (
+        override_settings(DEBUG=False, REBAC_LOCAL_BACKEND_STORAGE=layout),
+        patch("django.utils.timezone.now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
+    ):
+        if project == "bench":
+            _benchmark(record)
+        else:
+            _plans(record)
+    return results
+
+
+def _benchmark(record):
+    from django.conf import settings
+
+    from rebac import evaluator_scope
+    from rebac.testing import install_schema
+    from tests.bench import data
+    from tests.benchapp import models as standins
+
+    install_schema(standins.POLICY)
+    policy = settings.REBAC_BENCH_POLICY
+    data.build(data.load(policy, "tiny"))
+    for mode in (False, "keys", True, "always", "named"):
+        bench = data.load(policy, "tiny")
+        with override_settings(REBAC_ROW_SCOPE=mode), record(str(mode)):
+            for scenario in bench.profile.SCENARIOS.values():
+                for who in ("heavy", "light", "outsider", "admin"):
+                    with evaluator_scope():
+                        scenario(bench, bench.actor(who))
+
+
+def _plans(record):
+    """Plan inputs on small fixtures, without the PostgreSQL planner or scale loads."""
+    from rebac import ObjectRef, RelationshipTuple, SubjectRef, evaluator_scope
+    from rebac.testing import install_schema
+    from tests import test_scope_plans as plans
+    from tests.testapp.models import Attachment, Folder, ScopeMessage, ScopePart
+
+    with override_settings(
+        REBAC_USER_TYPE="scale/django_user", REBAC_GROUP_TYPE="scale/django_group"
+    ):
+        _capture_probes(record)
+        plans._scope_read_cost_fixture(messages=8, parts=16, sparse=True)
+        with record("targets"):
+            for name, rows in plans._scope_read_cost_queries().items():
+                rows.count() if name == "root_count" else list(rows)
+            for actor in (plans.MEMBER, plans.ADMIN):
+                attachments = Attachment.objects.with_actor(actor)
+                messages = ScopeMessage.objects.with_actor(actor)
+                parts = ScopePart.objects.with_actor(actor)
+                for rows in (
+                    attachments.filter(label=""),
+                    attachments.filter(content_type_id=1),
+                    attachments.filter(content_type_id__in=[1]),
+                    attachments.filter(object_id=F("pk")),
+                    parts.filter(fragment_id=F("message__thread_id")),
+                    parts.filter(fragment_id__in=range(1, 5)),
+                    parts.filter(message_id__in=range(1, 10)),
+                    parts.filter(message_id__in=range(1, 258)),
+                    *(messages.filter(pk__in=range(1, limit + 1)) for limit in (4, 5, 256)),
+                ):
+                    list(rows.scoped())
+
+        local = plans._policy()
+        team, large = (SubjectRef.of("auth/user", who) for who in ("team", "large"))
+        local.write_relationships(
+            [
+                RelationshipTuple(ObjectRef("auth/group", "team"), "member", team),
+                RelationshipTuple(
+                    ObjectRef("scope/thread", "1"),
+                    "group",
+                    SubjectRef.of("auth/group", "team", "member"),
+                ),
+                RelationshipTuple(ObjectRef("scope/thread", "2"), "direct", large),
+            ]
+        )
+        arrow = plans.SCHEMA.replace(
+            "((admin->member + direct) + group) + thread->read", "thread->read"
+        )
+        for shape, schema in (
+            ("single", plans.SCHEMA),
+            ("shared", plans._shared_schema(plans.SCHEMA)),
+            ("arrow", arrow),
+        ):
+            install_schema(schema)
+            with record(shape):
+                for actor in (plans.ADMIN, plans.MEMBER, team, large):
+                    for inside in (False, True):
+                        with evaluator_scope() if inside else nullcontext():
+                            for rows in plans._queries(actor, embedded=shape == "shared").values():
+                                list(rows.scoped())
+                            for narrow in (True, False):
+                                rows = ScopePart.objects.with_actor(actor)
+                                if narrow:
+                                    rows = rows.filter(fragment_id__in=range(1, 105))
+                                if shape == "shared":
+                                    rows = rows.filter(
+                                        Exists(
+                                            ScopePart.objects.with_actor(actor).filter(
+                                                pk=OuterRef("pk")
+                                            )
+                                        )
+                                    )
+                                rows.count()
+                                list(rows.order_by("id").values_list("id", "message_id")[:50])
+
+        old = install_schema(plans.SCHEMA)
+        with record("embedded"):
+            for repeats in (1, 4, 16):
+                rows = ScopePart.objects.with_actor(team).filter(fragment_id__in=range(1, 105))
+                for _ in range(repeats):
+                    rows = rows.filter(
+                        Exists(
+                            ScopeMessage.objects.with_actor(team).filter(pk=OuterRef("message_id"))
+                        )
+                    )
+                list(rows.values_list("id", flat=True))
+            for last in (plans.ADMIN, SubjectRef.of("auth/user", "denied")):
+                rows = ScopePart.objects.with_actor(plans.ADMIN)
+                for n, actor in enumerate((plans.ADMIN, plans.ADMIN, last)):
+                    child = ScopeMessage.objects.with_actor(actor).filter(pk=OuterRef("message_id"))
+                    rows = rows.annotate(**{f"allowed_{n}": Exists(child)})
+                list(rows.scoped())
+            gate = old.queryset_filter(
+                model=ScopePart, subject=plans.ADMIN, action="read", using="default"
+            )
+            install_schema(plans.SCHEMA + "\ndefinition scope/extra {}")
+            rows = ScopePart.objects.with_actor(plans.ADMIN).filter(gate).scoped()
+            rows.count()
+            rows.exists()
+
+        install_schema("""
+            definition auth/user {}
+            definition blog/folder {
+                relation parent: blog/folder // rebac:field=parent
+                relation viewer: auth/user
+                permission local = viewer
+                permission read = (parent->read + parent->local)
+                permission inspect = parent->local
+            }
+        """)
+        with record("aliases"):
+            rows = Folder.objects.with_actor(plans.MEMBER).scoped()
+            for _ in range(3):
+                list(rows.order_by("pk").values_list("pk", flat=True))
+                rows = Folder._base_manager.filter(Exists(rows.filter(pk=OuterRef("pk"))))
+        _scope_variants(record)
+
+
+def _scope_variants(record):
+    from rebac import ObjectRef
+    from rebac.testing import install_schema
+    from tests.test_scope_plans import ADMIN, MEMBER, SCHEMA, _shared_schema
+    from tests.testapp.models import Folder, Post, ScopePart, TreeNode
+
+    message = "((admin->member + direct) + group) + thread->read"
+    with record("algebra"):
+        for schema in (SCHEMA, _shared_schema(SCHEMA)):
+            for expression in (
+                "admin->member + blocked",
+                "admin->member - blocked",
+                "admin->member & approved",
+                "(admin->member - blocked) & approved",
+            ):
+                local = install_schema(
+                    "use expiration\ncaveat enabled(ok bool) { ok }\n"
+                    + schema.replace(
+                        "permission read = " + message,
+                        "relation blocked: auth/user | auth/user with enabled with expiration\n"
+                        "relation approved: auth/user:*\npermission read = " + expression,
+                    )
+                )
+                list(
+                    ScopePart.objects.with_actor(ADMIN)
+                    .order_by("fragment_id")
+                    .values_list("fragment_id", flat=True)
+                )
+                local.check_access(
+                    subject=ADMIN, action="read", resource=ObjectRef("scope/part", "2")
+                )
+            install_schema(
+                "use expiration\n"
+                + schema.replace(
+                    "relation direct: auth/user | auth/group#member",
+                    "relation direct: auth/user | auth/group#member with expiration",
+                )
+            )
+            rows = ScopePart.objects.with_actor(ADMIN).scoped()
+            rows.count()
+            rows.exists()
+
+        uniform = (
+            _shared_schema(SCHEMA)
+            .replace(
+                "relation direct: auth/user | auth/group#member",
+                "relation direct: auth/user | auth/user with enabled | auth/group#member",
+            )
+            .replace("(admin->member + direct) + group", "authenticated - admin->member", 1)
+        )
+        uniform = uniform.replace(message, "admin->member + thread->read")
+        for schema in (uniform, uniform.replace("rebac:const=admin", "rebac:const=other", 1)):
+            install_schema("caveat enabled(ok bool) { ok }\n" + schema)
+            list(
+                ScopePart.objects.with_actor(ADMIN)
+                .order_by("fragment_id")
+                .scoped()
+                .values_list("fragment_id", flat=True)
+            )
+
+    with record("recursive"):
+        local = install_schema("""
+            definition auth/user {}
+            definition cost/group { relation member: auth/user | cost/group#member | cost/group }
+            definition blog/post {
+                relation viewer: auth/user
+                relation group: cost/group#member
+                permission denied = group
+                permission exclusion = viewer - group
+            }
+        """)
+        for action in ("denied", "exclusion"):
+            local.check_access(subject=MEMBER, action=action, resource=ObjectRef("blog/post", "1"))
+            list(Post.objects.with_actor(MEMBER).with_action(action).values_list("pk", flat=True))
+        install_schema("""
+            definition auth/user {}
+            definition blog/folder {
+                relation viewer: auth/user
+                relation grand: blog/folder // rebac:field=parent__parent
+                permission read = (viewer + grand->read)
+            }
+        """)
+        rows = Folder.objects.with_actor(MEMBER)
+        for limit in (4, 5, 256):
+            list(rows.filter(pk__in=range(1, limit + 1)).scoped())
+        list(rows.filter(name="f").scoped())
+        list(rows.filter(is_active=True).scoped())
+
+    with record("diamond"):
+        for levels in (4, 9):
+            for branching in (False, True):
+                lines = [
+                    "definition auth/user {}",
+                    "definition blog/folder {",
+                    "relation parent: blog/folder // rebac:field=parent",
+                    "relation viewer: auth/user",
+                ]
+                for n in range(levels):
+                    expr = f"viewer + parent->p{n + 1}"
+                    if branching:
+                        expr = f"({expr}) + parent->q{n + 1}"
+                    lines += [f"permission p{n} = {expr}", f"permission q{n} = p{n} + viewer"]
+                lines += [
+                    f"permission p{levels} = viewer",
+                    f"permission q{levels} = viewer",
+                    "permission read = p0",
+                    "}",
+                ]
+                install_schema("\n".join(lines))
+                rows = Folder.objects.with_actor(ADMIN)
+                list((rows.filter(name="level-1") if branching else rows).scoped())
+
+    with record("nonunique"), patch.object(Folder._meta, "rebac_id_attr", "name", create=True):
+        install_schema("""
+            definition auth/user {}
+            definition blog/folder {
+                relation member: auth/user // rebac:const={"target_id":"admin","filters":{"is_active":true}}
+                permission read = member
+            }
+            definition blog/post {
+                relation folder: blog/folder // rebac:field=folder
+                permission read = folder->read
+                permission excluded = authenticated - folder->read
+            }
+        """)
+        for action in ("read", "excluded"):
+            list(Post.objects.with_actor(ADMIN).with_action(action).values_list("pk", flat=True))
+
+    with record("lineage"):
+        for scoped in (False, True):
+            binding = {"path": "path", "parent": "parent", "width": 6}
+            if scoped:
+                binding["scope"] = ["space", "zone"]
+            local = install_schema(f"""definition auth/user {{}}
+            definition tree/node {{
+                relation viewer: auth/user
+                relation lineage: tree/node // rebac:lineage={json.dumps(binding)}
+                permission read = lineage->viewer
+            }}""")
+            list(TreeNode.objects.with_actor(MEMBER).values_list("pk", flat=True))
+            for depth in (3, 19):
+                local.check_access(
+                    subject=MEMBER, action="read", resource=ObjectRef("tree/node", str(depth))
+                )
+
+
+def _capture_probes(record):
+    """The complete, partial, negated, write and caveat probes of test_capture_plans."""
+    from rebac import ObjectRef, RelationshipTuple, SubjectRef
+    from rebac.models import active_relationship_model
+    from rebac.testing import install_schema
+    from rebac.types import RelationshipFilter
+
+    owner = active_relationship_model().objects.all()
+    local = install_schema("""
+        definition width/person {}
+        definition width/doc { relation reader: width/person }
+    """)
+    local.write_relationships(
+        [
+            RelationshipTuple(
+                ObjectRef("width/doc", doc), "reader", SubjectRef.of("width/person", person)
+            )
+            for doc, person in (("one", "alice"), ("two", "bob"))
+        ]
+    )
+    complete = Q(
+        resource_type="width/doc",
+        resource_id="one",
+        subject_type="width/person",
+        subject_id="alice",
+    )
+    with record("wire"):
+        for condition in (
+            complete,
+            Q(resource_type="width/doc", resource_id="missing"),
+            Q(subject_type="width/person", subject_id="missing"),
+            Q(
+                resource_type="width/doc",
+                resource_id="one",
+                subject_type="width/person",
+                subject_id="bob",
+            ),
+            Q(resource_type="width/doc", resource_id=Value("one")),
+            Q(resource_type="width/doc", resource_id=Value("missing")),
+            ~complete,
+            complete | Q(resource_id="two"),
+            ~(complete | Q(resource_id="two")),
+            Q(resource_type="width/doc", resource_id=F("relation")),
+            Q(
+                ("resource_type", "width/doc"),
+                ("resource_type", "other/doc"),
+                ("resource_id", "one"),
+            ),
+            Q(pk=1) & ~Q(resource_type="width/doc", resource_id="one", subject_id="missing"),
+        ):
+            list(owner._read_projection(condition).order_by("pk"))
+
+    local = install_schema("""
+        definition cost/person {}
+        definition cost/group { relation member: cost/person }
+    """)
+    group = ObjectRef("cost/group", "root")
+    facts = [
+        RelationshipTuple(group, "member", SubjectRef.of("cost/person", str(i))) for i in range(4)
+    ]
+    with record("captures"):
+        local.write_relationships(facts)
+        local.write_relationships(reversed(facts))
+        local.delete_relationship(facts[-1])
+        local.delete_relationships(RelationshipFilter(resource_type="cost/group"))
+
+    doc = ObjectRef("cost/doc", "one")
+    user = SubjectRef.of("auth/user", "1")
+    for kind in ("arrows", "sets"):
+        local = install_schema("""
+            caveat flag(on bool, n int) { on && n >= -1 }
+            definition auth/user {}
+            definition cost/group { relation member: auth/user | cost/group#member with flag }
+            definition cost/doc {
+                relation reader: auth/user with flag | cost/group#member
+                relation grp: cost/group with flag
+                permission read = (reader + grp->member)
+            }
+        """)
+        arrow = kind == "arrows"
+        facts = [
+            RelationshipTuple(
+                doc if arrow else group,
+                "grp" if arrow else "member",
+                SubjectRef.of("cost/group", f"g{i}", "" if arrow else "member"),
+                caveat_name="flag",
+                caveat_context={"n": i},
+            )
+            for i in range(2)
+        ]
+        facts.append(
+            RelationshipTuple(doc, "reader", user, caveat_name="flag", caveat_context={"n": -1})
+        )
+        if not arrow:
+            facts.append(
+                RelationshipTuple(doc, "reader", SubjectRef.of("cost/group", "root", "member"))
+            )
+        local.write_relationships(facts)
+        with record(kind):
+            local.check_access(subject=user, action="read", resource=doc)
+        owner.delete()
+
+    local = install_schema("""
+        caveat flag(on bool) { on }
+        definition auth/user {}
+        definition cost/group { relation member: auth/user | auth/user with flag | cost/group#member }
+        definition cost/doc {
+            relation reader: auth/user | auth/user with flag | cost/group#member
+            permission read = reader
+        }
+    """)
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("cost/group", "child"), "member", user, caveat_name="flag"),
+            RelationshipTuple(group, "member", SubjectRef.of("cost/group", "child", "member")),
+            RelationshipTuple(doc, "reader", SubjectRef.of("cost/group", "root", "member")),
+        ]
+    )
+    with record("nested"):
+        local.check_access(subject=user, action="read", resource=doc)
+
+
+if __name__ == "__main__":
+    print(json.dumps(_capture(*sys.argv[1:]), sort_keys=True))
+    sys.exit()
+
+
+# ec0bd128, before factoring predicate.py. Each value pairs the dispatch count
+# with the digest of (SQL digest, parameter digest) pairs in dispatch order.
+_PARENT = {
+    "plans": {
+        "denormalized": {
+            "algebra": [52, "c1742f22454b0e725986e3dded4acb3041cc397230d9aa31e673f8bac6204ce7"],
+            "aliases": [3, "ee9f042d38a2ebcdcec9fe6004538898c54bd202fc4e2d96b2375d91e3e5a89a"],
+            "arrow": [53, "f804a7093304a0ced332218f1600a758aa286d3882e239730ec9ac34d3c302d9"],
+            "arrows": [6, "8ef80f4a93cb25afdc0dd0010baa9635caa4aa2bb92650b14a29ea148e660da2"],
+            "captures": [8, "f8053324a27e857bcae098c869d0ca0293324df408e4a01eaa95d20af103501e"],
+            "diamond": [8, "d4a38c538197ec8dfc64ecf6e6c02a6b2e4c75aca5c82602126fb86906076870"],
+            "embedded": [8, "a8389ac7ddef9f9e50c9ddb7e0de014c9fab13ac0b562bcae03c482a8ae1af6d"],
+            "lineage": [8, "b5bfb17d43c1cfe68084e86222ed9664451a76804dc51b39b3d58cee4c176f35"],
+            "nested": [6, "bec2d68e4a6982f22927c86d58239a8ee52d56b63df45843dab4604b8890cb66"],
+            "nonunique": [3, "bd03bb9fe871c87c3de2ebe82c949b4cee5e72933ac5c1814d7b75b8cdf1a327"],
+            "recursive": [13, "2dbc2be3012fb1a67b1d37dfc94a0096af45e965a7a6d97f9338d00d818d1d7e"],
+            "sets": [6, "8ef80f4a93cb25afdc0dd0010baa9635caa4aa2bb92650b14a29ea148e660da2"],
+            "shared": [53, "d156149a9eac17ff8e6337fdc81eb4b4dd7b689c6f33615c8cbaec3cb05178f4"],
+            "single": [53, "d55af44c20388b1c96d56019f12894977edc19efe7851fdf63011084ec900914"],
+            "targets": [26, "7bf6d4fd767723425a2cedf1c4ff025698077abcc25c1d3e973520f9dbf5a612"],
+            "wire": [12, "55e551edd952a4d46d2dc276891182ab3d806a67edb79b77182f1b843ea3c6fc"],
+        },
+        "registry": {
+            "algebra": [52, "fee5ea796a7bd54ee3b641510275c1ba4972ac9eaabf8d284c545e26928894f6"],
+            "aliases": [3, "4e5fab485caf8fabc9eb43e01be83ead6724e85d2c1e22029b71cbe528ea192f"],
+            "arrow": [53, "9047c459e04e5a24f1d73e9f390651670d72c6a09bba3cd7457a689ed0f8ef7a"],
+            "arrows": [6, "7acc5ceaae4fc43214ff848a563df397e26dad787ecf1ffde6b1bbe17fed0e14"],
+            "captures": [11, "c53a989d1d92a4d769ea72eac979f405f463ad795df6bad4dba764569a568693"],
+            "diamond": [8, "ab6f37b0031aed6ac7901853ae1a2dcf5fb43836027851c87073add57862e5a4"],
+            "embedded": [8, "38c7bbf4fa8964abd22e4e70fb4b719c621ba6adf26584145161085724d805b6"],
+            "lineage": [8, "6ccc3aba615a36dc8eceeeebdccde9d7e7f3f66d10c34b42b36f50692e244a3d"],
+            "nested": [6, "2efc02e810df845f63e40ba32a120c476089b206148425f35076c4d08c934fe6"],
+            "nonunique": [3, "bd03bb9fe871c87c3de2ebe82c949b4cee5e72933ac5c1814d7b75b8cdf1a327"],
+            "recursive": [13, "b0fe7ef746ee179bd44d53e1162bcfd5298adb5b902198a7ba4681cb11a4d848"],
+            "sets": [6, "7acc5ceaae4fc43214ff848a563df397e26dad787ecf1ffde6b1bbe17fed0e14"],
+            "shared": [53, "cc07e9d7a0c2a51f4b02963066ff804ec1a741b8ceb059c7fb549381ffb68b97"],
+            "single": [53, "0febbbca3020fe92596c9cb73c0f8abfd9fc342c3789454d1b38266ce13d52a9"],
+            "targets": [26, "9136c51153d27fcc835c930ef903d601a435f7cbb573ba1844a139d317b291e5"],
+            "wire": [12, "3071609ddfb9e11c6510ba767d8447dc19da3297daa2de8b67262c810de5d167"],
+        },
+    },
+    "bench": {
+        "denormalized": {
+            "False": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
+            "True": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
+            "always": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
+            "keys": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
+            "named": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
+        },
+        "registry": {
+            "False": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
+            "True": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
+            "always": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
+            "keys": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
+            "named": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
+        },
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "project",
+    [
+        pytest.param(
+            "bench",
+            marks=pytest.mark.contract(
+                "SURF.held-equals-check", "COST.check-statements", "COST.scope-one-predicate"
+            ),
+        ),
+        pytest.param(
+            "plans",
+            marks=pytest.mark.contract(
+                "COST.distinct-id-sets",
+                "COST.shared-subscopes",
+                "COST.correlated-membership",
+                "COST.caveat-one-query",
+                "COST.stale-statistics-writes",
+                "COST.constant-witness",
+                "COST.bounded-pk-read",
+                "COST.exact-generic-pruning",
+                "COST.recursive-size-data-independent",
+            ),
+        ),
+    ],
+)
+def test_parent_statements(settings, project):
+    # Each project has its own installed models. Run the same module as the
+    # parent capture with a fresh process (also fixes hash order and sequences).
+    layout = settings.SPEC_LAYOUT
+    output = subprocess.check_output(
+        [sys.executable, "-m", "spec.test_row_keys_shapes", project, layout],
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+    )
+    assert json.loads(output) == _PARENT[project][layout]
+
+
+_POLICY = """
+use expiration
+caveat enabled(ok bool) { ok }
+definition shapes/person {}
+definition shapes/group { relation member: shapes/person }
+definition spec/folder {
+    relation member: shapes/person // rebac:const=alice
+}
+definition spec/doc {
+    relation direct: shapes/person
+    relation everyone: shapes/person:*
+    relation fixed: shapes/person:alice
+    relation conditional: shapes/person | shapes/person with enabled
+    relation temporary: shapes/person with expiration
+    relation team: shapes/group#member
+    relation link: shapes/group
+    relation backed: spec/folder#member
+    relation malformed: shapes/person
+}
+definition spec/codedfolder { relation direct: shapes/person }
+"""
+
+
+@pytest.fixture
+def stored(transactional_db):
+    from rebac import system_context
+    from rebac.models import active_relationship_model
+    from rebac.schema import parse_zed
+    from spec.app.models import CodedFolder, Doc, Folder
+    from spec.security import security_world
+
+    schema = parse_zed(_POLICY)
+    with security_world(schema):
+        with system_context(reason="stored membership fixture"):
+            Doc.objects.bulk_create([Doc(pk=1), Doc(pk=2, parent_id=1), Doc(pk=3, parent_id=2)])
+            Folder.objects.create(pk=1)
+            CodedFolder.objects.bulk_create(
+                [
+                    CodedFolder(pk=1, code=None),
+                    CodedFolder(pk=2, code="a"),
+                    CodedFolder(pk=3, code="b"),
+                ]
+            )
+
+        def fact(pk, relation, subject="shapes/person:alice", resource="spec/doc", **options):
+            # Include pre-validation storage: a rejected suffix, a wildcard
+            # on a concrete shape and a wire identity that cannot be converted.
+            kind, wire = subject.split(":")
+            identity, _, suffix = wire.partition("#")
+            active_relationship_model().objects.create(
+                resource_type=resource,
+                resource_id=str(pk),
+                relation=relation,
+                subject_type=kind,
+                subject_id=identity,
+                optional_subject_relation=suffix,
+                **options,
+            )
+
+        fact(1, "direct")
+        fact(2, "direct", "shapes/person:bob")
+        fact(3, "direct", "shapes/person:*")
+        fact(2, "everyone", "shapes/person:*")
+        fact(1, "everyone")
+        fact(1, "fixed")
+        fact(2, "fixed", "shapes/person:bob")
+        fact(1, "conditional", caveat_name="enabled")
+        fact(2, "conditional")
+        fact(1, "temporary", expires_at=datetime(2025, 1, 1, tzinfo=UTC))
+        fact(2, "temporary", expires_at=datetime(2027, 1, 1, tzinfo=UTC))
+        fact(3, "temporary")
+        fact("g", "member", resource="shapes/group")
+        fact(1, "team", "shapes/group:g#member")
+        fact(2, "team", "shapes/group:g")
+        fact(3, "team", "shapes/group:h#member")
+        fact(1, "link", "shapes/group:g")
+        fact(2, "link", "shapes/group:h")
+        fact(3, "backed", "spec/folder:1#member")
+        fact("01", "malformed")
+        fact(2, "malformed")
+        fact(1, "direct", resource="spec/codedfolder")
+        fact(2, "direct", resource="spec/codedfolder")
+        yield schema
+
+
+def _compare(
+    schema,
+    name,
+    expected,
+    *,
+    at=None,
+    actor="alice",
+    target=None,
+    profile=None,
+    negated=False,
+    even=False,
+    converging=False,
+    upper=False,
+):
+    from rebac import SubjectRef
+    from rebac.compile.predicate import At, Bound, Compiler, is_false
+    from rebac.schema.ast import member
+    from spec.app.models import CodedFolder, Doc
+
+    if at is None:
+        at = At("spec/doc", F("pk"), Doc._meta.pk, True, candidates=True)
+    model = Doc if at.resource_type == "spec/doc" else CodedFolder
+    definition = schema.get_definition(at.resource_type)
+    relation = member(definition, name)
+    bound = Bound.UPPER if upper else Bound.LOWER
+    for inline in (False, True):
+        compiler = Compiler(
+            schema,
+            SubjectRef.of("shapes/person", actor),
+            "default",
+            now=Value(datetime(2026, 1, 1, tzinfo=UTC)),
+            profile=profile,
+            even_exclusion_facts=even,
+        )
+        compiler._negated = int(negated)
+        compiler._converging = int(converging)
+        if inline:
+
+            def follow(key, subject, compiler=compiler):
+                # Supply just the single target of this fixture. A backed
+                # constant is already terminal in the existing compiler.
+                assert subject == At(key[0], F("subject_id"), None, False)
+                assert key[1] == "member"
+                if key[0] == "spec/folder":
+                    return compiler._holds(key, subject, bound, {}, depth_possible=False)
+                assert key[0] == "shapes/group"
+                group = schema.get_definition(key[0])
+                child = compiler._stored_shape(
+                    group,
+                    member(group, key[1]),
+                    subject,
+                    bound,
+                    None,
+                    lambda *_: pytest.fail("unexpected second hop"),
+                )
+                return compiler._inline_membership(child)
+
+            shape = compiler._stored_shape(definition, relation, at, bound, target, follow)
+            condition = compiler._inline_membership(shape)
+            assert not compiler._id_sets
+        else:
+            condition = compiler._stored_relation(
+                definition, relation, at, bound, {}, target, False
+            )
+            if not is_false(condition):
+                assert compiler._id_sets
+
+        for predicate, wanted in ((condition, expected), (~condition, {1, 2, 3} - expected)):
+            rows = compiler.statement(
+                model._base_manager.filter(predicate).values_list("pk", flat=True)
+            )
+            sql, params = rows.query.sql_with_params()
+            if inline:
+                assert "WITH " not in sql.upper()
+                assert not compiler._id_sets
+                if name == "direct" and at.resource_type == "spec/doc" and expected:
+                    assert actor in params and actor not in sql
+            assert set(rows) == wanted, (name, inline, predicate.negated)
+
+
+@pytest.mark.contract(
+    "SEM.direct-relation",
+    "SEM.wildcard-concrete",
+    "SEM.caveat-alternatives",
+    "SEM.expiration-future",
+    "SEM.subject-set",
+    "SEM.arrow-stored",
+)
+def test_stored_subjects_and_liveness(stored):
+    _compare(stored, "direct", {1})
+    _compare(stored, "direct", {2}, actor="bob")
+    _compare(stored, "everyone", {2})
+    _compare(stored, "fixed", {1})
+    _compare(stored, "fixed", set(), actor="bob")
+    _compare(stored, "conditional", {2})
+    _compare(stored, "conditional", {1, 2}, upper=True)
+    _compare(stored, "temporary", {2, 3})
+    _compare(stored, "team", {1})
+    _compare(stored, "link", {1}, target="member")
+
+
+@pytest.mark.contract("COST.component-profile-pruning", "SEM.subject-set", "SEM.arrow-stored")
+def test_profile_absence_and_exceptions(stored):
+    from rebac.compile.predicate import PROFILE_ANY
+
+    # A deliberately incomplete profile makes the effect of pruning observable.
+    absent = frozenset()
+    _compare(stored, "direct", set(), profile=absent)
+    _compare(stored, "direct", set(), profile=absent, upper=True)
+    _compare(stored, "team", set(), profile=absent)
+    for resource in ("spec/doc", PROFILE_ANY):
+        _compare(stored, "direct", {1}, profile=frozenset({(resource, "direct")}))
+    _compare(stored, "everyone", {2}, profile=absent)
+    _compare(stored, "backed", {3}, profile=absent)
+    _compare(stored, "link", {1}, target="member", profile=frozenset({("shapes/group", "member")}))
+    _compare(stored, "direct", {1}, profile=absent, negated=True)
+    _compare(stored, "direct", set(), profile=absent, negated=True, even=True)
+    _compare(stored, "direct", {1}, profile=absent, negated=True, even=True, upper=True)
+    _compare(stored, "direct", {1}, profile=absent, negated=True, even=True, converging=True)
+
+
+@pytest.mark.contract(
+    "IDENT.non-canonical-wire-id",
+    "IDENT.model-identities",
+    "COST.converted-id-set",
+    "COST.pg-wire-id-once",
+)
+@pytest.mark.parametrize("column", [True, False], ids=["column", "expression"])
+def test_two_valued_membership(stored, column):
+    from rebac.compile.predicate import At
+    from spec.app.models import CodedFolder, Doc
+
+    # The nullable reference and the failed conversion each have a true
+    # control. The non-column expression also exercises PostgreSQL's EXISTS.
+    for name, field in (("direct", "parent_id"), ("malformed", "pk")):
+        ref = F(field) if column else F(field) + Value(0)
+        _compare(stored, name, {2}, at=At("spec/doc", ref, Doc._meta.pk, True, candidates=True))
+
+    # A real to_field bridge projects "a" and NULL. The nonmatching "b"
+    # would vanish under negation if the subquery leaked that NULL.
+    code = CodedFolder._meta.get_field("code")
+    _compare(
+        stored, "direct", {2}, at=At("spec/codedfolder", F("code"), code, True, candidates=column)
+    )
