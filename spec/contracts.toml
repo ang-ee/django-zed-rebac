@@ -5447,12 +5447,13 @@ dimensions = []
 priority = "P1"
 
 [CFG.mechanisms-unchanged-data]
-statement = "On data unchanged since the evaluator scope began (or outside a scope), REBAC_ACTOR_PROFILES, REBAC_CONSTANT_ARM_REACH, REBAC_EVEN_EXCLUSION_FACTS, REBAC_CHECK_ROW_SCOPE, REBAC_STRUCTURAL_PREFETCH, REBAC_ROW_SCOPE (True, `named`) and REBAC_BOUNDED_WALK (`prove`, `decide`) change no answer of any surface. REBAC_DISPLAY_FIELDS and REBAC_TRUSTED_IDS are not mechanisms of this dimension, whose values are default|off|on."
+statement = "On data unchanged since the evaluator scope began (or outside a scope), REBAC_ACTOR_PROFILES, REBAC_CONSTANT_ARM_REACH, REBAC_EVEN_EXCLUSION_FACTS, REBAC_CHECK_ROW_SCOPE, REBAC_STRUCTURAL_PREFETCH, REBAC_ROW_SCOPE (True, `named`) and REBAC_BOUNDED_WALK (`prove`, `decide`) change no answer of any surface. REBAC_DISPLAY_FIELDS and REBAC_TRUSTED_IDS are excluded from this dimension."
 source = "docs/ARCHITECTURE.md § Switchable read mechanisms"
 surfaces = ["check", "bulk", "held", "queryset", "lookup_resources", "lookup_subjects", "field_visibility", "permission_expression"]
 oracle = "documented"
 dimensions = []
 priority = "P1"
+notes = "Proposal 0030 adds REBAC_SPEC_MECHANISMS=keys for the full suite, including the SEM.* SpiceDB contracts on both layouts. It sets REBAC_ROW_SCOPE to the string 'keys' with other switches at their defaults. See KEYS.equal-rows for the anchor invariant."
 
 [CFG.mechanisms-narrow-after-writes]
 statement = "After writes inside an evaluator scope, a mechanism's answer is a subset of the fresh answer: stale facts may narrow a read, never widen it."
@@ -6049,7 +6050,7 @@ dimensions = ["vendor", "layout"]
 # =====================================================================================
 
 [KEYS.equal-rows]
-statement = "At rest, a scoped read with REBAC_ROW_SCOPE set to 'keys' returns the same rows, including multiplicities, as the compiled scope, cold and warm."
+statement = "On unchanged data, provided every anchor used satisfies the physical walk invariant, a scoped read with REBAC_ROW_SCOPE set to 'keys' returns the same rows, including multiplicities, as the compiled scope with the same choices, cold and warm."
 source = "docs/proposals/0030-row-scope-through-keys.md § How it is accepted"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
@@ -6057,8 +6058,17 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
+[KEYS.structure]
+statement = "A lowered scope adds only the fence, one lookup per held arm, one condition per key arm and one live witness per constant arm, including required guards and delegated targets. No repeated condition, removable arm, unexpected fallback or dispatch for a root proved empty. An anchored end is read once per nonempty group and never inside mid. Within a unit, repeating a fact read or a statement with identical text and binds requires a write, generation change or mandatory refresh. Timings do not gate acceptance."
+source = "docs/proposals/0030-row-scope-through-keys.md § How it is accepted"
+surfaces = ["queryset", "held", "check", "command"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P2"
+notes = "Proposed in 0030, not yet covered."
+
 [KEYS.origin]
-statement = "Only root, candidates and embedded scopes may be lowered. All other purposes and any caller stating none stay compiled. A stored origin can only be downgraded. The subquery flag only downgrades a root to embedded."
+statement = "Only root, candidates and embedded scopes may be lowered. Public scoped(), scoped_for_aggregate() and LocalBackend.queryset_filter() assert embedded. Public held(), held_many() and the first row-scope attempt of a read check use candidates. Internal callers must pass their origin explicitly. Missing origins, projections, joined-row and field gates and every write admission, including cascaded deletes outside in_model_write, stay compiled as other even through bounded helpers. Candidate omissions cannot decide these gates. A stored origin can only be downgraded. The subquery flag only downgrades a root to embedded."
 source = "docs/proposals/0030-row-scope-through-keys.md § Which scopes are lowered"
 surfaces = ["queryset", "held", "check", "permission_expression", "field_visibility", "lookup_resources", "lookup_subjects", "write_gate"]
 oracle = "documented"
@@ -6067,7 +6077,7 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [KEYS.fallback]
-statement = "An unsupported construct in the original effective reach, relations included, or an ineligible operation keeps the compiled statement and its errors unchanged. Count the fallback reason. Only an arm eligible for delegation under proposal 0030 may keep the compiler's target id set while its siblings are lowered."
+statement = "An unsupported construct in the original effective reach, relations included, or an ineligible operation keeps the compiled statement and its errors unchanged. Count the fallback reason. A third consecutive stored set hop gives subject-shape. Exceeding any expanded subselect, nesting or bind limit gives size before SQL generation. Only an arm eligible for delegation under proposal 0030 may keep the compiler's target id set while its siblings are lowered."
 source = "docs/proposals/0030-row-scope-through-keys.md § The fallback decision"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
@@ -6075,9 +6085,18 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
+[KEYS.generic-target]
+statement = "Even under ALL a generic lookup requires an existing target row on the statement's alias. The unanchored form checks each hop. An anchored end lookup checks the end row and trusts the stored chain under ANCHOR.trust. A dangling target id or an undeclared type grants nothing through that lookup."
+source = "docs/proposals/0030-row-scope-through-keys.md § The forms"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
 [KEYS.grants-in-statement]
-statement = "A statement admits a row only on facts it reads itself. Under READ COMMITTED a grant or membership revoked and committed before the statement starts admits nothing in it, even if the scope was prepared before revocation."
-source = "docs/proposals/0030-row-scope-through-keys.md § The contract"
+statement = "A statement admits a row only on facts it reads itself. A nested ALL conjoins the selected arm's live witness with all its guards. A reader fact cannot replace it with TRUE. Under READ COMMITTED a grant or membership revoked and committed before the statement starts admits nothing in it, even if the scope was prepared before revocation."
+source = "docs/proposals/0030-row-scope-through-keys.md § The contract and § Constant arms and pinned choices"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
@@ -6085,7 +6104,7 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [KEYS.pinned-choices]
-statement = "A lowered scope honours the pinned fold, inherited selections and reach answers at the root and at every prefix of an anchor route. It is never wider than the compiled scope with the same choices."
+statement = "A lowered scope honours the pinned fold, inherited selections and reach answers at the root and at every prefix of an anchor route. With the anchor invariant intact it is never wider than the compiled scope with the same choices."
 source = "docs/proposals/0030-row-scope-through-keys.md § Constant arms and pinned choices"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
@@ -6102,17 +6121,26 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
 priority = "P2"
 notes = "Proposed in 0030, not yet covered."
 
+[KEYS.exact-kinds]
+statement = "Past the profile bound, a negative exact-kind probe can omit a first grant of that kind committed by another transaction after the probe. Only roots and candidates may use the refinement. Until refresh or scope exit they can lose qualifying rows but cannot gain any before ordering and slicing. Profile refresh and library relationship writes invalidate the result. Probe anew at each compile during uncommitted relationship writes and on calls requiring explicit consistency or a Zookie."
+source = "docs/proposals/0030-row-scope-through-keys.md § Exact stored relation kinds"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
 [KEYS.present-types]
-statement = "A parent type first stored by another transaction after a unit's column probe may be missing from that unit's root and candidate reads. This can remove qualifying rows but cannot add one. An exact read retains the declared types unless one isolated snapshot covers both probe and use. Discard earlier observations."
+statement = "A parent type first stored by another transaction after a unit's column probe may be missing from root and candidate reads until invalidation or unit end. This can only remove qualifying rows before ordering and slicing. An exact read retains declared types unless one isolated snapshot covers probe and use. Discard earlier observations. Owned writes affecting a probed parent or anchor type column immediately discard its observation even inside that snapshot and with evaluator scope reuse off. The consumer must exclude unobserved writes in that transaction between probe and use."
 source = "docs/proposals/0030-row-scope-through-keys.md § Parent types present"
-surfaces = ["queryset", "held", "check", "write_gate"]
+surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Proposed in 0030, not yet covered. Counts, aggregates or held answers can be lower and an ordered slice can contain a different row."
 
 [KEYS.embedded-reference]
-statement = "An embedded scope uses the actor profile and parent types exactly as the compiled scope does. No new omission is allowed, including under negation, difference, a zero-count filter or a slice."
+statement = "An embedded scope uses the reference profile without exact-kind refinement. It keeps the declared parent types except for the isolated snapshot proof in KEYS.present-types. No new omission is allowed, including under negation, difference, a zero-count filter or a slice."
 source = "docs/proposals/0030-row-scope-through-keys.md § Which scopes are lowered"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -6125,11 +6153,20 @@ notes = "Proposed in 0030, not yet covered."
 # =====================================================================================
 
 [ANCHOR.declared]
-statement = "rebac.E034 refuses an invalid Meta.rebac_anchor, including an end whose canonical model or resource identity domain does not match what the pointer stores."
+statement = "rebac.E034 refuses an invalid Meta.rebac_anchor, including an end whose canonical model or resource identity domain does not match what the pointer stores. rebac.W025 warns when a model declares no anchor while a possible parent declares one."
 source = "docs/proposals/0030-row-scope-through-keys.md § Declaration and checks"
 surfaces = ["system_check"]
 oracle = "documented"
 dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[ANCHOR.trust]
+statement = "The application maintains the physical end and the existence of every intervening row for all descendants. An indirect end arm trusts the stored anchor without rejoining the chain. If a writer deletes an intermediate row and leaves a descendant pointing to a readable end, the anchored form can admit that descendant while the compiled walk denies it. Verification reports the dangling pointer. Withdraw readiness before declaration changes, raw loads, imports outside the owner's write path, repairs or writer rollback. Rebuild as needed, verify and publish again."
+source = "docs/proposals/0030-row-scope-through-keys.md § Known limit and § Verification and readiness"
+surfaces = ["queryset", "held", "check", "command"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
@@ -6143,7 +6180,7 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [ANCHOR.ambiguous]
-statement = "Indistinguishable routes with different end action sets, including the empty set against a nonempty set, keep the whole permission compiled with reason anchor-routes."
+statement = "Only the anchored form requires route agreement. At render, after applying pins at every prefix, indistinguishable routes with different end action sets, including empty against nonempty, keep the whole permission compiled with reason anchor-routes. Without live readiness the same routes use the exact unanchored form and require no agreement."
 source = "docs/proposals/0030-row-scope-through-keys.md § The route rule"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
@@ -6152,18 +6189,27 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [ANCHOR.ready]
-statement = "A permission statement may use anchor columns only where a live fenced record verifies the current declarations and policy revision on that database. Publishing and withdrawing the record each close every previously kept or prepared statement through the generation fence."
+statement = "An anchored statement requires a live record on its alias matching digests of all declarations and effective policy content. A new generation UUID with unchanged content preserves readiness. Publishing and withdrawing each close old kept and prepared statements through the generation fence. A digest mismatch on sync or migrate withdraws readiness. Without live readiness or under a manual schema an otherwise eligible fresh read uses lowered:unanchored."
 source = "docs/proposals/0030-row-scope-through-keys.md § Verification and readiness"
-surfaces = ["queryset", "held", "check", "management_command", "sync"]
+surfaces = ["queryset", "held", "check", "command", "sync"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
+[ANCHOR.warning]
+statement = "On check --database, rebac.W025 identifies each declared anchor without matching live readiness by model, pointer and alias. This warning clears on publication and returns on withdrawal."
+source = "docs/proposals/0030-row-scope-through-keys.md § Declaration and checks"
+surfaces = ["system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
 [ANCHOR.verify]
-statement = "rebac check-anchors follows the original pointers independently of the rebuild and reports drift, cycles, dangling targets, bad pairs, null drift and a parent of an undeclared type."
+statement = "rebac check-anchors follows the original pointers independently of the rebuild and reports drift, cycles, dangling targets, bad pairs, null drift and a parent of an undeclared type. --publish requires clean verification in that invocation, rechecks declarations against the revision it publishes under the policy writer's lock and refuses if either verified digest changed."
 source = "docs/proposals/0030-row-scope-through-keys.md § Verification and readiness"
-surfaces = ["management_command"]
+surfaces = ["command"]
 oracle = "documented"
 dimensions = ["vendor", "layout", "database"]
 priority = "P1"

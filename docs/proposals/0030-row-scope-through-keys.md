@@ -7,7 +7,10 @@
 `REBAC_ROW_SCOPE = "keys"` is an experimental way to express a model row's
 permission as Django lookups on its keys. The reference is the same read with
 `REBAC_ROW_SCOPE = False`, with the same policy, actor and choices. On unchanged
-data the two return the same rows, cold and warm.
+data the two return the same rows, cold and warm, provided every anchor used
+by the statement satisfies the [physical walk invariant](#a-physical-walk).
+An anchored read trusts the stored end.
+[Drift can admit extra rows](#known-limit).
 
 **A statement admits a row only on facts it reads itself.** An earlier read can
 select a smaller statement. It can never admit a row. In particular, under
@@ -30,16 +33,33 @@ conditions on the row. Each caller states its purpose **at preparation**.
 The origin travels with the decision on the query (`_rebac_scope_for`), on
 `_Scope` and into `_scope_statement` and its key. In this mode
 `rowscope.predicate` returns `None` so the earlier correlated path does not
-intercept the read. The public `queryset_filter` signature stays the same.
+intercept the read.
+
+The public boundaries supply the origin for application code. `scoped()`,
+`scoped_for_aggregate()` and `LocalBackend.queryset_filter()` assert
+`embedded`. Public `held()` and `held_many()` assert `candidates`. Their
+public signatures stay unchanged. Library callers pass the origin explicitly
+through a private parameter. The aggregate clone forwards it to the eager clone,
+and the queryset hook forwards the decision's origin to the backend.
+At the private preparation boundary an omitted origin means `other`.
 
 | Origin | Where the scope is prepared | Treatment |
 |---|---|---|
 | `root` | A terminal fetch, iteration, count, existence test or aggregate through `_apply_scope_in_place` with `executing` set. This includes an ordinary fetch of a multi-table child. | Lower the executing statement's own WHERE. |
-| `candidates` | `_held` for `held` and `held_many`, and the candidate in the row-scope-first check. | Same forms and omissions as a root. A check miss continues to the ordinary point decision. |
-| `embedded` | Nested WHERE operands and set operands of an executing query, application calls to `scoped()` or `scoped_for_aggregate()` making eager clones, and application calls to `LocalBackend.queryset_filter`. | Lower with the reference profile and declared parent types, subject to the isolated snapshot rule below. |
-| `other` | Every permission or field projection, including `permission_expression` on a multi-table child and the `Exists` fallback over another concrete model. The projection states its purpose before calling `scoped_for_aggregate()`. | Compile with reason `origin`. |
+| `candidates` | Application calls to `held` and `held_many`, and the candidate in the row-scope-first read check. | Same forms and omissions as a root. A check miss continues to the ordinary point decision. |
+| `embedded` | The three public scoping calls above and the nested WHERE and set operands of an executing read. | Lower with the reference profile and declared parent types, subject to the isolated snapshot rule below. |
+| `other` | Every permission or field projection, including `readable()`, `permission_expression` on a multi-table child and the `Exists` fallback over another concrete model. Both projections using the aggregate clone pass `other` into it. | Compile with reason `origin`. |
+| `other` | Joined-row admission and field gates, including their bounded checks with or without an evaluator. | Compile with reason `origin`. No new parent-type or exact-kind omission may cause a refusal or hide a field. |
 | `other` | Both `SubjectIdentity` branches (named subject and correlated row subject), enumeration including the model branch of `accessible`, and subject lookup. | Compile with reason `origin` wherever a scope is prepared. |
-| `other` | A write statement, selection of the rows a bulk write acts on (`_rows_in_scope`), any scope rendered during a model write on the alias, and **every caller that states no purpose**. | Compile with reason `origin`. |
+| `other` | All write admissions, including cascaded deletes and bulk gates even outside `in_model_write`, selection of the rows a bulk write acts on (`_rows_in_scope`), write statements and any scope rendered during a model write on the alias. | Compile with reason `origin`. |
+
+`_held` inherits the caller's purpose through `held_ids`, batching and
+evaluator reuse. A candidate miss due to an omitted arm cannot be reused
+for an `other` caller.
+
+Require a test that fails if any library module calls one of the five
+public entry points above without an explicit origin. Also test that an
+unclassified call to `scope_expression` stays compiled with reason `origin`.
 
 A stored decision keeps its origin. It can only be downgraded. A terminal
 call on an eager clone keeps it `embedded`. Django's subquery flag downgrades
@@ -54,8 +74,8 @@ a particular caller happens to use it positively.
 
 ## The fallback decision
 
-Two functions decide eligibility before emitting SQL or looking up a kept
-statement. Neither constructs a trial fallback.
+Two functions decide eligibility before probing for omissions, emitting SQL
+or looking up a kept statement. Neither constructs a trial fallback.
 
 ### Policy
 
@@ -73,17 +93,22 @@ arm that reaches a lineage backing still counts as `backing`.
 | `caveat` | A relation permits a caveated subject. |
 | `expiry` | A relation is declared `with expiration`. |
 | `override` | An override tags an arm or site. Its expression identity and deadline belong to the compiler. |
-| `backing` | An attribute or lineage backing on the row's own relation, an unenforced or non-identity foreign key, a non-integer key, or a backing outside the forms below. Reverse, multi-hop and many-to-many paths stay here until L2d, generic keys until L4a. |
-| `subject-shape` | A wildcard or fixed id on a set or arrow, a relation-qualified arrow, or a subject set whose relation is backed or whose nesting the form cannot express. |
-| `anchor-routes` | An anchor cannot cover every storable type, or routes indistinguishable on the row disagree on the actions at the end, including the empty set. This also covers steps that fail only the route rule below. |
+| `backing` | An attribute or lineage backing on the row's own relation, an unenforced or non-identity foreign key, a non-integer key, or a backing outside the forms below. Reverse, multi-hop and many-to-many paths must bind each arm's filters and target in the same join. Generic keys must support a type guard and a lookup of existing target rows. |
+| `subject-shape` | A wildcard or fixed id on a set or arrow, a relation-qualified arrow, a backed subject-set relation or more than two consecutive stored subject-set references. A grant to a role containing a group containing the actor uses two references. A third nested set falls back. |
+| `anchor-routes` | For the anchored form only, the physical graph cannot cover every storable type or a step fails a structural requirement of the [route rule](#the-route-rule), such as an untagged but filtered parent arm. |
 
 ### Operation
 
-At render, examine the operation and the form it would need. The policy
-supplies the physical graph. Apply the route test to the actions remaining
-under this scope's choices. A result that depends on those choices cannot
-be remembered as a property of the policy. Observed absence never makes an
-unsupported policy eligible.
+At render, select the generic form for each model. If either the declaration
+or matching live readiness is missing, use the exact unanchored form
+(`lowered:unanchored`). It follows the original pointers and needs no route
+agreement. Lack of readiness alone never sends the permission to the compiler.
+Independent obstacles in the original reach still apply.
+
+Only the anchored form consults route obstacles. The policy supplies the
+physical graph. Check agreement **after** applying this scope's pins at
+every prefix. Never cache that result per policy. Observed absence never
+makes an unsupported policy eligible.
 
 | Reason | Obstacle at this render |
 |---|---|
@@ -92,7 +117,24 @@ unsupported policy eligible.
 | `subject-shape` | The actor is a subject set, anonymous or lacks an id. |
 | `caveat` | The operation carries a caveat context. |
 | `pinned-choice` | The builder cannot apply a pinned selection or reach answer exactly as the compiler does, including at any prefix of an anchor route. |
+| `anchor-routes` | In the selected anchored form, routes with the same first hop and end type disagree on the end actions after pinning, including empty against nonempty. |
+| `recursion` | A policy generation published after the `rebac.E034` check introduces a cycle in the selected anchor graph. |
 | `size` | The **expanded** form exceeds a limit on subselects, nesting levels or bind parameters. Count each inline expansion through a diamond and this render's actual candidate slots and binds. |
+
+Three private module constants in `rebac.rowscope` bound each expanded
+scope. The key builder returns `size` before emitting SQL if any count
+exceeds its inclusive limit.
+
+| Count | Maximum | Basis |
+|---|---|---|
+| Subselects, including repeated inline copies | 24 | The existing row-scope bound. |
+| Nested subselect levels, with the outer query at zero | 8 | A conservative allowance for filters as SQLite adds expression depth across nested queries. |
+| Bind parameters, including candidate slots | 32,766 | SQLite's default. Use the connection's `features.max_query_params` if lower. |
+
+The enclosing query still faces the database's limits. The compiler also
+limits SQLite expansion to 8,000 cursors and 2,000,000 characters. See
+[Architecture, Known limits](../ARCHITECTURE.md#known-limits) for expression
+depth, cursor copies and repeated binds.
 
 A fallback uses the existing compiled statement unchanged, including
 `compiler.holds(key, at, Bound.LOWER)`, its errors, depth limit, statement
@@ -101,11 +143,12 @@ error of that path. Count the reason even on a kept-statement hit.
 
 ### Delegation
 
-Until L10 an obstacle keeps the whole permission compiled. L10 permits one
-arm to use the compiler's own target id set alongside lowered arms only for
-a **positive, unfiltered, untagged arrow outside every intersection**. Its
+An obstacle keeps the whole permission compiled unless one arm can use the
+compiler's own target id set alongside lowered arms. That arm must be a
+**positive, unfiltered, untagged arrow outside every intersection**. Its
 target's sole obstacle must be `backing` for lineage or an attribute, or
-`recursion`. Use the operation's own `Compiler` with its current path, pins
+`recursion` in the target permission. A physical anchor cycle keeps the
+whole permission compiled. Use the operation's own `Compiler` with its path, pins
 and memos intact. Never copy or reset them. For example, a union can then
 delegate its lineage-backed folder arm and lower its other parent arm.
 
@@ -121,7 +164,7 @@ the current row, with uncorrelated subqueries below it. They add no join to
 the selecting query. A target id set is a queryset, never a list of grants
 read into Python.
 
-**One definition, two emitters (L2s).** Factor the compiler's stored-relation
+**One definition, two emitters.** Factor the compiler's stored-relation
 shape and identity rules once. Both emitters use that definition on the
 active relationship layout. Emit a single use inline. For repeated uses,
 name the condition once through the compiler's existing id-set emitter.
@@ -137,7 +180,7 @@ actor as a parameter in its proper domain on each render.
 | Construct | Django form | Obligation |
 |---|---|---|
 | Stored relation on the row | `identity__in` the matching relationship resource ids | Match resource type, relation, subject type, suffix, fixed id, caveat alternatives and liveness. Read only live, uncaveated rows naming the actor, a declared wildcard of its type or a qualifying set. A wildcard is a row, never an all-row proof. Preserve the compiler's profile exceptions for wildcards and undecidable sets. |
-| Stored subject set | Nest the same lookup on the set's relation under `subject_id__in` | Match the typed relation at every level, including a role holding a group. Each membership must still hold. Fall back and count unsupported sets. |
+| Stored subject set | Nest the same lookup on the set's relation under `subject_id__in` | Match the typed relation at each of up to two set hops, including a role holding a group. Each membership must still hold. |
 | Stored arrow | `identity__in` the live link rows' resource ids with the target condition on their subjects | Read both the link and target in the statement, including tuple-only targets. Never apply profile absence to the link. |
 | Enforced forward key | `fk_id__in` the target ids, directly the relationship lookup for a stored target relation | One target type, one enforced FK or one-to-one to its identity, integer keys and single-valued source filters. Keep the filters and reject null links. A stored target needs no target-table join. |
 | Column naming the actor | `Q(owner_id=actor)` with the source filters | Compare a plain subject of the declared type using its canonical native identity. A noncanonical id cannot match by coercion. |
@@ -158,7 +201,9 @@ It never supplies a mutable permission fact to it.
 - **ALL.** At the root a positive own witness still returns
   `_constant_statement` before the builder runs. It contains the fence and a
   live recheck of the constant arms. Unconditional truth still requires the
-  fence. A nested ALL retains its link, filters, null and existence guards.
+  fence. A nested ALL is the selected arm's **live condition AND its guards**
+  (link, filters, null and existence checks). A reader fact never makes it
+  unconditionally true.
 - **NONE.** Prove the entire expression false. An unknown profile or witness
   requires live evaluation. Where the compiler's `fold` omits the root's own
   constant arms, omit exactly those arms.
@@ -182,23 +227,44 @@ For example, a child scope selects only an inherited administrator arm. After
 revocation the reader still holds a sibling grant on the parent. The selected
 arm must fail its live recheck. Reopening the sibling would admit a child
 the compiled scope denies. If the builder cannot reproduce the selection,
-return `pinned-choice`. A lowered scope can never be wider than the compiled
-scope with those choices.
+return `pinned-choice`. With the anchor invariant intact, a lowered scope
+can never be wider than the compiled scope with those choices.
 
 Ask no question a setting disables. In particular, `REBAC_CONSTANT_ARM_REACH`
-off means no reach probes. With profiles enabled and applicable, the reference
-profile is exact within its bounds of 1,000 rows per part and 64 sets. Beyond
-them it may name a relation on every type or be absent. Only `root` and
-`candidates` may refine this with one batched probe for exact stored relation
-kinds in this permission's reach. Unknown differs from none. An `embedded`
-scope uses the reference profile exactly, even past the bounds.
+off means no reach probes.
 
 The existing statement key retains the policy and fence, actor shape, alias,
 vendor, layout, depth, constraint, model, action, fold, inherited and reach
 choices, slots, restrictions and aliases. Include the mode, effective origin,
 profile projected on the permission's reach (including `PROFILE_ANY`), present
-types per path, anchor declarations and readiness. Bind values afresh at each
-render. A template hit never skips eligibility or a live guard.
+types per path, anchor declarations and readiness. Include any exact kinds
+used to refine the profile. Bind values afresh at each render. A template
+hit never skips eligibility or a live guard.
+
+### Exact stored relation kinds
+
+With profiles enabled and applicable, the reference profile is exact within
+its bounds of 1,000 rows per part and 64 sets. Beyond them it may name a
+relation on every type or be absent. Only `root` and `candidates` may refine
+this with one batched probe for the exact `(resource_type, relation)` pairs
+in this permission's reach. Unknown keeps the live arm. An `embedded` scope
+uses the reference profile exactly, even past the bounds.
+
+Apply [actor grant profile freshness](../ARCHITECTURE.md#actor-grant-profiles).
+Keep answers per actor, policy and database within the evaluator scope.
+Discard them on profile refresh or invalidation, including after a library
+relationship write. While this thread has uncommitted relationship writes,
+probe afresh at each compile and retain nothing until the transaction ends.
+Explicit consistency or a Zookie requires a fresh read at that call.
+
+**The race (`KEYS.exact-kinds`).** Suppose the reference profile names
+`viewer` on every type. The probe finds no `viewer` grant on one type.
+Another transaction then commits the actor's first such grant before the
+statement runs. The compiled scope can see it while a root or candidate
+read omits that positive arm until refresh or scope exit. The omission
+can only remove qualifying rows before ordering and slicing. Every retained
+grant and membership is still tested live. A candidate miss in a single
+check still goes to the ordinary point decision.
 
 ## Parent types present
 
@@ -206,9 +272,9 @@ For a generic pointer or anchor, key the observation by **database alias,
 concrete model, physical type column and content-type mapping generation**.
 Each anchor type column has its own entry. One lazy ORM statement per key
 per unit of work finds exactly which declared types occur in that column in
-the probe's snapshot. A write through an owned path in this process updates
-the unit's copy immediately with either value of `REBAC_EVALUATOR_SCOPE_REUSE`.
-There is no age or renewal rule. The observation ends with the unit.
+the probe's snapshot. Probe again only after invalidation or when a new
+snapshot requires it. There is no age or renewal rule. The observation ends
+with the unit.
 
 A root or candidate read can omit positive arms for absent types. It must
 still test the stored type and id for each retained arm. Presence can only
@@ -223,9 +289,26 @@ both probe and use** on the alias. Both `snapshot.covers(alias)` and
 the snapshot opened and probe again inside it. Never carry that proof into
 another snapshot. This exception cannot make a write eligible for lowering.
 
+**Own writes.** Even an isolated transaction sees its own writes. The
+[owned paths](../ARCHITECTURE.md#writes) are saves and deletes through
+`RebacMixin` or `RebacTrackedMixin`, scoped and tracked queryset writes
+(including bulk and owning base-manager writes), related-manager writes
+and the changes their collectors make.
+An insert, update or delete through these paths in this process that can
+change the contents of a probed type column immediately discards its
+observation, with either value of `REBAC_EVALUATOR_SCOPE_REUSE`. This includes
+the anchor type column. Before using absence again, probe afresh or keep
+all declared arms. Discard observations invalidated by a rollback too.
+
+**Limit.** The consumer owns writes outside those paths, including raw SQL,
+unowned bulk writes and database-side changes the owner cannot observe.
+Keep them out of the interval between probe and use in the same transaction.
+Otherwise the snapshot exception can omit a newly visible type even in an
+embedded read, where negation can admit an extra outer row.
+
 **The race (`KEYS.present-types`).** Another transaction can first store a
-type in the column after the probe. Until the unit ends, a root or candidate
-read can then miss a row that the compiled read would admit. It can never
+type in the column after the probe. Until invalidation or unit end, a root
+or candidate read can miss a row the compiled read would admit. It can never
 add a qualifying row. The lower bound applies **before** ordering and slicing.
 A count or aggregate such as a sum of nonnegative amounts can be lower,
 `held` can omit an id, and an ordered slice can return the next row in place
@@ -269,9 +352,23 @@ columns, independent of which arrows the policy follows.
   reaching a nondeclaring model.
 
 The stored anchor must equal `end(x)`. Every intervening row must exist. A
-missing target differs from a null pointer. The application owns this
-invariant on every write. The library maintains nothing during writes and
-trusts verified columns as stored, without rejoining the chain to check them.
+missing target differs from a null pointer. Only the application's write
+owner may change the chain or the stored end. It must preserve this invariant
+for all affected descendants on every write, including moves and deletes.
+
+### Known limit
+
+**A drifted anchor can grant access the compiled walk denies**
+(`ANCHOR.trust`). The library maintains no anchor on application writes.
+The indirect end arm trusts the stored pair and the first-hop type. It
+checks that the end row exists and grants the selected action, without
+joining back to the first or any other intermediate row.
+
+For example, let `T → U → A` reach a readable `A`. A generic pointer by
+itself does not cascade a delete of `U`. If the writer leaves `T` pointing
+to the deleted row with its anchor still naming `A`, the end arm can admit
+`T`. The compiled walk stops at the missing `U`. A readiness record cannot
+detect this drift. `check-anchors` reports the dangling pointer.
 
 ### Declaration and checks
 
@@ -309,7 +406,10 @@ proxies and multi-table children. `rebac.E034` refuses any of the following.
   cannot establish that the two ids name the same object.
 
 `rebac.W025` warns when a model declares no anchor although a possible parent
-declares one. Such a model ends a physical walk.
+declares one. Such a model ends a physical walk. On `check --database <alias>`
+it also warns for each declared anchor without matching live readiness,
+naming the model, pointer and database. Reads there use the unanchored form.
+This check reads readiness metadata only. The command below verifies rows.
 
 ### Verification and readiness
 
@@ -321,33 +421,52 @@ end) and any parent whose type no relation over that pointer declares.
 children. A repeated rebuild is idempotent. Verification walks independently
 of the rebuild.
 
-- `--publish` requires a clean verification in that invocation. On the alias
-  holding the model rows, record a digest of **all** declarations and the
-  policy revision being published. Advance the policy generation through
-  `SchemaGeneration.objects.advance` in the same transaction. The record
-  identifies the resulting revision.
-- `--withdraw` deletes the record and advances the generation in the same
-  transaction on that alias. Both changes close every old kept statement
-  and every old connection-prepared statement through the live revision
-  fence, even on a connection that saw neither command.
-- An anchored statement requires a live record matching the declarations
-  and current policy revision on that database. A fresh read without one
-  uses the unanchored generic form (`lowered:unanchored`). Adding
-  or removing even one declaration can change other models' ends. When
-  `rebac sync` or `migrate` finds a differing digest, it **withdraws** the
-  record and advances the fence. Merely ignoring it would leave the old
-  digest reusable. The existing `sync --check` trial still rolls back.
-  Under a manual schema anchors are off.
+Readiness on the alias holding the model rows requires a live record
+matching two deterministic digests, one of **all anchor declarations** and
+one of the **effective policy content**, including backings and overrides.
+The generation UUID fences statements and is excluded from both digests.
+Publishing identical content in a new generation closes old statements and
+leaves readiness valid for new ones.
 
-**Rollback limit.** Before rolling back to a library that predates anchors,
-run `rebac check-anchors --withdraw` on each affected database while the
-anchor-aware version is still available. An older release cannot withdraw
-the record when its writers stop maintaining the columns. If this step is
-skipped and identical declarations return, the digest cannot reveal those
-intervening writes. The library cannot close that gap automatically. On
-re-adoption, rebuild as needed, verify again and publish before using anchors.
+- `--publish` requires clean verification in that invocation. Under the
+  policy writer's lock, revalidate the declarations against the exact
+  policy revision being published. Refuse if validation fails or either
+  digest differs from the inputs verified. Store both digests and advance
+  the generation through `SchemaGeneration.objects.advance` atomically.
+- `--withdraw` deletes the record and advances the generation in the same
+  transaction on that alias. Both commands close every old kept or
+  connection-prepared statement through the live generation fence, even
+  on a connection that saw neither command.
+- Each anchored statement checks both live readiness and its generation
+  fence. A fresh read without a match uses the unanchored generic form
+  (`lowered:unanchored`). Manual schemas always use that form for generic
+  parents. An already prepared anchored statement whose fence fails admits
+  nothing.
+- Adding or removing even one declaration can change other models' ends.
+  On a mismatch of either digest, `rebac sync` or `migrate` **withdraws**
+  the record and advances the fence. Merely ignoring the record would
+  leave it reusable if the old content returned. The existing `sync --check`
+  trial still rolls back.
+
+**When to withdraw.** Run `rebac check-anchors --withdraw` on each affected
+database **before** changing a declaration, loading raw data, importing
+outside the application's write path, repairing data or rolling back
+writers. After the change, pause writes or serialize them with the rebuild,
+verification and publication. Rebuild as needed, verify independently and
+publish again before resuming anchored reads. Run `check-anchors` after
+`migrate` on hosts enabling anchors.
+
+**Rollback limit.** Withdraw while the anchor-aware version is still
+available. A release predating anchors cannot withdraw the record when
+its writers stop maintaining the columns. If this step is skipped and
+identical declarations and policy return, neither digest can reveal the
+intervening writes. Follow the same verification and publication procedure
+on re-adoption.
 
 ### The route rule
+
+Apply this rule only when the anchored form is selected. The unanchored
+form tests each hop against its actual target and needs no agreement.
 
 **Why the end alone is insufficient.** Suppose `T#p` follows its parent to
 `U#q` or `V#q`. Both parent types can point to `A`. Only `U#q` follows
@@ -364,7 +483,10 @@ types. Verification checks actual rows against it. If the graph cannot cover
 that set, fall back with `anchor-routes`. Keep this graph per policy and
 declarations, apart from action sets. Follow every path from `T` through
 declaring types to a nondeclaring end, even where the policy stops asking
-questions. A cycle encountered here falls back with `recursion`.
+questions. `rebac.E034` rejects a cycle among declaring types. A cycle
+introduced after that check gives the [operation-time fallback](#operation)
+`recursion`. Ordinary permission recursion is independently an obstacle
+in the original reach.
 
 **Actions on a route.** Start with `S = {p}` at `T`. At each prefix open
 same-type references using the compiler's pinned choices. For the next
@@ -421,10 +543,10 @@ A proof lost under a pin cannot justify a reduction.
 **Why this works.** Following a positive parent arrow to a union distributes
 over that union. The same link can witness either disjunct. Repeating the
 distribution along a route yields one guarded own-rule alternative at
-each prefix and the union of reached actions at the end. The verified
-anchor identifies that end and asserts the intervening rows exist. Agreement
-within a group makes the end alternative independent of which physical route
-was taken. The first-hop and end guards select exactly that group. An empty
+each prefix and the union of reached actions at the end. Under the anchor
+invariant the stored pair identifies that end and all intervening rows exist.
+Agreement within a group makes the end alternative independent of the route
+taken. The first-hop and end guards select exactly that group. An empty
 route contributes no end alternative. This argument permits neither moving
 an intersection across hops nor discarding a filter or tag.
 
@@ -458,28 +580,51 @@ and complete dependency keys [#132](https://github.com/ang-ee/django-zed-rebac/i
 ## How it is accepted
 
 **Equality.** `rebac sweep` compares both paths for every reader, type and
-permission on the same unchanged data, including fallbacks. Compare id
+permission on the same unchanged data, including fallbacks. Establish the
+anchor invariant wherever the anchored form is used. Compare id
 multisets, distinct ids and an independent count, cold and warm, interleaving
 readers and modes without resets. Compare each check and bounded API with
 its own control, including missing identities. The specification exercises
 both relationship layouts, aliases and policy changes. Compare errors and
 refusals as well as answers. Missing measurements cannot count as zero.
 
-Test revocation of each link between preparation and execution, the parent
-type race, embedded negation, difference, zero-count filters and slices, and
-a snapshot opened after an observation. Test publication, withdrawal, old
-prepared statements, adoption, removal and re-adoption. Compare the anchor
-form exhaustively with the compiler over a bounded family of three types
-and two actions. Keep named cases for both diamonds, the counterexample,
-a chain of three, direct ends with multiple actions, containment under pins,
-an intermediate administrator revoke, null anchors and each refusal.
+**Specification.** The proposed `REBAC_SPEC_MECHANISMS=keys` selects
+`REBAC_ROW_SCOPE = "keys"` with all other switches at their defaults.
+Run the `SEM.*` SpiceDB contracts under this value on both layouts. Keep
+the compiled control with `REBAC_ROW_SCOPE = False`.
 
-**Structure.** Beyond the application's query, a lowered scope contains only
-the fence, one lookup per held arm, one key condition per key arm and one
-live witness per constant arm. The required guards and any delegated target
-belong to those conditions. Nothing else belongs in the scope. Assert one
-end lookup per group and none inside `mid`, no repeated condition, no
-removable arm, no unexpected fallback and no dispatch for a false root.
+Test every size limit at the maximum and one over, including repeated
+diamonds and the actual candidate slots. Test two and three nested set
+references. Revoke each link and nested witness in turn between preparation
+and execution. Exercise both the parent-type and exact-kind races, including
+public candidate misses followed by joined-row and field gates. Test
+embedded negation, difference, zero-count filters and slices, and a
+snapshot opened after an observation. Change a probed column inside that
+snapshot with evaluator reuse both on and off.
+
+Check both `rebac.W025` warnings. Test publication against a changed
+policy, identical-content sync, withdrawal, old prepared statements,
+adoption, removal and re-adoption. Test a missing generic target under
+ALL on a second alias. Exercise the same ambiguous diamond with pins that
+change agreement and with readiness withdrawn. Separately demonstrate the
+trust limit by deleting an intermediate row without maintaining its
+descendants.
+
+Compare the anchored form exhaustively with the compiler over a bounded
+family of three types and two actions. Keep named cases for both diamonds,
+the counterexample, a chain of three, direct ends with multiple actions,
+containment under pins, an intermediate administrator revoke, null anchors
+and each refusal.
+
+**Structure (`KEYS.structure`).** A lowered scope adds only the fence, one
+lookup per held arm, one key condition per key arm and one live witness per
+constant arm. Required guards, including live readiness for anchors, and any
+delegated target belong to those conditions. Assert one end lookup per
+nonempty group and none inside `mid`, no repeated condition, no removable
+arm, no unexpected fallback and no dispatch for a root proved empty.
 A direct share plus an enforced key to a stored relation needs just the
-fence and two relationship lookups. Statement size and timings are evidence.
-Acceptance has no latency target.
+fence and two relationship lookups. In the acceptance workload, count
+repeated reads of a fact or identical statements with identical binds
+within one unit. Require zero repeats unless a write, a generation change
+or a freshness rule requires another read. Statement size and timings are
+evidence. Acceptance has no latency target.
