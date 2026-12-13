@@ -8,11 +8,12 @@ reaching every consumer's editor.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import assert_type
 
 from django.db import models
 
-from rebac import RebacManager, RebacQuerySet, SubjectRef
+from rebac import RebacManager, RebacQuerySet, SubjectRef, by_key, schema_operation
 from tests.testapp.models import Post
 
 
@@ -22,6 +23,11 @@ class PostQuerySet(RebacQuerySet[Post]):
 
 
 PostManager = RebacManager.from_queryset(PostQuerySet)
+
+
+@schema_operation
+def published_posts(actor: SubjectRef, /) -> PostQuerySet:
+    return PostQuerySet(model=Post).with_actor(actor).published()
 
 
 def verbs_on_a_model_manager(actor: SubjectRef) -> None:
@@ -44,6 +50,9 @@ def verbs_on_a_model_manager(actor: SubjectRef) -> None:
 
 
 def verbs_on_a_custom_queryset(actor: SubjectRef) -> None:
+    assert_type(published_posts, Callable[[SubjectRef], PostQuerySet])
+    for _, batch in by_key(published_posts(actor), (1, 2)):
+        assert_type(batch, PostQuerySet)
     rows = PostQuerySet(model=Post)
     assert_type(rows.with_actor(actor).published(), PostQuerySet)
     assert_type(rows.sudo(reason="sample").published().get(), Post)

@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import batched
+from math import ceil
 from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -530,39 +530,56 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
 def by_key[Rows: models.QuerySet[Any]](
     rows: Rows, keys: Sequence[Any], *, values: dict[str, Any] | None = None
 ) -> Iterator[tuple[Sequence[Any], Rows]]:
-    """``rows`` restricted to ``keys``, in parts that fit one statement each,
-    with the keys of each part."""
-    size = KEY_CHUNK
+    """Yield key batches and their restricted querysets, including one empty pair.
+
+    The library passes ``values`` to budget for its own update assignments.
+    """
+    from django.core.exceptions import EmptyResultSet, FullResultSet
+
+    if not keys:
+        yield (), rows.filter(pk__in=())
+        return
+
+    using = rows.db
+    # Use the portable ceiling even with client binding.
+    budget = min(32766, connections[using].features.max_query_params or 32766)
+    case_cost = 0
     if values:
-        from django.core.exceptions import EmptyResultSet, FullResultSet
         from django.db.models.sql.subqueries import UpdateQuery
 
         query: Any = rows.query.chain(UpdateQuery)
         query.add_update_values(values)
-        fixed = 0
-        try:
-            fixed = len(query.get_compiler(rows.db).compile(query.where)[1])
-        except EmptyResultSet, FullResultSet:
-            pass
-        policy = gate_policy(rows.db)
-        per_row = 1  # The captured key in the UPDATE's IN predicate.
+        policy = gate_policy(using)
         for update in (query, *query.get_related_updates()):
-            compiler = update.get_compiler(rows.db)
+            compiler = update.get_compiler(using)
             for field, _, value in update.values:
                 if callable(getattr(value, "resolve_expression", None)):
+                    # The gate's SELECT evaluates the original expression.
                     value = value.resolve_expression(update, allow_joins=False, for_save=True)
-                    fixed += len(compiler.compile(value)[1])
+                    budget -= len(compiler.compile(value)[1])
                     if policy is not None and model_is_watched(
                         policy.watched, rows.model, (field.attname,)
                     ):
-                        per_row += 2  # WHEN key THEN computed value, for each field.
+                        case_cost += 2  # WHEN key THEN computed value, for each field.
                 else:
-                    fixed += 1
-        # Reserve the original expression parameters too: the gate's SELECT
-        # still evaluates them. Use the portable ceiling even with client binding.
-        limit = min(32766, connections[rows.db].features.max_query_params or 32766)
-        size = max(1, min(size, (limit - fixed) // per_row))
-    for chunk in batched(keys, size, strict=False):
-        yield chunk, rows.filter(pk__in=chunk)
-    if not keys:
-        yield (), rows.filter(pk__in=())
+                    budget -= 1
+
+    per_key = 1 + case_cost  # One IN parameter plus any update assignments.
+    size = max(1, min(KEY_CHUNK, budget // per_key))
+    start = 0
+    while start < len(keys):
+        chunk = tuple(keys[start : start + size])
+        selected = rows.filter(pk__in=chunk)
+        # Compile the restricted SELECT on its own alias. Its lazy scope can
+        # bind the keys again, in a different number of slots as the list shrinks.
+        try:
+            bound = len(selected.query.clone().get_compiler(using=using).as_sql()[1])
+        except EmptyResultSet, FullResultSet:
+            bound = 0
+        excess = bound + case_cost * len(chunk) - budget
+        if excess > 0 and len(chunk) > 1:
+            # Trim the excess, at most halving before measuring the new scope.
+            size = max(len(chunk) // 2, len(chunk) - ceil(excess / per_key))
+            continue
+        yield chunk, selected
+        start += len(chunk)

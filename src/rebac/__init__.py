@@ -94,7 +94,9 @@ if TYPE_CHECKING:
         resolve_subjects,
         write_relationships,
     )
-    from .resources import to_object_ref, user_subject_type
+    from .resources import row_alias, to_object_ref, user_subject_type
+    from .schema.cache import schema_operation
+    from .watch import KEY_CHUNK, by_key, statement_keys
 
 
 _LAZY = {
@@ -107,6 +109,9 @@ _LAZY = {
     "RebacQuerySet": ("rebac.managers", "RebacQuerySet"),
     "TrackedManager": ("rebac.managers", "TrackedManager"),
     "TrackedQuerySet": ("rebac.managers", "TrackedQuerySet"),
+    "statement_keys": ("rebac.watch", "statement_keys"),
+    "by_key": ("rebac.watch", "by_key"),
+    "KEY_CHUNK": ("rebac.watch", "KEY_CHUNK"),
     "RebacObjectMeta": ("rebac.mixins", "RebacObjectMeta"),
     "RebacPermissionsMixin": (
         "rebac.permissions_mixin",
@@ -121,10 +126,12 @@ _LAZY = {
     "rebac_resource": ("rebac.decorators", "rebac_resource"),
     "write_relationships": ("rebac.relationships", "write_relationships"),
     "schema_changes": ("rebac.models.schema_write", "schema_changes"),
+    "schema_operation": ("rebac.schema.cache", "schema_operation"),
     "delete_relationship": ("rebac.relationships", "delete_relationship"),
     "delete_relationships": ("rebac.relationships", "delete_relationships"),
     "resolve_subjects": ("rebac.relationships", "resolve_subjects"),
     "to_object_ref": ("rebac.resources", "to_object_ref"),
+    "row_alias": ("rebac.resources", "row_alias"),
     "model_identities": ("rebac.actors", "model_identities"),
     "user_subject_type": ("rebac.resources", "user_subject_type"),
     "proposed_forward_relationships": ("rebac.field_backing", "proposed_forward_relationships"),
@@ -173,6 +180,7 @@ __all__ = [
     # decorators and checks
     "require_permission",
     "check_permission",
+    "schema_operation",
     # polymorphic edges
     "generic_target",
     "GenericTarget",
@@ -198,6 +206,7 @@ __all__ = [
     "to_subject_ref",
     "grant_subject_ref",
     "to_object_ref",
+    "row_alias",
     "model_identities",
     "user_subject_type",
     "proposed_forward_relationships",
@@ -222,6 +231,9 @@ __all__ = [
     "permission_expression",
     "SubjectIdentity",
     "share_id_sets",
+    "statement_keys",
+    "by_key",
+    "KEY_CHUNK",
     "write_relationships",
     "delete_relationship",
     "delete_relationships",

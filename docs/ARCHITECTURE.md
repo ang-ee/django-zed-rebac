@@ -443,10 +443,15 @@ their children, then their parents, and evaluates the predicate against locked
 values. This also prevents stale snapshot validation under REPEATABLE READ:
 MySQL uses current locking reads; PostgreSQL may raise a serialization failure.
 Partial and deferred saves overlay only columns Django writes on the stored row.
-A queryset update writes captured keys in batches capped at `KEY_CHUNK` inside its
-owner transaction, gating all parts before any write. Actor batches also account
-for the key and each computed field's CASE parameters, plus fixed query parameters,
-within the database limit capped at SQLite's 32,766. Validation runs once
+A queryset update writes captured keys inside its owner transaction, gating
+all batches before any write. Each batch holds at most `KEY_CHUNK` (5,000)
+keys. Within the database alias's parameter limit, capped at 32,766, the
+batch reserves the parameters of the queryset restricted to those keys.
+This includes the key list and the lazy permission scope, which can bind
+the same keys again. The library's update budget
+also reserves assignment parameters and the CASE parameters for each
+computed watched field. The `values` keyword supplies this internal budget
+and is outside the public API. Validation runs once
 after all batches, including the written rows and their unwritten children.
 A partial subtree rewrite rolls back. Instance updates also
 check surviving children inside the write transaction. An overlay equal to the
@@ -665,6 +670,7 @@ from rebac import (
 
     # Decorators
     require_permission, rebac_resource, rebac_subject,
+    schema_operation,                   # share a validated schema across a call and its nested checks
 
     # Backend interface
     LocalBackend,
@@ -692,6 +698,10 @@ from rebac import (
     # Convenience helpers
     write_relationships, delete_relationships, delete_relationship, backend,
     permission_expression, SubjectIdentity,  # lazy explicit-actor Boolean Django projection
+    row_alias,                          # database for a read or write question about a row
+    statement_keys,                     # primary keys selected for a queryset write, in key order
+    by_key,                             # yield each key batch and the queryset restricted to it
+    KEY_CHUNK,                          # maximum keys per batch
 
     # One transaction and one validation for a block of stored-schema writes
     schema_changes,
@@ -752,6 +762,18 @@ from rebac.drf    import RebacIdentity, RebacPermission, RebacFilterBackend
 from rebac.mcp    import rebac_mcp_tool, default_actor_resolver, get_mcp_actor_resolver, metadata_actor_resolver
 from rebac.schema import ParseError, parse_zed, validate_schema   # for tooling
 from rebac.schema import Backing, LineageBinding   # backing kinds and path_validator()
+from rebac.schema import Schema                    # definitions and get_definition(resource_type)
+from rebac.schema import Definition                # resource_type, relations and permissions
+from rebac.schema import Relation                  # name, allowed_subjects, backing and has_backing()
+from rebac.schema import Permission                # name only, expression is opaque
+from rebac.schema import find_relation              # named relation in a definition, or None
+from rebac.schema import find_permission            # named permission in a definition, or None
+from rebac.schema import field_gated_actions        # full field permission names for a verb
+from rebac.schema import subject_allowed_by_relation  # match a subject and optional caveat name
+from rebac.schema import permission_sources         # relations, arrows, built-ins and sub-permissions
+from rebac.schema import relation_dependencies      # the candidate's own relations used by a permission
+from rebac.schema import permissions_reaching_relation  # permissions that depend on a relation
+from rebac.schema import permission_object_sources  # named objects in positive permission branches
 from rebac.errors import LineageValidationError  # Django ValidationError and RebacError
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
@@ -1383,6 +1405,14 @@ override deadlines expire the composed snapshot.
 
 Schema reads use the alias selected by the `SchemaDefinition` router; component
 and override reads stay on that alias. No schema queries run at startup.
+
+`@schema_operation` pins the first validated stored schema per backend and
+connection for a synchronous call and its nested checks, reusing an enclosing
+operation and releasing its own scope on return or exception. Local invalidation
+and override expiry still apply. The decorator makes no guarantee about how
+often the stored revision is read inside a transaction.
+It pins nothing for the body of a coroutine or generator function.
+
 An operation pin is checked before querying the revision. Outside an evaluator,
 a new operation reads the revision; a cold load reads it again after loading,
 to avoid publishing a schema spanning a commit. The pin stores the revision.
@@ -3985,12 +4015,16 @@ related-manager wrappers and the explicit-sender receivers.
 - **The key rule for queryset writes.** Under an actor, a queryset
   `update()` or `delete()` on a model with a resource type, and a queryset
   `update()` of a column the policy reads, select the primary keys of the
-  statement's rows that the queryset's scope admits; a tracked queryset
+  statement's rows that the queryset's scope admits. A tracked queryset
   `delete()` on a model the policy reads selects those of all its rows. They
   gate exactly those rows (from their stored values when the write changes
-  a column the policy reads) and write exactly those rows by key, 5,000 keys
-  per statement. A row that starts matching the caller's filter in between
+  a column the policy reads) and write exactly those rows by key.
+  A row that starts matching the caller's filter in between
   is neither gated nor written. A denied row denies the whole statement.
+  `statement_keys(queryset)` exposes the same selection in ascending key order
+  and `by_key(rows, keys)` yields each [batch of keys](#lineage-backed-relations)
+  paired with the queryset restricted to that batch. Empty keys yield one
+  empty batch paired with an empty queryset.
 - **Tuple writes.** `write_relationships()` validates every tuple against
   the effective schema and saves the rows in one transaction; model save
   signals run for each row. `delete_relationships()` and queryset deletes on
@@ -4064,7 +4098,7 @@ in an update applies first.
 
 The gates add statements to a write, and only to a write that changes what a
 backing reads: the selection of the statement's keys, the stored values read
-under a lock, one `SELECT` per 5,000 rows for an expression assigned to a
+under a lock, one `SELECT` per key batch for an expression assigned to a
 watched column, the declaring rows found by backing path, and one compiled
 permission check per declaring type. A delete gates its collection as one
 batch, whatever the number of rows. It collects the rows Django could
@@ -4322,16 +4356,37 @@ a stronger order uses a stronger transaction protocol of its own.
 ### Schema introspection
 
 Tooling that needs to answer "which relation or role reaches this permission?"
-should read the effective schema through `backend().schema()` and use
-`rebac.schema.introspection`, not walk AST node classes directly. The stable
-helper surface is `permission_sources(schema, resource_type, permission)`,
-`relation_dependencies(...)`, `permissions_reaching_relation(...)`, and
-`permission_object_sources(...)`.
-`PermissionSources` reports direct relations, arrows as `(via_relation,
+should read the effective schema through `backend().schema()` and use the
+helpers in `rebac.schema`. The stable read-only surface of the declarations is
+`Schema.definitions` and `Schema.get_definition(resource_type)` (which returns
+`None` for an unknown type), `Definition.resource_type`, `Definition.relations`,
+`Definition.permissions`, `Relation.name`, `Relation.allowed_subjects`,
+`Relation.backing` and `Permission.name`. `Relation.has_backing(resource_id=None)`
+reports whether a backing applies to that object. With no ID it includes a
+fixed attribute backing, which applies only to its anchor when an ID is supplied.
+`Permission.expression` and the `Perm*` expression nodes remain opaque.
+
+`find_relation(definition, name)`
+returns the named relation or `None` if absent. Likewise,
+`find_permission(definition, name)` returns the named permission or `None`
+if absent. `field_gated_actions(definition, verb)` returns a frozen set of
+full permission names beginning with `<verb>__`, empty when none match.
+`subject_allowed_by_relation(relation, subject, *, caveat_name=None)` tests
+whether a declared alternative matches the `SubjectRef`, ignoring caveats
+for `None` and requiring an exact name otherwise (`""` means uncaveated).
+
+The stable dependency and reachability helpers in `rebac.schema` operate on
+the effective schema. `permission_sources(schema, resource_type, permission)`
+reports direct relations, arrows as `(via_relation,
 target_permission)` pairs, built-in actor terms, and traversed same-definition
-sub-permissions. The AST node types remain private implementation details so
-the schema language can grow without downstream walkers silently misreading new
-nodes.
+sub-permissions. `relation_dependencies(schema, resource_type, permission)`
+returns the candidate's own relations, including arrow sources and the local
+dependencies of ancestors-or-self arrow targets.
+`permissions_reaching_relation(schema, resource_type, relation)` names the
+permissions with that dependency. `permission_object_sources(schema,
+resource_type, permission, *, object_type)` reports statically named objects
+of that type in positive branches, as described in
+[Schema source and projection APIs](#schema-source-and-projection-apis).
 
 `rebac.schema.accessible_is_exact(schema)` reports the absence of
 builtin-actor and caveat constructs; it does not add a recursion restriction or
@@ -6479,12 +6534,15 @@ delete gates, their field gates, the gate on the rows a related change
 reaches and the stored parents a new row is created under are all asked
 there. What is asked about a stored row (`instance.check_access()`, the auth
 backend's and the DRF permission's object checks, `check_permission` with an
-instance) depends on the question. One about reading it (the model's read
-action, a `read__<field>` gate) is about the values in hand and is asked on
-the alias they were read from; any other is about what a write may do and is
-asked on the alias the row's writes go to, which is its own unless a router
-sends its model's writes elsewhere (a replica's row is asked about writing on
-the primary). The values a row was loaded with describe it on the alias they
+instance) depends on the question. A read question (`read`, the model's
+default read action or a `read__<field>` gate) is about the values in hand
+and is asked on the alias they were read from. Any other question, including
+an omitted action, is about what a write may do and is asked on the alias
+the row's writes go to, which is its own unless a router sends its model's
+writes elsewhere (a replica's row is asked about writing on the primary).
+`row_alias(obj, action=None)` returns that alias. For a model instance with
+no database or any other kind of object, it returns `None`, leaving routing
+to the backend. The values a row was loaded with describe it on the alias they
 were read from and on the alias that one's writes go to; a save to any other
 compares with nothing, as does every later save of that instance. A refresh
 from an alias that holds other data is decided there. Which aliases hold one

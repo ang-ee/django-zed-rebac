@@ -882,7 +882,7 @@ class ResolvedLineageBacking:
         ahead of pending rows, including when conflicts are ignored. Unchanged
         assigned lineage columns need neither a parent lock nor a read-back.
         """
-        from .watch import KEY_CHUNK
+        from .watch import KEY_CHUNK, by_key
 
         rows = self.model._base_manager.using(using)
         columns = self.columns()
@@ -909,13 +909,10 @@ class ResolvedLineageBacking:
                 if pk is not None and not row._state.adding
             }
         )
-        for part in batched(existing, KEY_CHUNK, strict=False):
+        for _, batch in by_key(rows, existing):
             stored.update(
                 (value["pk"], value)
-                for value in rows.select_for_update()
-                .filter(pk__in=part)
-                .order_by("pk")
-                .values(*value_columns)
+                for value in batch.select_for_update().order_by("pk").values(*value_columns)
             )
         proposals: dict[Any, dict[str, Any]] = {}
         for pk, instance in zip(identities, assigned, strict=True):
@@ -1280,7 +1277,7 @@ def update_lineage_paths[Rows: QuerySet[Any]](
     result = (
         sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
         if parts is not None
-        else sum(write(chunk) for _, chunk in by_key(queryset, keys))
+        else sum(write(chunk) for _, chunk in by_key(queryset, keys, values=values))
     )
     for lineage in lineages:
         lineage.validate_written(keys, using=queryset.db)

@@ -1212,6 +1212,22 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 notes = "OBSERVE: only through plan text, which the suite should not inspect; at most that explain raises where the query would (field guards, strict mode)."
 
+[SURF.public-api-block]
+statement = "Every import in the public API block resolves. The block agrees with rebac.__all__ and rebac.schema.__all__ except for the recorded schema gaps, which may only shrink."
+source = "docs/ARCHITECTURE.md § Public API surface"
+surfaces = ["schema_api"]
+oracle = "documented"
+dimensions = []
+priority = "P2"
+
+[SURF.public-helpers]
+statement = "schema_operation shares a validated schema through nested synchronous calls and releases its scope even on error. Schema, Definition, Relation and Permission expose the documented declaration attributes for reading. Lookups return the named declaration or None, field actions retain the verb prefix, and subject matching respects the declared alternative and optional exact caveat. statement_keys captures ordered write keys. by_key restricts each queryset to its batch, reserving the queryset's own parameters including lazy scope on its database alias, with one empty pair for empty keys. row_alias selects the read or write database or None for an unbound object."
+source = "docs/ARCHITECTURE.md § Public API surface, § Effective schema loading and generation, § Schema introspection, § Writes, § Lineage-backed relations, § Open questions 8"
+surfaces = ["schema_api", "queryset", "write_gate", "instance_check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "database"]
+priority = "P2"
+
 # =====================================================================================
 # IDENT -- identities and references
 # =====================================================================================
@@ -5698,8 +5714,8 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.write-gate-batching]
-statement = "The backed-edge gate tests more than four row ids by one scoped statement per 500 ids; keyed queryset writes write 5,000 keys per statement."
-source = "docs/ARCHITECTURE.md § Operations"
+statement = "The backed-edge gate tests more than four row ids by one scoped statement per 500 ids. Keyed queryset writes use at most KEY_CHUNK keys per statement and account for the queryset and update parameters."
+source = "docs/ARCHITECTURE.md § Operations, § Writes, § Lineage-backed relations"
 surfaces = ["write_gate"]
 oracle = "documented"
 dimensions = ["vendor"]

@@ -444,13 +444,9 @@ def member(definition: Definition, name: str) -> Relation | Permission | None:
     name is a member like any other here: only inside an expression is it the actor's
     state (``is_builtin_reference``).
     """
-    for relation in definition.relations:
-        if relation.name == name:
-            return relation
-    for permission in definition.permissions:
-        if permission.name == name:
-            return permission
-    return None
+    from .walker import find_permission, find_relation
+
+    return find_relation(definition, name) or find_permission(definition, name)
 
 
 @dataclass
@@ -473,13 +469,10 @@ class Schema:
         return d.relations if d else ()
 
     def get_permission(self, resource_type: str, name: str) -> Permission | None:
-        d = self.get_definition(resource_type)
-        if not d:
-            return None
-        for p in d.permissions:
-            if p.name == name:
-                return p
-        return None
+        from .walker import find_permission
+
+        definition = self.get_definition(resource_type)
+        return find_permission(definition, name) if definition is not None else None
 
     def get_caveat(self, name: str) -> Caveat | None:
         for c in self.caveats:

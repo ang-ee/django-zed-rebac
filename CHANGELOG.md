@@ -3,6 +3,27 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Added
+
+- Import `schema_operation` from `rebac` to share a validated schema across
+  nested calls, `statement_keys`, `by_key` and `KEY_CHUNK` to batch queryset
+  writes, and `row_alias` to choose the database for a question about a row.
+- `rebac.schema` now exports `find_relation`, `find_permission`,
+  `field_gated_actions` and `subject_allowed_by_relation`. The public API
+  includes the read-only declaration surface of `Schema`, `Definition`,
+  `Relation` and `Permission`, along with `permission_sources`,
+  `relation_dependencies`, `permissions_reaching_relation` and
+  `permission_object_sources`. Permission expressions remain opaque.
+
+### Fixed
+
+- `by_key(rows, keys)` now reserves the parameters of the queryset, including
+  its lazy permission scope, when sizing batches on the queryset's database.
+  Updates also reserve their assignment parameters. Empty keys still yield
+  one empty batch and an empty queryset.
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance
