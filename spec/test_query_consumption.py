@@ -485,18 +485,18 @@ def test_field_ordering_inspection_does_not_apply_scope(
     ordering_world, settings, monkeypatch, record_property, profiles, ordering, consumer
 ):
     settings.REBAC_ACTOR_PROFILES = profiles
-    # Observe the public compiled-scope seam even in the all-mechanisms run.
+    # Count preparations at the common backend boundary, including unused scopes.
     settings.REBAC_ROW_SCOPE = False
     local = backend()
     local.schema()
     scopes = []
-    prepare = local.queryset_filter
+    prepare = local._queryset_filter
 
     def counted_scope(*args, **kwargs):
         scopes.append((kwargs["model"], kwargs["action"]))
         return prepare(*args, **kwargs)
 
-    monkeypatch.setattr(local, "queryset_filter", counted_scope)
+    monkeypatch.setattr(local, "_queryset_filter", counted_scope)
     counts = {}
     with evaluator_scope(), transaction.atomic():
         # A profile cannot be reused while relationship writes are uncommitted,

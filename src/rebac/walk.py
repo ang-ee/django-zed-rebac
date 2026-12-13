@@ -85,6 +85,7 @@ from .types import SubjectRef
 
 if TYPE_CHECKING:
     from .backends.local import LocalBackend
+    from .rowscope import Origin
 
 
 def _relationships() -> Any:
@@ -123,7 +124,12 @@ def enabled() -> bool:
 
 
 def _walk(
-    backend: LocalBackend, actor: SubjectRef, using: str, context: Mapping[str, Any] | None
+    backend: LocalBackend,
+    actor: SubjectRef,
+    using: str,
+    context: Mapping[str, Any] | None,
+    *,
+    origin: Origin = "other",
 ) -> _Walk | None:
     """The walk for one question, or ``None`` where the compiled statement answers alone."""
     if context is not None:
@@ -136,7 +142,7 @@ def _walk(
     # An override retags arms the walk would read as plain expressions.
     if policy.tagged.arms or policy.tagged.sites:
         return None
-    return _Walk(policy, backend, actor, using)
+    return _Walk(policy, backend, actor, using, origin=origin)
 
 
 def proved(
@@ -164,6 +170,7 @@ def decided(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> tuple[set[str], set[str]]:
     """``(held, answered)``: the ids the walk holds, and those whose answer is final.
@@ -174,6 +181,7 @@ def decided(
     """
     return decided_many(
         backend=backend,
+        origin=origin,
         resource_type=resource_type,
         actions=(action,),
         actor=actor,
@@ -191,13 +199,14 @@ def decided_many(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[set[str], set[str]]]:
     """``decided`` for several actions on the same candidates, their shared parts read once."""
     names = tuple(dict.fromkeys(actions))
     result: dict[str, tuple[set[str], set[str]]] = {name: (set(), set()) for name in names}
     candidates = sorted(set(ids))
-    walk = _walk(backend, actor, using, context)
+    walk = _walk(backend, actor, using, context, origin=origin)
     if walk is None or not candidates:
         return result
     deciding = [
@@ -231,13 +240,16 @@ def decided_many(
 
 
 class _Walk:
-    def __init__(self, policy: Any, backend: LocalBackend, actor: SubjectRef, using: str) -> None:
+    def __init__(
+        self, policy: Any, backend: LocalBackend, actor: SubjectRef, using: str, *, origin: Origin
+    ) -> None:
         self.policy = policy
         self.schema = policy.schema
         self.program = policy.program
         self.backend = backend
         self.actor = actor
         self.using = using
+        self.origin = origin
         # What exact() has settled: key -> id -> held.
         self._known: dict[Key, dict[str, bool]] = {}
         # What the proving walk has read of a relation: key -> id -> proved.
@@ -423,6 +435,7 @@ class _Walk:
                 return None
         return held(
             backend=self.backend,
+            origin=self.origin,
             resource_type=key[0],
             action=key[1],
             actor=self.actor,

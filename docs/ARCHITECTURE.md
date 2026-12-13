@@ -756,6 +756,7 @@ from rebac.errors import LineageValidationError  # Django ValidationError and Re
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
 from rebac.testing import install_schema, assert_decisions   # test helpers: a current schema; a decision table
+from rebac.testing import count_scopes  # observe permission work on one connection
 ```
 
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
@@ -1779,7 +1780,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_EVEN_EXCLUSION_FACTS` | `False` | `bool` | Experimental. Apply existing profile and reach facts at lower-bound occurrences under even policy exclusions, outside convergence calculations. See [Actor facts under even exclusions](#actor-facts-under-even-exclusions). |
 | `REBAC_CHECK_ROW_SCOPE` | `False` | `bool` | Experimental. An eligible concrete single check tries its model-row scope after the own witness, when inherited choices or known reach answers exist; a miss follows the ordinary point path. See [A check asks the row scope first](#a-check-asks-the-row-scope-first). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
-| `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. [Proposal 0030](./proposals/0030-row-scope-through-keys.md) adds `"keys"` for live key lookups on eligible scopes. |
+| `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. `"keys"` records eligibility for [proposal 0030](./proposals/0030-row-scope-through-keys.md) and runs the same compiled statements as `False`. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
 | `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising. `True`: always, without the check. |
 | `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
@@ -3405,8 +3406,8 @@ Django's own.
 The statement-template key includes the policy, operation and permission, actor shape, database
 alias and vendor, depth limit, active relationship model and scope model, and inside an evaluator
 scope the actor's grant profile (see [Actor grant profiles](#actor-grant-profiles)).
-The current scope key also distinguishes its own-arm fold and positive
-inherited choices. It carries no fetched membership lists or per-row fact
+The current scope key also distinguishes the row-scope mode, effective origin,
+own-arm fold and positive inherited choices. It carries no fetched membership lists or per-row fact
 verdicts. The
 [reach mechanism](#constant-arms-in-reach) adds exactly
 the sorted tuple of `(target_type, target_name, fixed_id, answer)` for all
@@ -3557,7 +3558,7 @@ selects one live union arm under the equality guards above.
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_EVALUATOR_SCOPE_REUSE` | The existing bounded evaluator caches also retain decisions about live-backed types and inside transactions; context-free `held`/`held_many` share the admission/field cache | No evaluator scope, expiring relations, any caveat in the schema, unusable policy generation, a connection awaiting rollback, reporting a database error or closed in a transaction; ordinary size bounds and explicit-freshness exclusions still apply |
 | `REBAC_ROW_SCOPE` (`True`, `"always"`, `"named"`) | Correlated `EXISTS` conditions test grants on the row's id, a parent satisfying its own conditions or a constant's fixed object (`rebac.rowscope`). | Recursion, a caveated or expiring relation, a backing the walk does not read, more than 24 subqueries, or an embedded, combined, counted or aggregated queryset. |
-| `REBAC_ROW_SCOPE = "keys"` (proposed) | Root, candidate and embedded scopes use Django key lookups with live grants, memberships, constant witnesses and the policy fence. Verified generic anchors can shorten parent paths. | Projections, enumeration, joined-row and field gates, all write admissions and unclassified internal calls. Unsupported policy reach or operation keeps the compiler's statement and errors, except for the narrow [delegation rule](./proposals/0030-row-scope-through-keys.md#delegation). |
+| `REBAC_ROW_SCOPE = "keys"` | Classify scopes by [purpose](./proposals/0030-row-scope-through-keys.md#which-scopes-are-lowered) before consulting the statement cache. | All scopes still use the compiler. Eligible reads report `compiled:not-built` until key lookups are implemented. Projections, enumeration, joined-row and field gates, all write admissions and unclassified internal calls are never eligible. |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
 | `REBAC_DISPLAY_FIELDS` | A joined row is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
 | `REBAC_TRUSTED_IDS` | The id conversion is the cast alone (`rebac.codec`) | Text and UUID identities |
@@ -3608,8 +3609,9 @@ selects one live union arm under the equality guards above.
   it (`rebac.schema.ast.is_builtin_reference`, `member`, which the compiler resolves names through).
 - **`rebac.rowscope.explain(model, actor, action)`** says whether a permission is written as row conditions, with
   how many subqueries, and each obstacle by the relation it sits on.
-  In the proposed `"keys"` mode it predicts eligibility from the policy for
-  a fresh root or the supplied origin. Actual outcomes depend on the operation.
+  In `"keys"` mode it reports `prediction=True` for a fresh root or the
+  supplied `origin=`. It checks the policy for the requested action and
+  reports the current obstacle without preparing a read or consulting pins.
 - **`rebac.snapshot.read_snapshot()`** opens or joins one transaction for a unit of reading in which the library
   keeps decisions; a relationship write through the library inside it ends its standing. The isolation level is
   the application's to configure.
@@ -3663,6 +3665,42 @@ selects one live union arm under the equality guards above.
   contract: use Django's transaction APIs. No callback, transaction wrapper or
   database-specific SQL is installed to track the lifetime.
 - **Display fields need a `RebacMixin` model**, whose `save` leaves hidden columns alone.
+
+#### Observing row scopes
+
+The query keeps its origin with its actor and database decision. A terminal
+read prepares a `root`, including an ordinary multi-table child read.
+Public `held` and `held_many` and the first attempt of a row-scope read
+check prepare `candidates`. Eager application clones, nested and set operands
+and application calls to `queryset_filter` prepare `embedded`. The library
+passes the purpose explicitly through private calls, including the walk,
+batching and evaluator reuse. Projections, enumeration, joined-row admission,
+field gates, write selection, write admissions and unstated purposes prepare
+`other`. A cached candidate miss must be decided again for these gates.
+At render a subquery can only downgrade a root to embedded. A write
+compiler or an open model write on the alias forces `other`. These decisions
+precede every template lookup, including hits.
+
+`with rebac.testing.count_scopes(using="default", unit=None) as counts`
+observes one connection. The read-only mappings `counts.dispatched`,
+`counts.rendered_not_sent` and `counts.no_scope` count by
+`(resource_type, action, origin, outcome)`. Each occurrence of a rendered
+fragment in a dispatched statement claims one pending render. A discarded
+branch or compile-only render stays unclaimed. A positive own witness
+reports `witness`. Other scopes report `compiled:origin` for `other`,
+`compiled:mode` outside keys mode or `compiled:not-built` for an eligible
+read in keys mode. Structural delivery, correlated row conditions, a point
+witness, a bounded walk, an evaluator hit and a point decision are counted
+at their respective sites in `no_scope`. Subject lookup uses point decisions.
+
+`counts.statements` separately counts template `builds`, `hits` and
+`evictions` across operations. While counting, `PermissionEvaluator.stats()`
+also reports the three totals as `scope_dispatched`, `scope_rendered_not_sent`
+and `scope_no_scope` and the template counts with a `statement_` prefix.
+`counts.json_lines()` returns one line per dispatched scope containing the
+caller-supplied unit, the SHA-256 digest of the statement text before binding,
+resource type, action, origin, outcome and an empty `arms` list. No parameters
+are collected. Pending text is discarded on exit. Counting is opt-in.
 
 #### A check asks the row scope first
 
@@ -6218,7 +6256,7 @@ The supported runtime remains Python 3.14 × Django 6.1 (`pyproject.toml`).
 | Vendor | SQLite, PostgreSQL 16, MySQL 8.4 |
 | PostgreSQL binding | client; server with `prepare_threshold=0` |
 | Relationship layout | denormalized, registry |
-| Read mechanisms | library defaults, all on, all off, each of the seven switches alone, proposed `keys` |
+| Read mechanisms | library defaults, all on, all off, each of the seven switches alone, or `keys` with the other defaults |
 | Evaluator scope | none, request |
 | Second database | none, same vendor, other vendor |
 
@@ -6277,8 +6315,8 @@ alone, without other workers competing for its planning and memory budgets.
 | Local change verification | `make check`, `dev` | Ruff and formatting, strict mypy, Pyright, manager typing, then the entire SQLite specification with a request scope and same-vendor second database. No slow-test exclusion. |
 | Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
 | Local MySQL verification | `make spec-mysql`, `dev` | The entire specification on MySQL 8.4. Requires `REBAC_TEST_MYSQL_URL`; layout, scope and second database may be set in the environment. |
-| Pull request | `make spec-ci`, `pr`, plus quality | Four configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
-| Nightly / release | `make test-release`, `nightly` | The same four configurations, plus MySQL 8.4 on both relationship layouts, mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
+| Pull request | `make spec-ci`, `pr`, plus quality | Six configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
+| Nightly / release | `make test-release`, `nightly` | The same six configurations, the two remaining `keys` combinations, MySQL 8.4 on both relationship layouts, mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
 Pull-request configurations, also reused by the nightly (which retains twelve
 registry shards for its larger example and volume counts):
@@ -6289,8 +6327,10 @@ registry shards for its larger example and volume counts):
 | PostgreSQL 16, server binding | 4 | denormalized | on | request | other (SQLite) |
 | PostgreSQL 16, client binding | 4 | registry | default | none | same (PostgreSQL) |
 | Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
+| Python 3.14.9 SQLite | 4 | denormalized | keys | request | same |
+| PostgreSQL 16, client binding | 4 | registry | keys | none | same (PostgreSQL) |
 
-**Proposed `keys` configuration** ([proposal 0030](./proposals/0030-row-scope-through-keys.md#how-it-is-accepted)).
+**The `keys` configuration** ([proposal 0030](./proposals/0030-row-scope-through-keys.md#how-it-is-accepted)).
 `REBAC_SPEC_MECHANISMS=keys` sets the string `REBAC_ROW_SCOPE = "keys"`
 and leaves the other switches at their defaults. Run the full specification,
 including the `SEM.*` SpiceDB contracts, with this value on both layouts.

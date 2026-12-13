@@ -52,6 +52,7 @@ _DEFAULTS: dict[str, Any] = {
     # Write a queryset's scope as conditions on each of its rows instead of membership in the
     # ids the actor holds (proposal 0020). "named": only where the queryset's own conditions bind
     # its primary key or a foreign key to literal values. True: for every read the policy allows.
+    # "keys" classifies the compiled scope by origin (proposal 0030).
     "REBAC_ROW_SCOPE": False,
     # Deliver a related row that rebac_select_related loaded with its declared display fields
     # (Meta.rebac_display_fields) where the actor may not read the row (proposal 0020).
@@ -258,7 +259,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_CHECK_ROW_SCOPE": _bool(closed=False),
     "REBAC_STRUCTURAL_PREFETCH": _bool(closed=False),
     "REBAC_BOUNDED_WALK": _switch("prove", "decide"),
-    "REBAC_ROW_SCOPE": _switch("named", also=("always",)),
+    "REBAC_ROW_SCOPE": _switch("named", "keys", also=("always",)),
     "REBAC_DISPLAY_FIELDS": _switch("fallback", also=("always",)),
     "REBAC_TRUSTED_IDS": _bool(closed=False),
     "REBAC_STRICT_MODE": _bool(closed=True),

@@ -30,7 +30,7 @@ implied by that world's rows. Built-ins use the explicit translation below.
 | `REBAC_SPEC_SECOND_POSTGRES_NAME` | first PostgreSQL database name + `_two` | Separate PostgreSQL database name |
 | `REBAC_SPEC_SECOND_MYSQL_NAME` | first MySQL database name + `_two` | Separate MySQL database name |
 | `REBAC_SPEC_LAYOUT` | `denormalized` | `denormalized`, `registry` |
-| `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, one switch name below |
+| `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, `keys`, one switch name below |
 | `REBAC_SPEC_SCOPE` | `none` | `none`, `request` |
 | `REBAC_SPEC_PROFILE` | `dev` | `dev`, `pr`, `nightly` |
 
@@ -38,7 +38,10 @@ The seven answer-neutral switches are `REBAC_ACTOR_PROFILES`,
 `REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS`, `REBAC_CHECK_ROW_SCOPE`,
 `REBAC_STRUCTURAL_PREFETCH`, `REBAC_ROW_SCOPE`, and `REBAC_BOUNDED_WALK`.
 `default` leaves the library defaults intact; `off` disables all seven, `on`
-enables them, and a named switch enables only that switch. The header shows the
+enables them, and a named switch enables only that switch. `keys` sets
+`REBAC_ROW_SCOPE = "keys"` and leaves every other switch at its library default.
+`test_row_keys_origin.py` compares every dispatched statement with the
+compiled control and checks the origin and outcome of each scope. The header shows the
 effective values, including other read settings, the runtime SQLite version and
 the declared SpiceDB pin. Display fields and trusted IDs retain their defaults:
 they change delivery or malformed-identity behavior. PostgreSQL JIT is disabled

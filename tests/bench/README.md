@@ -51,13 +51,14 @@ reads the actor's profile at every compile.
 `read` prints one line per scenario, actor and mechanism: rows read, statements, their SQL size, the wall time
 (median of `--repeats`), and with `--explain` on PostgreSQL the planning time, the execution time and the
 planner's memory, summed over the statements. A mechanism is a named set of settings (`today`, `structural`,
-`reach`, `even`, `even-reach`, `check-scope`, `rows`, `named`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
+`reach`, `even`, `even-reach`, `check-scope`, `rows`, `named`, `keys`, `walk`, `trusted`, `noprofile`, `all`); a line ends in `DIFFERS` if it read something else than
 the first mechanism did. `plain` is `REBAC_ENABLED = False`: Django's own queries, with every row
 readable, as the floor the others can be compared with.
 
 `reach` enables `REBAC_CONSTANT_ARM_REACH`: fixed-target no answers fold granting constant arrows;
 qualifying yes answers select a live union arm. `all` includes `reach`, and the smoke comparison runs
-`today,reach,even,even-reach,all`. Compare unchanged data: a stale reach no can make a read narrower within an evaluator
+`today,keys,reach,even,even-reach,all`. The `keys` setting currently selects the same compiled statements as `today`.
+Compare unchanged data: a stale reach no can make a read narrower within an evaluator
 scope after a change, never wider than the ordinary read.
 
 `check-scope` enables `REBAC_CHECK_ROW_SCOPE`, reach and even facts. Compare it with `even-reach`

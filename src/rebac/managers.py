@@ -23,7 +23,7 @@ from contextvars import Context, ContextVar, copy_context
 from enum import Enum, auto
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, Self, TypeVar, cast, overload
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldDoesNotExist
@@ -49,7 +49,7 @@ from .actors import is_sudo as _is_sudo_ambient
 from .compile import ctes
 from .compile.ctes import RootQuery
 from .errors import MissingActorError, PermissionDenied
-from .evaluator import PermissionEvaluator, _current_evaluator, current_evaluator
+from .evaluator import PermissionEvaluator, _counting, _current_evaluator, current_evaluator
 from .field_visibility import (
     apply_field_visibility,
     backend_schema,
@@ -92,6 +92,7 @@ class _Decision(NamedTuple):
     actor: SubjectRef | None
     bypass: bool
     using: str
+    origin: rowscope.Origin = "other"
 
 
 class _CompileOnly(Enum):
@@ -467,7 +468,9 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         with ctes.isolated():
             clone = cast(
                 Self,
-                queryset._apply_scope_in_place(audit=False, using=state.get("_db") or using),
+                queryset._apply_scope_in_place(
+                    audit=False, using=state.get("_db") or using, origin="embedded"
+                ),
             )
         decision = cast(_Decision, cast(Any, clone)._rebac_scope_for)
         actor, bypass = decision.actor, decision.bypass
@@ -1178,7 +1181,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         self._rebac_ambient_bypass = False
         self._rebac_field_deny = None
         self._rebac_select_related_guards = ()
-        self._rebac_eager_scope = False
+        self._rebac_eager_scope: Literal["embedded", "other"] | None = None
         self._rebac_aggregate_scope = False
         self._rebac_visibility_applied = False
 
@@ -1196,7 +1199,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         state["_rebac_bypass_entry"] = _BypassEntry()
         state["_rebac_internal_bypass"] = False
         state["_rebac_ambient_bypass"] = False
-        state["_rebac_eager_scope"] = False
+        state["_rebac_eager_scope"] = None
         state["_rebac_visibility_applied"] = False
         state["_prefetch_done"] = False
         state["_result_cache"] = None
@@ -1266,7 +1269,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         # Resolution builds an expression; the bypass is audited only when
         # the enclosing statement executes. The query's own resolution checks
         # what it selects, filters and orders on.
-        clone._apply_scope_in_place(audit=False)
+        clone._apply_scope_in_place(audit=False, origin="embedded")
         reason = clone._bypass_audit_reason()
         pending = (clone._rebac_bypass_entry, reason) if reason is not None else None
         resolved = cast(Query, super(RebacQuerySet, clone).resolve_expression(*args, **kwargs))
@@ -1369,7 +1372,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             type(self)(model=self.model, using=cast(Any, self)._db)
             .with_actor(actor)
             .with_action(f"read__{field}")
-            .scoped_for_aggregate()
+            ._scoped_for_aggregate(origin="other")
         )
         mask = models.Exists(readers.filter(pk=models.OuterRef("pk")))
         readable = _Readable(
@@ -1389,14 +1392,17 @@ class RebacQuerySet(models.QuerySet[_M]):
         The resolved actor is pinned to the clone. Caller predicates, database,
         annotations and ordering remain intact; this adds no relationship joins.
         """
+        return self._scoped(origin="embedded")
+
+    def _scoped(self, *, origin: Literal["embedded", "other"] = "other") -> Self:
         clone = self._clone()
         actor, bypass = clone.effective_actor(strict=True)
         if actor is not None:
             clone._rebac_actor = actor
         elif bypass:
             clone._capture_ambient_bypass()
-        clone._rebac_eager_scope = True
-        clone._apply_scope_in_place()
+        clone._rebac_eager_scope = "other" if self._rebac_eager_scope == "other" else origin
+        clone._apply_scope_in_place(origin=clone._rebac_eager_scope)
         return clone
 
     def scoped_for_aggregate(self) -> Self:
@@ -1406,10 +1412,13 @@ class RebacQuerySet(models.QuerySet[_M]):
         caller must validate allowed projection axes separately. SQL cardinality
         of caller-authored joins is preserved; permission scoping adds no joins.
         """
+        return self._scoped_for_aggregate(origin="embedded")
+
+    def _scoped_for_aggregate(self, *, origin: Literal["embedded", "other"] = "other") -> Self:
         clone = self.on_field_deny("allow")
         clone._rebac_aggregate_scope = True
         clone._reset_scope()
-        return clone.scoped()
+        return clone._scoped(origin=origin)
 
     def _reset_scope(self) -> None:
         # QuerySet.query's public setter switches values_list() to ValuesIterable
@@ -1558,6 +1567,8 @@ class RebacQuerySet(models.QuerySet[_M]):
         audit: bool = True,
         decision: tuple[SubjectRef | None, bool] | None = None,
         executing: bool = False,
+        deliver: bool = False,
+        origin: rowscope.Origin = "other",
         using: str | None = None,
     ) -> Query:
         """Decide the scope of this evaluation and return the query that carries it.
@@ -1576,7 +1587,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         same queryset meanwhile sees one query and its own decision, before or
         after, never one in between and never one with another's decision.
 
-        Only an evaluation that runs its rows now (``executing``, ``_fetch_all``)
+        Only an evaluation that runs its rows now (``deliver``, ``_fetch_all``)
         may be delivered by a running structural prefetch, and a delivered query
         is returned for that evaluation alone: the queryset keeps the query it
         had, so whatever reads it next decides again.
@@ -1586,7 +1597,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         database alias, with its policy pinned now. It is added to the
         underlying ``Query``, which also works after ``.get()`` slices the
         queryset, when ``.filter()`` would be rejected. ``executing``: the
-        query is about to run as its own statement (``rowscope.executing``).
+        query is a terminal read. Only a fetch can use the correlated form.
         """
         # ``decision`` is an ``(actor, bypass)`` resolved earlier by a lazy
         # reader, which must not resolve the ambient context again.
@@ -1599,22 +1610,28 @@ class RebacQuerySet(models.QuerySet[_M]):
         # compiles, rebuild the entire decision on that connection: witnesses,
         # caveat verdicts, profiles and fences must move together with the scope.
         using = using or self.db
-        decided = _Decision(actor, bypass, using)
         query = self.query
-        if getattr(query, "_rebac_scope_for", None) == decided:
+        held = cast(_Decision | None, getattr(query, "_rebac_scope_for", None))
+        # Running an already prepared scope keeps its purpose and pins.
+        # Django may still downgrade a root when it renders a subquery.
+        if held is not None and (held.actor, held.bypass, held.using) == (actor, bypass, using):
             return query
+        origin = self._rebac_eager_scope or ("root" if executing else origin)
+        decided = _Decision(actor, bypass, using, origin)
         scoped = _without_query_scope(query)
         cast(Any, scoped)._rebac_scope_for = decided
         if not bypass:
-            if executing:
+            if deliver:
                 # This query is run as it stands: its scope may refer to its own rows.
                 with rowscope.executing(scoped):
-                    if self._scope_query(scoped, actor, deliver=True, using=using):
+                    if self._scope_query(
+                        scoped, actor, origin=decided.origin, deliver=True, using=using
+                    ):
                         # Children of parents the running prefetch admitted: no
                         # permission statement, for this evaluation only.
                         return scoped
             else:
-                self._scope_query(scoped, actor, using=using)
+                self._scope_query(scoped, actor, origin=decided.origin, using=using)
 
         # Set operands belong to this root's policy, even when Django compiles
         # them directly without resolve_expression(). Independent queries in
@@ -1623,7 +1640,9 @@ class RebacQuerySet(models.QuerySet[_M]):
             for part in query.combined_queries:
                 if isinstance(part, _RebacQuery):
                     part._rebac_state = dict(getattr(scoped, "_rebac_state", {}))
-                    cast(Any, part)._rebac_scope_for = decided
+                    cast(Any, part)._rebac_scope_for = decided._replace(
+                        origin="other" if origin == "other" else "embedded"
+                    )
                     part._rebac_checked = True
                     part._rebac_pending_bypass_audit = None
                 owned_parts(part)
@@ -1655,6 +1674,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         actor: SubjectRef | None,
         *,
         root: Query | None = None,
+        origin: rowscope.Origin = "other",
         deliver: bool = False,
         using: str | None = None,
     ) -> bool:
@@ -1667,14 +1687,16 @@ class RebacQuerySet(models.QuerySet[_M]):
         """
         root = query if root is None else root
         using = self.db if using is None else using
+        if query is not root and origin != "other":
+            origin = "embedded"
         for operand in _nested_queries(query.where, boolean_operands_only=True):
-            self._scope_query(operand, actor, root=root, using=using)
+            self._scope_query(operand, actor, root=root, origin=origin, using=using)
             if isinstance(operand, _RebacQuery):
                 operand._rebac_check = (self, actor)
                 operand._rebac_checked = False
         if query.combined_queries:
             for part in query.combined_queries:
-                self._scope_query(part, actor, root=root, using=using)
+                self._scope_query(part, actor, root=root, origin=origin, using=using)
             return False
         model = query.model
         if model is None:
@@ -1696,14 +1718,18 @@ class RebacQuerySet(models.QuerySet[_M]):
         ):
             # Children of parents the running prefetch admitted, where the
             # policy proves the parent's action grants theirs (proposal 0020).
+            if counts := _counting(using):
+                counts._no_scope[rebac_type, action, origin, "structural"] += 1
             return True
         # The scope as conditions on each row, where the setting and the policy
         # allow it (proposal 0020); the compiled id sets otherwise.
         predicate = rowscope.predicate(query, model, actor, action, using)
         if predicate is None:
-            predicate = backend().queryset_filter(
-                model=model, subject=actor, action=action, using=using
+            predicate = backend()._queryset_filter(
+                model=model, subject=actor, action=action, using=using, origin=origin
             )
+        elif counts := _counting(using):
+            counts._no_scope[rebac_type, action, origin, "correlated"] += 1
         # The compiled predicate keeps the authorization clause identifiable,
         # including in Django's cloned and combined WHERE trees, so a changed
         # actor never intersects a stale scope. ``build_where`` works even on
@@ -2010,7 +2036,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         if self._result_cache is not None:
             self._finish_held_rows()
             return
-        query = self._apply_scope_in_place(executing=True)
+        query = self._apply_scope_in_place(executing=True, deliver=True)
         reading = self._reading(query)
         actor, sudo, *_ = cast(_Decision, cast(Any, query)._rebac_scope_for)
         self._audit_bypass_once()
@@ -2113,7 +2139,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         # Django's iterator() reads the database whether or not rows are held:
         # its scope is decided here, as any other read's. The rows are read
         # lazily, from the query decided now.
-        reading = self._reading(self._apply_scope_in_place())
+        reading = self._reading(self._apply_scope_in_place(executing=True))
         actor, sudo = self.effective_actor(strict=True)
         self._audit_bypass_once()
         reading._guard_projected_field_reads(actor, sudo)
@@ -2329,7 +2355,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             # One worker thread: DB-backed schemas refresh at operation boundaries,
             # so field discovery and the guards share the scope's thread.
             nonlocal generator
-            reading = self._reading(self._apply_scope_in_place(decision=decision))
+            reading = self._reading(self._apply_scope_in_place(decision=decision, executing=True))
             reading._guard_projected_field_reads(actor, sudo)
             redact = (
                 actor is not None
@@ -2381,7 +2407,7 @@ class RebacQuerySet(models.QuerySet[_M]):
     def count(self) -> int:
         if self._result_cache is not None:
             return len(self._result_cache)
-        reading = self._reading(self._apply_scope_in_place())
+        reading = self._reading(self._apply_scope_in_place(executing=True))
         # Django keeps the ordering of a sliced query.
         self._audit_bypass_once()
         reading._guard_counted_reads(*self.effective_actor(strict=True), clears_ordering=False)
@@ -2391,7 +2417,7 @@ class RebacQuerySet(models.QuerySet[_M]):
     def exists(self) -> bool:
         if self._result_cache is not None:
             return bool(self._result_cache)
-        reading = self._reading(self._apply_scope_in_place())
+        reading = self._reading(self._apply_scope_in_place(executing=True))
         self._audit_bypass_once()
         reading._guard_counted_reads(*self.effective_actor(strict=True), clears_ordering=True)
         return super(RebacQuerySet, reading).exists()
@@ -2418,7 +2444,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         ``sync_to_async`` wrapper around this method — would leak the same way).
         Applying scope here fixes both surfaces.
         """
-        reading = self._reading(self._apply_scope_in_place())
+        reading = self._reading(self._apply_scope_in_place(executing=True))
         actor, sudo = self.effective_actor(strict=True)
         self._audit_bypass_once()
         if self._rebac_select_related_guards or (
@@ -2781,6 +2807,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         allowed = set(
             held_ids(
                 backend(),
+                origin="other",
                 subject=actor,
                 action=action,
                 model=self.model,
@@ -2849,6 +2876,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             allowed = set(
                 held_ids(
                     backend(),
+                    origin="other",
                     subject=actor,
                     action=action,
                     model=self.model,
@@ -2908,6 +2936,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             allowed = set(
                 held_ids(
                     backend(),
+                    origin="other",
                     subject=actor,
                     action=f"read__{field_name}",
                     model=self.model,
@@ -2934,17 +2963,17 @@ class RebacQuerySet(models.QuerySet[_M]):
         """
         rows = self._system_capture(reason=reason)
         # The scope stays through the clones that read the keys, on one database.
-        rows._rebac_eager_scope = True
+        rows._rebac_eager_scope = "other"
         cast(Any, rows)._db = rows.db
         query = _without_query_scope(rows.query)
-        rows._scope_query(query, actor)
+        rows._scope_query(query, actor, origin="other")
         # Recorded as the capture's own decision, a bypass, which its pin keeps
         # the same: the evaluations that read the keys find their scope decided
         # and keep the actor's scope. Were it decided again (it cannot be), the
         # keys would be read unscoped, and the bulk guards would refuse the rows
         # outside the actor's scope: a refusal, never a wider write.
         actor_, bypass = rows.effective_actor(strict=True)
-        cast(Any, query)._rebac_scope_for = _Decision(actor_, bypass, rows.db)
+        cast(Any, query)._rebac_scope_for = _Decision(actor_, bypass, rows.db, "other")
         rows._query = query
         return rows
 

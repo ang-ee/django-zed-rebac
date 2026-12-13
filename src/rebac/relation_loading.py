@@ -498,6 +498,7 @@ def guard_selected_related_instances(
         held_on = {
             alias: evaluator._held_many(
                 active_backend,
+                origin="other",
                 subject=actor,
                 model=model,
                 resource_type=resource_type,
@@ -509,6 +510,7 @@ def guard_selected_related_instances(
             else set(
                 held_ids(
                     active_backend,
+                    origin="other",
                     subject=actor,
                     action=action,
                     model=model,

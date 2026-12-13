@@ -24,6 +24,7 @@ from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from ..errors import SchemaError
+from ..evaluator import _counting
 from ..field_backing import (
     resolve_field_backing,
 )
@@ -59,6 +60,7 @@ from ..types import (
 
 if TYPE_CHECKING:
     from ..evaluator import PermissionEvaluator
+    from ..rowscope import Origin
     from ..watch import WatchSpec
 
 
@@ -769,7 +771,6 @@ class LocalBackend:
             backend=self, items=list(items), using=active_relationship_model().objects.db
         )
 
-    @_schema_operation
     def queryset_filter(
         self,
         *,
@@ -779,11 +780,27 @@ class LocalBackend:
         using: str,
     ) -> models.Q:
         """The compiled scope of ``model`` rows; no row for a model without a resource type."""
+        return self._queryset_filter(
+            model=model, subject=subject, action=action, using=using, origin="embedded"
+        )
+
+    @_schema_operation
+    def _queryset_filter(
+        self,
+        *,
+        model: type[models.Model],
+        subject: SubjectRef,
+        action: str,
+        using: str,
+        origin: Origin = "other",
+    ) -> models.Q:
         if not _enforcing():
             return models.Q()
         from ..compile.read import scope_q
 
-        return scope_q(backend=self, model=model, action=action, actor=subject, using=using)
+        return scope_q(
+            backend=self, model=model, action=action, actor=subject, using=using, origin=origin
+        )
 
     @_schema_operation
     def permission_expression(
@@ -806,6 +823,7 @@ class LocalBackend:
             actor=subject,
             using=using,
             identity=identity,
+            origin="other",
         )
 
     @_schema_operation
@@ -837,7 +855,6 @@ class LocalBackend:
             )
         )
 
-    @_schema_operation
     def held(
         self,
         *,
@@ -849,6 +866,28 @@ class LocalBackend:
         using: str | None = None,
     ) -> set[str]:
         """The candidate ids on which the subject holds the action."""
+        return self._held(
+            subject=subject,
+            action=action,
+            resource_type=resource_type,
+            ids=ids,
+            context=context,
+            using=using,
+            origin="candidates",
+        )
+
+    @_schema_operation
+    def _held(
+        self,
+        *,
+        subject: SubjectRef,
+        action: str,
+        resource_type: str,
+        ids: Iterable[str],
+        context: dict[str, Any] | None = None,
+        using: str | None = None,
+        origin: Origin = "other",
+    ) -> set[str]:
         from .. import walk
         from ..compile.read import held
         from ..models import active_relationship_model
@@ -863,12 +902,13 @@ class LocalBackend:
             from ..evaluator import current_evaluator
 
             if current_evaluator() is not None:
-                return self.held_many(
+                return self._held_many(
                     subject=subject,
                     actions=(action,),
                     resource_type=resource_type,
                     ids=ids,
                     using=alias,
+                    origin=origin,
                 )[action]
         settled: set[str] = set()
         if walk.enabled():
@@ -876,6 +916,7 @@ class LocalBackend:
             ids = tuple(dict.fromkeys(ids))
             settled, answered = walk.decided(
                 backend=self,
+                origin=origin,
                 resource_type=resource_type,
                 action=action,
                 actor=subject,
@@ -883,11 +924,14 @@ class LocalBackend:
                 using=alias,
                 context=context,
             )
+            if answered and (counts := _counting(alias)):
+                counts._no_scope[resource_type, action, origin, "walk"] += 1
             ids = tuple(value for value in ids if value not in answered)
             if not ids:
                 return settled
         return settled | held(
             backend=self,
+            origin=origin,
             resource_type=resource_type,
             action=action,
             actor=subject,
@@ -896,7 +940,6 @@ class LocalBackend:
             context=context,
         )
 
-    @_schema_operation
     def held_many(
         self,
         *,
@@ -908,6 +951,28 @@ class LocalBackend:
         using: str | None = None,
     ) -> dict[str, set[str]]:
         """The held candidate ids per action, equal permissions decided once."""
+        return self._held_many(
+            subject=subject,
+            actions=actions,
+            resource_type=resource_type,
+            ids=ids,
+            context=context,
+            using=using,
+            origin="candidates",
+        )
+
+    @_schema_operation
+    def _held_many(
+        self,
+        *,
+        subject: SubjectRef,
+        actions: Iterable[str],
+        resource_type: str,
+        ids: Iterable[str],
+        context: dict[str, Any] | None = None,
+        using: str | None = None,
+        origin: Origin = "other",
+    ) -> dict[str, set[str]]:
         from .. import walk
         from ..compile.read import held_many
         from ..models import active_relationship_model
@@ -930,6 +995,7 @@ class LocalBackend:
                 ids = tuple(dict.fromkeys(ids))
                 walked = walk.decided_many(
                     backend=self,
+                    origin=origin,
                     resource_type=resource_type,
                     actions=names,
                     actor=subject,
@@ -938,6 +1004,10 @@ class LocalBackend:
                     context=context,
                 )
                 answers = {name: set(walked[name][0]) for name in names}
+                if counts := _counting(alias):
+                    for name in names:
+                        if walked[name][1]:
+                            counts._no_scope[resource_type, name, origin, "walk"] += 1
                 open_ids = {
                     value for name in names for value in ids if value not in walked[name][1]
                 }
@@ -947,6 +1017,7 @@ class LocalBackend:
                     return answers
             found = held_many(
                 backend=self,
+                origin=origin,
                 resource_type=resource_type,
                 actions=names,
                 actor=subject,
@@ -969,6 +1040,7 @@ class LocalBackend:
             if evaluator is not None and model is not None:
                 return evaluator._held_many(
                     self,
+                    origin=origin,
                     subject=subject,
                     model=model,
                     resource_type=resource_type,

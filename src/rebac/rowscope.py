@@ -6,7 +6,7 @@ caller's own conditions. For an actor with many grants reading a few rows that
 is the wrong way round, and the database cannot turn it: the id set converts
 each granted id to the model's key, and its size is estimated, not known.
 
-With ``REBAC_ROW_SCOPE`` set, the scope is written the other way: for each row
+With ``REBAC_ROW_SCOPE`` set to True, "always" or "named", the scope is written the other way: for each row
 the caller's conditions select, does a grant reach it? Every part of the
 permission becomes a condition on the row:
 
@@ -64,7 +64,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from django.core.exceptions import FieldError
 from django.db import models
@@ -103,6 +103,7 @@ from .schema.ast import (
 from .types import SubjectRef
 
 Key = tuple[str, str]
+type Origin = Literal["root", "candidates", "embedded", "other"]
 
 # Subqueries in one scope past which the compiled id sets are kept.
 _SUBQUERIES = 24
@@ -131,13 +132,27 @@ class _TooLarge(Exception):
 
 
 def mode() -> str:
-    """``"always"``, ``"named"`` or empty for off."""
+    """``"always"``, ``"named"``, ``"keys"`` or empty for off."""
     from .conf import app_settings
 
     value = app_settings.REBAC_ROW_SCOPE
     if value is True or value == "always":
         return "always"
+    if value == "keys":
+        return "keys"
     return "named" if value == "named" else ""
+
+
+def eligibility(
+    origin: Origin = "other", *, writing: bool = False, subquery: bool = False
+) -> tuple[str, Origin, str]:
+    """Mode, effective origin and reason before this render's template lookup."""
+    chosen = mode()
+    if writing or origin not in ("root", "candidates", "embedded"):
+        return chosen, "other", "origin"
+    if subquery and origin == "root":
+        origin = "embedded"
+    return chosen, origin, "not-built" if chosen == "keys" else "mode"
 
 
 def predicate(
@@ -145,7 +160,7 @@ def predicate(
 ) -> Q | None:
     """The scope of ``query`` as row conditions, or ``None`` to keep the compiled scope."""
     chosen = mode()
-    if not chosen or _executing.get() is not query or query.combined_queries:
+    if chosen in ("", "keys") or _executing.get() is not query or query.combined_queries:
         return None
     if chosen == "named" and not names_its_rows(query, model):
         return None
@@ -163,7 +178,12 @@ def names_its_rows(query: Any, model: type[models.Model]) -> bool:
 
 
 def explain(
-    model: type[models.Model], actor: SubjectRef, action: str, using: str = "default"
+    model: type[models.Model],
+    actor: SubjectRef,
+    action: str,
+    using: str = "default",
+    *,
+    origin: Origin = "root",
 ) -> dict[str, Any]:
     """Whether ``action`` on ``model`` is written as row conditions for ``actor``, and if not, why.
 
@@ -175,6 +195,19 @@ def explain(
 
     local = backend()
     resource_type = model_resource_type(model)
+    if mode() == "keys":
+        from .compile.read import _policy
+
+        _, effective, reason = eligibility(origin)
+        if not resource_type or (resource_type, action) not in _policy(local).program.dependencies:
+            reason = "no local policy for the action"
+        return {
+            "prediction": True,
+            "origin": effective,
+            "applies": False,
+            "subqueries": None,
+            "blocked": [reason],
+        }
     if not isinstance(local, LocalBackend) or not resource_type:
         return {"applies": False, "subqueries": None, "blocked": ["no local policy for the model"]}
     walk = walking._walk(local, actor, using, None)

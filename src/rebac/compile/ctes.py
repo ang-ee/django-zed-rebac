@@ -290,6 +290,18 @@ def _in_place(
             strict=True,
         )
     )
+    # A pending observation can name a set just written in place. Give its
+    # fragment the identical placement, without caching measurement text or
+    # changing the statement. Application CTEs can carry scopes too.
+    from ..evaluator import _counting
+
+    if (counts := _counting()) and counts._pending:
+        for index, (fragment, key) in enumerate(counts._pending):
+            if fragment in body[0] or any(
+                fragment in item.sql for item in definitions if not item.template
+            ):
+                placed, _ = _placed.__wrapped__((*texts[:-1], (None, fragment, 0)))[-1]
+                counts._pending[index] = placed, key
     return (sql, tuple(pool[position] for position in order)), kept
 
 

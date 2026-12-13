@@ -22,7 +22,7 @@ VENDOR_SHARDS = {"sqlite": 4, "postgresql": 4, "mysql": 4}
 
 
 def shard_count(name, profile):
-    if profile == "nightly" and name == "postgres-registry":
+    if profile == "nightly" and name in ("postgres-registry", "postgres-registry-keys"):
         return 12
     return SHARDS.get(name, VENDOR_SHARDS[CONFIGURATIONS[name][0]])
 
@@ -82,6 +82,24 @@ CONFIGURATIONS = {
         "semantics",
     ),
 }
+PR_CONFIGURATIONS = (
+    "sqlite",
+    "postgres-server",
+    "postgres-registry",
+    "sqlite-3-54",
+    "sqlite-keys",
+    "postgres-registry-keys",
+)
+# Pair each keys job with its existing vendor, binding, scope and second database.
+for name, control, layout in (
+    ("sqlite-keys", "sqlite", "denormalized"),
+    ("postgres-registry-keys", "postgres-registry", "registry"),
+    ("sqlite-registry-keys", "sqlite", "registry"),
+    ("postgres-server-keys", "postgres-server", "denormalized"),
+):
+    vendor, binding, _, _, scope, second, python, selection = CONFIGURATIONS[control]
+    CONFIGURATIONS[name] = (vendor, binding, layout, "keys", scope, second, python, selection)
+
 MECHANISMS = (
     "off",
     "REBAC_ACTOR_PROFILES",
@@ -117,7 +135,7 @@ for mechanism in MECHANISMS:
 
 
 def configurations(profile):
-    return list(CONFIGURATIONS) if profile == "nightly" else list(CONFIGURATIONS)[:4]
+    return list(CONFIGURATIONS) if profile == "nightly" else list(PR_CONFIGURATIONS)
 
 
 def run(name, shard, profile, seed, extra=()):

@@ -1205,6 +1205,7 @@ def _check_edge_writes(
 
         allowed = held(
             backend=active,
+            origin="other",
             resource_type=resource_type,
             action="write",
             actor=actor,

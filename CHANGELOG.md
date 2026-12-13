@@ -3,6 +3,19 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Added
+
+- Experimental `REBAC_ROW_SCOPE = "keys"` classifies scopes by purpose and
+  keeps the same compiled statements as `False`. Key lookups are still planned.
+  The default and existing correlated modes are unchanged.
+- `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused
+  renders and paths that bypass scope rendering. It reports statement builds,
+  hits and evictions, with totals in `PermissionEvaluator.stats()` while
+  counting. In keys mode `rebac.rowscope.explain()` labels its prediction
+  for the requested origin.
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance

@@ -20,6 +20,7 @@ from .types import CheckResult, FieldDenyMode, ObjectRef, PermissionResult, Subj
 
 if TYPE_CHECKING:  # pragma: no cover
     from .backends.local import LocalBackend
+    from .rowscope import Origin
 
 
 FIELD_DENY_MODES = frozenset({"allow", "redact", "omit", "raise"})
@@ -88,6 +89,7 @@ def held_ids(
     model: type[models.Model],
     resource_ids: Iterable[str],
     using: str | None = None,
+    origin: Origin = "other",
 ) -> tuple[str, ...]:
     """The supplied candidate ids on which ``subject`` holds ``action``.
 
@@ -100,7 +102,8 @@ def held_ids(
     ids = tuple(dict.fromkeys(resource_ids))
     if not ids:
         return ()
-    allowed = active_backend.held(
+    allowed = active_backend._held(
+        origin=origin,
         subject=subject,
         action=action,
         resource_type=resource_type,
@@ -209,7 +212,8 @@ def visible_id_sets(
     using = using or router.db_for_read(model)
     evaluator = current_evaluator()
     if evaluator is None:
-        answers = active_backend.held_many(
+        answers = active_backend._held_many(
+            origin="other",
             subject=actor,
             actions=actions,
             resource_type=rebac_type,
@@ -219,6 +223,7 @@ def visible_id_sets(
     else:
         answers = evaluator._held_many(
             active_backend,
+            origin="other",
             subject=actor,
             model=model,
             resource_type=rebac_type,

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import json
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from hashlib import sha256
+from types import MappingProxyType
 from typing import Any
 
-from django.db import router
+from django.db import connections, router
 
 from . import backends
 from .actors import ActorLike, to_subject_ref
 from .backends.local import LocalBackend
+from .evaluator import _scope_counts
 from .resources import model_resource_type, to_object_ref
 from .schema import parse_zed
 from .schema.ast import Schema
@@ -95,7 +101,102 @@ def assert_decisions(
         raise AssertionError("\n".join([f"{len(failures)} decision(s) differ:", *failures]))
 
 
-__all__ = ["assert_decisions", "install_schema"]
+__all__ = ["assert_decisions", "count_scopes", "install_schema"]
+
+
+type _Observation = tuple[str, str, str, str]
+
+
+class _ScopeCounts:
+    """One measurement. Only unclaimed renders need their text until context exit."""
+
+    def __init__(self, using: str, unit: str | None) -> None:
+        self._using = using
+        self._unit = unit
+        self._active = True
+        self._pending: list[tuple[str, _Observation]] = []
+        self._events: list[tuple[str, _Observation]] = []
+        self._dispatched: Counter[_Observation] = Counter()
+        self._rendered: Counter[_Observation] = Counter()
+        self._no_scope: Counter[_Observation] = Counter()
+        self._statements: Counter[str] = Counter(builds=0, hits=0, evictions=0)
+
+    @property
+    def dispatched(self) -> Mapping[_Observation, int]:
+        return MappingProxyType(self._dispatched)
+
+    @property
+    def rendered_not_sent(self) -> Mapping[_Observation, int]:
+        return MappingProxyType(self._rendered)
+
+    @property
+    def no_scope(self) -> Mapping[_Observation, int]:
+        return MappingProxyType(self._no_scope)
+
+    @property
+    def statements(self) -> Mapping[str, int]:
+        return MappingProxyType(self._statements)
+
+    def _render(self, fragment: str, observation: _Observation) -> None:
+        self._pending.append((fragment, observation))
+        self._rendered[observation] += 1
+
+    def _dispatch(
+        self, execute: Callable[..., Any], sql: str, params: Any, many: bool, context: Any
+    ) -> Any:
+        if self._pending and _scope_counts.get() is self:
+            # One occurrence claims one render. Prefer the latest in case a
+            # compile-only call previously produced the very same fragment.
+            remaining: dict[str, int] = {}
+            claimed = []
+            for index in reversed(range(len(self._pending))):
+                fragment, key = self._pending[index]
+                if fragment not in remaining:
+                    remaining[fragment] = sql.count(fragment)
+                if remaining[fragment]:
+                    remaining[fragment] -= 1
+                    del self._pending[index]
+                    self._rendered[key] -= 1
+                    if not self._rendered[key]:
+                        del self._rendered[key]
+                    self._dispatched[key] += 1
+                    claimed.append(key)
+            if claimed:
+                digest = sha256(sql.encode()).hexdigest()
+                self._events.extend((digest, key) for key in reversed(claimed))
+        return execute(sql, params, many, context)
+
+    def json_lines(self) -> str:
+        """Dispatched scopes in statement order, without SQL, binds or actor ids."""
+        return "".join(
+            json.dumps(
+                {
+                    "unit": self._unit,
+                    "statement": digest,
+                    "resource_type": resource_type,
+                    "action": action,
+                    "origin": origin,
+                    "outcome": outcome,
+                    "arms": [],
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            + "\n"
+            for digest, (resource_type, action, origin, outcome) in self._events
+        )
+
+
+@contextmanager
+def count_scopes(*, using: str = "default", unit: str | None = None) -> Iterator[_ScopeCounts]:
+    """Observe scope dispatches, unused renders, other paths and statement reuse."""
+    counts = _ScopeCounts(using, unit)
+    with _scope_counts.set(counts), connections[using].execute_wrapper(counts._dispatch):
+        try:
+            yield counts
+        finally:
+            counts._active = False
+            counts._pending.clear()
 
 
 def compare_mechanisms(

@@ -600,7 +600,8 @@ def authorize_deletes(
             raise MissingActorError("Cascaded delete has no actor.")
         identity = resource_id_attr(model)
         identities = {str(getattr(instance, identity)): instance.pk for instance in candidates}
-        granted = backend().held_many(
+        granted = backend()._held_many(
+            origin="other",
             subject=actor,
             actions=("delete",),
             resource_type=resource_type,

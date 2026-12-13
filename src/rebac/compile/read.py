@@ -39,13 +39,14 @@ from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 from django_cte import CTE, with_cte
 
+from rebac import rowscope
 from rebac._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
 from rebac.actors import is_anonymous_actor
 from rebac.codec import identity_codec
 from rebac.composition import TaggedComposition, compose_tagged, split_stale_overrides
 from rebac.conf import app_settings
 from rebac.errors import PermissionDepthExceeded, SchemaError
-from rebac.evaluator import _backend_cache_key, _ctx_key, current_evaluator
+from rebac.evaluator import _backend_cache_key, _counting, _ctx_key, current_evaluator
 from rebac.field_backing import resolve_attribute_backing, resolve_field_backing
 from rebac.models import SchemaDefinition, active_relationship_model
 from rebac.models.generation import SchemaGeneration
@@ -545,16 +546,21 @@ class _Operation:
         # carries no caveat verdict list.
         keep = allow_keep and verdicts.empty
         full = (*self.shape, *key)
+        counts = _counting(self.using)
         if keep:
             with _lock:
                 kept = _statements.get(full)
                 if kept is not None:
                     _statements.move_to_end(full)
+                    if counts is not None:
+                        counts._statements["hits"] += 1
                     return kept
         # Building a template is not part of the SQL statement currently
         # embedding it. In particular, its actor placeholders must not become
         # that outer statement's CTE definitions.
         with ctes.isolated():
+            if counts is not None:
+                counts._statements["builds"] += 1
             built = build()
         compiled: _Kept | bool
         if isinstance(built, bool):
@@ -590,6 +596,8 @@ class _Operation:
                 _statements.move_to_end(full)
                 while len(_statements) > _LIMIT:
                     _statements.popitem(last=False)
+                    if counts is not None:
+                        counts._statements["evictions"] += 1
         return compiled
 
     def bound(
@@ -1175,6 +1183,8 @@ def _point_statement(
             return rows.values("pk")
         return compiler.statement(rows.filter(condition).values("pk"))
 
+    if counts := _counting(operation.using):
+        counts._no_scope[*key, "other", "point"] += 1
     return operation.statement(("point", key, which, row_types), verdicts, build)
 
 
@@ -1374,6 +1384,8 @@ def _point_result(
     key = resource.resource_type, action
     if witness and _constant_witness(operation, key, recheck=True, fresh=fresh):
         # Decided by its own statement just now: a lower bound.
+        if counts := _counting(using):
+            counts._no_scope[*key, "other", "witness"] += 1
         return True, True, False, operation.policy
     if types is None:
         types = _key_types(operation.policy, using, key, (resource.resource_id,))
@@ -1435,9 +1447,11 @@ def _row_scope_yes(
     operation = _Operation.begin(backend, actor, using)
     key = resource.resource_type, action
     if _constant_witness(operation, key, recheck=True):
+        if counts := _counting(using):
+            counts._no_scope[*key, "other", "witness"] += 1
         return operation.policy
     expression = scope_expression(
-        backend=backend, model=model, action=action, actor=actor, using=using
+        backend=backend, model=model, action=action, actor=actor, using=using, origin="candidates"
     )
     if not isinstance(expression, _Scope):
         return None
@@ -1784,6 +1798,8 @@ def _scope_statement(
     model: type[models.Model],
     key: Key,
     *,
+    mode: str,
+    origin: rowscope.Origin = "other",
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
@@ -1898,7 +1914,7 @@ def _scope_statement(
 
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     return operation.statement(
-        ("scope", label, key, fold is not None, inherited, slots)
+        ("scope", mode, origin, label, key, fold is not None, inherited, slots)
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
@@ -2064,6 +2080,8 @@ class _Scope(Expression):
         inherited: tuple[Key, ...] = (),
         answers: Mapping[tuple[str, str, str], bool | None] | None = None,
         even_exclusion_facts: bool = False,
+        *,
+        origin: rowscope.Origin = "other",
     ) -> None:
         super().__init__(output_field=models.BooleanField())
         self.backend = backend
@@ -2076,6 +2094,7 @@ class _Scope(Expression):
         self.witness = witness
         self.inherited = inherited
         self.even_exclusion_facts = even_exclusion_facts
+        self.origin = origin
         self.answers = MappingProxyType(
             {
                 question: answer
@@ -2113,6 +2132,11 @@ class _Scope(Expression):
             else None
         )
         writing = isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler))
+        mode, origin, reason = rowscope.eligibility(
+            self.origin,
+            writing=writing or in_model_write(connection.alias),
+            subquery=compiler.query.subquery,
+        )
         generic_types = (
             self.generic_types
             or _known_types(
@@ -2190,6 +2214,8 @@ class _Scope(Expression):
             operation,
             self.model,
             key,
+            mode=mode,
+            origin=origin,
             slots=None if identities is None else _candidate_slots(len(identities)),
             witness=self.witness,
             inherited=self.inherited,
@@ -2201,33 +2227,42 @@ class _Scope(Expression):
             candidate_ref=candidate_ref,
             carrying_aliases=carrying_aliases,
         )
+        params: tuple[Any, ...]
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
-            return "(1 = 0)", ()
-        sql, params = compiled.render(operation.bound(compiled.params, candidates=identities or ()))
-        if compiled.every or candidate_ref is not None:
-            return f"EXISTS {sql}", params
-        lhs_sql, lhs_params = compiler.compile(self.lhs)
-        membership = f"({lhs_sql} IN {sql})"
-        if (
-            connection.vendor == "postgresql"
-            and compiler.query.subquery
-            and (
-                compiler.query.get_external_cols()
-                or (restricted_membership and connection.pg_version >= 180000)
+            fragment, params = "(1 = 0)", ()
+        else:
+            sql, params = compiled.render(
+                operation.bound(compiled.params, candidates=identities or ())
             )
-            and isinstance(self.lhs, Col)
-            and not self.lhs.target.null
-            and self.lhs.alias in compiler.query.alias_map
-            and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
-        ):
-            # PostgreSQL 18 can parameterize this nested set without an OuterRef.
-            # Earlier versions retain their measured cheaper base shape.
-            # Never wrap top-level scope membership: its
-            # semi-join must remain available when the set exceeds hash memory.
-            # Only a non-NULL operand can keep its answer under COALESCE.
-            membership = f"COALESCE({membership}, FALSE)"
-        return membership, (*lhs_params, *params)
+            if compiled.every or candidate_ref is not None:
+                fragment = f"EXISTS {sql}"
+            else:
+                lhs_sql, lhs_params = compiler.compile(self.lhs)
+                fragment = f"({lhs_sql} IN {sql})"
+                params = (*lhs_params, *params)
+                if (
+                    connection.vendor == "postgresql"
+                    and compiler.query.subquery
+                    and (
+                        compiler.query.get_external_cols()
+                        or (restricted_membership and connection.pg_version >= 180000)
+                    )
+                    and isinstance(self.lhs, Col)
+                    and not self.lhs.target.null
+                    and self.lhs.alias in compiler.query.alias_map
+                    and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
+                ):
+                    # PostgreSQL 18 can parameterize this nested set without an OuterRef.
+                    # Earlier versions retain their measured cheaper base shape.
+                    # Never wrap top-level scope membership: its
+                    # semi-join must remain available when the set exceeds hash memory.
+                    # Only a non-NULL operand can keep its answer under COALESCE.
+                    fragment = f"COALESCE({fragment}, FALSE)"
+        if counts := _counting(connection.alias):
+            outcome = "witness" if self.witness else f"compiled:{reason}"
+            counts._render(fragment, (*key, origin, outcome))
+        return fragment, params
 
 
 @schema_operation
@@ -2238,11 +2273,14 @@ def scope_q(
     action: str,
     actor: SubjectRef,
     using: str,
+    origin: rowscope.Origin = "other",
 ) -> Q:
     if model_resource_type(model) is None:
         return Q(pk__in=[])
     return Q(
-        scope_expression(backend=backend, model=model, action=action, actor=actor, using=using)
+        scope_expression(
+            backend=backend, model=model, action=action, actor=actor, using=using, origin=origin
+        )
     )
 
 
@@ -2255,6 +2293,7 @@ def scope_expression(
     actor: SubjectRef,
     using: str,
     identity: Expression | None = None,
+    origin: rowscope.Origin = "other",
 ) -> Expression:
     """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
     own/inherited witnesses and fixed-target reach answers pinned now.
@@ -2306,6 +2345,7 @@ def scope_expression(
         inherited,
         answers,
         even_exclusion_facts=even_exclusion_facts,
+        origin=origin,
     )
     if identity is not None:
         expression.set_source_expressions([identity])
@@ -2369,16 +2409,21 @@ class _CorrelatedScope(Expression):
             ),
         )
 
+        mode, origin, reason = rowscope.eligibility("other")
         compiled = _scope_statement(
             self.operation,
             self.model,
             self.key,
+            mode=mode,
+            origin=origin,
             actor_identity=operand,
             carrying_aliases=occupied,
             allow_keep=False,
             writing=isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler)),
         )
         if isinstance(compiled, bool):
+            if counts := _counting(connection.alias):
+                counts._render("(1 = 0)", (*self.key, origin, f"compiled:{reason}"))
             return "(1 = 0)", ()
         values = self.operation.bound(compiled.params)
         definitions, body = compiled._bind(tuple(values))
@@ -2388,9 +2433,14 @@ class _CorrelatedScope(Expression):
         local = ctes.Definition(name, seed_sql, tuple(seed_params), b"")
         sql, params = compiled._alone((local, *definitions), body, second=ctes.embedded())
         if compiled.every:
-            return f"EXISTS {sql}", params
-        lhs, lhs_params = compiler.compile(self.resource)
-        return f"({lhs} IN {sql})", (*lhs_params, *params)
+            fragment = f"EXISTS {sql}"
+        else:
+            lhs, lhs_params = compiler.compile(self.resource)
+            fragment = f"({lhs} IN {sql})"
+            params = (*lhs_params, *params)
+        if counts := _counting(connection.alias):
+            counts._render(fragment, (*self.key, origin, f"compiled:{reason}"))
+        return fragment, params
 
 
 @schema_operation
@@ -2423,7 +2473,7 @@ def correlated_scope_expression(
         actor = SubjectRef.of(subject_type, wire_id)
         operation = _Operation.begin(backend, actor, using, policy=policy, use_profile=False)
         operation.adopt(key, verdicts)
-        scope = _Scope(backend, model, action, actor, using, policy, verdicts)
+        scope = _Scope(backend, model, action, actor, using, policy, verdicts, origin="other")
         scope.lhs = resource
         scope.operation = operation
         named.append(When(Exact(wire, Value(wire_id)), then=scope))
@@ -2591,6 +2641,7 @@ def _accessible_branches(
                     witness,
                     answers=answers,
                     even_exclusion_facts=even_exclusion_facts,
+                    origin="other",
                 )
             )
         else:
@@ -2722,6 +2773,7 @@ def held(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: rowscope.Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """The ids among ``ids`` on which the actor holds the action.
@@ -2733,6 +2785,7 @@ def held(
     """
     return _held(
         backend=backend,
+        origin=origin,
         resource_type=resource_type,
         action=action,
         actor=actor,
@@ -2751,6 +2804,7 @@ def held_many(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: rowscope.Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, set[str]]:
     """The ids among ``ids`` the actor holds, per action, deciding equal permissions once.
@@ -2782,6 +2836,7 @@ def held_many(
             decisions[key] = set(
                 _held(
                     backend=backend,
+                    origin=origin,
                     resource_type=resource_type,
                     action=name,
                     actor=actor,
@@ -2832,6 +2887,7 @@ def _held(
     ids: Iterable[str],
     using: str,
     context: Mapping[str, Any] | None,
+    origin: rowscope.Origin = "other",
 ) -> set[str]:
     pending = set(ids)
     pending.discard("")
@@ -2863,7 +2919,12 @@ def _held(
             # A row deleted after preparation must not retry as a tuple-only id.
             pending.difference_update(types)
             scope = scope_expression(
-                backend=backend, model=model, action=action, actor=actor, using=using
+                backend=backend,
+                model=model,
+                action=action,
+                actor=actor,
+                using=using,
+                origin=origin,
             )
             for identity_value, allowed in _row_verdicts(
                 model, identity, native, scope, using, generic_types=generic_types

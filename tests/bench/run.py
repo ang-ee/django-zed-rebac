@@ -32,6 +32,7 @@ MECHANISMS: dict[str, dict[str, Any]] = {
     "structural": {"REBAC_STRUCTURAL_PREFETCH": True},
     "rows": {"REBAC_ROW_SCOPE": True},
     "named": {"REBAC_ROW_SCOPE": "named"},
+    "keys": {"REBAC_ROW_SCOPE": "keys"},
     "walk": {"REBAC_BOUNDED_WALK": "decide"},
     "trusted": {"REBAC_TRUSTED_IDS": True},
     "noprofile": {"REBAC_ACTOR_PROFILES": False},
@@ -195,7 +196,7 @@ def main() -> None:
         everything = argparse.Namespace(
             scenario="",
             actor="heavy,light,outsider,admin",
-            mechanism="today,reach,even,even-reach,all",
+            mechanism="today,keys,reach,even,even-reach,all",
             repeats=1,
             explain=False,
             uncommitted=False,

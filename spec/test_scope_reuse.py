@@ -767,8 +767,8 @@ definition spec/doc {
         assert rows == [[1], [1], [1]]
         results[enabled] = len(captured), len(captured[-1]["sql"])
     assert results[False][0] == results[True][0]
-    if app_settings.REBAC_ROW_SCOPE:
-        # Row scope compiles the constant arm without the witness decision.
+    if app_settings.REBAC_ROW_SCOPE in (True, "always"):
+        # Only the correlated form skips the witness decision on this unbounded fetch.
         assert results[True][1] == results[False][1]
     else:
         assert results[True][1] < results[False][1]

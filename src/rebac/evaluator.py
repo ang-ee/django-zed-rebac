@@ -44,6 +44,19 @@ if TYPE_CHECKING:  # pragma: no cover
     from django.db import models
 
     from .backends.local import LocalBackend
+    from .rowscope import Origin
+    from .testing import _ScopeCounts
+
+
+_scope_counts: ContextVar[_ScopeCounts | None] = ContextVar("rebac_scope_counts", default=None)
+
+
+def _counting(using: str | None = None) -> _ScopeCounts | None:
+    """The observer for this connection, including outside an evaluator scope."""
+    counts = _scope_counts.get()
+    if counts is None or not counts._active or (using is not None and counts._using != using):
+        return None
+    return counts
 
 
 def _ctx_key(context: dict[str, Any] | None) -> Hashable | None:
@@ -138,7 +151,9 @@ class PermissionEvaluator:
         ] = {}
         # Joined-row admission and field visibility share per-id decisions.
         # Each action/id consumes one entry in the bounded LRU.
-        self._visibility_decisions: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
+        self._visibility_decisions: OrderedDict[tuple[Any, ...], tuple[bool, Origin]] = (
+            OrderedDict()
+        )
         # The stored relation keys an actor can hold, per backend, database and
         # actor, with the relationship generation it was read at (proposal 0019).
         self._profiles: dict[Hashable, tuple[int, frozenset[tuple[str, str]] | None]] = {}
@@ -195,6 +210,8 @@ class PermissionEvaluator:
         key = (*backend_key, alias, str(subject), action, str(resource), context_key)
         if key in self._check_cache:
             self._check_cache.move_to_end(key)
+            if counts := _counting(alias):
+                counts._no_scope[resource.resource_type, action, "other", "evaluator-hit"] += 1
             return self._check_cache[key]
         result = ask()
         if result.result is not PermissionResult.CONDITIONAL_PERMISSION:
@@ -223,6 +240,7 @@ class PermissionEvaluator:
         actions: Iterable[str],
         ids: Iterable[str],
         using: str,
+        origin: Origin = "other",
         decide: Callable[[Iterable[str], Iterable[str]], dict[str, set[str]]] | None = None,
     ) -> dict[str, set[str]]:
         """Held ids for admission and fields, under the check cache's eligibility.
@@ -245,7 +263,8 @@ class PermissionEvaluator:
             # Opt-in public bounded checks enter this same owner with their
             # existing walk/compiler operation. Do not wrap that operation twice.
             if app_settings.REBAC_EVALUATOR_SCOPE_REUSE:
-                return backend.held_many(
+                return backend._held_many(
+                    origin=origin,
                     subject=subject,
                     actions=names,
                     resource_type=resource_type,
@@ -254,7 +273,8 @@ class PermissionEvaluator:
                 )
 
         def query(actions: Iterable[str], ids: Iterable[str]) -> dict[str, set[str]]:
-            return backend.held_many(
+            return backend._held_many(
+                origin=origin,
                 subject=subject,
                 actions=actions,
                 resource_type=resource_type,
@@ -279,21 +299,28 @@ class PermissionEvaluator:
             undecided: list[str] = []
             for candidate in candidates:
                 key = (*base_key, name, candidate)
-                if key in self._visibility_decisions:
-                    self._visibility_decisions.move_to_end(key)
-                    if self._visibility_decisions[key]:
-                        answers[name].add(candidate)
-                else:
+                decision = self._visibility_decisions.get(key)
+                # A candidate can omit a positive arm. Its miss cannot deny
+                # a joined row, redact a field or refuse a write.
+                if decision is None or (
+                    decision == (False, "candidates") and origin != "candidates"
+                ):
                     undecided.append(candidate)
+                    continue
+                self._visibility_decisions.move_to_end(key)
+                if decision[0]:
+                    answers[name].add(candidate)
             if undecided:
                 missing.setdefault(tuple(undecided), []).append(name)
+            if len(undecided) < len(candidates) and (counts := _counting(using)):
+                counts._no_scope[resource_type, name, origin, "evaluator-hit"] += 1
         for pending, pending_names in missing.items():
             found = operation(pending_names, pending)
             for name in pending_names:
                 answers[name].update(found[name])
                 for candidate in pending:
                     key = (*base_key, name, candidate)
-                    self._visibility_decisions[key] = candidate in found[name]
+                    self._visibility_decisions[key] = (candidate in found[name], origin)
                     self._visibility_decisions.move_to_end(key)
                     while len(self._visibility_decisions) > self._max_size:
                         self._visibility_decisions.popitem(last=False)
@@ -422,13 +449,21 @@ class PermissionEvaluator:
     # ----- introspection (for tests + debugging) -----
 
     def stats(self) -> dict[str, int]:
-        return {
+        result = {
             "check_entries": len(self._check_cache),
             "constant_witness_entries": len(self._constant_witnesses),
             "visibility_entries": len(self._visibility_decisions),
             "visibility_ids": len(self._visibility_decisions),
             "max_size": self._max_size,
         }
+        if counts := _counting():
+            result.update(
+                scope_dispatched=sum(counts.dispatched.values()),
+                scope_rendered_not_sent=sum(counts.rendered_not_sent.values()),
+                scope_no_scope=sum(counts.no_scope.values()),
+            )
+            result.update({f"statement_{name}": n for name, n in counts.statements.items()})
+        return result
 
     # ----- internal -----
 

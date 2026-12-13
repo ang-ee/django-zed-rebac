@@ -157,7 +157,11 @@ class _Permission(models.Expression):
                 rows = self.model._default_manager.all().using(using)
                 if not isinstance(rows, RebacQuerySet):
                     rows = RebacQuerySet(model=self.model, query=rows.query.clone(), using=using)
-                rows = rows.with_actor(self.actor).with_action(self.action).scoped_for_aggregate()
+                rows = (
+                    rows.with_actor(self.actor)
+                    .with_action(self.action)
+                    ._scoped_for_aggregate(origin="other")
+                )
                 condition = models.Exists(rows.filter(pk=models.OuterRef(self.owner_lookup)))
             expression = models.Case(
                 models.When(condition, then=models.Value(True)),
