@@ -1220,6 +1220,30 @@ oracle = "documented"
 dimensions = []
 priority = "P2"
 
+[SURF.scoped-for-write]
+statement = "scoped_for_write(reason=...) requires a nonblank reason and reads unredacted rows in the same scope and on the same database as the writer selects for its gates. With enforcement on, missing authority raises MissingActorError in either strict mode. Effective bypasses keep their unscoped selection. Clones retain the eager decision and share the public audit entry for the resolved writer. Mutations and raw() are refused. Pickling drops the scope."
+source = "docs/ARCHITECTURE.md § Write row scope, § Bypass audit granularity"
+surfaces = ["queryset", "write_gate", "audit_rows"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+
+[SURF.sudo-reason]
+statement = "Queryset and instance sudo_reason() return only the local pin's reason or None. current_sudo_reason() observes the innermost ambient bypass or None. Observing a reason emits no audit. Removing a pin or pickling clears its reason."
+source = "docs/ARCHITECTURE.md § Public API surface"
+surfaces = ["queryset", "instance_check", "audit_rows"]
+oracle = "documented"
+dimensions = ["layout"]
+priority = "P2"
+
+[SURF.tuple-lookup]
+statement = "relationship_layout() and active_relationship_model() agree. relationship_rows() yields RelationshipRows querysets in bounded batches of at most 200 requested keys in binary wire identity order. Each batch rechecks distinct exact keys including caveat_name on the selected alias. A bare select_for_update() locks only relationships. Empty caveats and subject relations match literally. Each RelationshipRow.as_tuple() returns stored context and expiration."
+source = "docs/ARCHITECTURE.md § Storage modes"
+surfaces = ["relationship_api"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database", "binding"]
+priority = "P1"
+
 [SURF.public-helpers]
 statement = "schema_operation shares a validated schema through nested synchronous calls and releases its scope even on error. Schema, Definition, Relation and Permission expose the documented declaration attributes for reading. Lookups return the named declaration or None, field actions retain the verb prefix, and subject matching respects the declared alternative and optional exact caveat. statement_keys captures ordered write keys. by_key restricts each queryset to its batch, reserving the queryset's own parameters including lazy scope on its database alias, with one empty pair for empty keys. row_alias selects the read or write database or None for an unbound object."
 source = "docs/ARCHITECTURE.md § Public API surface, § Effective schema loading and generation, § Schema introspection, § Writes, § Lineage-backed relations, § Open questions 8"
@@ -1323,7 +1347,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [IDENT.case-sensitive]
-statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case, accents or trailing spaces. Reads, TOUCH and exact delete preserve that distinction in both layouts; MySQL owns NO PAD binary identity column collations."
+statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case, accents or trailing spaces. Reads, TOUCH and exact delete preserve that distinction in both layouts. Exact tuple keys also distinguish case, accents and trailing spaces in caveat_name. MySQL owns NO PAD binary collations for all seven components."
 source = "docs/ARCHITECTURE.md § Writes (Identity collations)"
 surfaces = ["check", "lookup_resources", "lookup_subjects", "relationship_api", "audit_rows"]
 oracle = "documented"
@@ -3777,7 +3801,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.queryset-bypass-entry]
-statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context()/scoped_for_write() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3787,6 +3811,14 @@ priority = "P1"
 [AUDIT.class-level-queryset]
 statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
+surfaces = ["audit_rows"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P2"
+
+[AUDIT.confirmation]
+statement = "A transactional bypass audit registers an instance of rebac.audit.AuditConfirmation as its on_commit callback. It confirms only the entry for that audit row. A rollback drops the callback and the row."
+source = "docs/ARCHITECTURE.md § Bypass rows are opt-in"
 surfaces = ["audit_rows"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
@@ -4840,7 +4872,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.E025]
-statement = "E025 requires NO PAD binary collations, with padding observed by comparing 'a' and 'a ' under each actual collation on the server, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table, changes no migration state, and is a no-op on other vendors. Both use the app-level allow_migrate rule. E025 defers pending 0014 on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements for only the unsafe columns, grouped once per affected table, and the verification command. Inspection failures give no repair DDL."
+statement = "E025 requires NO PAD binary collations, with padding observed by comparing 'a' and 'a ' under each actual collation on the server, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table. Migration 0015 applies the same rule to caveat_name on both relationship tables. Neither changes migration state or runs DDL on other vendors. The check and migrations use the app-level allow_migrate rule. E025 defers each column until its migration is applied on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements for only the unsafe columns, grouped once per affected table, and the verification command. Inspection failures give no repair DDL."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks; § Writes (Identity collations)"
 surfaces = ["system_check", "command"]
 oracle = "documented"

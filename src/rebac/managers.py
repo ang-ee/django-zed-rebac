@@ -107,7 +107,10 @@ _executing_bypass_audits: ContextVar[dict[tuple[_BypassEntry, str], None] | _Com
 
 
 class _BypassEntry:
-    """One instance bypass or queryset ``sudo()`` / ``system_context()`` call.
+    """One instance bypass or queryset sudo, system context or write-scope entry.
+
+    A ``scoped_for_write()`` entry carries the resolved writer through the
+    unredacted read and its audit. Every clone refuses writes.
 
     An instance's validation, checks and writes, or top-level executions of
     querysets derived from the call, audit it (``audit``) once per actor and
@@ -118,10 +121,14 @@ class _BypassEntry:
     ``sudo()`` block that a queryset pinned (``RebacQuerySet._capture_ambient_bypass``).
     """
 
-    __slots__ = ("_mark", "ambient")
+    __slots__ = ("_mark", "ambient", "read_only", "writer")
 
-    def __init__(self, *, ambient: bool = False) -> None:
+    def __init__(
+        self, *, ambient: bool = False, read_only: bool = False, writer: SubjectRef | None = None
+    ) -> None:
         self.ambient = ambient
+        self.read_only = read_only
+        self.writer = writer
         # The last row written: its actor, its evaluator scope, and while its
         # transaction is open, the connection and the commit hook that confirm it.
         self._mark: (
@@ -133,6 +140,11 @@ class _BypassEntry:
             ]
             | None
         ) = None
+
+    def require_writable(self) -> None:
+        """The read-only restriction follows the same clones as the write-scope audit."""
+        if self.read_only:
+            raise TypeError("scoped_for_write() is read-only. Write through the original queryset.")
 
     def audit(self, reason: str, *, actor: SubjectRef | None = None) -> None:
         """Write the bypass row unless this actor already has one in this evaluator scope.
@@ -148,7 +160,7 @@ class _BypassEntry:
         if not audit_enabled():
             return
 
-        actor = actor if actor is not None else _current_actor()
+        actor = self.writer or actor or _current_actor()
         evaluator = current_evaluator()
         connection = transaction.get_connection(router.db_for_write(PermissionAuditEvent))
         mark = self._mark
@@ -177,11 +189,9 @@ class _BypassEntry:
             return
         scope = weakref.ref(evaluator) if evaluator is not None else None
         if connection.in_atomic_block:
+            from .audit import AuditConfirmation
 
-            def confirm() -> None:
-                if self._mark is not None and self._mark[3] is confirm:
-                    self._mark = (actor, scope, None, None)
-
+            confirm = AuditConfirmation(self)
             connection.on_commit(confirm)
             self._mark = (actor, scope, connection, confirm)
         else:
@@ -191,10 +201,10 @@ class _BypassEntry:
             self._mark = (actor, scope, None, None) if connection.autocommit else None
 
 
-def _emit_bypass(reason: str) -> None:
+def _emit_bypass(reason: str, *, actor: SubjectRef | None = None) -> None:
     from .audit import emit_bypass
 
-    emit_bypass(reason, actor=_current_actor())
+    emit_bypass(reason, actor=actor or _current_actor())
 
 
 def _emit_embedded(entry: _BypassEntry, reason: str) -> None:
@@ -204,7 +214,7 @@ def _emit_embedded(entry: _BypassEntry, reason: str) -> None:
     active, if any.
     """
     if not (entry.ambient and _is_sudo_ambient()):
-        _emit_bypass(reason)
+        _emit_bypass(reason, actor=entry.writer)
 
 
 def _emit_executed_bypasses(reasons: dict[tuple[_BypassEntry, str], None]) -> None:
@@ -1221,6 +1231,7 @@ class RebacQuerySet(models.QuerySet[_M]):
     def raw(
         self, raw_query: Any, params: Any = (), translations: Any = None, using: Any = None
     ) -> Any:
+        self._rebac_bypass_entry.require_writable()
         _, bypass = self.effective_actor(strict=True)
         self._audit_bypass_once()
         if not bypass:
@@ -1411,6 +1422,30 @@ class RebacQuerySet(models.QuerySet[_M]):
         clone._reset_scope()
         return clone.scoped()
 
+    def scoped_for_write(self, *, reason: str) -> Self:
+        """Read the writer's selected rows without redaction, for history and keys.
+
+        The original queryset still owns the write and all its gates.
+        """
+        require_sudo_allowed(reason, allow_when_disabled=True, required=True)
+        writer = self._clone()
+        writer._for_write = True
+        actor, bypass = writer.effective_actor(strict=True)
+        # Repeating the verb on a snapshot must keep its writer. A non-strict
+        # actorless fallback is never authority to read unredacted values.
+        actor = writer._rebac_bypass_entry.writer or actor
+        if bypass and (
+            not _enforcing() or (actor is None and (writer.is_sudo() or _is_sudo_ambient()))
+        ):
+            rows = writer._system_capture(reason=reason)
+            rows._rebac_eager_scope = True
+            cast(Any, rows)._db = rows.db
+        else:
+            rows = writer._rows_in_scope(writer._writing_actor(actor), reason=reason)
+        rows._rebac_internal_bypass = False
+        rows._rebac_bypass_entry = _BypassEntry(read_only=True, writer=actor)
+        return rows
+
     def _reset_scope(self) -> None:
         # QuerySet.query's public setter switches values_list() to ValuesIterable
         # when values_select is populated. This is an internal SQL replacement;
@@ -1485,6 +1520,10 @@ class RebacQuerySet(models.QuerySet[_M]):
 
     def is_sudo(self) -> bool:
         return self._rebac_sudo_reason is not None
+
+    def sudo_reason(self) -> str | None:
+        """Return this queryset's own bypass reason, if pinned."""
+        return self._rebac_sudo_reason
 
     # ----- Relation loading -----
 
@@ -1605,7 +1644,11 @@ class RebacQuerySet(models.QuerySet[_M]):
             return query
         scoped = _without_query_scope(query)
         cast(Any, scoped)._rebac_scope_for = decided
-        if not bypass:
+        # A change of action, alias or boolean operands discarded the eager
+        # predicate. The field bypass must never widen the writer's row scope.
+        if bypass and self._rebac_bypass_entry.writer is not None and _enforcing():
+            self._scope_query(scoped, self._rebac_bypass_entry.writer, using=using)
+        elif not bypass:
             if executing:
                 # This query is run as it stands: its scope may refer to its own rows.
                 with rowscope.executing(scoped):
@@ -2466,6 +2509,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         or ``Model.objects.with_actor(actor).insert(obj)``. This public verb is
         unrelated to Django's private bulk ``QuerySet._insert``.
         """
+        self._rebac_bypass_entry.require_writable()
         if type(obj) is not self.model:
             raise TypeError(
                 f"{self.model.__name__}.insert() accepts only exact "
@@ -2500,6 +2544,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         """
         from .audit import audit_denials
 
+        self._rebac_bypass_entry.require_writable()
         with audit_denials():
             return super().get_or_create(defaults, **kwargs)
 
@@ -2514,6 +2559,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         """Django's, owning the denial audit of the save it makes (see ``get_or_create``)."""
         from .audit import audit_denials
 
+        self._rebac_bypass_entry.require_writable()
         with audit_denials():
             return super().update_or_create(defaults, create_defaults, **kwargs)
 
@@ -2531,6 +2577,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         from .audit import audit_denials
         from .watch import model_write
 
+        self._rebac_bypass_entry.require_writable()
         self._for_write = True
         with audit_denials(), model_write(model=self.model, using=self.db):
             return self._rebac_bulk_create(
@@ -2632,6 +2679,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         from .signals import _gate_backed_update
         from .watch import by_key, gate_policy, model_write, refuse_moving_edges, statement_keys
 
+        self._rebac_bypass_entry.require_writable()
         if self.query.combinator or self.query.is_sliced:
             # Django refuses these before it reads a row.
             return super().update(**kwargs)
@@ -2686,6 +2734,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         from .audit import audit_denials
         from .watch import model_write
 
+        self._rebac_bypass_entry.require_writable()
         self._for_write = True
         # Django dispatches batches through update(); this outer owner keeps
         # all batches in one transaction.
@@ -2734,6 +2783,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         from .audit import audit_denials
         from .watch import by_key, model_write, statement_keys
 
+        self._rebac_bypass_entry.require_writable()
         if (
             self.query.combinator
             or self.query.is_sliced
@@ -2924,7 +2974,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                     resource=ObjectRef(rebac_type, min(denied)),
                 )
 
-    def _rows_in_scope(self, actor: SubjectRef, *, reason: str) -> RebacQuerySet[_M]:
+    def _rows_in_scope(self, actor: SubjectRef, *, reason: str) -> Self:
         """The statement's rows the queryset's scope admits for ``actor``, read
         without the actor's other checks.
 
@@ -3024,9 +3074,13 @@ class RebacManager[M: models.Model](_RebacManagerBase[M]):  # pyright: ignore[re
 
         def system_context(self, *, reason: str) -> RebacQuerySet[M]: ...
 
+        def sudo_reason(self) -> str | None: ...
+
         def scoped(self) -> RebacQuerySet[M]: ...
 
         def scoped_for_aggregate(self) -> RebacQuerySet[M]: ...
+
+        def scoped_for_write(self, *, reason: str) -> RebacQuerySet[M]: ...
 
         def actor(self) -> SubjectRef | None: ...
 

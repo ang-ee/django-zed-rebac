@@ -360,7 +360,7 @@ def _rebac_stores(
 
     Candidates are the checked databases (Django supplies every connection when
     none is named), else the models' read/write routes. A table is present where
-    the app-level migration rule allows it, as RunPython and 0014 require without
+    the app-level migration rule allows it, as RunPython migrations require without
     model hints, or where the model routes even if migrations run elsewhere.
     """
     from django.db import router
@@ -922,14 +922,12 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
 
     from ._identity_collation import binary_collation, padding_by_collation
     from .models import RebacResource, Relationship, RelationshipRegistry
-    from .models.relationship import WIRE_IDENTITY_FIELDS
+    from .models.relationship import WIRE_VALUE_FIELDS
 
     if app_settings.REBAC_BACKEND != "local":
         return []  # E001 owns invalid backend selection.
     owned = {
-        model: tuple(
-            field for field in model._meta.local_fields if field.name in WIRE_IDENTITY_FIELDS
-        )
+        model: tuple(field for field in model._meta.local_fields if field.name in WIRE_VALUE_FIELDS)
         for model in (Relationship, RelationshipRegistry, RebacResource)
     }
     issues: list[checks.CheckMessage] = []
@@ -940,15 +938,19 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
         models_here = {model: fields for model, fields in owned.items() if model in present_models}
         verification = f"Verify with manage.py check --database {alias}."
         try:
-            if (
-                migratable
-                and ("rebac", "0014_mysql_identity_collations")
-                not in MigrationRecorder(connection).applied_migrations()
-            ):
-                logging.getLogger("rebac.checks").debug(
-                    "%s: E025 deferred until REBAC migration 0014 is applied", alias
-                )
-                continue
+            if migratable:
+                applied = MigrationRecorder(connection).applied_migrations()
+                if ("rebac", "0014_mysql_identity_collations") not in applied:
+                    logging.getLogger("rebac.checks").debug(
+                        "%s: E025 deferred until REBAC migration 0014 is applied", alias
+                    )
+                    continue
+                if ("rebac", "0015_mysql_caveat_name_collations") not in applied:
+                    # Keep checking the six existing components during upgrades.
+                    models_here = {
+                        model: tuple(field for field in fields if field.name != "caveat_name")
+                        for model, fields in models_here.items()
+                    }
             tables = connection.introspection.table_names()
             present = {
                 model: fields
@@ -1008,8 +1010,15 @@ def check_identity_collations(app_configs: Any = None, **kwargs: Any) -> list[ch
                         for field in bad_fields
                     )
                     statements.append(f"ALTER TABLE {qn(model._meta.db_table)} {clauses};")
+            migration = (
+                "0015"
+                if any(
+                    field.name == "caveat_name" for fields in failing.values() for field in fields
+                )
+                else "0014"
+            )
             hint = (
-                "0014 is already recorded; restore the columns: "
+                f"{migration} is already recorded; restore the columns: "
                 if migratable
                 else "Migrations cannot reach this alias; apply where its schema is managed: "
             )

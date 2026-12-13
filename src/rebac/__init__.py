@@ -32,6 +32,7 @@ from .actors import (
     bearer_token,
     chain_resolvers,
     current_actor,
+    current_sudo_reason,
     grant_subject_ref,
     is_anonymous_actor,
     is_sudo,
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
     from .relationships import (
         delete_relationship,
         delete_relationships,
+        relationship_rows,
         resolve_subjects,
         write_relationships,
     )
@@ -125,6 +127,7 @@ _LAZY = {
     "GenericTarget": ("rebac.field_backing", "GenericTarget"),
     "rebac_resource": ("rebac.decorators", "rebac_resource"),
     "write_relationships": ("rebac.relationships", "write_relationships"),
+    "relationship_rows": ("rebac.relationships", "relationship_rows"),
     "schema_changes": ("rebac.models.schema_write", "schema_changes"),
     "schema_operation": ("rebac.schema.cache", "schema_operation"),
     "delete_relationship": ("rebac.relationships", "delete_relationship"),
@@ -196,6 +199,7 @@ __all__ = [
     # actors
     "ActorLike",
     "current_actor",
+    "current_sudo_reason",
     "is_sudo",
     "set_current_actor",
     "actor_context",
@@ -235,6 +239,7 @@ __all__ = [
     "by_key",
     "KEY_CHUNK",
     "write_relationships",
+    "relationship_rows",
     "delete_relationship",
     "delete_relationships",
     "resolve_subjects",

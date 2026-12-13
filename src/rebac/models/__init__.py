@@ -18,9 +18,12 @@ from .provenance import PackageManagedRecord
 from .relationship import (
     Relationship,
     RelationshipManager,
+    RelationshipQuerySet,
     RelationshipRegistry,
     RelationshipRegistryManager,
+    RelationshipRegistryQuerySet,
     active_relationship_model,
+    relationship_layout,
 )
 from .resource import RebacResource
 from .schema import (
@@ -33,6 +36,9 @@ from .schema import (
 RelationshipRow = Relationship | RelationshipRegistry
 """A row of whichever relationship storage model is active."""
 
+RelationshipRows = RelationshipQuerySet | RelationshipRegistryQuerySet
+"""A queryset of whichever relationship storage model is active."""
+
 __all__ = [
     "PackageManagedRecord",
     "PermissionAuditEvent",
@@ -42,10 +48,12 @@ __all__ = [
     "RelationshipRegistry",
     "RelationshipRegistryManager",
     "RelationshipRow",
+    "RelationshipRows",
     "SchemaCaveat",
     "SchemaDefinition",
     "SchemaOverride",
     "SchemaPermission",
     "SchemaRelation",
     "active_relationship_model",
+    "relationship_layout",
 ]

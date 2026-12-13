@@ -1,5 +1,6 @@
 """Opt-in bypass rows change audit volume, never bypass authority."""
 
+import pickle
 from contextlib import contextmanager
 from threading import current_thread, main_thread
 
@@ -27,6 +28,7 @@ from rebac import (
     asudo,
     asystem_context,
     current_actor,
+    current_sudo_reason,
     delete_relationship,
     evaluator_scope,
     is_sudo,
@@ -35,6 +37,7 @@ from rebac import (
     to_subject_ref,
     write_relationships,
 )
+from rebac.audit import AuditConfirmation
 from rebac.models import PermissionAuditEvent
 from spec.app.models import Doc
 from spec.databases import close_worker_connections
@@ -258,6 +261,37 @@ def test_bypass_row_is_retried_after_rollback(enabled):
         assert_rows(enabled)
 
 
+@pytest.mark.contract(
+    "AUDIT.confirmation", "AUDIT.rollback-rewrites", "AUDIT.queryset-bypass-entry"
+)
+def test_commit_callback_identifies_only_bypass_confirmations():
+    with world(), override_settings(REBAC_AUDIT_BYPASSES=True), actor_context(ORIGIN):
+        rows = Doc.objects.sudo(reason="probe")
+        committed = []
+        with transaction.atomic():
+            transaction.on_commit(lambda: committed.append(True))
+            with transaction.atomic():
+                assert rows.count() == 2
+                assert isinstance(connection.run_on_commit[-1][1], AuditConfirmation)
+                transaction.set_rollback(True)
+            assert not bypass_rows("probe").exists()
+            assert not any(
+                isinstance(hook, AuditConfirmation) for _, hook, _ in connection.run_on_commit
+            )
+            assert rows.count() == 2
+            confirmations = [
+                hook
+                for _, hook, _ in connection.run_on_commit
+                if isinstance(hook, AuditConfirmation)
+            ]
+            assert len(confirmations) == 1 and callable(confirmations[0])
+            assert rows.filter(pk=1).exists()
+            assert_rows(True)
+        assert committed == [True]
+        assert rows.count() == 2
+        assert_rows(True)
+
+
 @pytest.mark.contract("AUDIT.bypass-setting", "AUDIT.bypass-no-statements")
 def test_default_off_and_statement_counts(record_property):
     assert app_settings.REBAC_AUDIT_BYPASSES is False
@@ -295,6 +329,35 @@ def test_malformed_setting_reads_on_and_reports_e028(malformed):
         with sudo(reason="probe"):
             assert is_sudo()
         assert_rows(True)
+
+
+@pytest.mark.contract("SURF.sudo-reason", "AUDIT.block-bypass")
+@pytest.mark.parametrize("entry", ["sudo", "system_context"])
+def test_pinned_and_ambient_reasons_are_independent(entry):
+    with override_settings(REBAC_AUDIT_BYPASSES=True):
+        rows = getattr(Doc.objects, entry)(reason="queryset")
+        instance = Doc(pk=1).sudo(reason="instance")
+        assert current_sudo_reason() is None
+        assert rows.sudo_reason() == "queryset" and instance.sudo_reason() == "instance"
+        with system_context(reason="outer"):
+            assert current_sudo_reason() == "outer"
+            with sudo(reason="inner"):
+                assert current_sudo_reason() == "inner"
+                assert rows.filter(pk=1).sudo_reason() == "queryset"
+                assert instance.sudo_reason() == "instance"
+                assert Doc.objects.all().sudo_reason() is None
+                assert Doc().sudo_reason() is None
+                assert rows.with_actor(DECIDED).sudo_reason() is None
+                assert pickle.loads(pickle.dumps(rows)).sudo_reason() is None
+                assert pickle.loads(pickle.dumps(instance)).sudo_reason() is None
+            assert current_sudo_reason() == "outer"
+        assert current_sudo_reason() is None
+        assert rows.sudo_reason() == "queryset" and instance.sudo_reason() == "instance"
+        assert instance.unsudo().sudo_reason() is None
+        assert list(bypass_rows().order_by("pk").values_list("reason", flat=True)) == [
+            "outer",
+            "inner",
+        ]
 
 
 @pytest.mark.contract("AUDIT.bypass-setting", "ENF.allow-sudo-false", "ENF.sudo-reason-required")

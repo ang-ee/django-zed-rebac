@@ -1507,6 +1507,10 @@ class RebacMixin(RebacTrackedMixin):
     def is_sudo(self) -> bool:
         return self._rebac_sudo_reason is not None
 
+    def sudo_reason(self) -> str | None:
+        """Return this instance's own bypass reason, if pinned."""
+        return self._rebac_sudo_reason
+
     def actor(self) -> SubjectRef | None:
         """Return the pinned actor on this instance, or ``None``."""
         return self._rebac_actor

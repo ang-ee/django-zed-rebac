@@ -16,6 +16,26 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   `Relation` and `Permission`, along with `permission_sources`,
   `relation_dependencies`, `permissions_reaching_relation` and
   `permission_object_sources`. Permission expressions remain opaque.
+- `queryset.scoped_for_write(reason=...)` gives a read-only, unredacted
+  view of the rows a write selects for its gates. Missing authority raises
+  in both strict modes. A bypass audit row records the writer only when
+  `REBAC_AUDIT_ENABLED` and `REBAC_AUDIT_BYPASSES` are both on.
+- `rebac.audit.AuditConfirmation` identifies the bypass audit's commit
+  callback for consumers observing Django transaction hooks.
+- Querysets and mixin instances expose their own pinned `sudo_reason()`.
+  Import `current_sudo_reason` from `rebac` for the ambient block's reason.
+- `rebac.relationship_rows()` yields ordered, lockable querysets for exact
+  tuple keys on either layout. `as_tuple()` includes stored context and
+  expiration. `rebac.models` publishes `RelationshipRow`, `RelationshipRows`,
+  `relationship_layout()` and `active_relationship_model()`.
+
+### Upgrade
+
+- Migration 0015 applies NO PAD binary comparisons to `caveat_name` in
+  both MySQL relationship tables. Plan for table copies and blocked writes.
+  Run `manage.py migrate rebac` and verify with
+  `manage.py check --database <alias>`. `rebac.E025` now checks these columns after migration. Other
+  database vendors require no schema change.
 
 ### Fixed
 

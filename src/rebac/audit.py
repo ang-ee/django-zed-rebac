@@ -60,6 +60,22 @@ from .types import ObjectRef, SubjectRef
 if TYPE_CHECKING:
     from django.db.backends.base.base import BaseDatabaseWrapper
 
+    from .managers import _BypassEntry
+
+
+class AuditConfirmation:
+    """Django commit callback confirming one pending bypass audit row."""
+
+    __slots__ = ("_entry",)
+
+    def __init__(self, entry: _BypassEntry) -> None:
+        self._entry = entry
+
+    def __call__(self) -> None:
+        mark = self._entry._mark
+        if mark is not None and mark[3] is self:
+            self._entry._mark = (mark[0], mark[1], None, None)
+
 
 class SaveCheck:
     """A running ``check_save``: the instance it checks, the denial its own

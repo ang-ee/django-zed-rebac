@@ -664,6 +664,8 @@ Your Django project
 from rebac import (
     # Mixin and managers
     RebacMixin, RebacTrackedMixin, RebacManager, RebacQuerySet,
+    # RebacQuerySet and RebacManager expose scoped_for_write(reason=...) for stored snapshots.
+    # RebacMixin, RebacQuerySet and RebacManager expose sudo_reason() for their own pin.
     TrackedManager, TrackedQuerySet,    # unscoped; own gated writes; the base for a declared base manager
 
     share_id_sets,                     # opt a plain SELECT root into shared permission CTEs
@@ -686,6 +688,7 @@ from rebac import (
     # Actor types & resolution
     ActorLike,                          # SubjectRef | User | Group | AnonymousUser | <@rebac_subject-registered>
     current_actor, is_sudo, set_current_actor,
+    current_sudo_reason,                # reason of the innermost ambient bypass, or None
     actor_context,                      # context-manager form, mirrors sudo()
     sudo,                               # request-path bypass; gated by REBAC_ALLOW_SUDO
     system_context,                     # framework-job bypass; NOT gated by REBAC_ALLOW_SUDO
@@ -697,6 +700,7 @@ from rebac import (
 
     # Convenience helpers
     write_relationships, delete_relationships, delete_relationship, backend,
+    relationship_rows,                  # yield lockable batches for exact tuple keys
     permission_expression, SubjectIdentity,  # lazy explicit-actor Boolean Django projection
     row_alias,                          # database for a read or write question about a row
     statement_keys,                     # primary keys selected for a queryset write, in key order
@@ -755,6 +759,10 @@ from rebac import (
 
 from rebac.field_visibility import omitted_fields, redacted_fields        # fields redacted on a loaded instance
 from rebac.relation_loading import relation_actor    # observe a queryset's related reader, not permission
+from rebac.audit import AuditConfirmation           # callable confirming a committed bypass audit
+from rebac.models import RelationshipRow, RelationshipRows  # one row (as_tuple) and its queryset
+from rebac.models import active_relationship_model   # the selected Django model
+from rebac.models import relationship_layout         # "denormalized" or "registry"
 # Relationship.objects.referencing(identities) and RelationshipRegistry.objects.referencing(...):
 # the stored tuples naming any of the identities, at either end (0.29+)
 
@@ -783,6 +791,14 @@ from rebac.testing import install_schema, assert_decisions   # test helpers: a c
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
 `sudo()` or `system_context()` is active; it does not account for pinned actor
 precedence on a queryset or instance.
+
+`current_sudo_reason()` returns the innermost block's reason, or `None` outside
+a block. Leaving a nested block restores the previous reason. On a queryset
+or mixin instance, `sudo_reason()` returns only its own pinned reason, or
+`None`. Neither accessor resolves authority or emits an audit row. Use
+`effective_actor()` to decide whether the writer bypasses. An explicit actor
+can outrank an ambient bypass. Rebinding with `with_actor()`, instance
+`unsudo()` and pickling clear the local reason.
 
 `NoActorError` is the base of every error raised because no actor is in force,
 so that a caller catches one type whichever surface reports it. It is never
@@ -1109,6 +1125,44 @@ Both tables ship in migration `0002_rebac_resource.py` so an operator can
 flip the setting without further schema changes. `rebac.models.active_relationship_model()`
 returns whichever is active; engine code (`LocalBackend`, `rebac.relationships`,
 `rebac.roles`) routes every read/write through that helper.
+
+`rebac.models.relationship_layout()` returns `"denormalized"` or `"registry"`
+for the same choice. A model with foreign keys to both layouts can select
+the appropriate one without comparing model classes.
+
+`rebac.relationship_rows(tuples, *, using=None)` yields one lockable queryset
+per batch of distinct `RelationshipTuple.canonical_key()` values. Import
+`RelationshipRows` from `rebac.models` for the queryset type and
+`RelationshipRow` for a single model instance. Each batch selects only the
+requested keys. It matches the wire strings exactly, including an empty subject
+relation and an empty caveat name. A noncanonical spelling such as `01`
+does not match `1`. Missing keys contribute no rows and empty input reads
+nothing. The wildcard rules of `RelationshipFilter` apply only to filters.
+The storage identity excludes the caveat, so a TOUCH that changes the
+caveat replaces the old match. Context and expiration are stored metadata
+and do not participate in the lookup. Each row's `as_tuple()` returns the
+stored `RelationshipTuple`, including context (empty when absent) and
+expiration. Even expired rows are visible to this bookkeeping read.
+
+The lookup orders the input by the write owner's binary wire identity
+and uses its snapshot limit of at most 200 tuples per batch. The selected
+database's parameter limit can reduce that size. Empty input yields no
+batches. Advancing the iterator selects candidate keys on `using` or the
+read router's alias. Each queryset rechecks the exact wire values, including
+`caveat_name`, when it runs. For locking, supply the write alias and consume
+the batches in order inside its transaction, keeping their ordering intact.
+
+```python
+with transaction.atomic(using=alias):
+    for rows in relationship_rows(grants, using=alias):
+        for row in rows.select_for_update():
+            record(row.as_tuple())
+```
+
+A bare `select_for_update()` locks only relationship rows. The query reads
+registry endpoints without joining them into the lock and uses `of=("self",)`
+where supported. PostgreSQL acquires locks in the same binary order as
+`write_relationships()`. The InnoDB retry rule in [Writes](#writes) applies.
 
 The wire shape — `RelationshipTuple` and the string kwargs to the active
 manager — is invariant across modes. `RelationshipRegistry.objects.create(
@@ -1560,7 +1614,7 @@ Every row records the actor the action was decided for and the ambient origin,
 including subject relations. An absent actor or origin is stored as empty strings;
 older rows have empty origin fields because their origin cannot be recovered.
 Audit writes use the `PermissionAuditEvent` write router. `using=` names the owning transaction, and must equal that router alias: otherwise the emitter raises `ImproperlyConfigured` before writing. Transactional relationship, cleanup and policy audits require co-location with their owner; `rebac.E030` reports incompatible routing or migration exclusion. Migration routing is checked at startup, never during an audit emit. Each batch resolves its audit alias once and uses bounded bulk inserts. Relationship snapshots lock only the relationship rows, not joined registry identities. This is not a cross-database transaction protocol.
-**Identity collations.** Wire type, id and relation spellings are sensitive to
+**Identity collations.** Wire type, id, relation and caveat name spellings are sensitive to
 case, accents and trailing spaces in both layouts: `CaseX`, `casex` and
 `CaseX ` identify different resources and subjects. Migration 0014 changes the
 six wire identity columns on `Relationship`, `relation` and
@@ -1574,6 +1628,12 @@ see the [0.42.3 upgrade instructions](../CHANGELOG.md#0423--2026-12-08) for the
 three statements, maintenance planning and applying them with an online
 schema-change tool.
 
+Migration 0015 applies the same collation to `caveat_name` on each
+relationship table through Django's schema editor. This makes the seventh
+lookup component exact, including case, accents and trailing spaces, while
+the six-column storage identity stays unchanged. Plan for two more table
+copies on MySQL. Other vendors and the portable model state are unchanged.
+
 `rebac.E025` checks actual column collations, even without a stored policy.
 It reads each distinct collation's character set from
 `information_schema.COLLATIONS`, then asks the server whether `'a'` equals
@@ -1583,10 +1643,11 @@ used on MySQL and MariaDB: inequality means NO PAD. Only NO PAD binary
 collations pass. MariaDB remains untested. Requested database aliases are checked
 only for models routed there for reads/writes or whose rebac app can migrate
 there. With no explicit aliases, the check selects the routed read/write
-aliases. Both E025 and 0014 use `router.allow_migrate(alias, "rebac")`, without
-model hints. On a migratable alias E025 defers while 0014 is pending, so plain
+aliases. E025 and migrations 0014 and 0015 use `router.allow_migrate(alias, "rebac")`, without
+model hints. On a migratable alias E025 defers each check until the migration
+that owns its column is applied, so plain
 `manage.py migrate rebac --database <alias>` runs with startup checks enabled.
-Missing tables await their initial migration. Once 0014 is recorded, or on an
+Missing tables await their initial migration. After the relevant migration, or on an
 alias migrations cannot reach, unsafe columns produce E025 with exact repair
 statements to apply where the schema is managed: one ALTER per affected table,
 covering only its unsafe identity columns. Inspection must finish before any
@@ -1693,10 +1754,13 @@ rows, for example
 `PermissionAuditEvent.objects.filter(kind="sudo.bypass", occurred_at__lt=cutoff).delete()`.
 
 With `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`, queryset bypasses are audited at the first evaluation or write of any
-queryset derived from the `sudo()` or `system_context()` call, once per actor
+queryset derived from the `sudo()`, `system_context()` or `scoped_for_write()` call, once per actor
 and evaluator scope; instance bypasses at the first validation, check or write
 under the same actor and evaluator-scope rule. Block bypasses emit at entry,
-once per bypass.
+once per bypass. A transactional bypass audit registers a callable
+`rebac.audit.AuditConfirmation` with Django's `on_commit()`. Consumers
+can identify this callback with `isinstance()`. It only confirms that the
+existing audit row committed. Rollback discards it with the row.
 A bypass queryset embedded in an expression (`Exists`, `Subquery`, a
 `pk__in=` lookup) is audited once per entry and reason when its enclosing
 statement executes. Building the expression runs no query and writes no row,
@@ -1932,7 +1996,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E021` | Error | The schema declares a caveat but `cel-python` (the `caveats` extra) is not installed, so caveat bodies cannot be validated or evaluated. |
 | `rebac.E023` | Error | A `RebacMixin` / `RebacTrackedMixin` model's declared base manager returns a queryset that is not a `TrackedQuerySet`, or one that filters rows. The library reads a model's rows and owns its gated writes through the base manager. (`E020` and `E022` are reserved by proposals 0011 and 0013.) |
 | `rebac.E024` | Error | A `RebacMixin` model's default manager returns a queryset that is not a `RebacQuerySet`. Django's admin, model forms, related managers and `validate_unique()` read rows through `_default_manager`; a plain manager there leaves those reads unscoped with no `MissingActorError`. Override `objects` only with a `RebacManager` subclass. |
-| `rebac.E025` | Error | MySQL wire identity columns in the owned relationship and resource tables lack NO PAD binary collations, or could not be checked. Defers while 0014 is pending on a migratable alias; otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
+| `rebac.E025` | Error | MySQL wire identity or caveat name columns lack NO PAD binary collations, or could not be checked. Defers the affected checks while 0014 or 0015 is pending on a migratable alias. Otherwise gives exact repair statements. Verify with `check --database <alias>`; see [Identity collations](#writes). |
 | `rebac.E028` | Error | A setting's value is not one the setting accepts ([Settings catalog](#settings-catalog)): the message names the setting, the value's type and what it is read as, and the hint what to write. A boolean is read closed meanwhile, and any other setting raises `ImproperlyConfigured` where it is read. The storage layout and the tracked models are reported by `E006` and `E018`, the backend, the field read mode and the Zookie transport by `E001`, `E008` and `E007`. (`E026` and `E027` are reserved.) |
 | `rebac.E029` | Error | Invalid installed sources or a refused stored schema. Stored refusals and built-in relation collisions produce an error with a repair hint; existing built-in collisions remain loadable at runtime in 0.42.4. `rebac sync` and `migrate-storage` defer stored E029 for repair; unrelated errors still block them. |
 | `rebac.E030` | Error | With `REBAC_AUDIT_ENABLED = True`, transactional audit owners and `PermissionAuditEvent` have different write aliases, or the audit model cannot migrate on the owner alias. Co-locate these writes. Runs in ordinary `check` and `runserver`, without database tags. |
@@ -4452,6 +4516,8 @@ class RebacManager:
 
     def sudo(self, *, reason: str) -> RebacQuerySet: ...                # gated by REBAC_ALLOW_SUDO
     def system_context(self, *, reason: str) -> RebacQuerySet: ...      # framework-job bypass, NOT gated
+    def scoped_for_write(self, *, reason: str) -> RebacQuerySet: ...
+    def sudo_reason(self) -> str | None: ...
     def actor(self) -> SubjectRef | None: ...                           # introspection
     def effective_actor(self, *, strict: bool = False) -> tuple[SubjectRef | None, bool]: ...
 
@@ -4467,6 +4533,8 @@ class RebacQuerySet:
     def rebac_prefetch_related(self, *lookups) -> Self: ...            # prefetch_related + scoped targets
     def sudo(self, *, reason: str) -> Self: ...                         # gated by REBAC_ALLOW_SUDO
     def system_context(self, *, reason: str) -> Self: ...               # framework-job bypass, NOT gated
+    def scoped_for_write(self, *, reason: str) -> Self: ...
+    def sudo_reason(self) -> str | None: ...
     def effective_actor(self, *, strict: bool = False) -> tuple[SubjectRef | None, bool]: ...
 
     def insert(self, obj): ...                                       # persist a prepared instance
@@ -4650,9 +4718,33 @@ the other read.
 - `instance.unsudo()` — clears only a per-instance sudo pin and returns the instance. It does not bind an actor; use `with_actor(actor)` when the intent is to leave sudo under a concrete subject.
 - `system_context(reason=...)` — same bypass semantics as `sudo()` (same block-scoped audit kind, same reason requirement, same non-propagation through traversal), but intended for framework-owned jobs running outside a request: migrations, fixture seeders, asset loaders, scheduled maintenance. **Not gated by `REBAC_ALLOW_SUDO`** — a tenant who has disabled request-path sudo still needs to run migrations. Choose `sudo()` for request-path elevation (admin views, override layer); choose `system_context()` for framework jobs.
 
+**Write row scope.** `queryset.scoped_for_write(reason=...)` selects the
+same rows that `update()` and `delete()` select for their gates. It pins
+the resolved writer, the queryset's action and the write database for
+this read, preserving filters. It exposes unredacted stored values for
+history and key selection. `filter()`, `values()` and `select_for_update()`
+retain that scope. Use `statement_keys()` on this queryset inside the
+write transaction. Row selection grants no permission to mutate a row.
+Keep the write on the original queryset so its action and field gates run.
+
+The reason must be nonblank even when ordinary sudo reasons are optional.
+With enforcement active, missing authority raises `MissingActorError` in
+both strict modes. An effective queryset or ambient `sudo()` or
+`system_context()` retains its unscoped row selection. A pinned actor still
+wins over an ambient bypass. The read-only clone gets the supplied reason
+and an independent audit entry. The original writer retains its own pins.
+An unenforced deployment retains its ordinary unrestricted selection.
+
+The clone refuses mutations and `raw()` with `TypeError`. Its rows carry no
+instance sudo pin. Binding a new actor or bypass explicitly replaces this
+scope. Pickling drops the scope and cached results. A bypass audit row
+is written only when `REBAC_AUDIT_ENABLED` and `REBAC_AUDIT_BYPASSES`
+are both on. It records the resolved writer even without an ambient actor,
+and the ambient origin at use. The private engine captures stay unaudited.
+
 **Bypass audit granularity (with `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`).** A block-scoped `sudo()` or `system_context()`
 emits one `KIND_SUDO_BYPASS` row at each entry. An explicit queryset bypass
-is an entry: the querysets derived from one `sudo()` or `system_context()`
+is an entry: the querysets derived from one `sudo()`, `system_context()` or `scoped_for_write()`
 call (by `filter()`, `values()`, `get()`, `count()`, `update()`, `delete()`
 and every other clone) share it. It emits one row when the first of them takes
 effect (eager scope application, direct evaluation or write) for each actor
