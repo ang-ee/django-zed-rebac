@@ -1779,7 +1779,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_EVEN_EXCLUSION_FACTS` | `False` | `bool` | Experimental. Apply existing profile and reach facts at lower-bound occurrences under even policy exclusions, outside convergence calculations. See [Actor facts under even exclusions](#actor-facts-under-even-exclusions). |
 | `REBAC_CHECK_ROW_SCOPE` | `False` | `bool` | Experimental. An eligible concrete single check tries its model-row scope after the own witness, when inherited choices or known reach answers exist; a miss follows the ordinary point path. See [A check asks the row scope first](#a-check-asks-the-row-scope-first). |
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
-| `REBAC_ROW_SCOPE` | `False` | `bool \| "named"` | Experimental. The scope of a statement a queryset runs itself is written as conditions on each row instead of membership in the ids the actor holds. `"named"`: only where the queryset's own conditions bind its primary key or a foreign key to literal values. Needs PostgreSQL's JIT off. |
+| `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. [Proposal 0030](./proposals/0030-row-scope-through-keys.md) adds `"keys"` for live key lookups on eligible scopes. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
 | `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising. `True`: always, without the check. |
 | `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
@@ -1909,6 +1909,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.E031` | Error | On a selected alias, the configured relationship table is empty and the alternate holds rows. Pin the populated layout or copy with `--database <alias>`. The first relationship write also guards this condition. Deferred for pending rebac migrations, unavailable tables/databases, and the storage-copy command. |
 | `rebac.E032` | Error | Installed sources or the active schema declare `read__<field>` on a resource-bound model where the name resolves to an existing field without a column: forward or reverse many-to-many, reverse FK or one-to-one, GenericRelation or GenericForeignKey. Such declarations provide no field protection; gate concrete backing keys instead. Unresolved names remain ordinary permissions and produce no diagnostic. Concrete field names, attnames, `pk` and inherited fields remain accepted. |
 | `rebac.E033` | Error | An eligible native relation descriptor is missing or was replaced after model preparation: forward FK/ForeignObject, forward or reverse one-to-one with a resource-bound endpoint, or GenericForeignKey (whose target type is dynamic). Keep rebac's prepared descriptor; declare consumer descriptor subclasses before preparation. This check performs no queries. |
+| `rebac.E034` | Error (proposed) | Invalid `Meta.rebac_anchor` at this policy generation. Check the model's generic pointer, content-type and id columns, matching nullability, own-parent eligibility, cycles and agreement with each end's canonical model and stored identity domain. See [Anchors](./proposals/0030-row-scope-through-keys.md#anchors). |
 | `rebac.W001` | Warning | `rebac.backends.RebacBackend` not in `AUTHENTICATION_BACKENDS`. |
 | `rebac.W002` | Retired | Not reused. |
 | `rebac.W003` | Warning | An RBAC-bound relation exists where bare `select_related("rel")` / `prefetch_related("rel")` can be unsafe outside the REBAC helpers or Strawberry-Django optimizer. |
@@ -1927,6 +1928,7 @@ System checks (in `rebac/checks.py`):
 | `rebac.W022` | Warning | Both relationship tables hold rows on a selected, fully migrated alias; the configured table may be a stale or partial copy. Verify the authoritative layout, replace stale destination rows explicitly and clean the inactive table after cutover. |
 | `rebac.W023` | Warning | An identifier in installed sources or stored policy breaks a SpiceDB naming rule. Names accepted in 0.42.3 remain accepted locally; SpiceDB refuses the exported schema. Also reported by `rebac check`, `rebac sync --check` and `rebac build-zed`. Rename schema and stored relationship references explicitly before future refusal. |
 | `rebac.W024` | Warning | An arrow target is missing on some or all subject types of its source relation in composed installed sources or stored policy. One warning per relation/target lists affected permissions, deduplicated across both schemas. Applies to every relation kind; missing types contribute nothing as in SpiceDB. Targets may be relations or permissions. Silence one target with `SILENCED_SYSTEM_CHECKS = ["rebac.W024:namespace/type#relation->target"]`; the relation-only form silences every target through that relation. |
+| `rebac.W025` | Warning (proposed) | A model declares no anchor while a possible parent type declares one. The physical walk ends at this model. |
 | `rebac.W101` | Retired | Not reused. |
 
 `rebac.E026`, `rebac.E027` and `rebac.W012` to `rebac.W014` are not assigned in this release.
@@ -3554,15 +3556,25 @@ selects one live union arm under the equality guards above.
 | `REBAC_CHECK_ROW_SCOPE` | A concrete single check with inherited/reach advice first executes the existing model-row scope for its candidate | Own positive answers immediately; ineligible calls and no-advice cases retain the point path; every scope miss recovers through it |
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_EVALUATOR_SCOPE_REUSE` | The existing bounded evaluator caches also retain decisions about live-backed types and inside transactions; context-free `held`/`held_many` share the admission/field cache | No evaluator scope, expiring relations, any caveat in the schema, unusable policy generation, a connection awaiting rollback, reporting a database error or closed in a transaction; ordinary size bounds and explicit-freshness exclusions still apply |
-| `REBAC_ROW_SCOPE` | The scope becomes `EXISTS` conditions on the row: a grant row on its id, a parent row that satisfies the parent's conditions, a constant's fixed object (`rebac.rowscope`) | A recursion; a caveated or expiring relation; a backing the walk does not read; more than 24 subqueries; a queryset embedded in another, combined, counted or aggregated |
+| `REBAC_ROW_SCOPE` (`True`, `"always"`, `"named"`) | Correlated `EXISTS` conditions test grants on the row's id, a parent satisfying its own conditions or a constant's fixed object (`rebac.rowscope`). | Recursion, a caveated or expiring relation, a backing the walk does not read, more than 24 subqueries, or an embedded, combined, counted or aggregated queryset. |
+| `REBAC_ROW_SCOPE = "keys"` (proposed) | Root, candidate and embedded scopes use Django key lookups with live grants, memberships, constant witnesses and the policy fence. Verified generic anchors can shorten parent paths. | Projections, enumeration, writes and unstated purposes. Unsupported policy reach or operation keeps the compiler's statement and errors, except for the narrow [delegation rule](./proposals/0030-row-scope-through-keys.md#delegation). |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
 | `REBAC_DISPLAY_FIELDS` | A joined row is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
 | `REBAC_TRUSTED_IDS` | The id conversion is the cast alone (`rebac.codec`) | Text and UUID identities |
 
-- **The row scope needs PostgreSQL's JIT off.** A statement of correlated subqueries is estimated expensive and
+- **Live keys (proposed).** [Proposal 0030](./proposals/0030-row-scope-through-keys.md)
+  preserves the compiled scope's pinned choices. An earlier observation can
+  only omit a positive arm. Roots and candidates may refine the profile past
+  its bound and omit absent parent types under the [limits below](#known-limits).
+  Embedded uses keep the reference profile and require exact parent choices
+  because the caller may negate the scope. A proved-empty root sends nothing.
+  Elsewhere false stays local. Without a matching readiness record, new reads
+  use ordinary generic lookups. Indistinguishable routes with different actions keep the whole
+  permission compiled. Only dispatched scopes count as executions.
+- **Correlated row conditions need PostgreSQL's JIT off.** A statement of correlated subqueries is estimated expensive and
   the JIT compiles each one: a 40-subquery scope over three rows ran 6 s with `jit = on`. The library sets no
   database option.
-- **The row scope asks each row the caller's conditions select.** Where those select many rows and the actor
+- **The correlated form asks each row the caller's conditions select.** Where those select many rows and the actor
   holds few, the id set would have named the few: on 3.2 million rows of which the actor holds none, a page cost
   152 ms against 17 ms compiled. `"named"` confines it to queries that name their rows.
 - **No delivery across an edge of a recursion.** A child whose permission, or a permission its union opens on the
@@ -3583,6 +3595,8 @@ selects one live union arm under the equality guards above.
   it (`rebac.schema.ast.is_builtin_reference`, `member`, which the compiler resolves names through).
 - **`rebac.rowscope.explain(model, actor, action)`** says whether a permission is written as row conditions, with
   how many subqueries, and each obstacle by the relation it sits on.
+  In the proposed `"keys"` mode it predicts eligibility from the policy for
+  a fresh root or the supplied origin. Actual outcomes depend on the operation.
 - **`rebac.snapshot.read_snapshot()`** opens or joins one transaction for a unit of reading in which the library
   keeps decisions; a relationship write through the library inside it ends its standing. The isolation level is
   the application's to configure.
@@ -4161,6 +4175,19 @@ a stronger order uses a stronger transaction protocol of its own.
 
 #### Known limits
 
+- **Generic types on named rows.** If a candidate changes parent type after
+  `held` or `held_many` reads the batch's types, an omitted positive arm can
+  cost it a grant. The decision statement checks each retained arm live.
+- **Parent types in a column (proposed `"keys"`).** The same limit extends
+  to a unit's probe of a whole generic or anchor type column. Another
+  transaction's first insertion of a type after that probe can leave rows
+  out of root and candidate reads until the unit ends. No extra row qualifies.
+  A count, aggregate or `held` answer can be lower, and an ordered slice can
+  include a different row. Embedded reads, explicit consistency or Zookie
+  reads and reads inside writes keep all declared types unless a single
+  isolated snapshot covers both probe and use. Discard observations predating
+  that snapshot. Writes always stay compiled. See
+  [proposal 0030, Parent types present](./proposals/0030-row-scope-through-keys.md#parent-types-present).
 - **Empty-id stale reach denial (separate correction).** An unsaved-document check of
   `update = folder->edit`, where `folder#edit = (admin->member + editor)`, can miss an out-of-band
   administrator grant after a list pins admin reach no. The empty-id point misses the field arrow;
@@ -4365,6 +4392,14 @@ The headline feature. By inclusion, every model operation is gated against the e
 4. `delete` owner — root gate and a deletion ContextVar carrying the root actor/bypass for collector children; explicit-sender `pre_delete` gates those children only. Owners batch identity tuple cleanup.
 5. Queryset materialisation hooks (`_fetch_all()` and iterators) stamp the resolved actor onto every loaded instance. `from_db()` snapshots original field values for write checks.
 6. `Meta` extension — the metaclass captures `rebac_resource_type`, `rebac_id_attr`, `rebac_default_action`, `rebac_subject_relation` and `rebac_display_fields` (the `REBAC_META_OPTIONS` tuple), strips them before Django's `Options` sees them, and re-attaches them on `_meta`. `rebac_subject_relation` makes `to_subject_ref(instance)` emit the model's object reference as a subject set (`auth/group:<id>#member`); `rebac.E011` checks the relation exists. See [proposal 0006](./proposals/0006-model-subject-identity.md). `rebac_display_fields` names the fields a row shows to a reader of a row that refers to it; it is read only under `REBAC_DISPLAY_FIELDS` ([Switchable read mechanisms](#switchable-read-mechanisms)). A model with no `Meta` of its own takes the Django options (`ordering`, `indexes`, `constraints`, `permissions`, verbose names and the rest of Django's `DEFAULT_NAMES`) of the first base that has a `Meta`, as Django itself does. The `rebac_*` options are per model: they pass to a child only through a `Meta` the child writes (`class Meta(Parent.Meta)`), never to a child with no `Meta`.
+
+   [Proposal 0030](./proposals/0030-row-scope-through-keys.md#declaration-and-checks)
+   adds `rebac_anchor` to the same `Meta` handling. For a generic pointer
+   named `parent`, `{"parent": ("anchor_content_type", "anchor_object_id")}`
+   names two stored fields for its physical end. `{"parent": "parent"}`
+   reuses the pointer's fields when no possible parent declares an anchor.
+   Use Django field names. The application maintains these columns. The
+   library reads them for authorization only with verified readiness.
 
 ### Manager and queryset surface
 
@@ -5815,11 +5850,29 @@ individual rows. No data is repaired.
 `rebac explain` renders the effective permission expression after active
 `SchemaOverride` rows have been composed with the baseline.
 
-No command builds, rebuilds or verifies anything derived: `sync` writes the
-stored schema rows and publishes a policy revision, and permissions are
-evaluated from the application's rows when they are read. Raw SQL, data
-migrations over historical models, `loaddata` and bulk queryset writes need
-no command afterwards.
+No command builds a permission index. `sync` writes the stored schema rows
+and publishes a policy revision. Permissions are evaluated from the
+application's rows when they are read. Raw SQL, data migrations over historical
+models, `loaddata` and bulk queryset writes need no permission index refresh.
+
+[Proposal 0030](./proposals/0030-row-scope-through-keys.md) proposes two
+additional commands.
+
+- `python manage.py rebac sweep` compares live keys with the compiled control
+  on unchanged data, cold and warm, interleaving readers and modes. It compares
+  id multisets, distinct ids, independent counts and each API's own results,
+  reporting arms, dispatches and fallback reasons for every comparison.
+- `python manage.py rebac check-anchors` verifies the original pointer chains
+  independently of any rebuild. It reports drift, cycles, dangling targets,
+  bad pairs, null drift and undeclared parent types. `--rebuild` processes
+  resumable key batches, parents first. `--publish` requires clean verification
+  in that invocation. It records the declaration digest and policy revision
+  for that database. `--withdraw` removes the record. Both advance the policy
+  generation atomically, closing old kept and prepared statements. A differing
+  digest triggers withdrawal on `sync` or `migrate`. Manual schemas never use
+  anchors. **Withdraw before rolling back to a version that predates anchors.**
+  That version cannot invalidate readiness. See the
+  [rollback limit](./proposals/0030-row-scope-through-keys.md#verification-and-readiness).
 
 `grant` and `revoke` route `<namespace>/role` containers through `rebac.roles`
 and other containers through `rebac.memberships`. Both keep the helpers' ambient
@@ -6193,6 +6246,12 @@ registry shards for its larger example and volume counts):
 | PostgreSQL 16, server binding | 4 | denormalized | on | request | other (SQLite) |
 | PostgreSQL 16, client binding | 4 | registry | default | none | same (PostgreSQL) |
 | Python 3.14.10 SQLite 3.54 | 4 | denormalized | default | request | same; semantic modules only |
+
+**Proposed `keys` configuration** ([proposal 0030](./proposals/0030-row-scope-through-keys.md#how-it-is-accepted)).
+Set `REBAC_ROW_SCOPE = "keys"` with the other switches at their defaults.
+Exercise both layouts on pull requests (SQLite denormalized, PostgreSQL
+registry). Nightly also covers SQLite registry and PostgreSQL denormalized.
+Keep a compiled control with `REBAC_ROW_SCOPE = False` for comparison.
 
 Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
 a same-vendor second database, and registry with SQLite second. Both use the

@@ -6043,3 +6043,128 @@ priority = "P1"
 surfaces = ["sync", "schema_api"]
 oracle = "spicedb"
 dimensions = ["vendor", "layout"]
+
+# =====================================================================================
+# KEYS -- proposed live row scopes (proposal 0030)
+# =====================================================================================
+
+[KEYS.equal-rows]
+statement = "At rest, a scoped read with REBAC_ROW_SCOPE set to 'keys' returns the same rows, including multiplicities, as the compiled scope, cold and warm."
+source = "docs/proposals/0030-row-scope-through-keys.md § How it is accepted"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.origin]
+statement = "Only root, candidates and embedded scopes may be lowered. All other purposes and any caller stating none stay compiled. A stored origin can only be downgraded. The subquery flag only downgrades a root to embedded."
+source = "docs/proposals/0030-row-scope-through-keys.md § Which scopes are lowered"
+surfaces = ["queryset", "held", "check", "permission_expression", "field_visibility", "lookup_resources", "lookup_subjects", "write_gate"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.fallback]
+statement = "An unsupported construct in the original effective reach, relations included, or an ineligible operation keeps the compiled statement and its errors unchanged. Count the fallback reason. Only an arm eligible for delegation under proposal 0030 may keep the compiler's target id set while its siblings are lowered."
+source = "docs/proposals/0030-row-scope-through-keys.md § The fallback decision"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.grants-in-statement]
+statement = "A statement admits a row only on facts it reads itself. Under READ COMMITTED a grant or membership revoked and committed before the statement starts admits nothing in it, even if the scope was prepared before revocation."
+source = "docs/proposals/0030-row-scope-through-keys.md § The contract"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.pinned-choices]
+statement = "A lowered scope honours the pinned fold, inherited selections and reach answers at the root and at every prefix of an anchor route. It is never wider than the compiled scope with the same choices."
+source = "docs/proposals/0030-row-scope-through-keys.md § Constant arms and pinned choices"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.false-root]
+statement = "A root scope proved empty dispatches no data statement. A false scope elsewhere stays a local false."
+source = "docs/proposals/0030-row-scope-through-keys.md § Constant arms and pinned choices"
+surfaces = ["queryset", "held"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
+priority = "P2"
+notes = "Proposed in 0030, not yet covered."
+
+[KEYS.present-types]
+statement = "A parent type first stored by another transaction after a unit's column probe may be missing from that unit's root and candidate reads. This can remove qualifying rows but cannot add one. An exact read retains the declared types unless one isolated snapshot covers both probe and use. Discard earlier observations."
+source = "docs/proposals/0030-row-scope-through-keys.md § Parent types present"
+surfaces = ["queryset", "held", "check", "write_gate"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered. Counts, aggregates or held answers can be lower and an ordered slice can contain a different row."
+
+[KEYS.embedded-reference]
+statement = "An embedded scope uses the actor profile and parent types exactly as the compiled scope does. No new omission is allowed, including under negation, difference, a zero-count filter or a slice."
+source = "docs/proposals/0030-row-scope-through-keys.md § Which scopes are lowered"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+# =====================================================================================
+# ANCHOR -- proposed generic parent anchors (proposal 0030)
+# =====================================================================================
+
+[ANCHOR.declared]
+statement = "rebac.E034 refuses an invalid Meta.rebac_anchor, including an end whose canonical model or resource identity domain does not match what the pointer stores."
+source = "docs/proposals/0030-row-scope-through-keys.md § Declaration and checks"
+surfaces = ["system_check"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[ANCHOR.routes]
+statement = "The anchored form follows every physical route. For each first hop and end type it asks the end row once for all actions reaching it, including every action at a direct end. A route carrying no actions contributes no end lookup."
+source = "docs/proposals/0030-row-scope-through-keys.md § The route rule"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[ANCHOR.ambiguous]
+statement = "Indistinguishable routes with different end action sets, including the empty set against a nonempty set, keep the whole permission compiled with reason anchor-routes."
+source = "docs/proposals/0030-row-scope-through-keys.md § The route rule"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[ANCHOR.ready]
+statement = "A permission statement may use anchor columns only where a live fenced record verifies the current declarations and policy revision on that database. Publishing and withdrawing the record each close every previously kept or prepared statement through the generation fence."
+source = "docs/proposals/0030-row-scope-through-keys.md § Verification and readiness"
+surfaces = ["queryset", "held", "check", "management_command", "sync"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
+
+[ANCHOR.verify]
+statement = "rebac check-anchors follows the original pointers independently of the rebuild and reports drift, cycles, dangling targets, bad pairs, null drift and a parent of an undeclared type."
+source = "docs/proposals/0030-row-scope-through-keys.md § Verification and readiness"
+surfaces = ["management_command"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+notes = "Proposed in 0030, not yet covered."
