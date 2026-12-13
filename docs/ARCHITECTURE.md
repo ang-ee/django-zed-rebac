@@ -4561,18 +4561,27 @@ it is built again (a clone, or another decision). Settings that only change
 the statement's form (the switchable read mechanisms) are not compared either:
 they change no answer.
 
-Rows a queryset holds (its result cache) are handed out as Django hands them
-out, under any context: they were read, stamped, redacted and guarded by the
-evaluation that read them, as a chunk of `iterator()` consumed later was, and
-handing them out reads nothing. `count()` and `exists()` answer from them;
-`iterator()`, `aiterator()` and `aggregate()`, which Django sends to the
-database whether or not rows are held, decide their scope as any other read.
-A queryset holds rows only once everything that makes them safe to hand out
-has succeeded: when reading them, their prefetches, field redaction or the
-`rebac_select_related()` guards raise, it holds none, and indexing, slicing,
-`first()`, `repr()` and a later `count()` read them again. Rows Django's
-prefetch hands a related manager are redacted and guarded for its actor at its
-first use; when that raises, it keeps none.
+A queryset keeps its result cache for the reader who read the rows, even
+when the result is empty. The reader consists of the actor and bypass flag
+returned by `effective_actor(strict=True)`. A pinned actor still wins over
+ambient state. The same reader gets the same instances without a new read,
+even if the database router would now choose a different database. For a
+different reader the queryset discards the result and reads again as an
+unevaluated queryset would, including its prefetches, field redaction and
+`rebac_select_related()` guards. If the read or any of those steps fails,
+it holds no rows.
+
+This rule covers every use of the result cache by iteration, `len()`,
+`bool()`, `in`, an index, a slice, `first()`, `repr()`, `contains()`, `count()`,
+`exists()` and their async forms.
+In strict mode each raises `MissingActorError` without an actor or bypass,
+even on a populated result cache. `iterator()`, `aiterator()` and `aggregate()`
+still decide their scope anew. What a scope pins when built is unchanged.
+
+A related manager that Django's prefetch filled keeps the rows that read
+admitted. It still redacts and guards them for its actor on first use and
+keeps none if that fails. Re-pinning an instance leaves its loaded values,
+cached relations and prefetched rows intact.
 
 A queryset whose permission scope cannot be built (any exception while it is
 built: a `SchemaError`, a failed statement, an interrupt) raises and keeps no
@@ -4582,9 +4591,10 @@ it raises again or reads what the scope admits, never unscoped rows. The scope
 is built on a copy of the query, which replaces the queryset's own only once
 complete, and each evaluation runs the query it decided. Two threads that
 evaluate one queryset object therefore never run a statement scoped for
-another decision or for none; at worst each builds the scope. Django does not
-make a shared queryset thread-safe otherwise: one thread can hand out the rows
-the other read.
+another decision or for none. The reader check and Django's use of the result
+cache after `_fetch_all()` returns are separate steps. Another thread can
+replace the rows between them. Use separate queryset objects for concurrent
+readers.
 
 ### `with_actor` vs `sudo` — distinct verbs
 

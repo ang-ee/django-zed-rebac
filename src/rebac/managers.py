@@ -1181,6 +1181,8 @@ class RebacQuerySet(models.QuerySet[_M]):
         self._rebac_eager_scope = False
         self._rebac_aggregate_scope = False
         self._rebac_visibility_applied = False
+        # Belongs to the result cache alone, never the query's _rebac_state.
+        self._result_cache_reader: tuple[SubjectRef | None, bool] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Do not transport actor or sudo authority through a pickle."""
@@ -1200,6 +1202,7 @@ class RebacQuerySet(models.QuerySet[_M]):
         state["_rebac_visibility_applied"] = False
         state["_prefetch_done"] = False
         state["_result_cache"] = None
+        state["_result_cache_reader"] = None
         query = state.get("_query")
         if isinstance(query, _RebacQuery):
             query = cast(_RebacQuery, _without_query_scope(query))
@@ -2002,15 +2005,27 @@ class RebacQuerySet(models.QuerySet[_M]):
         """Keep guards, SQL compilation and nested prefetches in one evaluation.
 
         The rows are read, stamped, prefetched, redacted and guarded aside, and
-        become the result cache only once all of it has succeeded: a cache is
-        what indexing, slicing, ``first()``, ``repr()`` and a later ``count()``
-        hand out without running any of it again. When any step raises, the
-        queryset holds no rows, and its next evaluation reads them again.
+        become the result cache only once all of it has succeeded. Only the
+        reader they were read for may reuse them, including an empty result.
+        Django fills a prefetched related manager without a reader record.
         """
+        native = cast(Any, self)
+        reader = None
+        try:
+            reader = self.effective_actor(strict=True)
+        finally:
+            # A failed resolution also releases our rows. A prefetched
+            # manager has no reader record and keeps its own completion path.
+            if self._result_cache_reader is not None and reader != self._result_cache_reader:
+                self._result_cache = None
+                self._result_cache_reader = None
+                native._prefetch_done = False
+                self._rebac_visibility_applied = False
         if self._result_cache is not None:
-            self._finish_held_rows()
+            self._finish_held_rows(*reader)
             return
-        query = self._apply_scope_in_place(executing=True)
+
+        query = self._apply_scope_in_place(decision=reader, executing=True)
         reading = self._reading(query)
         actor, sudo, *_ = cast(_Decision, cast(Any, query)._rebac_scope_for)
         self._audit_bypass_once()
@@ -2024,7 +2039,6 @@ class RebacQuerySet(models.QuerySet[_M]):
             and runtime_field_deny_mode(field_mode) != "allow"
             and bool(gated_read_fields(self.model))
         )
-        native = cast(Any, self)
         # Django's own _fetch_all, with the rows stamped before their
         # prefetches run: a related manager reads the row's actor pin.
         rows: list[Any] = list(native._iterable_class(reading))
@@ -2055,19 +2069,18 @@ class RebacQuerySet(models.QuerySet[_M]):
             assert actor is not None
             apply_field_visibility(rows, model=self.model, actor=actor, mode=field_mode)
         self._guard_selected_related_reads(rows)
-        self._result_cache = rows
         if prefetching:
             native._prefetch_done = True
         self._rebac_visibility_applied = True
+        self._result_cache_reader = (actor, sudo)
+        self._result_cache = rows
 
-    def _finish_held_rows(self) -> None:
-        """Rows this queryset holds without having read them: Django's prefetch gives
-        each related manager the rows it read for it, finished by that read.
+    def _finish_held_rows(self, actor: SubjectRef | None, sudo: bool) -> None:
+        """Audit reuse and finish any rows Django's prefetch gave a related manager.
 
         They are redacted and guarded for the actor now, once. Rows that cannot
         be finished are not kept: the next evaluation reads them again.
         """
-        actor, sudo = self.effective_actor(strict=True)
         self._audit_bypass_once()
         native = cast(Any, self)
         held = native._prefetch_related_lookups and not native._prefetch_done
@@ -2088,6 +2101,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 self._rebac_visibility_applied = True
         except BaseException:
             self._result_cache = None
+            self._result_cache_reader = None
             native._prefetch_done = False
             raise
 
@@ -2375,11 +2389,28 @@ class RebacQuerySet(models.QuerySet[_M]):
                 break
             chunk = await sync_to_async(next_slice)()
 
-    # ----- Counts / existence respect scope too -----
+    # Django can answer these directly from the cache, without calling _fetch_all.
+
+    @overload
+    def __getitem__(self, key: int, /) -> _M: ...
+
+    @overload
+    def __getitem__(self, key: slice, /) -> Self: ...
+
+    def __getitem__(self, key: int | slice, /) -> _M | Self:
+        if self._result_cache is not None:
+            self._fetch_all()
+        return super().__getitem__(key)
+
+    def contains(self, obj: models.Model) -> bool:
+        if self._result_cache is not None:
+            self._fetch_all()
+        return super().contains(obj)
 
     @schema_operation
     def count(self) -> int:
         if self._result_cache is not None:
+            self._fetch_all()
             return len(self._result_cache)
         reading = self._reading(self._apply_scope_in_place())
         # Django keeps the ordering of a sliced query.
@@ -2390,6 +2421,7 @@ class RebacQuerySet(models.QuerySet[_M]):
     @schema_operation
     def exists(self) -> bool:
         if self._result_cache is not None:
+            self._fetch_all()
             return bool(self._result_cache)
         reading = self._reading(self._apply_scope_in_place())
         self._audit_bypass_once()
@@ -2643,7 +2675,9 @@ class RebacQuerySet(models.QuerySet[_M]):
             actor, bypass = self.effective_actor(strict=True)
             self._audit_bypass_once()
             if bypass or not (watched or model_resource_type(self.model)):
-                return self._rebac_update(**kwargs)
+                written = self._rebac_update(**kwargs)
+                self._result_cache_reader = None
+                return written
             if self.query.distinct_fields:
                 # Django's UPDATE writes every matching row; DISTINCT ON would
                 # select one per value, so the rows checked would not be the
@@ -2678,6 +2712,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 self, kwargs, partial(models.QuerySet.update, **kwargs), keys=keys, parts=parts
             )
             self._result_cache = None
+            self._result_cache_reader = None
             return written
 
     def bulk_update(
@@ -2752,7 +2787,9 @@ class RebacQuerySet(models.QuerySet[_M]):
                 self._guard_clause_field_reads(actor, unscoped, clears_ordering=True)
             if unscoped or not model_resource_type(self.model):
                 with deletion_owner(self, self.db, actor, unscoped):
-                    return delete_collected(self, origin=self, using=self.db)
+                    result = delete_collected(self, origin=self, using=self.db)
+                    self._result_cache_reader = None
+                    return result
             # The statement acts on the rows the actor's scope admits: exactly
             # those are checked and deleted, by key.  The rows a cascade
             # reaches are checked by the collector, one batch per model.
@@ -2766,6 +2803,7 @@ class RebacQuerySet(models.QuerySet[_M]):
                 with deletion_owner(rows, self.db, actor, unscoped):
                     deleted.update(delete_collected(rows, origin=rows, using=self.db)[1])
             self._result_cache = None
+            self._result_cache_reader = None
             return sum(deleted.values()), dict(deleted)
 
     def _guard_bulk_action(self, actor: SubjectRef, action: str) -> None:

@@ -3,6 +3,17 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.5] - 2026-12-13
+
+### Security
+
+- Fixed #134. An evaluated queryset now reads again when the actor or bypass
+  state changes. Previously it could expose another reader's rows, counts or
+  membership. In strict mode without an actor or bypass,
+  every operation that uses held rows now raises `MissingActorError`, including
+  indexing, slicing, `first()`, `repr()`, `contains()`, `count()` and `exists()`,
+  as iteration already did.
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance
