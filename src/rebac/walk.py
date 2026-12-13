@@ -875,7 +875,9 @@ class _Walk:
         return {key for key, parent in pairs if parent in parents}
 
 
-def backing_obstacle(definition: Definition, relation: Relation) -> str | None:
+def backing_obstacle(
+    definition: Definition, relation: Relation, *, actor_column: bool = False
+) -> str | None:
     """Why the walk does not read a field backing; ``None`` when it does (``_Walk._backed``)."""
     try:
         arms = resolve_field_backing(definition, relation)
@@ -902,7 +904,12 @@ def backing_obstacle(definition: Definition, relation: Relation) -> str | None:
         return "several subject types"
     if _integer_identity(resolved.source_model) is None:
         return "a source key that is not an integer"
-    if _integer_identity(resolved.target_model) is None:
+    # Comparing a column to the actor needs only the subject mapping. A
+    # traversed target must itself be a resource the walk can follow.
+    if (
+        _integer_identity(resolved.target_model, resolved.target_id_attr if actor_column else None)
+        is None
+    ):
         return "a target key that is not an integer"
     return None
 
@@ -924,11 +931,13 @@ def _flat_union(expr: PermExpr) -> Iterator[PermExpr]:
     yield expr
 
 
-def _integer_identity(model: type[models.Model]) -> models.Field[Any, Any] | None:
+def _integer_identity(
+    model: type[models.Model], subject_attr: str | None = None
+) -> models.Field[Any, Any] | None:
     """The model's identity column when a wire id is that column's integer, spelled plainly."""
-    if model_for_resource_type_of(model) is None:
+    if subject_attr is None and model_for_resource_type_of(model) is None:
         return None
-    identity = resource_id_attr(model)
+    identity = subject_attr or resource_id_attr(model)
     field, scalar = model_identity_fields(model, identity)
     if field is not scalar or type(scalar) not in _NATIVE_INTEGER_FIELDS or not scalar.primary_key:
         return None

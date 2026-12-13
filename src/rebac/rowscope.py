@@ -76,6 +76,7 @@ from django.db.models import Exists, F, OuterRef, Q, Value
 from django.db.models.functions import Cast
 from django.db.models.lookups import In, IsNull, Lookup
 from django.db.models.sql import Query
+from django.db.models.sql.where import WhereNode
 
 from . import walk as walking
 from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
@@ -90,8 +91,10 @@ from .compile.predicate import (
     Compiler,
     _and,
     _not,
+    _not_null,
     _one_level_out,
     _or,
+    _Param,
     _StoredShape,
     _StoredUnion,
     _truth,
@@ -99,9 +102,10 @@ from .compile.predicate import (
     is_true,
 )
 from .compile.program import CompileProgram
-from .field_backing import resolve_const_backing
-from .resources import model_resource_type
+from .field_backing import resolve_attribute_backing, resolve_const_backing, resolve_field_backing
+from .resources import model_for_resource_type, model_for_subject_type, model_resource_type
 from .schema.ast import (
+    AttributeBinding,
     ConstBinding,
     Definition,
     FieldBinding,
@@ -305,7 +309,16 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
     if not reach.isdisjoint(program.recursive) or not reach.isdisjoint(program.alias_cycles):
         obstacles.add("recursion")
     tagged = program.tagged
-    for key in sorted(reach):
+    vias = {via for key in reach for via in program.via_dependencies.get(key, ())}
+    # Only crossing a fixed arrow supplies a row-independent object. Visit
+    # both contexts when an attribute is also reached by an ordinary path.
+    todo = [(root, False)]
+    seen: set[tuple[Key, bool]] = set()
+    while todo:
+        key, fixed = todo.pop()
+        if (key, fixed) in seen:
+            continue
+        seen.add((key, fixed))
         definition = program.schema.get_definition(key[0])
         if definition is None:
             continue
@@ -313,15 +326,29 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
         if found is None:
             continue
         if isinstance(found, Relation):
-            if found.backing is not None:
+            if isinstance(found.backing, FieldBinding):
+                if walking.backing_obstacle(definition, found, actor_column=key not in vias):
+                    obstacles.add("backing")
+            elif isinstance(found.backing, ConstBinding):
+                if resolve_const_backing(definition, found) is None:
+                    obstacles.add("backing")
+            elif isinstance(found.backing, AttributeBinding):
+                if not fixed or resolve_attribute_backing(definition, found) is None:
+                    obstacles.add("backing")
+            elif found.backing is not None:
                 obstacles.add("backing")
             if found.with_expiration:
                 obstacles.add("expiry")
             for allowed in found.allowed_subjects:
                 if allowed.with_caveat:
                     obstacles.add("caveat")
+                if isinstance(found.backing, (FieldBinding, ConstBinding)) and (
+                    allowed.wildcard or allowed.id or allowed.relation
+                ):
+                    obstacles.add("subject-shape")
                 if not allowed.relation:
                     continue
+                todo.append(((allowed.type, allowed.relation), fixed))
                 target = program.schema.get_definition(allowed.type)
                 nested = member(target, allowed.relation) if target else None
                 if (
@@ -347,13 +374,17 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
                 if expr.op == "-":
                     obstacles.add("exclusion")
                 pending.extend((expr.left, expr.right))
+            elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
+                todo.append(((key[0], expr.name), fixed))
             elif isinstance(expr, PermArrow):
                 via = member(definition, expr.via)
-                if isinstance(via, Relation) and any(
-                    subject.id or subject.wildcard or subject.relation
-                    for subject in via.allowed_subjects
-                ):
-                    obstacles.add("subject-shape")
+                if isinstance(via, Relation):
+                    todo.append(((key[0], expr.via), fixed))
+                    independent = fixed or isinstance(via.backing, ConstBinding)
+                    for subject in via.allowed_subjects:
+                        if subject.id or subject.wildcard or subject.relation:
+                            obstacles.add("subject-shape")
+                        todo.append(((subject.type, expr.target), independent))
     # Stable precedence, including for cycles that would also exceed the set limit.
     for reason in (
         "exclusion",
@@ -399,6 +430,16 @@ def _preflight(
     if type(at.key) not in _NATIVE_INTEGER_FIELDS:
         return "backing", None
 
+    for type_, name in sorted(policy.program.reachable(key)):
+        definition = policy.schema.get_definition(type_)
+        relation = member(definition, name) if definition else None
+        if isinstance(relation, Relation) and isinstance(
+            relation.backing, (FieldBinding, AttributeBinding)
+        ):
+            target = model_for_subject_type(relation.allowed_subjects[0].type)
+            if target is not None and target[0]._base_manager.db != alias:
+                return "alias", None
+
     compiler = operation.compiler(operation.verdicts(key), fold=key if fold else None)
     keys = _Keys(compiler, key, at)
     # Fence pk and revision, one more operand for a manual revision, two
@@ -416,18 +457,18 @@ def _preflight(
 
 
 class _Keys:
-    """One render's stored predicates, before any SQL or id-set registration.
+    """One render's key predicates, before any SQL or id-set registration.
 
-    Each F here stands for an occurrence of a stored lookup. Django's Q
-    replacement substitutes its membership at emission. The compiler builds
-    the actual shapes, so false branches, profile pruning and nested subject
-    positions are already settled when we measure their expanded uses.
+    Each marker stands for a stored lookup or a backed condition. A source
+    is needed when a column or filter belongs to a row below the current
+    one. Django substitutes the children before each enclosing lookup.
     """
 
     def __init__(self, compiler: Compiler, key: Key, at: At) -> None:
         self.compiler = compiler
         self._terms: dict[tuple[Key, At, str | None], Q] = {}
-        self._lookups: dict[F, _StoredShape] = {}
+        self._lookups: dict[F, _StoredShape | Q] = {}
+        self._sources: dict[F, tuple[At, type[models.Model]]] = {}
         self._labels: dict[F, tuple[tuple[str, str], ...]] = {}
         self._uses: Counter[F] = Counter()
         self.root = self._holds(key, at)
@@ -444,7 +485,9 @@ class _Keys:
         if definition is None:
             return _FALSE
         found = member(definition, key[1])
-        if isinstance(found, Relation):
+        if isinstance(found, Relation) and found.backing is not None:
+            result = self._backed(definition, found, at, target)
+        elif isinstance(found, Relation):
             result = self._stored(definition, found, at, target)
         elif found is None or target is not None:
             result = _FALSE
@@ -452,6 +495,64 @@ class _Keys:
             result = self._expression(definition, found.expression, at)
         self._terms[memo] = result
         return result
+
+    def _backed(self, definition: Definition, relation: Relation, at: At, target: str | None) -> Q:
+        label = "needed"
+        if isinstance(relation.backing, FieldBinding):
+            (field,) = resolve_field_backing(definition, relation)
+            model, filters = field.source_model, field.filters
+            if target is None:
+                # Keep the compiler's type check, canonical-id test and
+                # native actor operand together. The column belongs to model.
+                condition = self.compiler._field_relation(
+                    field, replace(at, row=True), Bound.LOWER, {}, None, False
+                )
+            else:
+                column = field.target_values_path()
+                _, scalar = model_identity_fields(field.target_model, field.target_id_attr)
+                remote = At(field.allowed.type, F(column), scalar, False)
+                condition = self._holds((remote.resource_type, target), remote)
+                if is_true(condition):
+                    condition = Q(**{f"{column}__isnull": False})
+                if filters:
+                    condition = _and(Q(**filters), condition)
+        else:
+            assert isinstance(relation.backing, ConstBinding)
+            fixed = resolve_const_backing(definition, relation)
+            assert fixed is not None
+            model, filters = fixed.source_model, fixed.filters
+            if target is None:
+                condition = self.compiler._const_relation(
+                    fixed, replace(at, row=True), Bound.LOWER, {}, None, False
+                )
+            else:
+                # Preflight ruled out cycles, overrides and pins. No path
+                # from this fixed object depends on the carrying row.
+                question = (fixed.target_resource_type, target, fixed.target_id)
+                condition = self.compiler.constant_target(question, inline=True)
+                label = "kept:witness"
+                if filters:
+                    condition = _and(Q(**filters), condition)
+                elif not at.row and at.key is not None:
+                    # A true witness is insufficient for a nullable link.
+                    condition = _and(_not_null(at.ref), condition)
+
+        if is_false(condition) or is_true(condition):
+            return condition
+        ref = F(f"_rebac_lookup_{len(self._lookups)}")
+        self._lookups[ref] = condition
+        kind = f"{definition.resource_type}#{relation.name}" + (f"->{target}" if target else "")
+        self._labels[ref] = ((kind, label),)
+        if not at.row and (filters or isinstance(relation.backing, FieldBinding)):
+            self._sources[ref] = at, model
+        elif filters:
+            # A single-valued source filter can itself follow a relation.
+            # Keep its joins off the selecting query.
+            try:
+                Query(model).build_where(Q(**filters))
+            except FieldError:
+                self._sources[ref] = at, model
+        return Q(ref)
 
     def _stored(
         self, definition: Definition, relation: Relation | _StoredUnion, at: At, target: str | None
@@ -503,62 +604,108 @@ class _Keys:
         return left if left is right else _and(left, right)
 
     def too_large(self, model: type[models.Model], binds: int) -> bool:
-        """Count each occurrence, even through aliases and shared targets."""
+        """Count each expanded occurrence, including a fixed target's live queries."""
         if is_false(self.root):
             return False
         connection = connections[self.compiler.using]
         limit = min(_BINDS, connection.features.max_query_params or _BINDS)
         if is_true(self.root):
             return binds > limit
-        pending = [(self.root, 0)]
+        pending: list[tuple[Any, int]] = [(self.root, 0)]
+        selects = 0
         while pending:
-            condition, level = pending.pop()
-            for node in condition.flatten():
-                if isinstance(node, F):
-                    self._uses[node] += 1
-                    if level >= _NESTING or self._uses.total() > _SUBQUERIES:
-                        return True
-                    shape = self._lookups[node]
-                    # A grouped lookup binds every relation name in its IN.
-                    for leaf in shape.rows.query.where.leaves():
-                        if not isinstance(leaf, IsNull):
-                            binds += len(leaf.rhs) if isinstance(leaf, In) else 1
+            node, level = pending.pop()
+            if isinstance(node, F):
+                if node not in self._lookups:
+                    continue
+                self._uses[node] += 1
+                shape = self._lookups[node]
+                if isinstance(shape, Q):
+                    if node in self._sources:
+                        selects += 1
+                        level += 1
+                        at, source = self._sources[node]
+                        if at.key is None:
+                            pending.append((identity_codec(source).to_column("subject_id"), level))
+                    pending.append((shape, level))
+                else:
+                    selects += 1
+                    level += 1
+                    pending.append((shape.rows.query.where, level))
                     assert shape.last is not None
-                    pending.append((shape.last, level + 1))
-                elif not isinstance(node, Q):
-                    # One bind per lookup value, including the actor marker.
-                    binds += len(node) if isinstance(node, (list, tuple)) else 1
-
-        # Both emitters project the codec's guard once per native lookup.
-        if self._uses:
-            conversion = identity_codec(model).to_column("resource_id")
-            assert isinstance(conversion, _Conversion)
-            guard = conversion._expression(F("resource_id"), connection)
-            guard_binds = sum(
-                (isinstance(node, Value) and node.value is not None)
-                or (isinstance(node, Lookup) and node.rhs_is_direct_value())
-                for node in guard.flatten()
-            )
-            binds += guard_binds * sum(
-                uses for ref, uses in self._uses.items() if self._lookups[ref].at.key is not None
-            )
+                    pending.append((shape.last, level))
+                    if shape.at.key is not None:
+                        # A key path can end in a different integer domain.
+                        target = model_for_resource_type(shape.at.resource_type) or model
+                        pending.append((identity_codec(target).to_column("resource_id"), level))
+            elif isinstance(node, Query):
+                selects += 1
+                level += 1
+                pending.append((node.where, level))
+                pending.extend((expr, level) for expr in node.annotation_select.values())
+                pending.extend((query, level) for query in node.combined_queries)
+            elif isinstance(node, (Q, WhereNode)):
+                pending.extend((child, level) for child in node.children)
+            elif isinstance(node, tuple):
+                name, value = node
+                if not name.endswith("__isnull") and value is not None:
+                    binds += len(value) if isinstance(value, (list, tuple)) else 1
+            elif isinstance(node, _Conversion):
+                # Inspect the codec's own guard, including repeated operands.
+                original = node.get_source_expressions()[0]
+                pending.append((node._expression(original, connection), level))
+            elif isinstance(node, Lookup):
+                pending.append((node.lhs, level))
+                if not node.rhs_is_direct_value():
+                    pending.append((node.rhs, level))
+                elif not isinstance(node, IsNull):
+                    binds += len(node.rhs) if isinstance(node, In) else 1
+            elif isinstance(node, _Param) or (isinstance(node, Value) and node.value is not None):
+                binds += 1
+            elif hasattr(node, "get_source_expressions"):
+                pending.extend((part, level) for part in node.get_source_expressions())
+            if selects > _SUBQUERIES or level > _NESTING or binds > limit:
+                return True
         return binds > limit
 
     def emit(self) -> Q:
         """Children were described first. Register only repeated, surviving lookups."""
         emitted: dict[Any, Any] = {}
-        for ref, shape in self._lookups.items():
+        # Distinct FK columns can ask for the same native id set.
+        projected: Counter[tuple[tuple[tuple[str, str], ...], models.Field[Any, Any] | None]] = (
+            Counter()
+        )
+        for ref, uses in self._uses.items():
+            shape = self._lookups[ref]
+            if isinstance(shape, _StoredShape):
+                projected[self._labels[ref], shape.at.key] += uses
+        for ref, lookup in self._lookups.items():
             if ref not in self._uses:
                 continue
-            assert shape.last is not None
+            if isinstance(lookup, Q):
+                condition = cast(Q, lookup.replace_expressions(emitted)) if emitted else lookup
+                if ref in self._sources:
+                    at, model = self._sources[ref]
+                    ids = (
+                        model._base_manager.using(self.compiler.using)
+                        .filter(condition)
+                        .order_by()
+                        .values(resource_id_attr(model))
+                    )
+                    if self._uses[ref] > 1:
+                        ids = self.compiler._ids(ids)
+                    condition = self.compiler._inline_match(at, ids)
+                emitted[ref] = condition
+                continue
+            assert lookup.last is not None
             if emitted:
-                shape = replace(shape, last=cast(Q, shape.last.replace_expressions(emitted)))
+                lookup = replace(lookup, last=cast(Q, lookup.last.replace_expressions(emitted)))
             emit = (
                 self.compiler._named_membership
-                if self._uses[ref] > 1
+                if projected[self._labels[ref], lookup.at.key] > 1
                 else self.compiler._inline_membership
             )
-            emitted[ref] = emit(shape)
+            emitted[ref] = emit(lookup)
         return cast(Q, self.root.replace_expressions(emitted)) if emitted else self.root
 
 

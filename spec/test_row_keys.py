@@ -1,4 +1,4 @@
-"""Proposal 0030. Stored lookups, their live edges and the two fallback decisions."""
+"""Proposal 0030. Stored lookups, key paths, constants and the two fallback decisions."""
 
 import json
 import re
@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from django.apps import apps
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.db import connection
 from django.db.models import Count, Exists, OuterRef
@@ -32,7 +33,7 @@ from rebac.models import SchemaOverride, SchemaPermission, active_relationship_m
 from rebac.schema import parse_zed
 from rebac.schema.ast import AllowedSubject
 from rebac.testing import count_scopes
-from spec.app.models import CodedFolder, Doc, Folder, LooseRef, TreeNode
+from spec.app.models import CodedFolder, Doc, FieldCollection, Folder, LooseRef, TreeNode, WriteTask
 from spec.databases import route_to
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
@@ -105,6 +106,80 @@ FACTS = (
     "spec/shelf:virtual#viewer@auth/user:1",
 )
 IDS = ("1", "2", "3", "4")
+PATHS = """
+definition auth/user {}
+definition spec/role {
+    relation member: auth/user
+}
+definition spec/folder {
+    relation viewer: auth/user
+    relation delegate: auth/user
+    relation ancestor: spec/folder // rebac:field=parent
+    relation admin: spec/role // rebac:const=admin
+    permission visible = (viewer + delegate)
+    permission inherited = ancestor->viewer
+    permission privileged = admin->member
+}
+definition spec/doc {
+    relation share: auth/user
+    relation folder: spec/folder // rebac:field=folder
+    relation special: spec/folder // rebac:field={"path":"folder","filters":{"label":"doc-1"}}
+    relation linked: spec/folder
+    relation admin: spec/role // rebac:const=admin
+    relation chosen: spec/role // rebac:const={"target_id":"admin","filters":{"label":"doc-1"}}
+    relation favorite: auth/user // rebac:const=1
+    relation marked: auth/user // rebac:const={"target_id":"1","filters":{"label":"doc-2"}}
+    permission forward = folder->viewer
+    permission through_union = folder->visible
+    permission two_keys = folder->inherited
+    permission wire_then_key = linked->inherited
+    permission filtered = special->viewer
+    permission fixed = admin->member
+    permission nested = folder->privileged
+    permission filtered_fixed = chosen->member
+    permission fixed_actor = favorite
+    permission filtered_actor = marked
+    permission read = (share + folder->viewer)
+}
+"""
+ADMIN = RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)
+
+
+def path_world():
+    # These are the independent SpiceDB edges for the model columns below.
+    projected = [
+        "spec/folder:1#ancestor@spec/folder:2",
+        "spec/folder:1#admin@spec/role:admin",
+        "spec/folder:2#admin@spec/role:admin",
+        "spec/doc:1#folder@spec/folder:1",
+        "spec/doc:2#folder@spec/folder:1",
+        "spec/doc:3#folder@spec/folder:2",
+        "spec/doc:1#special@spec/folder:1",
+        "spec/doc:1#chosen@spec/role:admin",
+        "spec/doc:2#marked@auth/user:1",
+        *(f"spec/doc:{i}#admin@spec/role:admin" for i in IDS),
+        *(f"spec/doc:{i}#favorite@auth/user:1" for i in IDS),
+    ]
+    return world(
+        PATHS,
+        [
+            edge("spec/folder:1#viewer@auth/user:1"),
+            edge("spec/folder:2#viewer@auth/user:2"),
+            edge("spec/folder:2#delegate@auth/user:1"),
+            edge("spec/doc:4#share@auth/user:1"),
+            edge("spec/doc:4#linked@spec/folder:1"),
+            edge("spec/role:admin#member@auth/user:1"),
+        ],
+        [
+            Row("spec/folder", "1", parent="2"),
+            Row("spec/folder", "2"),
+            Row(DOC, "1", folder="1"),
+            Row(DOC, "2", folder="1"),
+            Row(DOC, "3", folder="2"),
+            Row(DOC, "4"),
+        ],
+        projected=[edge(fact) for fact in projected],
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -128,9 +203,9 @@ def rows(actor=USER, action="read", model=Doc):
     )
 
 
-def sweep(actor, action):
-    selection = rows(actor, action)
-    candidates = dict(subject=actor, resource_type=DOC, ids=[*IDS, "99"])
+def sweep(actor, action, *, model=Doc, ids=(*IDS, "99")):
+    selection = rows(actor, action, model)
+    candidates = dict(subject=actor, resource_type=model._meta.rebac_resource_type, ids=ids)
     return (
         Counter(selection.all()),
         set(selection.all()),
@@ -216,6 +291,203 @@ def compare(reason, run=None, *, key=READ, origin="root", using="default"):
     assert counts.dispatched == {(*key, origin, "compiled:" + reason): 2}
     assert actual == original * 2
     return control
+
+
+@pytest.mark.contract("KEYS.equal-rows", "SEM.field-forward", "SEM.field-null", "SEM.union")
+@pytest.mark.spicedb
+def test_key_paths_and_constants_cold_and_warm(oracle_channel):
+    scenario = path_world()
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), evaluator_scope():
+        for action in (
+            "forward",
+            "through_union",
+            "two_keys",
+            "wire_then_key",
+            "filtered",
+            "fixed",
+            "nested",
+            "filtered_fixed",
+            "fixed_actor",
+            "filtered_actor",
+            "read",
+        ):
+            for actor in (USER, OTHER, USER, OTHER):
+                held = {i for i in IDS if oracle.check(subject(str(actor)), action, DOC, i)}
+                with override_settings(REBAC_ROW_SCOPE=False):
+                    control = sweep(actor, action, ids=IDS)
+                with override_settings(REBAC_ROW_SCOPE="keys"), count_scopes() as counts:
+                    result = sweep(actor, action, ids=IDS)
+                ids = set(map(int, held))
+                assert result == control == (Counter(ids), ids, len(ids), bool(ids), held, held), (
+                    actor,
+                    action,
+                )
+                assert counts.dispatched == {
+                    (DOC, action, "root", "lowered"): 4,
+                    (DOC, action, "candidates", "lowered"): 2,
+                }
+
+
+@pytest.mark.contract("KEYS.equal-rows", "SEM.field-forward", "IDENT.non-canonical-wire-id")
+@pytest.mark.spicedb
+def test_owner_column_uses_canonical_bound_actor(oracle_channel):
+    text = """
+    definition auth/user {}
+    definition writes/task {
+        relation owner: auth/user // rebac:field=asker
+        permission read = owner
+    }
+    """
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(
+        world(
+            text,
+            projected=[
+                edge("writes/task:1#owner@auth/user:1"),
+                edge("writes/task:2#owner@auth/user:2"),
+            ],
+        )
+    )
+    with security_world(text), evaluator_scope():
+        with system_context(reason="nullable actor columns"):
+            for pk in (1, 2):
+                get_user_model().objects.create(pk=pk, username=f"subject-{pk}")
+                WriteTask.objects.create(pk=pk, asker_id=pk)
+            WriteTask.objects.create(pk=3)
+        noncanonical = SubjectRef.of("auth/user", "01")
+        for actor in (USER, OTHER, noncanonical, USER, OTHER, noncanonical):
+            held = {
+                i for i in IDS[:3] if oracle.check(subject(str(actor)), "read", "writes/task", i)
+            }
+            with capture(False):
+                control = sweep(actor, "read", model=WriteTask, ids=IDS[:3])
+            with capture() as (counts, _):
+                result = sweep(actor, "read", model=WriteTask, ids=IDS[:3])
+            ids = set(map(int, held))
+            assert result == control == (Counter(ids), ids, len(ids), bool(ids), held, held)
+            assert counts.dispatched == {
+                ("writes/task", "read", "root", "lowered"): 4,
+                ("writes/task", "read", "candidates", "lowered"): 2,
+            }
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
+@pytest.mark.parametrize(
+    ("action", "actor", "expected"),
+    [
+        ("read", USER, [1, 2, 4]),
+        ("forward", USER, [1, 2]),
+        ("through_union", USER, [1, 2, 3]),
+        ("two_keys", OTHER, [1, 2]),
+        ("wire_then_key", OTHER, [4]),
+        ("filtered", USER, [1]),
+        ("fixed", USER, [1, 2, 3, 4]),
+        ("nested", USER, [1, 2, 3]),
+        ("filtered_fixed", USER, [1]),
+        ("fixed_actor", OTHER, []),
+        ("filtered_actor", USER, [2]),
+    ],
+)
+def test_key_and_constant_size(action, actor, expected):
+    with materialize(path_world()):
+        with capture(False) as (_, compiled):
+            assert list(rows(actor, action)) == expected
+        with capture() as (counts, lowered):
+            assert list(rows(actor, action)) == expected
+    assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+    [(original, original_binds)] = compiled
+    [(sql, binds)] = lowered
+    assert len(sql.encode()) <= len(original.encode())
+    assert binds <= original_binds
+    arms = json.loads(counts.json_lines())["arms"]
+    if action == "read":
+        assert "rebac_schemageneration" in sql
+        assert len(re.findall(r'\bFROM ["`]rebac_relationship(?:registry)?["`]', sql)) == 2
+        assert "rebac_ids_" not in sql and Folder._meta.db_table not in sql
+        # django-cte spells even a nonrecursive fence WITH RECURSIVE.
+        assert all("rebac_fence_" in name for name in re.findall(r'["`](\w+)["`] AS \(', sql))
+        assert {arm["kind"] for arm in arms} == {
+            "spec/doc#share",
+            "spec/doc#folder->viewer",
+            "spec/folder#viewer",
+        }
+    if action in ("fixed", "nested", "filtered_fixed"):
+        assert [arm["label"] for arm in arms].count("kept:witness") == 1
+        assert "rebac_relationship" in sql
+    if action == "fixed_actor":
+        assert not arms and "rebac_relationship" not in sql
+
+
+@pytest.mark.contract("KEYS.grants-in-statement", "KEYS.equal-rows")
+@pytest.mark.parametrize("action", ["fixed", "nested", "filtered_fixed"])
+def test_fixed_target_rechecks_membership(action):
+    with materialize(path_world()), evaluator_scope():
+        prepared = rows(action=action).scoped()
+        with capture():
+            assert list(prepared.all())
+        backend().delete_relationship(ADMIN)
+        with capture(False):
+            assert not list(prepared.all())
+        with capture() as (counts, _):
+            assert not list(prepared.all())
+        assert counts.dispatched == {(DOC, action, "embedded", "lowered"): 1}
+
+
+@pytest.mark.contract("KEYS.grants-in-statement", "KEYS.equal-rows")
+@pytest.mark.spicedb
+def test_live_attribute_behind_fixed_target(oracle_channel):
+    text = """
+    definition auth/user {}
+    definition spec/audience {
+        relation member: auth/user // rebac:attribute={"field":"is_active","resource":"current","value":true}
+    }
+    definition spec/doc {
+        relation active: spec/audience // rebac:const=current
+        permission read = active->member
+    }
+    """
+    scenario = world(
+        text,
+        rows=[Row(DOC, i) for i in IDS],
+        projected=[
+            edge("spec/audience:current#member@auth/user:1"),
+            *(edge(f"spec/doc:{i}#active@spec/audience:current") for i in IDS),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    with materialize(scenario), evaluator_scope():
+        with system_context(reason="initial audience"):
+            get_user_model().objects.exclude(pk=1).update(is_active=False)
+        for actor in (USER, OTHER, USER, OTHER):
+            held = {i for i in IDS if oracle.check(subject(str(actor)), "read", DOC, i)}
+            with capture(False):
+                control = sweep(actor, "read", ids=IDS)
+            with capture() as (counts, _):
+                ids = set(map(int, held))
+                assert (
+                    sweep(actor, "read", ids=IDS)
+                    == control
+                    == (Counter(ids), ids, len(ids), bool(ids), held, held)
+                )
+            assert counts.dispatched == {
+                (*READ, "root", "lowered"): 4,
+                (*READ, "candidates", "lowered"): 2,
+            }
+        prepared = rows().scoped()
+        for active in (True, False, True):
+            with system_context(reason="change live audience"):
+                get_user_model().objects.filter(pk=1).update(is_active=active)
+            with capture(False):
+                control = list(prepared.all())
+            with capture() as (counts, _):
+                assert list(prepared.all()) == control == ([1, 2, 3, 4] if active else [])
+            assert counts.dispatched == {(*READ, "embedded", "lowered"): 1}
+            assert json.loads(counts.json_lines())["arms"] == [
+                {"kind": "spec/doc#active->member", "label": "kept:witness"}
+            ]
 
 
 @pytest.mark.contract("KEYS.equal-rows", "KEYS.structure")
@@ -501,11 +773,20 @@ POLICIES = {
         permission read = viewer
     """),
     ),
-    "constant": (
+    "attribute-also-direct": (
         "backing",
         policy("""
-        relation viewer: auth/user // rebac:const=1
-        permission read = viewer
+        relation fixed: spec/doc // rebac:const=1
+        relation viewer: auth/user // rebac:attribute={"field":"id"}
+        permission read = (fixed->viewer + viewer)
+    """),
+    ),
+    "recursive-fixed-target": (
+        "recursion",
+        policy("""
+        relation fixed: spec/doc // rebac:const=1
+        relation viewer: auth/user
+        permission read = (viewer + fixed->read)
     """),
     ),
 }
@@ -607,6 +888,44 @@ def test_other_key_and_backing_shapes(monkeypatch):
         }
     """):
         compare("backing", lambda: list(rows(model=TreeNode)), key=("tree/node", "read"))
+
+
+@pytest.mark.contract("KEYS.fallback")
+@pytest.mark.parametrize(
+    ("model", "target", "path"),
+    [
+        (Doc, "spec/folder", '{"path":"generic_parent","generic":true}'),
+        (Doc, "spec/folder", "folder__parent"),
+        (Folder, "spec/doc", "doc"),
+        (FieldCollection, "spec/folder", "folders"),
+        (CodedFolder, "spec/codedfolder", "parent"),
+    ],
+    ids=["generic", "multi-hop", "reverse", "many-to-many", "non-identity"],
+)
+def test_unsupported_key_paths(model, target, path):
+    source = model._meta.rebac_resource_type
+    viewer = "relation viewer: auth/user"
+    text = f"""
+    definition auth/user {{}}
+    {f"definition {target} {{ {viewer} }}" if target != source else ""}
+    definition {source} {{
+        {viewer if target == source else ""}
+        relation link: {target} // rebac:field={path}
+        permission read = link->viewer
+    }}
+    """
+    with security_world(text):
+        compare("backing", lambda: list(rows(model=model)), key=(source, "read"))
+
+
+@pytest.mark.contract("KEYS.fallback", "ROUTE.one-alias-per-statement")
+def test_target_routed_to_another_database():
+    class Elsewhere:
+        def db_for_read(self, model, **hints):
+            return "elsewhere" if model is Folder else "default"
+
+    with materialize(path_world()), override_settings(DATABASE_ROUTERS=[Elsewhere()]):
+        assert compare("alias") == [1, 2, 4]
 
 
 @pytest.mark.contract("KEYS.fallback")
@@ -806,8 +1125,18 @@ def test_actual_binds_including_padded_slots(monkeypatch):
 
 
 @pytest.mark.contract("KEYS.fallback", "KEYS.structure")
-@pytest.mark.parametrize("zed", [DIRECT, DIRECT_UNION], ids=["direct", "union"])
-def test_bind_ceiling(monkeypatch, zed):
+@pytest.mark.parametrize(
+    ("zed", "action"),
+    [
+        (DIRECT, "read"),
+        (DIRECT_UNION, "read"),
+        (PATHS, "two_keys"),
+        (PATHS, "wire_then_key"),
+        (PATHS, "filtered_fixed"),
+    ],
+    ids=["direct", "union", "two-keys", "wire-then-key", "fixed"],
+)
+def test_bind_ceiling(monkeypatch, zed, action):
     with security_world(zed):
         operation = read._Operation.begin(backend(), USER, "default")
         at = read._model_at(Doc)
@@ -815,14 +1144,14 @@ def test_bind_ceiling(monkeypatch, zed):
         # database limit. Model candidate slots are separately capped today.
         monkeypatch.setattr(type(connection.features), "max_query_params", None)
         with capture() as (_, sent):
-            list(rows())
+            list(rows(action=action))
         remaining = 32_766 - sent[-1][1]
         for extra, outcome in ((0, ""), (1, "size")):
             with capture() as (_, sent):
                 reason, plan = rowscope._preflight(
                     operation,
                     Doc,
-                    READ,
+                    (DOC, action),
                     at,
                     alias="default",
                     origin="root",

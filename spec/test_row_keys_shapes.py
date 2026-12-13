@@ -485,8 +485,8 @@ if __name__ == "__main__":
 
 # ec0bd128, before factoring predicate.py. Each value pairs the dispatch count
 # with the digest of (SQL digest, parameter digest) pairs in dispatch order.
-# L2b changes no captured keys statement. Every benchmark scope reaches a
-# policy obstacle or a positive own witness. The plans use the compiled mode.
+# L2c lowers three changeset reads to the same local false as the compiler.
+# Other benchmark scopes still hit an obstacle or a positive own witness.
 _PARENT = {
     "plans": {
         "denormalized": {

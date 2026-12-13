@@ -142,7 +142,9 @@ def observed(mode, run, *, write=False):
     for event in events:
         assert event["unit"] == "spec"
         if event["outcome"] == "lowered":
-            assert all(arm["label"] in {"needed", "kept:unknown"} for arm in event["arms"])
+            assert all(
+                arm["label"] in {"needed", "kept:unknown", "kept:witness"} for arm in event["arms"]
+            )
         else:
             assert event["arms"] == []
         assert event["statement"] in {sha256(sql).hexdigest() for sql in statements}
@@ -170,7 +172,7 @@ def scope(origin, resource=DOC, action="read", outcome=None):
         resource,
         action,
         origin,
-        outcome or ("compiled:origin" if origin == "other" else "compiled:backing"),
+        outcome or ("compiled:origin" if origin == "other" else "lowered"),
     )
 
 
@@ -219,8 +221,7 @@ def test_terminal_read(model, resource, method):
     assert answer == {"count": len(ids), "exists": True, "aggregate": {"total": len(ids)}}.get(
         method, ids
     )
-    outcome = "lowered" if model is WriteChild else "compiled:backing"
-    assert counts.dispatched == {scope("root", resource, outcome=outcome): 1}
+    assert counts.dispatched == {scope("root", resource): 1}
     assert not counts.rendered_not_sent
 
 
@@ -523,11 +524,14 @@ def test_unspecified_purpose():
 
 def test_compile_only_and_discarded_branch():
     def render():
-        return str(Doc.objects.with_actor(ACTOR).query)
+        return Doc.objects.with_actor(ACTOR).query.sql_with_params()
 
-    control, sql, _ = observed(False, render)
-    actual, sent, counts = observed("keys", render)
-    assert actual == control
+    (control, params), sql, _ = observed(False, render)
+    (actual, binds), sent, counts = observed("keys", render)
+    # The folder path and its live administrator arm now lower even when
+    # the caller only renders the query. Neither rendering sends SQL.
+    assert len(actual.encode()) <= len(control.encode())
+    assert len(binds) <= len(params)
     assert sql == sent == []
     assert counts.rendered_not_sent == {scope("embedded"): 1}
     assert not counts.dispatched
@@ -646,9 +650,9 @@ def test_prediction(settings):
         root = explain(Doc, ACTOR, "read")
         direct = explain(Doc, ACTOR, "write")
         other = explain(Doc, ACTOR, "read", origin="other")
-    assert root["prediction"] and root["origin"] == "root" and root["blocked"] == ["backing"]
+    assert root["prediction"] and root["origin"] == "root" and not root["blocked"]
     assert direct["prediction"] and direct["applies"] and not direct["blocked"]
     assert other["prediction"] and other["origin"] == "other" and other["blocked"] == ["origin"]
-    assert not root["applies"] and not other["applies"]
+    assert root["applies"] and not other["applies"]
     assert not counts.dispatched and not counts.rendered_not_sent and not counts.no_scope
     assert not any(counts.statements.values())

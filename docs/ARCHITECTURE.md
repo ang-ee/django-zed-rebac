@@ -3558,7 +3558,7 @@ selects one live union arm under the equality guards above.
 | `REBAC_STRUCTURAL_PREFETCH` | A prefetch's children are read by the foreign key that names their parents, with no permission statement, where the child's action is a union with the arm `relation->parent_action` over that unfiltered foreign key (`rebac.structural`) | An intersection or exclusion above the arm, a filtered or generic backing, an edge inside a recursion, another database than the parents', an override of any kind |
 | `REBAC_EVALUATOR_SCOPE_REUSE` | The existing bounded evaluator caches also retain decisions about live-backed types and inside transactions; context-free `held`/`held_many` share the admission/field cache | No evaluator scope, expiring relations, any caveat in the schema, unusable policy generation, a connection awaiting rollback, reporting a database error or closed in a transaction; ordinary size bounds and explicit-freshness exclusions still apply |
 | `REBAC_ROW_SCOPE` (`True`, `"always"`, `"named"`) | Correlated `EXISTS` conditions test grants on the row's id, a parent satisfying its own conditions or a constant's fixed object (`rebac.rowscope`). | Recursion, a caveated or expiring relation, a backing the walk does not read, more than 24 subqueries, or an embedded, combined, counted or aggregated queryset. |
-| `REBAC_ROW_SCOPE = "keys"` | Classify scopes by [purpose](./proposals/0030-row-scope-through-keys.md#which-scopes-are-lowered) before consulting the statement cache. | Lower positive stored relations, including stored arrows and up to two consecutive subject sets, on integer identities. Roots, bounded candidates and embedded reads use the compiler's reference profile. Projections, enumeration, joined-row and field gates, all write admissions and unclassified internal calls are never eligible. |
+| `REBAC_ROW_SCOPE = "keys"` | Classify scopes by [purpose](./proposals/0030-row-scope-through-keys.md#which-scopes-are-lowered) before consulting the statement cache. | Lower positive stored relations, up to two consecutive subject sets, enforced forward keys, actor columns and constants on integer identities. Roots, bounded candidates and embedded reads use the compiler's reference profile. Projections, enumeration, joined-row and field gates, all write admissions and unclassified internal calls are never eligible. |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
 | `REBAC_DISPLAY_FIELDS` | A joined row is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
 | `REBAC_TRUSTED_IDS` | The id conversion is the cast alone (`rebac.codec`) | Text and UUID identities |
@@ -3613,8 +3613,10 @@ selects one live union arm under the equality guards above.
   supplied `origin=`. It checks the policy for the requested action and
   reports the current obstacle without preparing a read or consulting pins.
   The [fallback decision](./proposals/0030-row-scope-through-keys.md#the-fallback-decision)
-  examines the original reach, including unused arrow targets. At this stage
-  every backing stays compiled. The render also checks the database, actor,
+  examines the original reach, including unused arrow targets. Generic,
+  reverse, multi-hop and many-to-many backings, lineage and a row's own
+  attribute remain compiled. So do unenforced and non-identity keys.
+  The render also checks the database, actor,
   context, pinned choices and expanded size before template lookup. The
   limits are 24 lookups, eight levels below the scoped row and 32,766 binds
   (or the connection's lower limit), including padded candidate slots.
@@ -3623,6 +3625,15 @@ selects one live union arm under the equality guards above.
   scope. Inline membership projects the guarded identity once. A match
   returns its non-null reference and a false or unknown comparison returns
   NULL, so testing the result for presence is two-valued under negation.
+  A forward key to a stored relation compares the local column directly
+  with those projected ids. Another forward hop selects the intermediate
+  rows by their keys. Local filters stay on the declaring row. A column
+  naming the actor compares the bound native id only for a canonical
+  subject of the declared type. A direct constant compares the fixed
+  object with that subject. A fixed arrow rechecks its target live,
+  including an audience derived from a subject attribute. A nested
+  all-row condition still needs the link, its filters and its live witness.
+  Inherited selections and pinned reach answers keep the compiled path.
   Each statement reads its grants, links and nested memberships live.
 - **`rebac.snapshot.read_snapshot()`** opens or joins one transaction for a unit of reading in which the library
   keeps decisions; a relationship write through the library inside it ends its standing. The isolation level is
@@ -3712,8 +3723,9 @@ and `scope_no_scope` and the template counts with a `statement_` prefix.
 `counts.json_lines()` returns one line per dispatched scope containing the
 caller-supplied unit, the SHA-256 digest of the statement text before binding,
 resource type, action, origin, outcome and an `arms` list. Lowered lookups
-carry their policy kind and a label of `needed` or `kept:unknown` when
-the profile could not decide their absence. No parameters
+carry their policy kind and a label of `needed`, `kept:witness` for a
+live constant target or `kept:unknown` when the profile could not decide
+their absence. No parameters
 are collected. Pending text is discarded on exit. Counting is opt-in.
 
 #### A check asks the row scope first

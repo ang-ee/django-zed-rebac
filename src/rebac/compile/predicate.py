@@ -519,6 +519,7 @@ class Compiler:
         self._cte_tables: set[str] | None = None
         # The statement's id sets, in definition order, and by SQL and parameters.
         self._id_sets: list[ctes.Definition] = []
+        self._inline_target = False
         self._id_set_names: dict[bytes, CTE] = {}
         # The constant arms compiled as false at the lower bound, by identity:
         # the policy's own expression nodes.
@@ -564,6 +565,10 @@ class Compiler:
         ``filter()``, and SQLite's expression depth, which does not count a
         CTE's body, stays linear in an arrow chain's length.
         """
+        if self._inline_target:
+            # The keys builder needs the expanded fixed question before
+            # SQL generation. Keep its children as ordinary Django queries.
+            return rows.order_by()
         body = rows.query.clone()
         # An id set has no order; Django 6.1 applies a model's default
         # ordering to a combined query, which an id projection cannot sort by.
@@ -808,14 +813,18 @@ class Compiler:
             )
         )
 
-    def constant_target(self, question: tuple[str, str, str]) -> Q:
+    def constant_target(self, question: tuple[str, str, str], *, inline: bool = False) -> Q:
         """A fixed target's lower bound, independent of any source row or arm tag.
 
         Called on an ordinary compiler with the root's verdicts and empty visits.
         Source filters stay with the arrow; this probe reads only its target.
         """
         type_, name, id_ = question
-        return self.holds((type_, name), At(type_, Value(id_), None, False))
+        self._inline_target = inline
+        try:
+            return self.holds((type_, name), At(type_, Value(id_), None, False))
+        finally:
+            self._inline_target = False
 
     def depth_unknown(self, key: Key, at: At) -> Q:
         """Whether an undecided case is undecided only because a cycle was cut.
@@ -2809,12 +2818,22 @@ class Compiler:
         ids, converted = self._project_identity(shape.at, shape.rows, shape.last, named=False)
         ref = shape.at.ref
         if converted:
-            # Filtering the projected annotation for NULL would repeat the
-            # entire conversion. IN can be true only for a non-null reference.
-            # Both false and unknown leave the CASE null, even under negation.
-            match = models.Case(models.When(In(ref, ids), then=ref))
-            return Q(IsNull(match, False))
+            return self._inline_match(shape.at, ids)
         return self._membership(ref, ids, materialized=False, converted=False)
+
+    def _inline_match(self, at: At, ids: QuerySet[Any]) -> Q:
+        """Two-valued membership in a projection of native identities."""
+        ref = at.ref
+        if at.key is None:
+            # A tuple names a row whose columns carry the next edge.
+            model = model_for_resource_type(at.resource_type)
+            assert model is not None
+            ref = identity_codec(model).to_column(cast(Expression, ref))
+        # Filtering the projected annotation for NULL would repeat the
+        # entire conversion. IN can be true only for a non-null reference.
+        # Both false and unknown leave the CASE null, even under negation.
+        match = models.Case(models.When(In(ref, ids), then=at.ref))
+        return Q(IsNull(match, False))
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None

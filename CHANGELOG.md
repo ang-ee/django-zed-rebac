@@ -8,8 +8,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 ### Added
 
 - Experimental `REBAC_ROW_SCOPE = "keys"` classifies scopes by purpose and
-  lowers supported unions and intersections of stored relations to live
-  key lookups, including stored arrows and two levels of subject sets.
+  lowers supported unions and intersections to live key lookups, including
+  stored arrows, two levels of subject sets, enforced forward keys, actor
+  columns and fixed targets. Source filters and live witnesses still apply.
   Unsupported reads keep the compiled statement and report the reason.
   The default and existing correlated modes are unchanged.
 - `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused
