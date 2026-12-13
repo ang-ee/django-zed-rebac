@@ -30,10 +30,19 @@ from rebac.actors import anonymous_actor
 from rebac.backends import reset_backend
 from rebac.compile import read
 from rebac.models import SchemaOverride, SchemaPermission, active_relationship_model
-from rebac.schema import parse_zed
+from rebac.schema import ParseError, parse_zed
 from rebac.schema.ast import AllowedSubject
 from rebac.testing import count_scopes
-from spec.app.models import CodedFolder, Doc, FieldCollection, Folder, LooseRef, TreeNode, WriteTask
+from spec.app.models import (
+    CodedFolder,
+    Doc,
+    FieldCollection,
+    FlagRow,
+    Folder,
+    LooseRef,
+    TreeNode,
+    WriteTask,
+)
 from spec.databases import route_to
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
@@ -143,6 +152,27 @@ definition spec/doc {
 }
 """
 ADMIN = RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)
+FLAG_ROW = "spec/flag_row"
+ROW_FLAG = """
+definition auth/user {}
+definition spec/flag_row {
+    relation viewer: auth/user
+    relation blocked: spec/flag_row // rebac:const={"target_id":"restricted","filters":FILTERS}
+    permission row_flag = authenticated
+    permission read = (viewer - blocked->row_flag)
+    permission plain = viewer
+}
+"""
+FLAG_FILTERS = [
+    ({"hidden": True}, {1}),
+    ({"flag": 1}, {1}),
+    ({"flag__isnull": True}, {2, 4}),
+    ({"data__mark": True}, {3}),
+    ({"data__mark": None}, {1}),
+    ({"data": None}, {4}),
+    ({"rid__in": "12"}, {1, 2}),
+    ({"rid__in": ""}, set()),
+]
 
 
 def path_world():
@@ -666,6 +696,203 @@ def policy(body, *others):
     return "\n".join(["definition auth/user {}", *others, "definition spec/doc {", body, "}"])
 
 
+@pytest.mark.contract(
+    "KEYS.row-flag",
+    "KEYS.equal-rows",
+    "KEYS.structure",
+    "KEYS.embedded-reference",
+    "KEYS.fallback",
+    "SEM.const-filtered",
+    "SEM.exclusion",
+)
+@pytest.mark.spicedb
+@pytest.mark.parametrize(
+    ("filters", "blocked"),
+    FLAG_FILTERS,
+    ids=["required", "nullable", "isnull", "json-key", "json-null", "sql-null", "in", "empty-in"],
+)
+def test_row_flag(oracle_channel, monkeypatch, filters, blocked):
+    text = ROW_FLAG.replace("FILTERS", json.dumps(filters, sort_keys=True))
+    grants = [(i, USER) for i in IDS] + [("2", OTHER), ("3", OTHER)]
+    # Project the expected edges independently. For our two plain readers,
+    # SpiceDB's user wildcard on the fixed object represents authenticated.
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(
+        world(
+            text.replace("permission row_flag = authenticated", "relation row_flag: auth/user:*"),
+            [edge(f"{FLAG_ROW}:{i}#viewer@{actor}") for i, actor in grants],
+            projected=[
+                edge(f"{FLAG_ROW}:restricted#row_flag@auth/user:*"),
+                *(edge(f"{FLAG_ROW}:{i}#blocked@{FLAG_ROW}:restricted") for i in sorted(blocked)),
+            ],
+        )
+    )
+
+    def run(actor):
+        inner = rows(actor, model=FlagRow)
+        outer = FlagRow._base_manager.order_by("pk").values_list("pk", flat=True)
+        return (
+            sweep(actor, "read", model=FlagRow, ids=IDS),
+            list(outer.exclude(pk__in=inner)),
+            list(
+                outer.annotate(
+                    total=Count("pk", filter=Exists(inner.filter(pk=OuterRef("pk"))))
+                ).filter(total=0)
+            ),
+        )
+
+    key = (FLAG_ROW, "read")
+    with security_world(text):
+        with system_context(reason="row flag columns"):
+            FlagRow.objects.bulk_create(
+                [
+                    FlagRow(pk=1, rid=1, hidden=True, flag=1, data={"mark": None}),
+                    FlagRow(pk=2, rid=2, flag=None, data={}),
+                    FlagRow(pk=3, rid=3, flag=0, data={"mark": True}),
+                    FlagRow(pk=4, rid=4, flag=None, data=None),
+                ]
+            )
+        write_relationships(
+            RelationshipTuple(ObjectRef(FLAG_ROW, i), "viewer", actor) for i, actor in grants
+        )
+        with evaluator_scope():
+            for actor in (USER, OTHER, USER, OTHER):
+                held = {i for i in IDS if oracle.check(subject(str(actor)), "read", FLAG_ROW, i)}
+                ids = set(map(int, held))
+                denied = sorted(set(map(int, IDS)) - ids)
+                with capture(False):
+                    control = run(actor)
+                with capture() as (counts, _):
+                    assert (
+                        run(actor)
+                        == control
+                        == ((Counter(ids), ids, len(ids), bool(ids), held, held), denied, denied)
+                    )
+                assert counts.dispatched == {
+                    (*key, "root", "lowered"): 4,
+                    (*key, "candidates", "lowered"): 2,
+                    # The zero-count expression is in both SELECT and HAVING.
+                    (*key, "embedded", "lowered"): 3,
+                }
+
+        def root():
+            return list(rows(model=FlagRow))
+
+        with capture(False) as (_, compiled):
+            control = root()
+        with capture() as (counts, lowered):
+            assert root() == control == sorted(set(range(1, 5)) - blocked)
+        [(original, original_binds)] = compiled
+        [(sql, binds)] = lowered
+        assert len(sql.encode()) <= len(original.encode())
+        assert binds <= original_binds
+        assert counts.dispatched == {(*key, "root", "lowered"): 1}
+        if blocked:
+            assert sql.upper().count("COALESCE(") == 1
+            assert {"kind": f"{FLAG_ROW}#blocked->row_flag", "label": "needed"} in json.loads(
+                counts.json_lines()
+            )["arms"]
+        # Use actual parameters at dispatch, including every copy of a JSON path.
+        monkeypatch.setattr(rowscope, "_BINDS", binds)
+        with capture() as (counts, _):
+            assert root() == control
+        assert counts.dispatched == {(*key, "root", "lowered"): 1}
+        monkeypatch.setattr(rowscope, "_BINDS", binds - 1)
+        with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
+            assert compare("size", root, key=key) == control
+
+
+@pytest.mark.contract("KEYS.row-flag")
+def test_row_flag_rejects_array_filter():
+    with pytest.raises(ParseError, match="JSON scalars"):
+        parse_zed(ROW_FLAG.replace("FILTERS", '{"rid__in":[1,2]}'))
+
+
+@pytest.mark.contract("KEYS.row-flag", "KEYS.fallback")
+@pytest.mark.parametrize("identity", ["rid", "flag"], ids=["shared", "unique-nullable"])
+def test_row_flag_requires_unique_non_null_identity(monkeypatch, identity):
+    monkeypatch.setattr(FlagRow._meta, "rebac_id_attr", identity, raising=False)
+    text = ROW_FLAG.replace("FILTERS", '{"flag":1}').replace("viewer -", "authenticated -")
+    with security_world(text):
+        with system_context(reason="one flagged occurrence of a shared identity"):
+            FlagRow.objects.bulk_create([FlagRow(pk=1, rid=7, flag=1), FlagRow(pk=2, rid=7)])
+        # The compiler anti-joins by rid. Letting the second row survive
+        # locally would project 7, admitting both rows through the outer IN.
+        assert compare("exclusion", lambda: list(rows(model=FlagRow)), key=(FLAG_ROW, "read")) == []
+
+
+@pytest.mark.contract("KEYS.row-flag", "KEYS.fallback")
+@pytest.mark.parametrize(
+    "target",
+    ["open->member", "open->indirect", "open->nested", "another->row_flag"],
+)
+def test_non_flag_subtraction_stays_compiled(target):
+    text = policy(f"""
+        relation member: auth/user
+        relation open: spec/doc // rebac:const={{"target_id":"99","filters":{{"label":"doc-1"}}}}
+        relation another: spec/doc // rebac:const=99
+        permission row_flag = authenticated
+        permission indirect = (member + authenticated)
+        permission nested = (authenticated - anonymous)
+        permission read = (authenticated - {target})
+    """)
+    with materialize(world(text, [edge("spec/doc:99#member@auth/user:1")], [Row(DOC, "1")])):
+        assert compare("exclusion") == []
+
+
+@pytest.mark.contract("KEYS.row-flag", "KEYS.fallback", "KEYS.grants-in-statement")
+def test_row_flag_keeps_actor_link_and_live_filter():
+    text = policy("""
+        relation blocked: spec/doc // rebac:const={"target_id":"hidden","filters":{"label":"doc-1"}}
+        relation parent: spec/doc // rebac:field=parent
+        relation linked: spec/doc
+        permission everyone = (authenticated + anonymous)
+        permission row_flag = (everyone & authenticated)
+        permission never = (anonymous + nil)
+        permission read = (everyone - blocked->row_flag)
+        permission unchanged = (everyone - blocked->never)
+        permission via_key = parent->read
+        permission via_false = parent->unchanged
+        permission via_wire = linked->read
+    """)
+    scenario = world(
+        text,
+        [edge("spec/doc:1#linked@spec/doc:99")],
+        [Row(DOC, "1"), Row(DOC, "2", parent="1"), Row(DOC, "3", parent="2")],
+    )
+    with materialize(scenario):
+        assert compare("subject-shape", lambda: list(rows(anonymous_actor()))) == [1, 2, 3]
+        # A wire target can exist only in tuples. Requiring a model row here
+        # would drop the live link to 99.
+        assert compare(
+            "exclusion", lambda: list(rows(action="via_wire")), key=(DOC, "via_wire")
+        ) == [1]
+        for action, expected in [
+            ("read", [2, 3]),
+            ("unchanged", [1, 2, 3]),
+            ("via_key", [3]),
+            ("via_false", [2, 3]),
+        ]:
+            with capture(False) as (_, compiled):
+                control = list(rows(action=action))
+            with capture() as (counts, sent):
+                assert list(rows(action=action)) == control == expected
+            assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+            assert len(sent[-1][0].encode()) <= len(compiled[-1][0].encode())
+            assert sent[-1][1] <= compiled[-1][1]
+            if action == "unchanged":
+                assert not json.loads(counts.json_lines())["arms"]
+                with capture() as (_, plain):
+                    assert list(rows(action="everyone")) == expected
+                assert sent == plain
+        with capture():
+            prepared = rows(action="via_key").scoped()
+            assert list(prepared.all()) == [3]
+            with system_context(reason="change a source flag after preparation"):
+                Doc.objects.filter(pk=1).update(label="visible")
+            assert list(prepared.all()) == [2, 3]
+
+
 GROUP = "definition spec/team { relation member: auth/user }"
 VIA = "relation viewer: spec/team#member\npermission read = viewer"
 POLICIES = {
@@ -928,9 +1155,24 @@ def test_target_routed_to_another_database():
         assert compare("alias") == [1, 2, 4]
 
 
-@pytest.mark.contract("KEYS.fallback")
-def test_live_override(tmp_path, monkeypatch):
-    text = DIRECT.replace("permission read", "relation editor: auth/user\n    permission read")
+@pytest.mark.contract("KEYS.fallback", "KEYS.row-flag")
+@pytest.mark.parametrize(
+    ("kind", "expression", "reason", "expected"),
+    [
+        (SchemaOverride.KIND_EXTEND, "editor", "override", [1]),
+        (SchemaOverride.KIND_DISABLE, "blocked->row_flag", "exclusion", []),
+    ],
+)
+def test_live_override(tmp_path, monkeypatch, kind, expression, reason, expected):
+    text = policy("""
+        relation viewer: auth/user
+        relation editor: auth/user
+        relation blocked: spec/doc // rebac:const={"target_id":"hidden","filters":{"label":"doc-1"}}
+        permission row_flag = authenticated
+        permission read = viewer
+    """)
+    if kind == SchemaOverride.KIND_DISABLE:
+        text = text.replace("read = viewer", "read = editor")
     scenario = world(text, [edge("spec/doc:1#editor@auth/user:1")], [Row(DOC, "1")])
     source = tmp_path / "permissions.zed"
     source.write_text(scenario.zed)
@@ -940,15 +1182,15 @@ def test_live_override(tmp_path, monkeypatch):
         reset_backend()
         target = SchemaPermission.objects.get(definition__resource_type=DOC, name="read")
         SchemaOverride.objects.create(
-            kind=SchemaOverride.KIND_EXTEND,
+            kind=kind,
             target=target,
-            expression="editor",
+            expression=expression,
             reason="stored preflight",
         )
         # Prepare the policy once. Schema publication checks have their own
         # caching contract, separate from the scoped data statement.
         prepared = rows().scoped()
-        assert compare("override", lambda: list(prepared.all()), origin="embedded") == [1]
+        assert compare(reason, lambda: list(prepared.all()), origin="embedded") == expected
 
 
 @pytest.mark.contract("KEYS.fallback")

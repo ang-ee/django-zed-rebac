@@ -70,10 +70,10 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from django.core.exceptions import FieldError
+from django.core.exceptions import FieldError, FullResultSet
 from django.db import connections, models
 from django.db.models import Exists, F, OuterRef, Q, Value
-from django.db.models.functions import Cast
+from django.db.models.functions import Cast, Coalesce
 from django.db.models.lookups import In, IsNull, Lookup
 from django.db.models.sql import Query
 from django.db.models.sql.where import WhereNode
@@ -105,6 +105,7 @@ from .compile.program import CompileProgram
 from .field_backing import resolve_attribute_backing, resolve_const_backing, resolve_field_backing
 from .resources import model_for_resource_type, model_for_subject_type, model_resource_type
 from .schema.ast import (
+    AllowedSubject,
     AttributeBinding,
     ConstBinding,
     Definition,
@@ -113,6 +114,7 @@ from .schema.ast import (
     PermArrow,
     PermBinOp,
     PermExpr,
+    Permission,
     PermNil,
     PermRef,
     Relation,
@@ -309,20 +311,25 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
     if not reach.isdisjoint(program.recursive) or not reach.isdisjoint(program.alias_cycles):
         obstacles.add("recursion")
     tagged = program.tagged
+    tags = tagged.arms.keys() | tagged.sites.keys() if tagged else set()
     vias = {via for key in reach for via in program.via_dependencies.get(key, ())}
-    # Only crossing a fixed arrow supplies a row-independent object. Visit
-    # both contexts when an attribute is also reached by an ordinary path.
-    todo = [(root, False)]
-    seen: set[tuple[Key, bool]] = set()
+    # The same key can be reached on a model row, on a tuple's wire id,
+    # behind a fixed arrow, or as the built-in-only target of a row flag.
+    todo = [(root, "row")]
+    seen: set[tuple[Key, str]] = set()
     while todo:
-        key, fixed = todo.pop()
-        if (key, fixed) in seen:
+        key, position = todo.pop()
+        if (key, position) in seen:
             continue
-        seen.add((key, fixed))
+        seen.add((key, position))
         definition = program.schema.get_definition(key[0])
         if definition is None:
             continue
         found = member(definition, key[1])
+        if position == "flag" and (
+            not isinstance(found, Permission) or key in program.alias_cycles
+        ):
+            return "exclusion"
         if found is None:
             continue
         if isinstance(found, Relation):
@@ -333,7 +340,7 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
                 if resolve_const_backing(definition, found) is None:
                     obstacles.add("backing")
             elif isinstance(found.backing, AttributeBinding):
-                if not fixed or resolve_attribute_backing(definition, found) is None:
+                if position != "fixed" or resolve_attribute_backing(definition, found) is None:
                     obstacles.add("backing")
             elif found.backing is not None:
                 obstacles.add("backing")
@@ -348,7 +355,9 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
                     obstacles.add("subject-shape")
                 if not allowed.relation:
                     continue
-                todo.append(((allowed.type, allowed.relation), fixed))
+                todo.append(
+                    ((allowed.type, allowed.relation), "fixed" if position == "fixed" else "wire")
+                )
                 target = program.schema.get_definition(allowed.type)
                 nested = member(target, allowed.relation) if target else None
                 if (
@@ -365,29 +374,67 @@ def _policy_reason(program: CompileProgram, root: Key) -> str | None:
                 ):
                     obstacles.add("subject-shape")
             continue
-        pending = [found.expression]
+        pending = [(found.expression, False)]
         while pending:
-            expr = pending.pop()
-            if tagged is not None and (id(expr) in tagged.arms or id(expr) in tagged.sites):
+            expr, inside_subtraction = pending.pop()
+            if id(expr) in tags:
+                if position == "flag":
+                    return "exclusion"
                 obstacles.add("override")
             if isinstance(expr, PermBinOp):
-                if expr.op == "-":
-                    obstacles.add("exclusion")
-                pending.extend((expr.left, expr.right))
+                if expr.op != "-":
+                    pending.extend(
+                        ((expr.left, inside_subtraction), (expr.right, inside_subtraction))
+                    )
+                    continue
+                arrow = expr.right
+                if (
+                    position != "row"
+                    or inside_subtraction
+                    or id(expr) in tags
+                    or not isinstance(arrow, PermArrow)
+                    or id(arrow) in tags
+                ):
+                    return "exclusion"
+                flag = member(definition, arrow.via)
+                if (
+                    not isinstance(flag, Relation)
+                    or not isinstance(flag.backing, ConstBinding)
+                    or not flag.backing.filters
+                    or flag.with_expiration
+                    or flag.allowed_subjects != (AllowedSubject(key[0]),)
+                ):
+                    return "exclusion"
+                # The compiled anti-join excludes *every* occurrence of
+                # an identity if any row with that identity matches.
+                model = model_for_resource_type(key[0])
+                if model is None:
+                    obstacles.add("backing")
+                else:
+                    identity, _ = model_identity_fields(model, resource_id_attr(model))
+                    if not identity.unique or identity.null:
+                        return "exclusion"
+                pending.append((expr.left, True))
+                todo.append(((key[0], arrow.via), position))
+                todo.append(((key[0], arrow.target), "flag"))
             elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
-                todo.append(((key[0], expr.name), fixed))
+                todo.append(((key[0], expr.name), position))
             elif isinstance(expr, PermArrow):
+                if position == "flag":
+                    return "exclusion"
                 via = member(definition, expr.via)
                 if isinstance(via, Relation):
-                    todo.append(((key[0], expr.via), fixed))
-                    independent = fixed or isinstance(via.backing, ConstBinding)
+                    todo.append(((key[0], expr.via), position))
+                    if position == "fixed" or isinstance(via.backing, ConstBinding):
+                        child_position = "fixed"
+                    else:
+                        child_position = "row" if isinstance(via.backing, FieldBinding) else "wire"
                     for subject in via.allowed_subjects:
                         if subject.id or subject.wildcard or subject.relation:
                             obstacles.add("subject-shape")
-                        todo.append(((subject.type, expr.target), independent))
+                        todo.append(((subject.type, expr.target), child_position))
     # Stable precedence, including for cycles that would also exceed the set limit.
     for reason in (
-        "exclusion",
         "recursion",
         "caveat",
         "expiry",
@@ -469,6 +516,7 @@ class _Keys:
         self._terms: dict[tuple[Key, At, str | None], Q] = {}
         self._lookups: dict[F, _StoredShape | Q] = {}
         self._sources: dict[F, tuple[At, type[models.Model]]] = {}
+        self._flag_binds: dict[F, int] = {}
         self._labels: dict[F, tuple[tuple[str, str], ...]] = {}
         self._uses: Counter[F] = Counter()
         self.root = self._holds(key, at)
@@ -496,8 +544,17 @@ class _Keys:
         self._terms[memo] = result
         return result
 
-    def _backed(self, definition: Definition, relation: Relation, at: At, target: str | None) -> Q:
+    def _backed(
+        self,
+        definition: Definition,
+        relation: Relation,
+        at: At,
+        target: str | None,
+        *,
+        exclude: bool = False,
+    ) -> Q:
         label = "needed"
+        sizing = None
         if isinstance(relation.backing, FieldBinding):
             (field,) = resolve_field_backing(definition, relation)
             model, filters = field.source_model, field.filters
@@ -530,22 +587,50 @@ class _Keys:
                 # from this fixed object depends on the carrying row.
                 question = (fixed.target_resource_type, target, fixed.target_id)
                 condition = self.compiler.constant_target(question, inline=True)
-                label = "kept:witness"
-                if filters:
+                if exclude:
+                    # Preflight proved the target depends only on actor shape.
+                    # Its false arm removes nothing, even for a matching row.
+                    if is_false(condition):
+                        return _TRUE
+                    assert is_true(condition) and filters and (at.row or at.key is not None)
+                    # Negate the resolved WHERE condition. A bare Boolean
+                    # function in Q adds a redundant "= True" bind on SQLite.
+                    sizing = Query(model)
+                    matches = Coalesce(Q(**filters), False, output_field=models.BooleanField())
+                    local = WhereNode(negated=True)
+                    local.add(
+                        matches.resolve_expression(sizing, allow_joins=False), local.connector
+                    )
+                    condition = Q(local)
+                elif filters:
                     condition = _and(Q(**filters), condition)
                 elif not at.row and at.key is not None:
                     # A true witness is insufficient for a nullable link.
                     condition = _and(_not_null(at.ref), condition)
+                if not exclude:
+                    label = "kept:witness"
 
         if is_false(condition) or is_true(condition):
             return condition
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
+        if sizing is not None:
+            # Count the complete local predicate in isolation. A JSON key can
+            # bind its path several times, an IN can consume a scalar iterable,
+            # and a Boolean column may have no RHS parameter at all.
+            try:
+                _, params = sizing.get_compiler(using=self.compiler.using).compile(
+                    sizing.build_where(condition)
+                )
+            except FullResultSet:
+                # An empty IN excludes nothing.
+                return _TRUE
+            self._flag_binds[ref] = len(params)
         self._lookups[ref] = condition
         kind = f"{definition.resource_type}#{relation.name}" + (f"->{target}" if target else "")
         self._labels[ref] = ((kind, label),)
         if not at.row and (filters or isinstance(relation.backing, FieldBinding)):
             self._sources[ref] = at, model
-        elif filters:
+        elif filters and not exclude:
             # A single-valued source filter can itself follow a relation.
             # Keep its joins off the selecting query.
             try:
@@ -581,11 +666,14 @@ class _Keys:
             return _FALSE
         if isinstance(expr, PermRef):
             if is_builtin_reference(expr.name):
-                return _truth(expr.name == "authenticated")
+                shape = self.compiler.shape
+                return _truth(
+                    shape.authenticated if expr.name == "authenticated" else shape.anonymous
+                )
             return self._holds((at.resource_type, expr.name), at)
         if isinstance(expr, PermArrow):
             return self._holds((at.resource_type, expr.via), at, expr.target)
-        assert isinstance(expr, PermBinOp) and expr.op in ("+", "&")
+        assert isinstance(expr, PermBinOp)
         if expr.op == "+":
             # Share the compiler's grouping after profile pruning. A grouped
             # lookup belongs to this union, never to any member's memo entry.
@@ -600,6 +688,14 @@ class _Keys:
             ]
             return _or(*{id(part): part for part in parts}.values())
         left = self._expression(definition, expr.left, at)
+        if expr.op == "-":
+            if is_false(left):
+                return left
+            assert isinstance(expr.right, PermArrow)
+            flag = member(definition, expr.right.via)
+            assert isinstance(flag, Relation) and isinstance(flag.backing, ConstBinding)
+            return _and(left, self._backed(definition, flag, at, expr.right.target, exclude=True))
+        assert expr.op == "&"
         right = self._expression(definition, expr.right, at)
         return left if left is right else _and(left, right)
 
@@ -627,7 +723,10 @@ class _Keys:
                         at, source = self._sources[node]
                         if at.key is None:
                             pending.append((identity_codec(source).to_column("subject_id"), level))
-                    pending.append((shape, level))
+                    if node in self._flag_binds:
+                        binds += self._flag_binds[node]
+                    else:
+                        pending.append((shape, level))
                 else:
                     selects += 1
                     level += 1

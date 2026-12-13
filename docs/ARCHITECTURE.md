@@ -3633,6 +3633,13 @@ selects one live union arm under the equality guards above.
   object with that subject. A fixed arrow rechecks its target live,
   including an audience derived from a subject attribute. A nested
   all-row condition still needs the link, its filters and its live witness.
+  A subtraction may exclude a [row flag](./proposals/0030-row-scope-through-keys.md#the-forms)
+  on the declaring model's own row when its resource identity is unique
+  and non-null. With a false built-in target the left operand stands.
+  Otherwise the live filter excludes only on a true match. SQL unknown
+  does not exclude, an explicit matching `isnull` does, and JSON null at
+  a key keeps its usual meaning. The bind budget includes every parameter
+  Django emits for the filter on the statement's database.
   Inherited selections and pinned reach answers keep the compiled path.
   Each statement reads its grants, links and nested memberships live.
 - **`rebac.snapshot.read_snapshot()`** opens or joins one transaction for a unit of reading in which the library

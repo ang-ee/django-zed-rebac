@@ -88,7 +88,7 @@ arm that reaches a lineage backing still counts as `backing`.
 
 | Reason | Obstacle in the reach |
 |---|---|
-| `exclusion` | Any subtraction, including behind an alias. An omission on the excluded side could admit. |
+| `exclusion` | A subtraction, including behind an alias, unless it excludes the row flag described below. An omission on the excluded side could admit. |
 | `recursion` | A key in `program.recursive` or `program.alias_cycles`. The compiler owns convergence and depth. |
 | `caveat` | A relation permits a caveated subject. |
 | `expiry` | A relation is declared `with expiration`. |
@@ -129,7 +129,7 @@ exceeds its inclusive limit.
 |---|---|---|
 | Subselects, including repeated inline copies | 24 | The existing row-scope bound. |
 | Nested subselect levels, with the outer query at zero | 8 | A conservative allowance for filters as SQLite adds expression depth across nested queries. |
-| Bind parameters, including candidate slots | 32,766 | SQLite's default. Use the connection's `features.max_query_params` if lower. |
+| Bind parameters, including candidate slots | 32,766 | SQLite's default. Use the connection's `features.max_query_params` if lower. Count the backend's actual filter parameters, including each copy of a JSON path. |
 
 The enclosing query still faces the database's limits. The compiler also
 limits SQLite expansion to 8,000 cursors and 2,000,000 characters. See
@@ -188,6 +188,7 @@ actor as a parameter in its proper domain on each render.
 | Direct constant | The fixed subject equals the actor | Match the typed identity. This is distinct from following an arrow. |
 | Fixed arrow such as `admin->member` | `Compiler.constant_target` for its fixed object | It calls `holds` with empty visits. Use it only for a proven row-independent target. Read an attribute-backed audience behind it live. |
 | Filtered constant | Source `Q` AND the same constant condition | Retain the row filters even for a true target. A state such as `parentless` cannot yield ALL. |
+| Exclusion of a row flag, `X - r->p` | Keep `X` when the target is false. Otherwise require `X AND NOT COALESCE(filters, FALSE)`. | On the declaring model's own row only, require a unique, non-null resource identity. The site and arrow must be untagged. The filtered constant has one plain, uncaveated, unexpiring subject of that same type. Only positive combinations of `authenticated`, `anonymous` and `nil`, including aliases, may determine `p`. Retain enclosing links and existence guards. |
 | Generic parent without a ready anchor | For each declared type, combine its content-type lookup with `parent_id__in` the matching target rows' primary keys | Keep the source filters. Use `ResolvedFieldBacking.generic_q` on the statement's alias. The target row **must exist there even for ALL**. Require existence once, through the target rows themselves. A dangling id, undeclared type or missing action contributes nothing. |
 | Generic parent with a ready anchor | Guarded type and id lookups in [Anchors](#anchors) | Retain the first-hop guard and check end-row existence on the same alias. |
 | Union, intersection, `nil` | Disjoin or conjoin `Q` objects, with `nil` false | A false conjunct makes the intersection false. |
@@ -494,7 +495,7 @@ parent type `Y`, take the union of actions that surviving arrows over this
 pointer ask of `Y` from any action in `S`. Only positive, unfiltered, untagged
 parent union arms outside intersections qualify. An ineligible step keeps
 the compiled permission. Use the policy reason for the obstacle, such as
-`override` for a tag or `exclusion` for subtraction. A filter or intersection
+`override` for a tag or `exclusion` for an unsupported subtraction. A filter or intersection
 that prevents only route compression falls under `anchor-routes`.
 
 If nothing is asked, **carry the empty set all the way to the end**. An
