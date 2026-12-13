@@ -1097,8 +1097,16 @@ oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "scope", "database"]
 priority = "P1"
 
+[SURF.instance-candidate]
+statement = "instance.check_candidate(action) is check_new for that action over the candidate's projected relations (field-backed, filtered constants, proposed_relationships) on the alias the row would be written to. It reads no stored row of the instance's own key. For create on an unsaved instance it equals check_access('create'). For write, every inherited resource table must also allow the candidate built from its proposed columns."
+source = "docs/ARCHITECTURE.md § The unified check API and § check_new"
+surfaces = ["instance_check", "check_new"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope", "database"]
+priority = "P1"
+
 [SURF.instance-unsaved-other-actions]
-statement = "Any action other than `create` on an unsaved instance is asked as the model-level question (empty id), even when the instance carries a stored row's primary key."
+statement = "check_access(action) for any action other than `create` on an unsaved instance asks the model-level question (empty id), even when the instance carries a stored row's primary key."
 source = "docs/ARCHITECTURE.md § Schema source and projection APIs (identity paragraph)"
 surfaces = ["instance_check", "model_level"]
 oracle = "documented"
@@ -2556,7 +2564,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.disabled-writes]
-statement = "With REBAC_ENABLED=False model save, delete, instance check_access, bulk update/delete/bulk_create, many-to-many and backed-edge gates allow without an actor."
+statement = "With REBAC_ENABLED=False model save, delete, instance check_access and check_candidate, bulk update/delete/bulk_create, many-to-many and backed-edge gates allow without an actor."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
 surfaces = ["write_gate", "instance_check"]
 oracle = "documented"

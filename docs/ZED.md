@@ -269,10 +269,11 @@ through `to_subject_ref`; contributions may use any subject form the schema
 accepts for that relation, subject to the [wildcard rule](#public-read-access).
 A hook that resolves subjects must use the supplied write database alias
 `using`. Unknown relation names or field-backed or const-backed entries raise
-`SchemaError`; valid relations that `create` does not depend on are ignored
-without resolving or querying their subjects. `save()`, `create()`, `insert(obj)`,
-each `bulk_create()` candidate, and `instance.check_access("create")` on an
-unsaved instance share this hook. For example, a model that
+`SchemaError`. Valid relations the requested action does not depend on are
+ignored without resolving or querying their subjects. `save()`, `create()`,
+`insert(obj)`, each `bulk_create()` candidate, and `instance.check_access("create")`
+on an unsaved instance share this hook. `instance.check_candidate(action)`
+uses it to ask about the proposed row for any action. For example, a model that
 writes a `contributor` tuple for the creating actor after save can propose
 `{"contributor": [actor]}` for `relation contributor: auth/user`. The hook is
 trusted self-assertion: contributing a fact the row does not actually carry

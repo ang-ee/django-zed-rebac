@@ -658,6 +658,7 @@ Your Django project
 ```python
 from rebac import (
     # Mixin and managers
+    # RebacMixin.check_candidate(action, *, context=None, consistency=None) -> CheckResult
     RebacMixin, RebacTrackedMixin, RebacManager, RebacQuerySet,
     TrackedManager, TrackedQuerySet,    # unscoped; own gated writes; the base for a declared base manager
 
@@ -1987,7 +1988,7 @@ callers must also inspect the bypass flag.
 | Fetched rows | Still stamped with their reader (`instance.actor()`): the queryset's actor, the carrying row's, or the ambient one. Code that trusts a prefetched row by its stamp keeps doing so. |
 | `rebac_select_related`, `rebac_prefetch_related` | Django's own statements: no guard, no scoped prefetch. |
 | Field read gates | Nothing is redacted or omitted. |
-| Model `save`, `delete`, `check_access`; bulk `update`, `delete`, `bulk_create`; many-to-many and backed-edge gates | Allowed, without an actor. |
+| Model `save`, `delete`, `check_access`, `check_candidate`; bulk `update`, `delete`, `bulk_create`; many-to-many and backed-edge gates | Allowed, without an actor. |
 | `backend().check_access`, `has_access`, `check_bulk_permissions` | Allowed, reason `"permissions are not enforced"`. |
 | `held`, `held_many` | Every candidate id. `grants_all` is `True`. |
 | `accessible` | Every row of a type that stores rows; for a type whose objects exist only in relationships, the ids relationships name as resources. |
@@ -2010,6 +2011,14 @@ The middleware path routes through the public `sudo()` API, so each elevated req
 ## The unified check API
 
 [Borrowed from Odoo 18 PR #179148. Locked.]
+
+`instance.check_candidate(action, *, context=None, consistency=None) -> CheckResult`
+asks whether the effective actor could perform `action` on the instance **as
+constructed**. It never authorizes a stored row. For example,
+`Post(vault=v).check_candidate("read")` asks about that proposed post under
+`v`. On the same unsaved instance, `check_access("read")` still asks whether
+the actor can read any post. Only `create` gives the same candidate check
+through both methods on an unsaved instance.
 
 ```python
 class LocalBackend:
@@ -2206,6 +2215,27 @@ its predicates use typed SQL literals, including declared column collations, on
 the write alias without reading a persisted source row. Unreferenced backings
 are not resolved, queried, filtered or marked unknown.
 
+`RebacMixin.check_candidate` uses the same projection and `check_new` for
+the requested action. A model without a resource type returns
+`CheckResult.has(reason="no resource type")`. Otherwise
+`effective_actor(strict=True)` resolves the reader as for `check_access`.
+Missing authority in strict mode raises `MissingActorError`. An unscoped
+check returns `CheckResult.has(reason="unscoped")`. For a scoped check the
+backend validates `consistency` as for an unsaved `create`. The projection,
+hook and checks of stored targets use the instance's write alias, with the
+supplied caveat `context` passed to `check_new`.
+
+Even if the instance has a primary key or was loaded from the database,
+the check never looks up the row at that key to supply its fields or tuples.
+A required deferred column raises Django's `FieldFetchBlocked` instead of
+refreshing the row. Relations can still lead to real targets. For `write`
+on a multi-table child, each inherited resource table also has to allow
+`write` on a candidate built from the child's proposed values for its
+columns. A denial decides the result. Otherwise any conditional answers
+combine their missing caveat parameters. Other actions check only the
+instance's own type. To ask what a save would do, use `check_save()`, which
+also checks stored rows, changed fields and affected edges.
+
 Direct `check_new` callers supply filtered-constant facts through the existing
 `relationships` overlay, just as they supply field-backed facts. They must
 project the matching fixed target, an empty tuple, or `None` truthfully;
@@ -2230,9 +2260,9 @@ write database alias `using`. Field-backed relations remain library projections;
 the hook declares other relations the row will carry once persisted, while
 other post-insert facts remain unknown to the candidate gate. Omitted tuple
 relations retain `check_new`'s empty/no-row semantics. `_check_new_model`
-merges these contributions for `save()`, `create()`, `insert(obj)`, each
-`bulk_create()` candidate, and `check_access("create")` on an unsaved
-instance. Unknown relation names and field-backed or const-backed
+merges these contributions for `check_candidate(action)`, `save()`, `create()`,
+`insert(obj)`, each `bulk_create()` candidate, and `check_access("create")` on
+an unsaved instance. Unknown relation names and field-backed or const-backed
 entries raise `SchemaError`, even when unreferenced or empty. Valid unreferenced
 relations are ignored without iterating or resolving their subjects; referenced
 model instances use `to_subject_ref` and accept any subject form the schema
@@ -2456,11 +2486,12 @@ principal whose id attribute was unset; such a row is named only by that text.
 attribute is unset ([Management commands](#management-commands)). Proposed-row create
 checks use `check_new()` with the candidate's relationship overlay, and so does
 `instance.check_access("create")` on an unsaved instance: it asks about that
-candidate, not about any row. Every other action on an unsaved instance keeps
-the model-level sentinel, which answers for any row of the type: a
-constructed instance can carry a stored row's primary key (`Model(pk=x)`, a
-deserialized object) and assert relations through `proposed_relationships()`,
-so its relations decide only its creation. `check_permission()` names a
+candidate, not about any row. For every other action on an unsaved instance,
+`check_access` keeps the model-level sentinel, which answers for any row of
+the type. A constructed instance can carry a stored row's primary key
+(`Model(pk=x)`, a deserialized object) and assert relations through
+`proposed_relationships()`. Only `check_candidate(action)` asks about those
+proposed relations for other actions. `check_permission()` names a
 stored row; it does not ask about a candidate.
 Object and subject resolution read Django metadata through the instance, so
 lazy wrappers such as `AuthenticationMiddleware`'s `request.user` retain the
@@ -4719,6 +4750,7 @@ tracked model's callable attribute named `actor` does not become an actor scope.
 | `Model.objects.bulk_create(rows)` | `create` on each proposed row's forward relations | Every candidate is preflighted before Django issues insert SQL. |
 | `instance.save()` (loaded/non-adding instance) | `write` on the row | `RebacMixin.save_base`, before consumer `pre_save`. |
 | `instance.save()` (new instance) | `create` on the proposed row's forward relations | `save_base` projects the constructed candidate into `check_new`. |
+| `instance.check_candidate(action)` | `action` on the proposed row | [Candidate preflight](#check_new--preflight-against-not-yet-persisted-resources) on the write alias, including inherited resource tables for `write`. |
 | `instance.check_access("create")` / `has_access("create")` (new instance) | `create` on the proposed row's forward relations | The same projection into `check_new`, on the instance as it is now: without a caveat context it is the decision the save gate makes on the same alias, so a caller can check before validating or saving. What `save()` prepares later (an override, Django's refresh of a related object saved after it was assigned) is not seen. A context the caller supplies is used, though `save()` supplies none; a `consistency` the backend refuses is refused, and the candidate's reads take none. It can answer `CONDITIONAL_PERMISSION`, and raises what the projection raises (an invalid field value, an unavailable related row, `SchemaError` or another error from `proposed_relationships()`), as the save gate would. Any other action on a new instance asks the model-level sentinel; a loaded instance is checked as the row it is. |
 | `instance.check_save(*, using=None, update_fields=None)` | What the instance's first save through `save()` with the same arguments meets at the gates | Runs `save()` itself (the model's override; Django's preparation: a deferred instance's loaded fields, the key of a related object saved after it was assigned, the checks on `update_fields`; the redacted rewrite; the gates: the create candidate, or `write`, `write__<field>` on changed fields, a moving edge, expression reads, redacted writes, and the backed-edge gate) inside a transaction on the write alias that it rolls back, and stops where Django would send `pre_save` and write. `HAS_PERMISSION` when that save passes the gates or writes nothing, `NO_PERMISSION` with the denial's reason otherwise, even when an override swallows the denial. Nothing is audited inside: the instance's own bypass is taken before, and audited when `REBAC_AUDIT_ENABLED = REBAC_AUDIT_BYPASSES = True`; another bypass is left for the real save; no denial is audited. Other model instances the override saves get back their primary key and state. Not covered: a second save of the instance in the same override, `pre_save`/`post_save` receivers, effects outside that transaction (another alias, a durable block, anything outside the database). A caller that runs validation with more access than the actor (unique checks under `system_context`) asks it first, so validation never answers for a save the gates would refuse. The verdict covers the fields the save writes: without `update_fields`, `save()` leaves the fields redacted at load out of the write, even when assigned, and the check passes without them. Such a caller excludes the fields the actor may not read from the validation (`instance.validate_unique(exclude=redacted_fields(instance))`), or it answers for values the actor can neither read nor write. |
 | `instance.delete()` | `delete` on the row, and `write` on the declaring rows of every backed edge the collection changes | `RebacMixin.delete` and the collection owner, before any row is removed; explicit-sender `pre_delete` checks rows a collection no owner started reaches. |

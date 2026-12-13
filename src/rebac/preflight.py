@@ -69,6 +69,7 @@ def _check_new_model(
     instance: Any,
     *,
     subject: SubjectRef,
+    action: str = "create",
     using: str | None = None,
     backend: LocalBackend | None = None,
     context: dict[str, object] | None = None,
@@ -90,7 +91,7 @@ def _check_new_model(
     definition = schema.get_definition(resource_type)
     relationships: dict[str, tuple[SubjectRef, ...] | None] = {}
     if definition is not None:
-        required_relations = relation_dependencies(schema, resource_type, "create")
+        required_relations = relation_dependencies(schema, resource_type, action)
         relationships = proposed_forward_relationships(
             instance,
             definition,
@@ -126,7 +127,7 @@ def _check_new_model(
     try:
         return check_new(
             subject=subject,
-            action="create",
+            action=action,
             resource_type=resource_type,
             relationships=relationships,
             backend=active_backend,

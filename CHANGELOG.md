@@ -3,6 +3,16 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [0.50.6] - 2026-12-13
+
+### Added
+
+- `instance.check_candidate(action, *, context=None, consistency=None)` checks
+  an action against the row's proposed relations on its write database. For
+  `write` it also checks the proposed values on inherited resource tables.
+  On an unsaved instance, `check_access("create")` gives the same result and
+  `check_access` for other actions still asks about any row of the type.
+
 ## [0.50.5] - 2026-12-13
 
 ### Security
