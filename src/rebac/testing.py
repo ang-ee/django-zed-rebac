@@ -105,6 +105,7 @@ __all__ = ["assert_decisions", "count_scopes", "install_schema"]
 
 
 type _Observation = tuple[str, str, str, str]
+type _Arms = tuple[tuple[str, str], ...]
 
 
 class _ScopeCounts:
@@ -114,8 +115,8 @@ class _ScopeCounts:
         self._using = using
         self._unit = unit
         self._active = True
-        self._pending: list[tuple[str, _Observation]] = []
-        self._events: list[tuple[str, _Observation]] = []
+        self._pending: list[tuple[str, tuple[_Observation, _Arms]]] = []
+        self._events: list[tuple[str, _Observation, _Arms]] = []
         self._dispatched: Counter[_Observation] = Counter()
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
@@ -137,8 +138,8 @@ class _ScopeCounts:
     def statements(self) -> Mapping[str, int]:
         return MappingProxyType(self._statements)
 
-    def _render(self, fragment: str, observation: _Observation) -> None:
-        self._pending.append((fragment, observation))
+    def _render(self, fragment: str, observation: _Observation, arms: _Arms = ()) -> None:
+        self._pending.append((fragment, (observation, arms)))
         self._rendered[observation] += 1
 
     def _dispatch(
@@ -150,7 +151,7 @@ class _ScopeCounts:
             remaining: dict[str, int] = {}
             claimed = []
             for index in reversed(range(len(self._pending))):
-                fragment, key = self._pending[index]
+                fragment, (key, arms) = self._pending[index]
                 if fragment not in remaining:
                     remaining[fragment] = sql.count(fragment)
                 if remaining[fragment]:
@@ -160,10 +161,10 @@ class _ScopeCounts:
                     if not self._rendered[key]:
                         del self._rendered[key]
                     self._dispatched[key] += 1
-                    claimed.append(key)
+                    claimed.append((key, arms))
             if claimed:
                 digest = sha256(sql.encode()).hexdigest()
-                self._events.extend((digest, key) for key in reversed(claimed))
+                self._events.extend((digest, key, arms) for key, arms in reversed(claimed))
         return execute(sql, params, many, context)
 
     def json_lines(self) -> str:
@@ -177,13 +178,13 @@ class _ScopeCounts:
                     "action": action,
                     "origin": origin,
                     "outcome": outcome,
-                    "arms": [],
+                    "arms": [{"kind": kind, "label": label} for kind, label in arms],
                 },
                 sort_keys=True,
                 ensure_ascii=False,
             )
             + "\n"
-            for digest, (resource_type, action, origin, outcome) in self._events
+            for digest, (resource_type, action, origin, outcome), arms in self._events
         )
 
 

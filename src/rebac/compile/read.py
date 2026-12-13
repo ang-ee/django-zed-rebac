@@ -241,6 +241,15 @@ class _Policy:
     profiled: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = field(
         default_factory=list
     )
+    # Only structure, for the lifetime of this policy. Never reader choices.
+    row_reasons: dict[Key, str | None] = field(default_factory=dict)
+
+    def row_reason(self, key: Key) -> str | None:
+        if key not in self.program.dependencies:
+            return None
+        if key not in self.row_reasons:
+            self.row_reasons[key] = rowscope._policy_reason(self.program, key)
+        return self.row_reasons[key]
 
     @property
     def schema(self) -> Schema:
@@ -1800,6 +1809,7 @@ def _scope_statement(
     *,
     mode: str,
     origin: rowscope.Origin = "other",
+    lowered: rowscope._Keys | None = None,
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
@@ -1846,20 +1856,24 @@ def _scope_statement(
     )
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
-        at = _model_at(model)
-        if restricted:
-            at = replace(at, restricted=True)
-        point = PointRow(at.ref, (), generic_types) if generic_types else None
-        compiler = operation.compiler(
-            verdicts,
-            fold=fold,
-            witnessed=frozenset(inherited),
-            answers=answers,
-            actor_identity=actor_identity,
-            even_exclusion_facts=even_exclusion_facts,
-            point=point,
-        )
-        predicate = compiler.holds(key, at, Bound.LOWER)
+        if lowered is None:
+            at = _model_at(model)
+            if restricted:
+                at = replace(at, restricted=True)
+            point = PointRow(at.ref, (), generic_types) if generic_types else None
+            compiler = operation.compiler(
+                verdicts,
+                fold=fold,
+                witnessed=frozenset(inherited),
+                answers=answers,
+                actor_identity=actor_identity,
+                even_exclusion_facts=even_exclusion_facts,
+                point=point,
+            )
+            predicate = compiler.holds(key, at, Bound.LOWER)
+        else:
+            compiler = lowered.compiler
+            predicate = lowered.emit()
         if is_false(predicate):
             return False
         gate = operation.gate()
@@ -1915,6 +1929,7 @@ def _scope_statement(
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     return operation.statement(
         ("scope", mode, origin, label, key, fold is not None, inherited, slots)
+        + (("lowered",) if lowered is not None else ())
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
@@ -2210,13 +2225,29 @@ class _Scope(Expression):
             if candidate_ref is not None
             else None
         )
+        slots = None if identities is None else _candidate_slots(len(identities))
+        lowered = None
+        if not reason and not self.witness:
+            reason, lowered = rowscope._preflight(
+                operation,
+                self.model,
+                key,
+                _model_at(self.model),
+                alias=connection.alias,
+                origin=origin,
+                slots=slots,
+                pinned=bool(self.inherited or self.answers),
+                fold=self.witness is False,
+                candidate_probe=candidate_ref is not None,
+            )
         compiled = _scope_statement(
             operation,
             self.model,
             key,
             mode=mode,
             origin=origin,
-            slots=None if identities is None else _candidate_slots(len(identities)),
+            lowered=lowered,
+            slots=slots,
             witness=self.witness,
             inherited=self.inherited,
             answers=self.answers,
@@ -2260,8 +2291,8 @@ class _Scope(Expression):
                     # Only a non-NULL operand can keep its answer under COALESCE.
                     fragment = f"COALESCE({fragment}, FALSE)"
         if counts := _counting(connection.alias):
-            outcome = "witness" if self.witness else f"compiled:{reason}"
-            counts._render(fragment, (*key, origin, outcome))
+            outcome = "witness" if self.witness else "lowered" if lowered else f"compiled:{reason}"
+            counts._render(fragment, (*key, origin, outcome), lowered.arms if lowered else ())
         return fragment, params
 
 

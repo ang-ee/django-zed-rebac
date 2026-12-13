@@ -1,4 +1,4 @@
-"""Proposal 0030, first stage. Every operation still sends the compiled control."""
+"""Proposal 0030. Only a statement carrying a lowered scope may change."""
 
 import ast
 import json
@@ -140,7 +140,11 @@ def observed(mode, run, *, write=False):
         == counts.dispatched
     )
     for event in events:
-        assert event["unit"] == "spec" and event["arms"] == []
+        assert event["unit"] == "spec"
+        if event["outcome"] == "lowered":
+            assert all(arm["label"] in {"needed", "kept:unknown"} for arm in event["arms"])
+        else:
+            assert event["arms"] == []
         assert event["statement"] in {sha256(sql).hexdigest() for sql in statements}
     return answer, statements, counts
 
@@ -148,8 +152,15 @@ def observed(mode, run, *, write=False):
 def paired(run, *, write=False):
     expected, control, _ = observed(False, run, write=write)
     actual, statements, counts = observed("keys", run, write=write)
-    # All statements, in order, including probes. No normalization or exclusions.
-    assert statements == control
+    # Every unlowered statement, including probes, retains its exact bytes and order.
+    changed = {
+        event["statement"]
+        for event in map(json.loads, counts.json_lines().splitlines())
+        if event["outcome"] == "lowered"
+    }
+    for sql, original in zip(statements, control, strict=True):
+        if sha256(sql).hexdigest() not in changed:
+            assert sql == original
     assert actual == expected
     return actual, counts
 
@@ -159,7 +170,7 @@ def scope(origin, resource=DOC, action="read", outcome=None):
         resource,
         action,
         origin,
-        outcome or ("compiled:origin" if origin == "other" else "compiled:not-built"),
+        outcome or ("compiled:origin" if origin == "other" else "compiled:backing"),
     )
 
 
@@ -208,7 +219,8 @@ def test_terminal_read(model, resource, method):
     assert answer == {"count": len(ids), "exists": True, "aggregate": {"total": len(ids)}}.get(
         method, ids
     )
-    assert counts.dispatched == {scope("root", resource): 1}
+    outcome = "lowered" if model is WriteChild else "compiled:backing"
+    assert counts.dispatched == {scope("root", resource, outcome=outcome): 1}
     assert not counts.rendered_not_sent
 
 
@@ -239,9 +251,9 @@ def test_candidates(method, settings):
             "check_access": True,
         }[method]
     )
-    expected = {scope("candidates"): 1}
+    expected = {scope("candidates", outcome="compiled:pinned-choice"): 1}
     if method == "held_many":
-        expected[scope("candidates", action="write")] = 1
+        expected[scope("candidates", action="write", outcome="lowered")] = 1
     assert counts.dispatched == expected
     assert not counts.no_scope
 
@@ -360,8 +372,12 @@ def test_candidate_miss_cannot_decide_admission(settings, gate):
 
     _, counts = paired(run)
     assert counts.dispatched == {
-        scope("root"): 2,
-        scope("candidates", action=action): 1,
+        scope("root", outcome="compiled:pinned-choice"): 2,
+        scope(
+            "candidates",
+            action=action,
+            outcome="compiled:pinned-choice" if gate == "joined" else "lowered",
+        ): 1,
         scope("other", action=action): 1,
     }
     assert counts.no_scope == {
@@ -628,8 +644,10 @@ def test_prediction(settings):
     settings.REBAC_ROW_SCOPE = "keys"
     with count_scopes() as counts:
         root = explain(Doc, ACTOR, "read")
+        direct = explain(Doc, ACTOR, "write")
         other = explain(Doc, ACTOR, "read", origin="other")
-    assert root["prediction"] and root["origin"] == "root" and root["blocked"] == ["not-built"]
+    assert root["prediction"] and root["origin"] == "root" and root["blocked"] == ["backing"]
+    assert direct["prediction"] and direct["applies"] and not direct["blocked"]
     assert other["prediction"] and other["origin"] == "other" and other["blocked"] == ["origin"]
     assert not root["applies"] and not other["applies"]
     assert not counts.dispatched and not counts.rendered_not_sent and not counts.no_scope

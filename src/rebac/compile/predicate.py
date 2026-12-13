@@ -2807,9 +2807,14 @@ class Compiler:
         if isinstance(shape, Q):
             return shape
         ids, converted = self._project_identity(shape.at, shape.rows, shape.last, named=False)
-        # Even a candidate conversion is unfenced inline. PostgreSQL needs
-        # the equality form so its conversion guard occurs only once.
-        return self._membership(shape.at.ref, ids, materialized=False, converted=converted)
+        ref = shape.at.ref
+        if converted:
+            # Filtering the projected annotation for NULL would repeat the
+            # entire conversion. IN can be true only for a non-null reference.
+            # Both false and unknown leave the CASE null, even under negation.
+            match = models.Case(models.When(In(ref, ids), then=ref))
+            return Q(IsNull(match, False))
+        return self._membership(ref, ids, materialized=False, converted=False)
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None

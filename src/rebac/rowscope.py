@@ -1,4 +1,8 @@
-"""A queryset's scope as conditions on each of its rows (proposal 0020).
+"""A queryset's scope as conditions on each of its rows (proposals 0020 and 0030).
+
+The keys form uses the compiler's stored lookups inside its ordinary fenced
+statement. It has a separate preflight and shares none of the correlated
+form's condition cache. The correlated modes are described below.
 
 The compiled scope of a list read is ``id IN (the ids the actor holds)``: the
 statement builds every id the actor holds on the type, and only then meets the
@@ -58,34 +62,43 @@ on any row, so they are built once and kept (``_built``).
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from django.core.exceptions import FieldError
-from django.db import models
+from django.db import connections, models
 from django.db.models import Exists, F, OuterRef, Q, Value
 from django.db.models.functions import Cast
+from django.db.models.lookups import In, IsNull, Lookup
 from django.db.models.sql import Query
 
 from . import walk as walking
-from ._id import resource_id_attr
-from .codec import identity_codec
+from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from .actors import is_anonymous_actor
+from .codec import _Conversion, identity_codec
 from .compile.predicate import (
     _FALSE,
     _TRUE,
+    PROFILE_ANY,
+    At,
+    Bound,
+    Compiler,
     _and,
     _not,
     _one_level_out,
     _or,
+    _StoredShape,
+    _StoredUnion,
     _truth,
     is_false,
     is_true,
 )
+from .compile.program import CompileProgram
 from .field_backing import resolve_const_backing
 from .resources import model_resource_type
 from .schema.ast import (
@@ -99,14 +112,22 @@ from .schema.ast import (
     PermNil,
     PermRef,
     Relation,
+    is_builtin_reference,
+    member,
 )
 from .types import SubjectRef
+
+if TYPE_CHECKING:
+    from .compile.read import _Operation
 
 Key = tuple[str, str]
 type Origin = Literal["root", "candidates", "embedded", "other"]
 
 # Subqueries in one scope past which the compiled id sets are kept.
 _SUBQUERIES = 24
+# Levels below the scoped row, and SQLite's default parameter ceiling.
+_NESTING = 8
+_BINDS = 32_766
 # Built conditions, by policy, model, action, actor and alias; ``None`` for a
 # permission that keeps the compiled scope.
 _built: OrderedDict[tuple[Any, ...], Q | None] = OrderedDict()
@@ -152,7 +173,7 @@ def eligibility(
         return chosen, "other", "origin"
     if subquery and origin == "root":
         origin = "embedded"
-    return chosen, origin, "not-built" if chosen == "keys" else "mode"
+    return chosen, origin, "" if chosen == "keys" else "mode"
 
 
 def predicate(
@@ -199,14 +220,22 @@ def explain(
         from .compile.read import _policy
 
         _, effective, reason = eligibility(origin)
-        if not resource_type or (resource_type, action) not in _policy(local).program.dependencies:
+        policy = _policy(local)
+        if not resource_type or (resource_type, action) not in policy.program.dependencies:
             reason = "no local policy for the action"
+        elif not reason:
+            reason = policy.row_reason((resource_type, action)) or ""
+            if (
+                type(model_identity_fields(model, resource_id_attr(model))[1])
+                not in _NATIVE_INTEGER_FIELDS
+            ):
+                reason = "backing"
         return {
             "prediction": True,
             "origin": effective,
-            "applies": False,
+            "applies": not reason,
             "subqueries": None,
-            "blocked": [reason],
+            "blocked": [reason] if reason else [],
         }
     if not isinstance(local, LocalBackend) or not resource_type:
         return {"applies": False, "subqueries": None, "blocked": ["no local policy for the model"]}
@@ -263,6 +292,274 @@ def row_conditions(
         while len(_built) > _BUILT_LIMIT:
             _built.popitem(last=False)
     return found
+
+
+def _policy_reason(program: CompileProgram, root: Key) -> str | None:
+    """An obstacle anywhere in the original dispatch graph, before reader choices.
+
+    Reach includes the relations an arrow reads as well as every declared
+    target. Only consecutive subject-set edges consume the two-hop allowance.
+    """
+    reach = program.reachable(root)
+    obstacles: set[str] = set()
+    if not reach.isdisjoint(program.recursive) or not reach.isdisjoint(program.alias_cycles):
+        obstacles.add("recursion")
+    tagged = program.tagged
+    for key in sorted(reach):
+        definition = program.schema.get_definition(key[0])
+        if definition is None:
+            continue
+        found = member(definition, key[1])
+        if found is None:
+            continue
+        if isinstance(found, Relation):
+            if found.backing is not None:
+                obstacles.add("backing")
+            if found.with_expiration:
+                obstacles.add("expiry")
+            for allowed in found.allowed_subjects:
+                if allowed.with_caveat:
+                    obstacles.add("caveat")
+                if not allowed.relation:
+                    continue
+                target = program.schema.get_definition(allowed.type)
+                nested = member(target, allowed.relation) if target else None
+                if (
+                    allowed.id
+                    or allowed.wildcard
+                    or not isinstance(nested, Relation)
+                    or nested.backing is not None
+                ):
+                    obstacles.add("subject-shape")
+                # A set of sets may have a direct member, but no third set.
+                if any(
+                    program.dependencies.get(child.target)
+                    for child in program.dependencies.get((allowed.type, allowed.relation), ())
+                ):
+                    obstacles.add("subject-shape")
+            continue
+        pending = [found.expression]
+        while pending:
+            expr = pending.pop()
+            if tagged is not None and (id(expr) in tagged.arms or id(expr) in tagged.sites):
+                obstacles.add("override")
+            if isinstance(expr, PermBinOp):
+                if expr.op == "-":
+                    obstacles.add("exclusion")
+                pending.extend((expr.left, expr.right))
+            elif isinstance(expr, PermArrow):
+                via = member(definition, expr.via)
+                if isinstance(via, Relation) and any(
+                    subject.id or subject.wildcard or subject.relation
+                    for subject in via.allowed_subjects
+                ):
+                    obstacles.add("subject-shape")
+    # Stable precedence, including for cycles that would also exceed the set limit.
+    for reason in (
+        "exclusion",
+        "recursion",
+        "caveat",
+        "expiry",
+        "override",
+        "subject-shape",
+        "backing",
+    ):
+        if reason in obstacles:
+            return reason
+    return None
+
+
+def _preflight(
+    operation: _Operation,
+    model: type[models.Model],
+    key: Key,
+    at: At,
+    *,
+    alias: str,
+    origin: Origin,
+    slots: int | None,
+    pinned: bool,
+    fold: bool,
+    candidate_probe: bool,
+) -> tuple[str, _Keys | None]:
+    """Decide this render before a kept lookup. Never compile a trial fallback."""
+    policy = operation.policy
+    obstacle = policy.row_reason(key)
+    actor = operation.actor
+    if operation.using != alias or walking._relationships().objects.db != alias:
+        return "alias", None
+    if actor.optional_relation or not actor.subject_id or is_anonymous_actor(actor):
+        return "subject-shape", None
+    if operation.context is not None:
+        return "caveat", None
+    if pinned:
+        return "pinned-choice", None
+    if obstacle:
+        return obstacle, None
+    if type(at.key) not in _NATIVE_INTEGER_FIELDS:
+        return "backing", None
+
+    compiler = operation.compiler(operation.verdicts(key), fold=key if fold else None)
+    keys = _Keys(compiler, key, at)
+    # Fence pk and revision, one more operand for a manual revision, two
+    # per deadline and the SELECT literal of EXISTS around a nonconstant gate.
+    binds = 2 + int(operation.backend._schema_is_manual) + 2 * len(policy.fence)
+    # Django tests a Boolean filter against True on non-native backends.
+    # The candidate CASE uses the expression directly in WHEN.
+    if origin != "candidates" and not connections[alias].features.has_native_boolean_field:
+        binds += 1
+    if not is_true(keys.root):
+        binds += 1 + (slots or 0) + int(candidate_probe)
+    if keys.too_large(model, binds):
+        return "size", None
+    return "", keys
+
+
+class _Keys:
+    """One render's stored predicates, before any SQL or id-set registration.
+
+    Each F here stands for an occurrence of a stored lookup. Django's Q
+    replacement substitutes its membership at emission. The compiler builds
+    the actual shapes, so false branches, profile pruning and nested subject
+    positions are already settled when we measure their expanded uses.
+    """
+
+    def __init__(self, compiler: Compiler, key: Key, at: At) -> None:
+        self.compiler = compiler
+        self._terms: dict[tuple[Key, At, str | None], Q] = {}
+        self._lookups: dict[F, _StoredShape] = {}
+        self._labels: dict[F, tuple[tuple[str, str], ...]] = {}
+        self._uses: Counter[F] = Counter()
+        self.root = self._holds(key, at)
+
+    @property
+    def arms(self) -> tuple[tuple[str, str], ...]:
+        return tuple(arm for ref in self._uses for arm in self._labels[ref])
+
+    def _holds(self, key: Key, at: At, target: str | None = None) -> Q:
+        memo = (key, at, target)
+        if memo in self._terms:
+            return self._terms[memo]
+        definition = self.compiler.schema.get_definition(key[0])
+        if definition is None:
+            return _FALSE
+        found = member(definition, key[1])
+        if isinstance(found, Relation):
+            result = self._stored(definition, found, at, target)
+        elif found is None or target is not None:
+            result = _FALSE
+        else:
+            result = self._expression(definition, found.expression, at)
+        self._terms[memo] = result
+        return result
+
+    def _stored(
+        self, definition: Definition, relation: Relation | _StoredUnion, at: At, target: str | None
+    ) -> Q:
+        shape = self.compiler._stored_shape(
+            definition, relation, at, Bound.LOWER, target, self._holds
+        )
+        if isinstance(shape, Q):
+            return shape
+        ref = F(f"_rebac_lookup_{len(self._lookups)}")
+        self._lookups[ref] = shape
+        profile = self.compiler.profile
+        labels = []
+        for arm in relation.relations if isinstance(relation, _StoredUnion) else (relation,):
+            key = definition.resource_type, arm.name
+            unknown = target is None and (
+                profile is None or (key not in profile and (PROFILE_ANY, arm.name) in profile)
+            )
+            kind = f"{key[0]}#{arm.name}" + (f"->{target}" if target else "")
+            labels.append((kind, "kept:unknown" if unknown else "needed"))
+        self._labels[ref] = tuple(labels)
+        return Q(ref)
+
+    def _expression(self, definition: Definition, expr: PermExpr, at: At) -> Q:
+        if id(expr) in self.compiler._folded or isinstance(expr, PermNil):
+            return _FALSE
+        if isinstance(expr, PermRef):
+            if is_builtin_reference(expr.name):
+                return _truth(expr.name == "authenticated")
+            return self._holds((at.resource_type, expr.name), at)
+        if isinstance(expr, PermArrow):
+            return self._holds((at.resource_type, expr.via), at, expr.target)
+        assert isinstance(expr, PermBinOp) and expr.op in ("+", "&")
+        if expr.op == "+":
+            # Share the compiler's grouping after profile pruning. A grouped
+            # lookup belongs to this union, never to any member's memo entry.
+            arms = self.compiler._group_union_arms(
+                definition, self.compiler._union_arms(expr), Bound.LOWER, {}
+            )
+            parts = [
+                self._stored(definition, arm, at, None)
+                if isinstance(arm, _StoredUnion)
+                else self._expression(definition, arm, at)
+                for arm in arms
+            ]
+            return _or(*{id(part): part for part in parts}.values())
+        left = self._expression(definition, expr.left, at)
+        right = self._expression(definition, expr.right, at)
+        return left if left is right else _and(left, right)
+
+    def too_large(self, model: type[models.Model], binds: int) -> bool:
+        """Count each occurrence, even through aliases and shared targets."""
+        if is_false(self.root):
+            return False
+        connection = connections[self.compiler.using]
+        limit = min(_BINDS, connection.features.max_query_params or _BINDS)
+        if is_true(self.root):
+            return binds > limit
+        pending = [(self.root, 0)]
+        while pending:
+            condition, level = pending.pop()
+            for node in condition.flatten():
+                if isinstance(node, F):
+                    self._uses[node] += 1
+                    if level >= _NESTING or self._uses.total() > _SUBQUERIES:
+                        return True
+                    shape = self._lookups[node]
+                    # A grouped lookup binds every relation name in its IN.
+                    for leaf in shape.rows.query.where.leaves():
+                        if not isinstance(leaf, IsNull):
+                            binds += len(leaf.rhs) if isinstance(leaf, In) else 1
+                    assert shape.last is not None
+                    pending.append((shape.last, level + 1))
+                elif not isinstance(node, Q):
+                    # One bind per lookup value, including the actor marker.
+                    binds += len(node) if isinstance(node, (list, tuple)) else 1
+
+        # Both emitters project the codec's guard once per native lookup.
+        if self._uses:
+            conversion = identity_codec(model).to_column("resource_id")
+            assert isinstance(conversion, _Conversion)
+            guard = conversion._expression(F("resource_id"), connection)
+            guard_binds = sum(
+                (isinstance(node, Value) and node.value is not None)
+                or (isinstance(node, Lookup) and node.rhs_is_direct_value())
+                for node in guard.flatten()
+            )
+            binds += guard_binds * sum(
+                uses for ref, uses in self._uses.items() if self._lookups[ref].at.key is not None
+            )
+        return binds > limit
+
+    def emit(self) -> Q:
+        """Children were described first. Register only repeated, surviving lookups."""
+        emitted: dict[Any, Any] = {}
+        for ref, shape in self._lookups.items():
+            if ref not in self._uses:
+                continue
+            assert shape.last is not None
+            if emitted:
+                shape = replace(shape, last=cast(Q, shape.last.replace_expressions(emitted)))
+            emit = (
+                self.compiler._named_membership
+                if self._uses[ref] > 1
+                else self.compiler._inline_membership
+            )
+            emitted[ref] = emit(shape)
+        return cast(Q, self.root.replace_expressions(emitted)) if emitted else self.root
 
 
 @dataclass(frozen=True)

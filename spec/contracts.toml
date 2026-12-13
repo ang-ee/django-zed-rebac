@@ -6074,7 +6074,7 @@ surfaces = ["queryset", "held", "check", "permission_expression", "field_visibil
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "The first stage classifies each render before template lookup. Eligible scopes report compiled:not-built and run the same statements as False. Count only fragments in dispatched statements, apart from unused renders and paths without a scope."
+notes = "Classify each render before template lookup. Count only fragments in dispatched statements, apart from unused renders and paths without a scope."
 
 [KEYS.fallback]
 statement = "An unsupported construct in the original effective reach, relations included, or an ineligible operation keeps the compiled statement and its errors unchanged. Count the fallback reason. A third consecutive stored set hop gives subject-shape. Exceeding any expanded subselect, nesting or bind limit gives size before SQL generation. Only an arm eligible for delegation under proposal 0030 may keep the compiler's target id set while its siblings are lowered."
