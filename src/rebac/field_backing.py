@@ -181,6 +181,7 @@ class ResolvedFieldBacking(_SourceFilters):
         resource_id: str | None = None,
         subject: SubjectRef | None = None,
         target_ids: Iterable[str] | None = None,
+        target_operand: BaseExpression | None = None,
         using: str | None = None,
     ) -> QuerySet[Any]:
         """Constrain the target and through-row predicates in the same SQL join."""
@@ -193,6 +194,10 @@ class ResolvedFieldBacking(_SourceFilters):
             predicate &= Q(**self.target_filter(subject))
         if target_ids is not None:
             predicate &= Q(**self.target_in_filter(target_ids))
+        if target_operand is not None:
+            # The compiler has checked the actor's canonical identity. Keep
+            # its bound native operand intact through the exact lookup.
+            predicate &= Q(**{self.target_values_path(): target_operand})
         return rows.filter(predicate)
 
 

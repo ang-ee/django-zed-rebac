@@ -3613,9 +3613,9 @@ selects one live union arm under the equality guards above.
   supplied `origin=`. It checks the policy for the requested action and
   reports the current obstacle without preparing a read or consulting pins.
   The [fallback decision](./proposals/0030-row-scope-through-keys.md#the-fallback-decision)
-  examines the original reach, including unused arrow targets. Generic,
-  reverse, multi-hop and many-to-many backings, lineage and a row's own
-  attribute remain compiled. So do unenforced and non-identity keys.
+  examines the original reach, including unused arrow targets. Generic
+  keys, lineage and a row's own attribute remain compiled. So do
+  unenforced and non-identity single forward keys.
   The render also checks the database, actor,
   context, pinned choices and expanded size before template lookup. The
   limits are 24 lookups, eight levels below the scoped row and 32,766 binds
@@ -3629,7 +3629,13 @@ selects one live union arm under the equality guards above.
   with those projected ids. Another forward hop selects the intermediate
   rows by their keys. Local filters stay on the declaring row. A column
   naming the actor compares the bound native id only for a canonical
-  subject of the declared type. A direct constant compares the fixed
+  subject of the declared type. Reverse, multi-hop and many-to-many paths
+  and filters crossing a to-many relation use a separate source subquery
+  per arm. Both ends need integer primary keys. One join constrains the
+  filters and the target together, leaving the selecting query unchanged.
+  The target is the exact native actor operand or the ids of matching
+  target rows. Repeated target sets are named once.
+  A direct constant compares the fixed
   object with that subject. A fixed arrow rechecks its target live,
   including an audience derived from a subject attribute. A nested
   all-row condition still needs the link, its filters and its live witness.

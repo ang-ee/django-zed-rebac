@@ -6059,7 +6059,7 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [KEYS.structure]
-statement = "A lowered scope adds only the fence, one lookup per held arm, one condition per key arm and one live witness per constant arm, including required guards and delegated targets. No repeated condition, removable arm, unexpected fallback or dispatch for a root proved empty. An anchored end is read once per nonempty group and never inside mid. Within a unit, repeating a fact read or a statement with identical text and binds requires a write, generation change or mandatory refresh. Timings do not gate acceptance."
+statement = "A lowered scope adds only the fence, one lookup per held arm, one condition per key arm and one live witness per constant arm, including required guards and delegated targets. Each reverse, multi-hop or many-to-many path arm binds its filters and its target in one join in a separate source subquery. Compare a canonical native actor exactly or select matching target rows, naming a repeated target set once. No repeated condition, removable arm, unexpected fallback or dispatch for a root proved empty. An anchored end is read once per nonempty group and never inside mid. Within a unit, repeating a fact read or a statement with identical text and binds requires a write, generation change or mandatory refresh. Timings do not gate acceptance."
 source = "docs/proposals/0030-row-scope-through-keys.md § How it is accepted"
 surfaces = ["queryset", "held", "check", "command"]
 oracle = "documented"

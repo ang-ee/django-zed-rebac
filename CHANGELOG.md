@@ -11,6 +11,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   lowers supported unions and intersections to live key lookups, including
   stored arrows, two levels of subject sets, enforced forward keys, actor
   columns and fixed targets. Source filters and live witnesses still apply.
+  Reverse, multi-hop and many-to-many paths bind the filters and target
+  of each arm to the same related row in a separate subquery.
   A filtered constant can also exclude rows by a local flag when the
   resource identity is unique and non-null and the target uses only built-ins.
   Unsupported reads keep the compiled statement and report the reason.

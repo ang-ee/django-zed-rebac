@@ -147,6 +147,11 @@ class FieldCollection(RebacMixin):
 class FieldLink(RebacMixin):
     collection = models.ForeignKey(FieldCollection, on_delete=models.CASCADE)
     folder = models.ForeignKey(Folder, on_delete=models.CASCADE)
+    task = models.ForeignKey("WriteTask", null=True, on_delete=models.SET_NULL)
+    role = models.CharField(max_length=16, default="viewer")
+    confirmed = models.BooleanField(default=True)
+    dismissed = models.BooleanField(default=False)
+    data = models.JSONField(null=True)
 
     class Meta:
         rebac_resource_type = "spec/fieldlink"

@@ -2109,7 +2109,7 @@ class _Scope(Expression):
         self.witness = witness
         self.inherited = inherited
         self.even_exclusion_facts = even_exclusion_facts
-        self.origin = origin
+        self.origin: rowscope.Origin = origin
         self.answers = MappingProxyType(
             {
                 question: answer

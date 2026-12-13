@@ -3,7 +3,6 @@
 import json
 import re
 from collections import Counter
-from contextlib import contextmanager
 from io import StringIO
 from unittest.mock import patch
 
@@ -36,7 +35,6 @@ from rebac.testing import count_scopes
 from spec.app.models import (
     CodedFolder,
     Doc,
-    FieldCollection,
     FlagRow,
     Folder,
     LooseRef,
@@ -44,6 +42,8 @@ from spec.app.models import (
     WriteTask,
 )
 from spec.databases import route_to
+from spec.row_keys import DOC, IDS, OTHER, READ, USER, capture, compare, rows, sweep
+from spec.row_keys import compiled_candidates as compiled_candidates
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import edge, subject, world
@@ -51,10 +51,6 @@ from spec.security import security_world
 from spec.surfaces.spicedb import SpiceDB
 
 pytestmark = pytest.mark.django_db(transaction=True)
-DOC = "spec/doc"
-USER = SubjectRef.of("auth/user", "1")
-OTHER = SubjectRef.of("auth/user", "2")
-READ = (DOC, "read")
 DIRECT = """
 definition auth/user {}
 definition spec/doc {
@@ -114,7 +110,7 @@ FACTS = (
     "spec/doc:3#alternate@spec/shelf:virtual",
     "spec/shelf:virtual#viewer@auth/user:1",
 )
-IDS = ("1", "2", "3", "4")
+
 PATHS = """
 definition auth/user {}
 definition spec/role {
@@ -212,38 +208,8 @@ def path_world():
     )
 
 
-@pytest.fixture(autouse=True)
-def compiled_candidates(settings):
-    settings.REBAC_BOUNDED_WALK = False
-    settings.REBAC_EVALUATOR_SCOPE_REUSE = False
-    settings.REBAC_TRUSTED_IDS = False
-    settings.REBAC_CONSTANT_ARM_REACH = False
-
-
 def stored_world():
     return world(STORED, [edge(fact) for fact in FACTS], [Row(DOC, i) for i in IDS])
-
-
-def rows(actor=USER, action="read", model=Doc):
-    return (
-        model.objects.with_actor(actor)
-        .with_action(action)
-        .order_by("pk")
-        .values_list("pk", flat=True)
-    )
-
-
-def sweep(actor, action, *, model=Doc, ids=(*IDS, "99")):
-    selection = rows(actor, action, model)
-    candidates = dict(subject=actor, resource_type=model._meta.rebac_resource_type, ids=ids)
-    return (
-        Counter(selection.all()),
-        set(selection.all()),
-        selection.count(),
-        selection.exists(),
-        backend().held(action=action, **candidates),
-        backend().held_many(actions=[action], **candidates)[action],
-    )
 
 
 @pytest.mark.contract(
@@ -290,37 +256,6 @@ def test_stored_cold_and_warm(oracle_channel):
                     (DOC, action, "root", "lowered"): 4,
                     (DOC, action, "candidates", "lowered"): 2,
                 }
-
-
-@contextmanager
-def capture(mode="keys", using="default"):
-    from django.db import connections
-
-    statements = []
-
-    def observe(execute, sql, params, many, context):
-        statements.append((sql, len(params or ())))
-        return execute(sql, params, many, context)
-
-    with (
-        override_settings(REBAC_ROW_SCOPE=mode),
-        connections[using].execute_wrapper(observe),
-        count_scopes(using=using) as counts,
-    ):
-        yield counts, statements
-
-
-def compare(reason, run=None, *, key=READ, origin="root", using="default"):
-    """Check the compiled result AND the fallback statement, on a build and on reuse."""
-    run = run or (lambda: list(rows()))
-    with capture(False, using) as (_, original):
-        control = run()
-    with capture("keys", using) as (counts, actual):
-        assert run() == control
-        assert run() == control
-    assert counts.dispatched == {(*key, origin, "compiled:" + reason): 2}
-    assert actual == original * 2
-    return control
 
 
 @pytest.mark.contract("KEYS.equal-rows", "SEM.field-forward", "SEM.field-null", "SEM.union")
@@ -1122,12 +1057,9 @@ def test_other_key_and_backing_shapes(monkeypatch):
     ("model", "target", "path"),
     [
         (Doc, "spec/folder", '{"path":"generic_parent","generic":true}'),
-        (Doc, "spec/folder", "folder__parent"),
-        (Folder, "spec/doc", "doc"),
-        (FieldCollection, "spec/folder", "folders"),
         (CodedFolder, "spec/codedfolder", "parent"),
     ],
-    ids=["generic", "multi-hop", "reverse", "many-to-many", "non-identity"],
+    ids=["generic", "non-identity"],
 )
 def test_unsupported_key_paths(model, target, path):
     source = model._meta.rebac_resource_type
@@ -1210,10 +1142,11 @@ def test_policy_does_not_use_the_fallback_compiler():
 
 
 @pytest.mark.contract("KEYS.fallback")
-def test_compiler_error_is_unchanged():
+@pytest.mark.parametrize("path", ["does_not_exist", "folder__does_not_exist"])
+def test_compiler_error_is_unchanged(path):
     text = policy(
-        """
-        relation link: spec/folder // rebac:field=does_not_exist
+        f"""
+        relation link: spec/folder // rebac:field={path}
         permission read = link->viewer
     """,
         "definition spec/folder { relation viewer: auth/user }",

@@ -249,7 +249,7 @@ class _Walk:
         self.backend = backend
         self.actor = actor
         self.using = using
-        self.origin = origin
+        self.origin: Origin = origin
         # What exact() has settled: key -> id -> held.
         self._known: dict[Key, dict[str, bool]] = {}
         # What the proving walk has read of a relation: key -> id -> proved.
