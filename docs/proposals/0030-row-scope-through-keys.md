@@ -197,8 +197,9 @@ entries. Project the kept profile over the original reach, including
 delegated dependencies and broad relation names.
 
 Describe and size on a disposable compiler with that same configuration.
-Ask the serving compiler once per surviving target key at emission.
-Reuse the target's id set at each occurrence under the common live gate.
+Ask the serving compiler once per surviving target key and projected
+identity attribute at emission. Reuse that projection at each matching
+occurrence under the common live gate.
 A refused description leaves no definitions on the fallback compiler.
 An empty target drops its arm. Preserve the compiler's planning bound
 and the incoming form's existence check for an all-row target.
@@ -216,8 +217,9 @@ active relationship layout. Emit a single use inline. For repeated uses,
 name the condition once through the compiler's existing id-set emitter.
 This includes a subject set reached both inside a live fixed check and
 through a row, and an identical target already named inside a delegated
-set. Sharing requires the same bound operands. A choice or a filter on
-the incoming link stays at that link.
+set. Sharing requires the same bound operands. A shared live witness
+retains a `kept:witness` label for each inherited permission it checks.
+A choice or a filter on the incoming link stays at that link.
 The factoring itself leaves compiled statements unchanged.
 `_Walk.stored_shapes` returns id strings and cannot serve as this definition.
 
@@ -232,7 +234,7 @@ actor as a parameter in its proper domain on each render.
 | Stored relation on the row | `identity__in` the matching relationship resource ids | Match resource type, relation, subject type, suffix, fixed id, caveat alternatives and liveness. Read only live, uncaveated rows naming the actor, a declared wildcard of its type or a qualifying set. A wildcard is a row, never an all-row proof. Preserve the compiler's profile exceptions for wildcards and undecidable sets. |
 | Stored subject set | Nest the same lookup on the set's relation under `subject_id__in` | Match the typed relation at each of up to two set hops, including a role holding a group. Each membership must still hold. |
 | Stored arrow | `identity__in` the live link rows' resource ids with the target condition on their subjects | Read both the link and target in the statement, including tuple-only targets. Never apply profile absence to the link. |
-| Delegated field target | Test membership in the compiler's target ids, with the source filters and link guards | One set per target key. Keep one type guard for generic alternatives. A set of existing rows needs no enclosing existence select. |
+| Delegated field target | Test membership in the compiler's target ids, with the source filters and link guards | One set per target key and projected identity attribute. Keep one type guard for generic alternatives. A set of existing rows needs no enclosing existence select. |
 | Enforced forward key | `fk_id__in` the target ids, directly the relationship lookup for a stored target relation | One target type, one enforced FK or one-to-one to its identity, integer keys and single-valued source filters. Keep the filters and reject null links. A stored target needs no target-table join. |
 | Column naming the actor | `Q(owner_id=actor)` with the source filters | Compare a plain subject of the declared type using its canonical native identity. A noncanonical id cannot match by coercion. |
 | Reverse, multi-hop or many-to-many path, or a filter crossing a to-many relation | `pk__in` the primary keys from `ResolvedFieldBacking.queryset`. Pass the target rows' ids as `target_ids` for an arrow, or the canonical native actor operand as `target_operand` for an exact comparison. | Require integer primary keys on both sides. Constrain each arm's filters and target in one join inside its own source query. Two arms may match different rows. An arrow reads the target's own rows even when its condition holds for every row. |
@@ -254,8 +256,11 @@ It never supplies a mutable permission fact to it.
   `_constant_statement` before the builder runs. It contains the fence and a
   live recheck of the constant arms. Unconditional truth still requires the
   fence. A nested ALL is the selected arm's **live condition AND its guards**
-  (link, filters, null and existence checks). A reader fact never makes it
-  unconditionally true.
+  (link, filters, null and existence checks). When another row points to
+  a multi-table child, read that child even if its own primary key links
+  it to a witnessed parent. The incoming key can outlive the child while
+  a foreign-key constraint is deferred. A reader fact never makes the
+  permission unconditionally true.
 - **NONE.** Prove the entire expression false. An unknown profile or witness
   requires live evaluation. Where the compiler's `fold` omits the root's own
   constant arms, omit exactly those arms.

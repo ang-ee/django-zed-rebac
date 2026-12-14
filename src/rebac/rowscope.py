@@ -141,6 +141,7 @@ if TYPE_CHECKING:
 
 Key = tuple[str, str]
 type _Arrow = tuple[Key, str, Key]
+type _TargetKey = tuple[Key, str]  # permission and projected identity attribute
 type Column = models.Field[Any, Any]
 type ParentTypes = tuple[tuple[str, str], ...]
 type Origin = Literal["root", "candidates", "embedded", "other"]
@@ -872,11 +873,12 @@ class _Targets:
         self.reference = reference
         self.cuts = {(point.key[0], point.relation, point.target) for point in points}
         self.compiler: Compiler | None = None
-        self.targets: dict[Key, _Target] = {}
-        self.projections: dict[Key, tuple[str, int, Query] | Q] = {}
+        self.targets: dict[_TargetKey, _Target] = {}
+        self.projections: dict[_TargetKey, tuple[str, int, Query] | Q] = {}
 
-    def describe(self, key: Key, field: ResolvedFieldBacking, visits: dict[Key, int]) -> _Target:
-        if key not in self.targets:
+    def describe(self, key: Key, field: ResolvedFieldBacking, visits: dict[Key, int]) -> _TargetKey:
+        projected = key, field.target_id_attr
+        if projected not in self.targets:
             if self.compiler is None:
                 self.compiler = self.reference()
             target = _Target(field, visits)
@@ -895,9 +897,9 @@ class _Targets:
                     projection = answer
                 else:
                     projection = _truth(answer)
-            self.projections[key] = projection
-            self.targets[key] = target
-        return self.targets[key]
+            self.projections[projected] = projection
+            self.targets[projected] = target
+        return projected
 
 
 class _Keys:
@@ -921,8 +923,8 @@ class _Keys:
     ) -> None:
         self.compiler = compiler
         self._sizing = sizing
-        self._delegated: dict[F, tuple[Key, str]] = {}
-        self._targets: dict[Key, _Target] = {}
+        self._delegated: dict[F, tuple[_TargetKey, str]] = {}
+        self._targets: dict[_TargetKey, _Target] = {}
         self._direct: dict[F, tuple[F, ...]] = {}
         self._joins: dict[F, int] = {}
         self._filter_cost: dict[F, int] = {}
@@ -1043,10 +1045,13 @@ class _Keys:
         if question not in self._witnesses:
             ref = self._witnesses[question] = F(f"_rebac_lookup_{len(self._lookups)}")
             self._lookups[ref] = predicate
-            self._labels[ref] = (
-                ((f"{inherited[0]}#{inherited[1]}", "kept:witness"),) if inherited else ()
-            )
-        return Q(self._witnesses[question])
+            self._labels[ref] = ()
+        ref = self._witnesses[question]
+        if inherited:
+            label = (f"{inherited[0]}#{inherited[1]}", "kept:witness")
+            if label not in self._labels[ref]:
+                self._labels[ref] += (label,)
+        return Q(ref)
 
     def _holds(self, key: Key, at: At, target: str | None = None, *, exclude: bool = False) -> Q:
         memo = (key, at, target, exclude)
@@ -1091,8 +1096,10 @@ class _Keys:
         if (source, field.relation.name, key) not in sizing.cuts:
             child = self._holds(key, remote)
             # A surviving cut can already own this very target deeper
-            # inside its traversal. Require the ordinary row memo at the
-            # actual visits, with no refined fact in the lowered reach.
+            # inside its traversal. Keep unresolved broad names visible
+            # during discovery. After refinement _stored sees exact pairs
+            # and asks no questions. Reuse is still safe: only the reference
+            # compiler's live row set at these visits can supply the ids.
             reference = sizing.compiler
             if (
                 reference is None
@@ -1113,16 +1120,16 @@ class _Keys:
                 or reference.witnessed.intersection(reference.program.inherited_targets(key))
             ):
                 return child, False
-        asked = sizing.describe(key, field, self._visits)
-        projection = sizing.projections[key]
+        projected = sizing.describe(key, field, self._visits)
+        projection = sizing.projections[projected]
         if isinstance(projection, Q):
             return projection, False
-        self._targets[key] = asked
+        self._targets[projected] = sizing.targets[projected]
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
         self._lookups[ref] = _TRUE
         self._labels[ref] = ()
         self._delegated[ref] = (
-            key,
+            projected,
             field.target_id_attr if remote.row else field.target_values_path(),
         )
         return Q(ref), True
@@ -1600,7 +1607,9 @@ class _Keys:
         )
 
     def description(self) -> dict[str, Any]:
-        delegated = {key for ref, (key, _) in self._delegated.items() if ref in self._uses}
+        delegated = {
+            projected for ref, (projected, _) in self._delegated.items() if ref in self._uses
+        }
         return self.size.description(
             distinct=len(self._uses) - len(self._shared),
             delegated_definitions=len(delegated),
@@ -1668,9 +1677,9 @@ class _Keys:
                 definitions[cte.name] = height(cte.query)
             # As in emit(), delegated operands are ready before their
             # consumers, including a path moved ahead of its original arm.
-            for ref, (key, _) in self._delegated.items():
+            for ref, (projected, _) in self._delegated.items():
                 if ref in self._uses:
-                    projection = self._sizing.projections[key]
+                    projection = self._sizing.projections[projected]
                     assert not isinstance(projection, Q)
                     h, peak, terms = height(projection[2])
                     operands[ref] = WhereNode([(h + 1, peak, terms)])
@@ -1908,9 +1917,9 @@ class _Keys:
                 ):
                     wrappers += 1
                 if node in self._delegated:
-                    key, _ = self._delegated[node]
+                    projected, _ = self._delegated[node]
                     assert self._sizing is not None
-                    projection = self._sizing.projections[key]
+                    projection = self._sizing.projections[projected]
                     assert not isinstance(projection, Q)
                     references.append((projection[0], projection[1], level + 1))
                     selects += 1
@@ -2052,15 +2061,15 @@ class _Keys:
     def emit(self) -> Q:
         """Children were described first. Register only repeated, surviving lookups."""
         emitted: dict[Any, Any] = {}
-        delegated: dict[Key, models.QuerySet[Any]] = {}
-        for marker, (key, column) in self._delegated.items():
+        delegated: dict[_TargetKey, models.QuerySet[Any]] = {}
+        for marker, (projected, column) in self._delegated.items():
             if marker not in self._uses:
                 continue
-            if key not in delegated:
-                answer = self._targets[key].ids(self.compiler, key)
+            if projected not in delegated:
+                answer = self._targets[projected].ids(self.compiler, projected[0])
                 assert isinstance(answer, models.QuerySet)
-                delegated[key] = answer
-            emitted[marker] = Q(**{f"{column}__in": delegated[key]})
+                delegated[projected] = answer
+            emitted[marker] = Q(**{f"{column}__in": delegated[projected]})
         # Fixed checks are described inline for sizing. When one reaches a
         # wire set also used by a surviving arm, let the reference compiler
         # name its nested sets now. Only _ids can establish an actual match
@@ -2173,23 +2182,9 @@ class _Keys:
                         ids = projection
                 if ref in self._sources:
                     at, model = self._sources[ref]
-                    if ref in self._columns and uses == 1:
-                        field, question_key, remote = self._columns[ref]
-                        # The incoming FK already carries the parent key.
-                        # A fixed check only needs that column's null guard,
-                        # even when another branch names the same check.
-                        if (
-                            question_key in self.compiler.witnessed
-                            and not field.filters
-                            and field.field is model._meta.pk
-                            and field.source_id_attr == "pk"
-                            and at.key is remote.key
-                        ):
-                            replacements = emitted.copy()
-                            replacements[remote.ref] = at.ref
-                            emitted[ref] = cast(Q, lookup.replace_expressions(replacements))
-                            continue
                     if ids is None:
+                        # Resolve even a primary-key parent link on its source
+                        # row. A deferred FK can still name a missing source.
                         ids = (
                             model._base_manager.using(using)
                             .filter(condition)

@@ -2,19 +2,24 @@
 
 import json
 import re
+import sqlite3
 from collections import Counter
+from dataclasses import replace
 from hashlib import sha256
 from unittest.mock import patch
 
 import pytest
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db import connection
+from django.db import connection, models, transaction
 from django.db.models import Count, Exists, OuterRef
 from django.test import override_settings
+from django.test.utils import isolate_apps
 
 from rebac import (
     ObjectRef,
+    RebacMixin,
     RelationshipTuple,
     SubjectRef,
     app_settings,
@@ -320,6 +325,204 @@ def test_two_targets_over_one_path_name_the_target_once(paths, oracle):
 @pytest.mark.spicedb
 def test_filter_on_a_sibling_of_the_target(paths, oracle):
     check_readers(oracle, "billed")
+
+
+@pytest.fixture
+def siblings(settings):
+    """Both children have item_ptr_id. Only Task owns the parent lookup."""
+    settings.REBAC_ACTOR_PROFILES = False
+    with isolate_apps("spec.app"):
+
+        class Item(RebacMixin):
+            code = models.BigIntegerField(unique=True)
+            linked = models.ForeignKey(
+                "self", to_field="code", null=True, on_delete=models.DO_NOTHING, related_name="+"
+            )
+
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/item"
+
+        class Task(Item):
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/task"
+
+        class Comment(Item):
+            assigned = models.ForeignKey(
+                Task, null=True, on_delete=models.DO_NOTHING, related_name="+"
+            )
+            related = models.ForeignKey(Item, on_delete=models.DO_NOTHING, related_name="+")
+
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/comment"
+
+    policy = """
+        definition auth/user {}
+        definition spec/role { relation member: auth/user }
+        definition spec/item {
+            relation admin: spec/role // rebac:const=admin
+            relation viewer: auth/user
+            relation editor: auth/user
+            relation chosen: auth/user // rebac:const={"target_id":"1","filters":{"code":20}}
+            permission view = (admin->member + viewer)
+            permission edit = (admin->member + editor)
+            permission limited = (chosen - viewer)
+        }
+        definition spec/task {
+            relation item: spec/item // rebac:field=item_ptr
+            permission view = item->view
+        }
+        definition spec/comment {
+            relation task: spec/task // rebac:field=assigned
+            relation path: spec/item // rebac:field=related__linked
+            relation direct: spec/item // rebac:field=related
+            permission view = (task->view + path->view)
+            permission via_task = task->view
+            permission shared = (direct->view + path->edit)
+            permission joined_first = (path->limited + direct->limited)
+            permission direct_first = (direct->limited + path->limited)
+        }
+    """
+    # Expose the isolated tables to model discovery only for this policy.
+    tables = (Item, Task, Comment)
+    with connection.schema_editor() as editor:
+        for model in tables:
+            editor.create_model(model)
+    try:
+        with (
+            patch.object(apps, "get_models", return_value=[*apps.get_models(), *tables]),
+            security_world(policy),
+        ):
+            with system_context(reason="distinct child, parent and alternate keys"):
+                task = Task.objects.create(id=1, code=10)
+                Item.objects.create(id=2, code=20)
+                Item.objects.create(id=3, code=30, linked_id=20)
+                Item.objects.create(id=4, code=40)
+                Comment.objects.create(id=11, code=110, assigned=task, related_id=2)
+                Comment.objects.create(id=12, code=120, related_id=3)
+                Comment.objects.create(id=13, code=130, related_id=4)
+            write_relationships(
+                [RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)]
+            )
+            with evaluator_scope():
+                yield Task, Comment
+    finally:
+        with connection.schema_editor() as editor:
+            for model in reversed(tables):
+                editor.delete_model(model)
+
+
+@pytest.mark.contract(
+    "KEYS.equal-rows", "KEYS.origin", "KEYS.pinned-choices", "KEYS.size-record", "SEM.field-path"
+)
+def test_sibling_parent_column_stays_on_task(siblings):
+    _, comment = siblings
+    # The first comment has a task, the second only a joined path. The
+    # third has neither, but its own item_ptr would satisfy the witness.
+    answers = []
+    for mode in (False, "keys"):
+        with capture(mode) as (counts, _):
+            selection = rows(USER, "view", comment)
+            answers.append(
+                (
+                    list(selection.all()),
+                    backend().held(
+                        subject=USER,
+                        action="view",
+                        resource_type="spec/comment",
+                        ids=("11", "12", "13"),
+                    ),
+                    list(selection.scoped()),
+                )
+            )
+    assert answers[1] == answers[0] == ([11, 12], {"11", "12"}, [11, 12])
+    assert counts.dispatched == {
+        ("spec/comment", "view", origin, "lowered"): 1
+        for origin in ("root", "candidates", "embedded")
+    }
+    for event in map(json.loads, counts.json_lines().splitlines()):
+        assert {"kind": "spec/item#view", "label": "kept:witness"} in event["arms"]
+        if connection.vendor == "sqlite" and event["origin"] == "root":
+            # Force a fresh prepare at the bound including the task membership.
+            category = sqlite3.SQLITE_LIMIT_EXPR_DEPTH
+            raw = connection.connection
+            original = raw.setlimit(category, event["size"]["description"]["height"])
+            try:
+                with capture() as (bounded, _):
+                    assert list(selection.order_by("-pk")) == [12, 11]
+                assert bounded.dispatched == {("spec/comment", "view", "root", "lowered"): 1}
+            finally:
+                raw.setlimit(category, original)
+
+
+@pytest.mark.contract("KEYS.equal-rows", "KEYS.grants-in-statement", "KEYS.pinned-choices")
+def test_deferred_fk_requires_task_row(siblings):
+    if connection.vendor not in ("sqlite", "postgresql"):
+        pytest.skip("requires a deferred foreign key")
+    task, comment = siblings
+    with capture():
+        assert list(rows(USER, "via_task", comment)) == [11]
+    with transaction.atomic():
+        with system_context(reason="leave the deferred reference intact"):
+            task.objects.get(pk=1).delete(keep_parents=True)
+        assert not task._base_manager.filter(pk=1).exists()
+        assert comment._base_manager.get(pk=11).assigned_id == 1
+        with capture(False):
+            control = list(rows(USER, "via_task", comment))
+        with capture() as (counts, _):
+            assert list(rows(USER, "via_task", comment)) == control == []
+        assert counts.dispatched == {("spec/comment", "via_task", "root", "lowered"): 1}
+        assert {"kind": "spec/item#view", "label": "kept:witness"} in json.loads(
+            counts.json_lines()
+        )["arms"]
+        transaction.set_rollback(True)
+    assert task._base_manager.filter(pk=1).exists()
+
+
+@pytest.mark.contract("KEYS.equal-rows", "KEYS.delegated-target", "SEM.field-path")
+@pytest.mark.parametrize("action", ["joined_first", "direct_first"])
+@pytest.mark.parametrize("project_code", [False, True])
+def test_joined_to_field_and_plain_key(siblings, action, project_code, monkeypatch):
+    _, comment = siblings
+    with capture(False):
+        control = list(rows(USER, action, comment))
+    if project_code:
+        # Normally both paths project pk, even though linked stores code.
+        # Also exercise two distinct projections of the very same target.
+        resolve = rowscope.resolve_field_backing
+
+        def project(definition, relation):
+            fields = resolve(definition, relation)
+            if relation.name == "path":
+                return (replace(fields[0], target_id_attr="code"),)
+            return fields
+
+        monkeypatch.setattr(rowscope, "resolve_field_backing", project)
+    with capture() as (counts, _):
+        assert list(rows(USER, action, comment)) == control == [11, 12]
+    assert counts.dispatched == {("spec/comment", action, "root", "lowered"): 1}
+    event = json.loads(counts.json_lines())
+    assert {arm["kind"] for arm in event["arms"] if arm["label"] == "kept:delegated"} == {
+        "spec/comment#direct->limited",
+        "spec/comment#path->limited",
+    }
+    assert event["size"]["description"]["delegated_definitions"] == (2 if project_code else 1)
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.pinned-choices")
+def test_shared_witness_keeps_both_labels(siblings):
+    _, comment = siblings
+    with capture() as (counts, _):
+        for _ in range(2):
+            assert list(rows(USER, "shared", comment)) == [11, 12, 13]
+    assert counts.dispatched == {("spec/comment", "shared", "root", "lowered"): 2}
+    for event in map(json.loads, counts.json_lines().splitlines()):
+        assert sorted(a["kind"] for a in event["arms"] if a["label"] == "kept:witness") == [
+            "spec/item#edit",
+            "spec/item#view",
+        ]
 
 
 @pytest.mark.contract("KEYS.grants-in-statement")
