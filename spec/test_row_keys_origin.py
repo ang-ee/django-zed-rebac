@@ -185,6 +185,28 @@ def test_library_callers_state_their_origin():
     missing = []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        sweep_public_measurements = set()
+        if path == root / "testing.py":
+            # The sweep measures the public APIs as an application calls them.
+            # Its fault tests patch those methods, which supply the candidates
+            # origin themselves. Only these two calls are exempt from forwarding.
+            sweep = next(
+                node
+                for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "_Sweep"
+            )
+            answers = next(
+                node
+                for node in sweep.body
+                if isinstance(node, ast.FunctionDef) and node.name == "answers"
+            )
+            calls = {
+                ast.unparse(node): node for node in ast.walk(answers) if isinstance(node, ast.Call)
+            }
+            sweep_public_measurements = {
+                calls["self.active.held(action=action, **candidates)"],
+                calls["self.active.held_many(actions=(action,), **candidates)"],
+            }
         # A local function named held() in the witness code is unrelated.
         functions = {"_held"} | {
             alias.asname or alias.name
@@ -194,7 +216,7 @@ def test_library_callers_state_their_origin():
             if alias.name in methods
         }
         for call in ast.walk(tree):
-            if not isinstance(call, ast.Call):
+            if not isinstance(call, ast.Call) or call in sweep_public_measurements:
                 continue
             target = call.func
             boundary = (isinstance(target, ast.Attribute) and target.attr in methods) or (

@@ -1097,8 +1097,16 @@ oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "scope", "database"]
 priority = "P1"
 
+[SURF.instance-candidate]
+statement = "instance.check_candidate(action) is check_new for that action over the candidate's projected relations (field-backed, filtered constants, proposed_relationships) on the alias the row would be written to. It reads no stored row of the instance's own key. For create on an unsaved instance it equals check_access('create'). For write, every inherited resource table must also allow the candidate built from its proposed columns."
+source = "docs/ARCHITECTURE.md § The unified check API and § check_new"
+surfaces = ["instance_check", "check_new"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "scope", "database"]
+priority = "P1"
+
 [SURF.instance-unsaved-other-actions]
-statement = "Any action other than `create` on an unsaved instance is asked as the model-level question (empty id), even when the instance carries a stored row's primary key."
+statement = "check_access(action) for any action other than `create` on an unsaved instance asks the model-level question (empty id), even when the instance carries a stored row's primary key."
 source = "docs/ARCHITECTURE.md § Schema source and projection APIs (identity paragraph)"
 surfaces = ["instance_check", "model_level"]
 oracle = "documented"
@@ -1212,6 +1220,46 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 notes = "OBSERVE: only through plan text, which the suite should not inspect; at most that explain raises where the query would (field guards, strict mode)."
 
+[SURF.public-api-block]
+statement = "Every import in the public API block resolves. The block agrees with rebac.__all__ and rebac.schema.__all__ except for the recorded schema gaps, which may only shrink."
+source = "docs/ARCHITECTURE.md § Public API surface"
+surfaces = ["schema_api"]
+oracle = "documented"
+dimensions = []
+priority = "P2"
+
+[SURF.scoped-for-write]
+statement = "scoped_for_write(reason=...) requires a nonblank reason and reads unredacted rows in the same scope and on the same database as the writer selects for its gates. With enforcement on, missing authority raises MissingActorError in either strict mode. Effective bypasses keep their unscoped selection. Clones retain the eager decision and share the public audit entry for the resolved writer. Mutations and raw() are refused. Pickling drops the scope."
+source = "docs/ARCHITECTURE.md § Write row scope, § Bypass audit granularity"
+surfaces = ["queryset", "write_gate", "audit_rows"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database"]
+priority = "P1"
+
+[SURF.sudo-reason]
+statement = "Queryset and instance sudo_reason() return only the local pin's reason or None. current_sudo_reason() observes the innermost ambient bypass or None. Observing a reason emits no audit. Removing a pin or pickling clears its reason."
+source = "docs/ARCHITECTURE.md § Public API surface"
+surfaces = ["queryset", "instance_check", "audit_rows"]
+oracle = "documented"
+dimensions = ["layout"]
+priority = "P2"
+
+[SURF.tuple-lookup]
+statement = "relationship_layout() and active_relationship_model() agree. relationship_rows() yields RelationshipRows querysets in bounded batches of at most 200 requested keys in binary wire identity order. Each batch rechecks distinct exact keys including caveat_name on the selected alias. A bare select_for_update() locks only relationships. Empty caveats and subject relations match literally. Each RelationshipRow.as_tuple() returns stored context and expiration."
+source = "docs/ARCHITECTURE.md § Storage modes"
+surfaces = ["relationship_api"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "database", "binding"]
+priority = "P1"
+
+[SURF.public-helpers]
+statement = "schema_operation shares a validated schema through nested synchronous calls and releases its scope even on error. Schema, Definition, Relation and Permission expose the documented declaration attributes for reading. Lookups return the named declaration or None, field actions retain the verb prefix, and subject matching respects the declared alternative and optional exact caveat. statement_keys captures ordered write keys. by_key restricts each queryset to its batch, reserving the queryset's own parameters including lazy scope on its database alias, with one empty pair for empty keys. row_alias selects the read or write database or None for an unbound object."
+source = "docs/ARCHITECTURE.md § Public API surface, § Effective schema loading and generation, § Schema introspection, § Writes, § Lineage-backed relations, § Open questions 8"
+surfaces = ["schema_api", "queryset", "write_gate", "instance_check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "database"]
+priority = "P2"
+
 # =====================================================================================
 # IDENT -- identities and references
 # =====================================================================================
@@ -1307,7 +1355,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [IDENT.case-sensitive]
-statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case, accents or trailing spaces. Reads, TOUCH and exact delete preserve that distinction in both layouts; MySQL owns NO PAD binary identity column collations."
+statement = "Wire type, id and relation spellings identify distinct objects and subjects when they differ by case, accents or trailing spaces. Reads, TOUCH and exact delete preserve that distinction in both layouts. Exact tuple keys also distinguish case, accents and trailing spaces in caveat_name. MySQL owns NO PAD binary collations for all seven components."
 source = "docs/ARCHITECTURE.md § Writes (Identity collations)"
 surfaces = ["check", "lookup_resources", "lookup_subjects", "relationship_api", "audit_rows"]
 oracle = "documented"
@@ -1738,7 +1786,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.result-cache-handout]
-statement = "Rows a queryset holds are handed out under any later context without a new read; count() and exists() answer from them; iterator(), aiterator() and aggregate() decide their scope anew."
+statement = "A queryset reuses its own result, including an empty one, without a new read only when effective_actor(strict=True) returns the same actor and bypass flag. A change in database routing alone does not refresh it. For another reader it discards the result and reads again as an unevaluated queryset would. Every hand-out raises MissingActorError in strict mode without an actor or bypass. iterator(), aiterator() and aggregate() still decide their scope anew."
 source = "docs/ARCHITECTURE.md § Manager and queryset surface"
 surfaces = ["queryset"]
 oracle = "documented"
@@ -2556,7 +2604,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [ENF.disabled-writes]
-statement = "With REBAC_ENABLED=False model save, delete, instance check_access, bulk update/delete/bulk_create, many-to-many and backed-edge gates allow without an actor."
+statement = "With REBAC_ENABLED=False model save, delete, instance check_access and check_candidate, bulk update/delete/bulk_create, many-to-many and backed-edge gates allow without an actor."
 source = "docs/ARCHITECTURE.md § Unenforced deployments"
 surfaces = ["write_gate", "instance_check"]
 oracle = "documented"
@@ -3761,7 +3809,7 @@ dimensions = ["vendor", "layout"]
 priority = "P1"
 
 [AUDIT.queryset-bypass-entry]
-statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
+statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, all querysets derived from one queryset sudo()/system_context()/scoped_for_write() call share one entry: one row when the first of them takes effect, per actor and evaluator scope; outside an evaluator scope once per actor for the entry's life."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
 surfaces = ["audit_rows"]
 oracle = "documented"
@@ -3771,6 +3819,14 @@ priority = "P1"
 [AUDIT.class-level-queryset]
 statement = "With REBAC_AUDIT_ENABLED=True and REBAC_AUDIT_BYPASSES=True, a class-level bypass queryset cloned per request is audited once in each request, with that request's actor."
 source = "docs/ARCHITECTURE.md § Bypass audit granularity"
+surfaces = ["audit_rows"]
+oracle = "documented"
+dimensions = ["vendor", "layout"]
+priority = "P2"
+
+[AUDIT.confirmation]
+statement = "A transactional bypass audit registers an instance of rebac.audit.AuditConfirmation as its on_commit callback. It confirms only the entry for that audit row. A rollback drops the callback and the row."
+source = "docs/ARCHITECTURE.md § Bypass rows are opt-in"
 surfaces = ["audit_rows"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
@@ -4824,7 +4880,7 @@ dimensions = []
 priority = "P2"
 
 [SCHEMA.E025]
-statement = "E025 requires NO PAD binary collations, with padding observed by comparing 'a' and 'a ' under each actual collation on the server, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table, changes no migration state, and is a no-op on other vendors. Both use the app-level allow_migrate rule. E025 defers pending 0014 on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements for only the unsafe columns, grouped once per affected table, and the verification command. Inspection failures give no repair DDL."
+statement = "E025 requires NO PAD binary collations, with padding observed by comparing 'a' and 'a ' under each actual collation on the server, on the owned MySQL wire identity columns in Relationship, RelationshipRegistry and RebacResource. Migration 0014 repairs these with utf8mb4_0900_bin (MariaDB: utf8mb4_nopad_bin), in one ALTER per table. Migration 0015 applies the same rule to caveat_name on both relationship tables. Neither changes migration state or runs DDL on other vendors. The check and migrations use the app-level allow_migrate rule. E025 defers each column until its migration is applied on migratable aliases, ignores unrelated nonmigratable aliases, tolerates absent tables, and otherwise gives exact ALTER statements for only the unsafe columns, grouped once per affected table, and the verification command. Inspection failures give no repair DDL."
 source = "docs/ARCHITECTURE.md § AppConfig and system checks; § Writes (Identity collations)"
 surfaces = ["system_check", "command"]
 oracle = "documented"
@@ -4953,6 +5009,14 @@ source = "docs/ARCHITECTURE.md § Settings catalog"
 surfaces = ["check"]
 oracle = "documented"
 dimensions = []
+priority = "P2"
+
+[SET.schema-invalidation]
+statement = "On entry to and exit from a settings override, only settings read by stored schema loading or backing identity resolution invalidate loaded schemas. These are REBAC_TYPE_PREFIX, REBAC_USER_TYPE, REBAC_GROUP_TYPE, REBAC_RESOURCE_ID_ATTR and REBAC_USER_ID_ATTR. Other settings, including Django settings, preserve the stored snapshot and its kept statements for matching reads. Policy writes still invalidate unconditionally."
+source = "docs/ARCHITECTURE.md § Effective schema loading and generation"
+surfaces = ["check", "queryset", "testing"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "mechanisms"]
 priority = "P2"
 
 # =====================================================================================
@@ -5273,6 +5337,14 @@ source = "docs/ARCHITECTURE.md § Public API surface"
 surfaces = ["testing"]
 oracle = "documented"
 dimensions = ["vendor", "layout"]
+priority = "P2"
+
+[TEST.sweep-detects]
+statement = "rebac.testing.sweep requires valid, distinct effective settings. It covers every selected model cold, warm in a new evaluator and interleaved. Missing cells or visits, duplicates, exceptions, changed policy or relationships, or no kept hits across interleaved steps fail the sweep. Compare id multisets, distinct ids, fresh counts and each point API against its own control, including full three-state checks. Report reuse and hash exception messages. rebac sweep reports failures and exits nonzero."
+source = "docs/ARCHITECTURE.md § Paired read sweep and § Management commands"
+surfaces = ["testing", "command"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "mechanisms"]
 priority = "P2"
 
 [INT.admin-registration]
@@ -5699,8 +5771,8 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.write-gate-batching]
-statement = "The backed-edge gate tests more than four row ids by one scoped statement per 500 ids; keyed queryset writes write 5,000 keys per statement."
-source = "docs/ARCHITECTURE.md § Operations"
+statement = "The backed-edge gate tests more than four row ids by one scoped statement per 500 ids. Keyed queryset writes use at most KEY_CHUNK keys per statement and account for the queryset and update parameters."
+source = "docs/ARCHITECTURE.md § Operations, § Writes, § Lineage-backed relations"
 surfaces = ["write_gate"]
 oracle = "documented"
 dimensions = ["vendor"]

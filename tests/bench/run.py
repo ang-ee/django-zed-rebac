@@ -10,8 +10,8 @@ statements and their SQL size, the wall time (median of ``--repeats``), and on
 PostgreSQL the planning and execution time and the planner's memory, summed
 over the statements. ``census`` says, per model, whether its read permission can
 be written as row conditions and how many relations it reaches. ``smoke`` builds
-the tiny size and runs every scenario with and without the mechanisms, failing
-if a result differs: it needs no database server (in-memory SQLite).
+the tiny size, runs every scenario and sweeps every stored resource model's
+non-field permissions under the same mechanisms. It fails on any difference (in-memory SQLite).
 """
 
 from __future__ import annotations
@@ -26,6 +26,12 @@ from statistics import median
 from time import perf_counter
 from typing import Any
 from unittest.mock import patch
+
+CONTROLS = {
+    "REBAC_EVEN_EXCLUSION_FACTS": False,
+    "REBAC_CONSTANT_ARM_REACH": False,
+    "REBAC_CHECK_ROW_SCOPE": False,
+}
 
 MECHANISMS: dict[str, dict[str, Any]] = {
     "today": {},
@@ -197,6 +203,8 @@ def main() -> None:
         connection.connection.prepare_threshold = threshold
     install_schema(standins.POLICY)
     if arguments.command == "smoke":
+        from rebac.testing import sweep
+
         bench = data.load(settings.REBAC_BENCH_POLICY, "tiny")
         data.build(bench)
         everything = argparse.Namespace(
@@ -208,7 +216,36 @@ def main() -> None:
             uncommitted=False,
         )
         failed = [row for row in reads(bench, everything) if "error" in row or row["same"] is False]
-        sys.exit(f"{len(failed)} read(s) failed or differed" if failed else 0)
+        readers = [bench.actor(who) for who in everything.actor.split(",")]
+        baseline, *candidates = everything.mechanism.split(",")
+        failures = 0
+        for name in candidates:
+            paired = sweep(
+                readers=readers,
+                control=CONTROLS | MECHANISMS[baseline],
+                candidate=CONTROLS | MECHANISMS[name],
+            )
+            cells = paired["cells"]
+            print(
+                f"sweep {baseline} vs {name}: {len(paired['models'])} models, {len(cells)} cells, "
+                f"equal={paired['equal']}, totals={paired['totals']}, "
+                f"interleaved={paired['interleaved']} {paired['interleaved_totals']}",
+                flush=True,
+            )
+            if not paired["equal"]:
+                failures += 1
+                for issue in paired["issues"]:
+                    print(f"  {issue}")
+                for cell in cells:
+                    if not cell["equal"]:
+                        errors = [error["class"] for error in cell["exceptions"]]
+                        print(
+                            f"  {cell['model']}#{cell['action']} {cell['reader']} "
+                            f"{cell['issues']} {errors} {cell['differences']}"
+                        )
+        if failed or failures:
+            sys.exit(f"{len(failed)} read(s) and {failures} sweep(s) failed or differed")
+        return
     bench = data.load(
         settings.REBAC_BENCH_POLICY,
         arguments.size,
@@ -249,7 +286,7 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
     from django.db import DatabaseError, connections
     from django.test import override_settings
 
-    from rebac import evaluator_scope, rowscope
+    from rebac import evaluator_scope
     from rebac.compile import read as compiled
     from rebac.evaluator import PermissionEvaluator
 
@@ -266,14 +303,8 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
             actor = bench.actor(who)
             baseline: Any = None
             for mechanism in arguments.mechanism.split(","):
-                controls = {
-                    "REBAC_EVEN_EXCLUSION_FACTS": False,
-                    "REBAC_CONSTANT_ARM_REACH": False,
-                    "REBAC_CHECK_ROW_SCOPE": False,
-                }
-                with override_settings(**(controls | MECHANISMS[mechanism])):
+                with override_settings(**(CONTROLS | MECHANISMS[mechanism])):
                     compiled.reset()
-                    rowscope._built.clear()
 
                     def run(name: str = name, actor: Any = actor) -> Any:
                         with evaluator_scope():
@@ -296,7 +327,6 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         )
                         print(f"{name:<14}{who:<9}{mechanism:<11}  {reason}", flush=True)
                         compiled.reset()
-                        rowscope._built.clear()
                         continue
                     statements: list[tuple[str, Any]] = []
                     phases: dict[str, list[tuple[str, Any]]] = {
@@ -441,7 +471,9 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         "mechanism": mechanism,
                         "rows": _count(result),
                         "statements": len(statements),
-                        "sql_kb": round(sum(len(sql) for sql, _ in statements) / 1024, 1),
+                        "sql_kb": round(
+                            sum(len(sql.encode("utf-8")) for sql, _ in statements) / 1024, 1
+                        ),
                         "wall_ms": round(median(times), 1),
                         "result": result,
                         "phases": {
@@ -474,7 +506,6 @@ def reads(bench: Any, arguments: argparse.Namespace) -> list[dict[str, Any]]:
                             detail.update(_explain(connection, sample["statements"]))
                         row["checks"].append(detail)
                 compiled.reset()
-                rowscope._built.clear()
                 if mechanism == "plain":
                     # Not a mechanism to compare results with: it reads what is there.
                     row["same"] = None

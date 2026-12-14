@@ -1523,14 +1523,29 @@ def uncommitted_relationship_writes(using: str) -> bool:
     return still_open
 
 
-def mark_db_loaded_schemas_stale(**kwargs: Any) -> None:
-    """Invalidate all live LocalBackend instances backed by Schema* DB rows."""
+# The stored decoder and loader currently read no settings. Backing resolution
+# uses resources.py for the type mappings and _id.py for the prefix and keys.
+# Reloading for anything else would give an unchanged baseline a new identity
+# and prevent reuse of every statement compiled against it.
+_SCHEMA_SETTINGS = frozenset(
+    {
+        "REBAC_GROUP_TYPE",
+        "REBAC_RESOURCE_ID_ATTR",
+        "REBAC_TYPE_PREFIX",
+        "REBAC_USER_ID_ATTR",
+        "REBAC_USER_TYPE",
+    }
+)
+
+
+def mark_db_loaded_schemas_stale(*, setting: str | None = None, **kwargs: Any) -> None:
+    """Invalidate on policy writes (no setting) and schema-dependent settings changes."""
+    if setting is not None and setting not in _SCHEMA_SETTINGS:
+        return
     with _backend_registry_lock:
         backends = list(_db_loaded_backends)
     for backend in backends:
         backend.mark_schema_stale()
 
 
-# Settings affect backing identities and interval sentinels too. Reuse the
-# backend's invalidation registry, including explicit/manual backend facts.
 setting_changed.connect(mark_db_loaded_schemas_stale)

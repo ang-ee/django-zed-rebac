@@ -17,9 +17,9 @@ returns the one selected by the setting. The wire shape (``RelationshipTuple``
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import copy
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 from django.db import connections, models, router, transaction
 from django.db.models import F, Q
@@ -184,6 +184,23 @@ class _RelationshipReferencesQuerySet[T: models.Model](models.QuerySet[T]):
 
     def _identity_refs(self, tuples: Iterable[RelationshipTuple]) -> dict[tuple[str, str], int]:
         return {}
+
+    def _wire_identity_probes(self) -> dict[str, models.Subquery]:
+        # This layout already stores all wire components on the relationship.
+        return {}
+
+    def select_for_update(
+        self,
+        nowait: bool = False,
+        skip_locked: bool = False,
+        of: Sequence[str] = (),
+        no_key: bool = False,
+    ) -> Self:
+        # An exact batch can prescribe a lock target without taking a lock
+        # during an ordinary read. Django otherwise resets it on a bare call.
+        if not of and not self.query.select_for_update:
+            of = self.query.select_for_update_of
+        return super().select_for_update(nowait, skip_locked, of, no_key)
 
     def _identity_key(
         self, tuple_: RelationshipTuple, refs: Mapping[tuple[str, str], int]
@@ -574,6 +591,22 @@ class _CaveatedRelationship(models.Model):
     class Meta:
         abstract = True
 
+    def __str__(self) -> str:
+        return str(self.as_tuple())
+
+    def as_tuple(self) -> RelationshipTuple:
+        """Return this stored relationship, including its caveat context and expiry."""
+        # Lockable batches project registry endpoint values without a joined lock.
+        values = {
+            name: vars(self)[alias]
+            if (alias := f"_wire_{name}") in vars(self)
+            else getattr(self, name)
+            for name in (*WIRE_VALUE_FIELDS, "expires_at")
+        }
+        values["subject_relation"] = values.pop("optional_subject_relation")
+        values["caveat_context"] = self.caveat_context or {}
+        return _tuple_of(values)
+
     def _derive_caveat_key(self) -> str:
         values: dict[str, Any] = {
             "caveat_name": self.caveat_name,
@@ -713,18 +746,6 @@ class Relationship(_CaveatedRelationship):
                 name="rebac_relationship_uniq",
             ),
         ]
-
-    def __str__(self) -> str:
-        return str(
-            RelationshipTuple(
-                resource=ObjectRef(self.resource_type, self.resource_id),
-                relation=self.relation,
-                subject=SubjectRef.of(
-                    self.subject_type, self.subject_id, self.optional_subject_relation
-                ),
-                caveat_name=self.caveat_name,
-            )
-        )
 
 
 def _translate_read_lookup(key: str) -> str:
@@ -1563,17 +1584,10 @@ class RelationshipRegistry(_CaveatedRelationship):
     def subject_id(self) -> str:
         return self.subject_fk.resource_id
 
-    def __str__(self) -> str:
-        return str(
-            RelationshipTuple(
-                resource=ObjectRef(self.resource_type, self.resource_id),
-                relation=self.relation,
-                subject=SubjectRef.of(
-                    self.subject_type, self.subject_id, self.optional_subject_relation
-                ),
-                caveat_name=self.caveat_name,
-            )
-        )
+
+def relationship_layout() -> Literal["denormalized", "registry"]:
+    """The configured storage layout, shared with active_relationship_model()."""
+    return "registry" if app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry" else "denormalized"
 
 
 def active_relationship_model() -> type[Relationship] | type[RelationshipRegistry]:
@@ -1592,6 +1606,6 @@ def active_relationship_model() -> type[Relationship] | type[RelationshipRegistr
     ``Manager`` plus, in the registry case, the extra translation
     helpers defined on ``RelationshipRegistryManager``.
     """
-    if app_settings.REBAC_LOCAL_BACKEND_STORAGE == "registry":
+    if relationship_layout() == "registry":
         return RelationshipRegistry
     return Relationship

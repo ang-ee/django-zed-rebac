@@ -35,6 +35,12 @@ from .introspection import (
 from .parser import ParseError, parse_permission_expression, parse_zed, validate_schema
 from .rendering import render_allowed_subject, render_zed
 from .sources import resolve_schema_path
+from .walker import (
+    field_gated_actions,
+    find_permission,
+    find_relation,
+    subject_allowed_by_relation,
+)
 
 __all__ = [
     "AllowedSubject",
@@ -57,6 +63,9 @@ __all__ = [
     "Relation",
     "Schema",
     "accessible_is_exact",
+    "field_gated_actions",
+    "find_permission",
+    "find_relation",
     "live_backed_resource_types",
     "named_object_refs",
     "parse_permission_expression",
@@ -69,5 +78,6 @@ __all__ = [
     "render_allowed_subject",
     "render_zed",
     "resolve_schema_path",
+    "subject_allowed_by_relation",
     "validate_schema",
 ]

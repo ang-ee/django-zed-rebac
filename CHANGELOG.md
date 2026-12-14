@@ -53,6 +53,75 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   arrows can use compiler-built target sets for exclusions, recursion,
   lineage and attribute backings. The size check includes named and
   expanded definitions before emitting a lowered statement.
+- `rebac.testing.sweep` and `manage.py rebac sweep` compare scoped ids,
+  distinct ids, counts and four point APIs under two configurations. They
+  validate both configurations and compare complete three-state checks.
+  The sweep reports statement builds and hits, opens a fresh evaluator for
+  warm reads and fails if interleaved steps never reuse a kept statement.
+  It also fails on uncovered models or a change in policy revision or
+  relationship generation. Use only on a fixed test or benchmark fixture.
+  The sweep resets kept statements and hashes exception messages.
+- Import `schema_operation` from `rebac` to share a validated schema across
+  nested calls, `statement_keys`, `by_key` and `KEY_CHUNK` to batch queryset
+  writes, and `row_alias` to choose the database for a question about a row.
+- `rebac.schema` now exports `find_relation`, `find_permission`,
+  `field_gated_actions` and `subject_allowed_by_relation`. The public API
+  includes the read-only declaration surface of `Schema`, `Definition`,
+  `Relation` and `Permission`, along with `permission_sources`,
+  `relation_dependencies`, `permissions_reaching_relation` and
+  `permission_object_sources`. Permission expressions remain opaque.
+- `queryset.scoped_for_write(reason=...)` gives a read-only, unredacted
+  view of the rows a write selects for its gates. Missing authority raises
+  in both strict modes. A bypass audit row records the writer only when
+  `REBAC_AUDIT_ENABLED` and `REBAC_AUDIT_BYPASSES` are both on.
+- `rebac.audit.AuditConfirmation` identifies the bypass audit's commit
+  callback for consumers observing Django transaction hooks.
+- Querysets and mixin instances expose their own pinned `sudo_reason()`.
+  Import `current_sudo_reason` from `rebac` for the ambient block's reason.
+- `rebac.relationship_rows()` yields ordered, lockable querysets for exact
+  tuple keys on either layout. `as_tuple()` includes stored context and
+  expiration. `rebac.models` publishes `RelationshipRow`, `RelationshipRows`,
+  `relationship_layout()` and `active_relationship_model()`.
+
+### Upgrade
+
+- Migration 0015 applies NO PAD binary comparisons to `caveat_name` in
+  both MySQL relationship tables. Plan for table copies and blocked writes.
+  Run `manage.py migrate rebac` and verify with
+  `manage.py check --database <alias>`. `rebac.E025` now checks these columns after migration. Other
+  database vendors require no schema change.
+
+### Fixed
+
+- `by_key(rows, keys)` now reserves the parameters of the queryset, including
+  its lazy permission scope, when sizing batches on the queryset's database.
+  Updates also reserve their assignment parameters. Empty keys still yield
+  one empty batch and an empty queryset.
+- Stored schemas and their kept statements now survive switches between
+  read mechanisms and changes to unrelated Django settings. Only settings
+  used by schema loading or backing identity resolution invalidate loaded
+  schemas on entering or leaving an override ([#138](https://github.com/ang-ee/django-zed-rebac/issues/138)).
+
+## [0.50.6] - 2026-12-13
+
+### Added
+
+- `instance.check_candidate(action, *, context=None, consistency=None)` checks
+  an action against the row's proposed relations on its write database. For
+  `write` it also checks the proposed values on inherited resource tables.
+  On an unsaved instance, `check_access("create")` gives the same result and
+  `check_access` for other actions still asks about any row of the type.
+
+## [0.50.5] - 2026-12-13
+
+### Security
+
+- Fixed #134. An evaluated queryset now reads again when the actor or bypass
+  state changes. Previously it could expose another reader's rows, counts or
+  membership. In strict mode without an actor or bypass,
+  every operation that uses held rows now raises `MissingActorError`, including
+  indexing, slicing, `first()`, `repr()`, `contains()`, `count()` and `exists()`,
+  as iteration already did.
 
 ## [0.50.4] - 2026-12-11
 

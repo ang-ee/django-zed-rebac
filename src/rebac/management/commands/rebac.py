@@ -8,6 +8,7 @@ python manage.py rebac check                    # validate without writes
 python manage.py rebac build-zed                # emit effective.zed
 python manage.py rebac scope-sizes --reader auth/user:42 --lift-limits --output sizes.jsonl
 python manage.py rebac explain <type>.<perm>    # print compiled expression
+python manage.py rebac sweep --reader auth/user:42 --candidate REBAC_ROW_SCOPE=true --output sweep.json
 python manage.py rebac migrate-storage --to denormalized   # recommended storage cutover
 python manage.py rebac grant storage/role:viewer auth/user:42
 python manage.py rebac revoke storage/role:viewer auth/user:42
@@ -394,6 +395,39 @@ class Command(BaseCommand):
         )
         sizes.add_argument("--i-know-this-resets-kept-statements", action="store_true")
 
+        p_sweep = sub.add_parser(
+            "sweep",
+            help="Compare cold, warm and interleaved reads on a fixed test fixture.",
+            description=(
+                "Both sides require REBAC_ENABLED=True. If the candidate and current settings "
+                "resolve to identical values, the sweep refuses to run and shows the requested "
+                "and resolved values for each setting. 'default' means no override was supplied."
+            ),
+        )
+        p_sweep.add_argument(
+            "--model",
+            action="append",
+            metavar="app.Model",
+            help="Repeat for each resource model. Default all stored resource models.",
+        )
+        p_sweep.add_argument(
+            "--reader", action="append", required=True, metavar="TYPE:ID[#relation]"
+        )
+        p_sweep.add_argument(
+            "--candidate",
+            action="append",
+            required=True,
+            metavar="NAME=value",
+            help="Repeat for each REBAC setting. Use JSON values or bare strings.",
+        )
+        p_sweep.add_argument("--seed", type=int, default=0)
+        p_sweep.add_argument("--output", required=True, help="Write the JSON report here.")
+        p_sweep.add_argument(
+            "--i-know-this-resets-kept-statements",
+            action="store_true",
+            help="Allow the sweep when DEBUG is off.",
+        )
+
         p_mig = sub.add_parser(
             "migrate-storage",
             help="Copy rows between denormalized and registry storage shapes.",
@@ -543,8 +577,27 @@ class Command(BaseCommand):
             self._handle_build_zed(options)
         elif cmd == "explain":
             self._handle_explain(options)
-        elif cmd == "scope-sizes":
-            self._handle_scope_sizes(options)
+        elif cmd in {"scope-sizes", "sweep"}:
+            from django.conf import settings
+
+            if not settings.DEBUG and not options["i_know_this_resets_kept_statements"]:
+                raise CommandError(
+                    f"With DEBUG off, {cmd} requires --i-know-this-resets-kept-statements."
+                )
+            try:
+                targets = (
+                    [apps.get_model(label) for label in options["model"]]
+                    if options["model"]
+                    else None
+                )
+                readers = [_subject_ref(value) for value in options["reader"]]
+            except (LookupError, ValueError) as exc:
+                message = "Invalid model or reader." if cmd == "scope-sizes" else str(exc)
+                raise CommandError(message) from exc
+            if cmd == "scope-sizes":
+                self._handle_scope_sizes(options, targets, readers)
+            else:
+                self._handle_sweep(options, targets, readers)
         elif cmd == "migrate-storage":
             self._handle_migrate_storage(options)
         elif cmd == "unset-ids":
@@ -564,24 +617,13 @@ class Command(BaseCommand):
         else:
             raise CommandError(f"Unknown subcommand: {cmd}")
 
-    def _handle_scope_sizes(self, options: dict[str, Any]) -> None:
+    def _handle_scope_sizes(
+        self, options: dict[str, Any], targets: list[type[Model]] | None, readers: list[SubjectRef]
+    ) -> None:
         from contextlib import closing
-
-        from django.conf import settings
 
         from ...testing import scope_sizes
 
-        if not settings.DEBUG and not options["i_know_this_resets_kept_statements"]:
-            raise CommandError(
-                "With DEBUG off, scope-sizes requires --i-know-this-resets-kept-statements."
-            )
-        try:
-            targets = (
-                [apps.get_model(label) for label in options["model"]] if options["model"] else None
-            )
-            readers = [_subject_ref(value) for value in options["reader"]]
-        except (LookupError, ValueError) as exc:
-            raise CommandError("Invalid model or reader.") from exc
         records = scope_sizes(targets, readers, lift_limits=options["lift_limits"])
         total = issues = 0
         try:
@@ -593,6 +635,44 @@ class Command(BaseCommand):
         except (ValueError, OSError) as exc:
             raise CommandError(str(exc)) from exc
         self.stdout.write(f"{total} records, {issues} with issues")
+
+    def _handle_sweep(
+        self, options: dict[str, Any], targets: list[type[Model]] | None, readers: list[SubjectRef]
+    ) -> None:
+        from ...testing import sweep
+
+        candidate: dict[str, Any] = {}
+        for pair in options["candidate"]:
+            name, sep, raw = pair.partition("=")
+            if not sep or not name or name in candidate:
+                raise CommandError("Supply each candidate setting once as NAME=value.")
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = raw
+            candidate[name] = value
+
+        try:
+            report = sweep(targets, readers, control={}, candidate=candidate, seed=options["seed"])
+        except ValueError as exc:
+            raise CommandError(str(exc)) from exc
+        cells = report["cells"]
+        try:
+            Path(options["output"]).write_text(
+                json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise CommandError(f"Cannot write sweep report: {exc}") from exc
+        failed = sum(not cell["equal"] for cell in cells)
+        self.stdout.write(
+            f"Sweep seed {report['seed']}, {len(cells)} cells, {failed} failed, "
+            f"interleaved reuse {report['interleaved']}."
+        )
+        for issue in report["issues"]:
+            self.stdout.write(issue)
+        if not report["equal"]:
+            raise CommandError("Sweep failed." if cells else "Sweep selected no cells.")
 
     # ---------- relationships ----------
 
