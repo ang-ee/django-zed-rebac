@@ -149,9 +149,13 @@ def test_sweep_rejects_settings_before_running(side, bad, reason):
 
 def test_sweep_compares_effective_settings(settings):
     settings.REBAC_ACTOR_PROFILES = False
-    with pytest.raises(ValueError, match="identical"):
+    with pytest.raises(ValueError, match="identical") as error:
         sweep([Doc], [A], control=CONTROL, candidate={"REBAC_ACTOR_PROFILES": False})
-    with pytest.raises(ValueError, match="identical"):
+    assert str(error.value).splitlines()[1:] == [
+        "REBAC_ACTOR_PROFILES: control default -> False, candidate False -> False",
+        "REBAC_ROW_SCOPE: control False -> False, candidate default -> False",
+    ]
+    with pytest.raises(ValueError, match="Neither side overrides a setting"):
         sweep([Doc], [A], control={}, candidate={})
     report = sweep([Doc], [A], control={"REBAC_ACTOR_PROFILES": True}, candidate=CANDIDATE)
     assert report["settings"] == {
@@ -159,6 +163,26 @@ def test_sweep_compares_effective_settings(settings):
         "candidate": {**CANDIDATE, "REBAC_ACTOR_PROFILES": False},
     }
     assert app_settings.REBAC_ACTOR_PROFILES is False
+
+
+@pytest.mark.parametrize(
+    "enabled,control,candidate,disabled",
+    [
+        (True, {"REBAC_ENABLED": False}, {}, "control"),
+        (True, {}, {"REBAC_ENABLED": False}, "candidate"),
+        (False, {}, {"REBAC_ENABLED": True}, "control"),
+        (False, CONTROL, CANDIDATE, "control and candidate"),
+        (False, {}, {}, "control and candidate"),
+    ],
+)
+def test_sweep_refuses_unenforced_reads_before_queries(
+    settings, django_assert_num_queries, enabled, control, candidate, disabled
+):
+    settings.REBAC_ENABLED = enabled
+    with django_assert_num_queries(0), pytest.raises(ValueError) as error:
+        sweep([Doc], [A], control=control, candidate=candidate)
+    assert f"REBAC_ENABLED=False on {disabled}." in str(error.value)
+    assert app_settings.REBAC_ENABLED is enabled
 
 
 def test_typed_models_cannot_disappear():
@@ -522,7 +546,16 @@ def test_fallback_still_runs_both_sides_and_independent_counts(monkeypatch):
     assert not report["equal"] and any("count disagrees" in issue for issue in cell["issues"])
 
 
-def test_command_refusal_summary_and_report(settings, tmp_path):
+def test_command_help_explains_configuration_refusals(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        call_command("rebac", "sweep", "--help")
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "REBAC_ENABLED=True" in help_text
+    assert "identical values" in help_text and "requested and resolved values" in help_text
+
+
+def test_command_refusal_summary_and_report(settings, tmp_path, monkeypatch):
     output = tmp_path / "sweep.json"
     args = ("rebac", "sweep", "--reader", str(A), "--output", str(output), "--seed", "17")
     settings.DEBUG = False
@@ -550,16 +583,32 @@ def test_command_refusal_summary_and_report(settings, tmp_path):
 
     assert report["settings"]["control"] == CONTROL
     settings.DEBUG = True
-    with pytest.raises(CommandError, match="identical"):
-        call_command(*args, "--candidate", "REBAC_ROW_SCOPE=false")
+    settings.REBAC_ACTOR_PROFILES = True
+    with pytest.raises(CommandError, match="identical") as error:
+        call_command(*args, "--candidate", "REBAC_ACTOR_PROFILES=true")
+    assert "REBAC_ACTOR_PROFILES: control default -> True, candidate True -> True" in str(
+        error.value
+    )
+    with pytest.raises(CommandError, match="REBAC_ENABLED=False on candidate"):
+        call_command(*args, "--candidate", "REBAC_ENABLED=false")
+    assert json.loads(output.read_text()) == report
     with pytest.raises(CommandError, match="requires"):
         call_command(*args, "--candidate", "REBAC_ROW_SCOPE=bad")
     with pytest.raises(CommandError, match="Sweep failed"):
         call_command(*args, "--candidate", "REBAC_ROW_SCOPE=true")
     report = json.loads(output.read_text())
     assert any(m["label"] == CodedFolder._meta.label and not m["actions"] for m in report["models"])
+    # An enforced comparison that finds a difference still writes its report.
+    check = backend().check_access
+
+    def different(**kwargs):
+        if app_settings.REBAC_ROW_SCOPE:
+            return CheckResult.conditional(("region",))
+        return check(**kwargs)
+
+    monkeypatch.setattr(backend(), "check_access", different)
     with pytest.raises(CommandError, match="Sweep failed"):
-        call_command(*args, "--model", Doc._meta.label, "--candidate", "REBAC_ENABLED=false")
+        call_command(*args, "--model", Doc._meta.label, "--candidate", "REBAC_ROW_SCOPE=true")
     report = json.loads(output.read_text())
     assert not report["equal"] and len(report["cells"]) == 2
     assert all(cell["differences"] for cell in report["cells"])

@@ -20,7 +20,7 @@ from django.test import override_settings
 
 from . import backends
 from ._id import resource_id_attr
-from .actors import ActorLike, to_subject_ref
+from .actors import ActorLike, enforcing, to_subject_ref
 from .backends import local
 from .backends.local import LocalBackend
 from .codec import identity_codec
@@ -178,11 +178,28 @@ def _effective_settings(sides: dict[str, dict[str, Any]]) -> dict[str, dict[str,
             if problem is not None:
                 raise ValueError(f"{side} {name} requires {problem.expected}.")
     effective = {}
+    disabled = []
     for side, overrides in sides.items():
         with override_settings(**overrides):
+            if not enforcing():
+                disabled.append(side)
             effective[side] = {name: getattr(app_settings, name) for name in names}
+    if disabled:
+        raise ValueError(
+            f"Cannot sweep with REBAC_ENABLED=False on {' and '.join(disabled)}. "
+            "Unenforced reads do not compile permission statements."
+        )
     if effective["control"] == effective["candidate"]:
-        raise ValueError("Control and candidate resolve to identical settings.")
+        lines = ["Control and candidate resolve to identical settings."]
+        if not names:
+            lines.append("Neither side overrides a setting.")
+        for name in names:
+            values = []
+            for side, overrides in sides.items():
+                requested = repr(overrides[name]) if name in overrides else "default"
+                values.append(f"{side} {requested} -> {effective[side][name]!r}")
+            lines.append(f"{name}: {', '.join(values)}")
+        raise ValueError("\n".join(lines))
     return effective
 
 
@@ -616,12 +633,14 @@ def sweep(
     actions: Mapping[type[Model], Iterable[str]] | None = None,
     seed: int = 0,
 ) -> _SweepReport:
-    """Compare distinct configurations on every model, action and reader.
+    """Compare distinct, enforced configurations on every model, action and reader.
 
     For tests and benchmarks only. This overrides process settings and resets
-    kept statements. Keep the fixture at rest. By default cover every stored
-    resource model and all its non-field permissions. Check report["equal"]:
-    missing observations, unexercised reuse and matching exceptions fail too.
+    kept statements. Keep the fixture at rest. Both sides must resolve to
+    REBAC_ENABLED=True and differ in at least one effective setting.
+    By default the sweep covers every stored resource model and all its
+    non-field permissions. Check report["equal"] even when answers match.
+    Missing observations, unexercised reuse and matching exceptions fail too.
     """
     run = _Sweep({"control": dict(control), "candidate": dict(candidate)}, seed)
     run.select(models, readers, actions)

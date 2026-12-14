@@ -5819,7 +5819,9 @@ python manage.py rebac lineage storage/folder --binding='{"parent":"parent","pat
 `rebac sweep` runs the [paired read sweep](#paired-read-sweep) against the
 current settings. Repeat `--model app.Model` (default all stored models with a
 resource type), `--reader TYPE:ID[#relation]` and `--candidate NAME=value`
-as needed. Values are JSON or bare strings. The command prints a summary,
+as needed. Values are JSON or bare strings. Both sides must enforce permissions
+and differ in at least one effective setting. A configuration refusal leaves
+the output path untouched. Once the sweep runs, the command prints a summary,
 writes the JSON report even on a mismatch and exits nonzero for an incomplete,
 erroring or unequal sweep. With `DEBUG` off it requires
 `--i-know-this-resets-kept-statements`.
@@ -6196,12 +6198,22 @@ field remains a question. Every selected model appears in `models` with its
 label, resource type, actions and database. A model with no cells fails the run,
 including a missing definition or an explicitly empty action list.
 
-Both settings mappings override the same project settings. The sweep refuses
-unknown names, invalid values and sides that resolve identically. It reports
-the values read through `app_settings` on both sides for the union of the
-overridden names. Each model's resource rows, including the unscoped sample
-pool, are read on its own routed read alias. Relationship identities and
-the public point APIs use the relationship read alias.
+Both settings mappings override the same project settings. Before reading
+any cells, the sweep raises `ValueError` for unknown names, invalid values or
+`REBAC_ENABLED=False` on either side. Unenforced reads compile no permission
+statements, so they cannot exercise reuse.
+
+The sweep also refuses identical effective settings. The error shows each
+overridden name and both sides' requested and resolved values. `default`
+means that side inherited the project's value or the library default.
+For example, actor profiles are on by default, so requesting them on the
+candidate alone can produce
+`REBAC_ACTOR_PROFILES: control default -> True, candidate True -> True`.
+
+The report records the values read through `app_settings` on both sides for
+the union of the overridden names. Each model's resource rows, including
+the unscoped sample pool, are read on its own routed read alias. Relationship
+identities and the public point APIs use the relationship read alias.
 
 Each cell runs under both settings, including when a mechanism falls back.
 Each side starts cold after a reset. Warm opens a fresh `evaluator_scope()`
