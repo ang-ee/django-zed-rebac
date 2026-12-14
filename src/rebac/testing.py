@@ -143,7 +143,7 @@ class _ScopeCounts:
         self._dispatched: Counter[_Observation] = Counter()
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
-        self._statements: Counter[str] = Counter(builds=0, hits=0, evictions=0)
+        self._statements: Counter[str] = Counter(builds=0, hits=0, evictions=0, oversized=0)
         self._facts: Counter[tuple[str, str]] = Counter()
 
     @property
@@ -160,6 +160,10 @@ class _ScopeCounts:
 
     @property
     def statements(self) -> Mapping[str, int]:
+        if self._active:
+            with read._lock:
+                self._statements["bytes"] = read._statement_bytes
+                self._statements["entries"] = len(read._statements)
         return MappingProxyType(self._statements)
 
     @property
@@ -284,12 +288,13 @@ class _ScopeCounts:
 
 @contextmanager
 def count_scopes(*, using: str = "default", unit: str | None = None) -> Iterator[_ScopeCounts]:
-    """Observe scope dispatches, unused renders, other paths and statement reuse."""
+    """Observe scope dispatches, unused renders, other paths, reuse and process store size."""
     counts = _ScopeCounts(using, unit)
     with _scope_counts.set(counts), connections[using].execute_wrapper(counts._dispatch):
         try:
             yield counts
         finally:
+            _ = counts.statements  # Freeze the store totals even on a hit-only or empty run.
             counts._active = False
             counts._pending.clear()
 

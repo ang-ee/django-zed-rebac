@@ -5803,9 +5803,9 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.caches-bounded]
-statement = "Prepared policies, statement templates and assembled SQL are each held in a 512-entry LRU per process."
+statement = "Prepared policies and assembled SQL each have a 512-entry LRU per process. The statement LRU measures each entry once and enforces REBAC_KEPT_STATEMENT_BYTES (positive integer, default 32 MiB) at insertion. Hits refresh recency. Oversized entries are counted and never kept. Lowering the budget takes effect at the next insertion. Reset clears the store. count_scopes reports its bytes and entries alongside builds, hits, evictions and oversized attempts. Retention changes no SQL, parameters or template keys."
 source = "docs/ARCHITECTURE.md § Kept statements and the policy fence"
-surfaces = ["queryset"]
+surfaces = ["queryset", "testing"]
 oracle = "documented"
 dimensions = []
 priority = "P3"

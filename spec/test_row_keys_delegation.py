@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from sys import getsizeof
 from unittest.mock import patch
 
 import pytest
@@ -1133,7 +1134,29 @@ def test_reader_past_the_bound(linked, settings, monkeypatch):
         second = build(("viewer", "editor"))
         assert first is not second
         assert build(("viewer", "editor", "unused")) is second
-    assert counts.statements == {"builds": 2, "hits": 1, "evictions": 0}
+    assert {"builds": 2, "hits": 1, "evictions": 0}.items() <= counts.statements.items()
+
+
+@pytest.mark.contract("COST.caches-bounded")
+def test_kept_bytes_include_definitions_parameters_and_description(linked):
+    with capture() as (counts, _):
+        template = statement("shared")[0]
+        assert template.definitions and template.params and template.description
+        size = counts.statements["bytes"]
+        assert counts.statements["entries"] == 1
+        with patch.object(read, "getsizeof", side_effect=AssertionError("remeasured a hit")):
+            assert statement("shared")[0] is template
+    assert counts.statements["bytes"] == size
+    assert size >= (
+        getsizeof(template.body)
+        + getsizeof(template.params)
+        + sum({id(value): getsizeof(value) for value in template.params}.values())
+        + getsizeof(template.description)
+        + sum(
+            getsizeof(item.sql) + getsizeof(item.params) + getsizeof(item.template)
+            for item in template.definitions
+        )
+    )
 
 
 @STRUCTURE

@@ -613,7 +613,7 @@ def test_inline_structure_kept_and_rebound():
         for actor in (USER, OTHER, USER):
             assert list(rows(actor, "direct")) == [int(actor.subject_id)]
     assert counts.dispatched == {(DOC, "direct", "root", "lowered"): 3}
-    assert counts.statements == {"builds": 1, "hits": 2, "evictions": 0}
+    assert {"builds": 1, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
     assert len(statements) == 3
     for sql, _ in statements:
         assert "rebac_schemageneration" in sql

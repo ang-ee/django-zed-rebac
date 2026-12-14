@@ -859,12 +859,12 @@ def test_projected_key_shares_statements(readers):
         assert list(direct[0]) == [1]
         with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt on hit")):
             assert list(direct[1]) == [3]
-    assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+    assert {"builds": 1, "hits": 1, "evictions": 0}.items() <= counts.statements.items()
     first, second = events(counts)
     assert first["arms"] == second["arms"] == [{"kind": f"{DOC}#viewer", "label": "needed"}]
     with capture() as (counts, _):
         assert [list(q) for q in pair] == [[1], [2, 3]]
-    assert counts.statements == {"builds": 2, "hits": 0, "evictions": 0}
+    assert {"builds": 2, "hits": 0, "evictions": 0}.items() <= counts.statements.items()
 
 
 @pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
@@ -873,7 +873,7 @@ def test_compiled_key_is_unchanged(readers, monkeypatch):
     with capture(False) as (counts, _):
         for _ in range(2):
             assert [list(q.all()) for q in direct] == [[1], [3]]
-    assert counts.statements == {"builds": 2, "hits": 2, "evictions": 0}
+    assert {"builds": 2, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
     # The lowering inputs coincide, so the refusal can be shared. Its
     # template must still be the one for each reader's full profile.
     limits = rowscope._KEY_LIMITS[connection.vendor]
@@ -881,7 +881,7 @@ def test_compiled_key_is_unchanged(readers, monkeypatch):
     with capture() as (counts, _):
         assert [list(q.all()) for q in direct] == [[1], [3]]
     assert counts.dispatched == {(DOC, "direct", "root", "compiled:size"): 2}
-    assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
+    assert {"builds": 0, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
 
 
 @EXACT
@@ -899,7 +899,7 @@ def test_exact_answers_are_separate_from_the_reference_key(past_bound, monkeypat
     with capture() as (counts, _):
         for _ in range(2):
             assert [list(q.all()) for q in direct] == [[1], [2]]
-    assert counts.statements == {"builds": 2, "hits": 2, "evictions": 0}
+    assert {"builds": 2, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
     assert list(counts.facts.values()) == [1] * 4
 
 
@@ -1234,23 +1234,36 @@ def test_alias_chain_writes_each_condition_once(monkeypatch):
 
 
 @STRUCTURE
-@pytest.mark.contract("KEYS.fallback")
+@pytest.mark.contract("KEYS.fallback", "COST.caches-bounded")
 def test_kept_size_refusal_skips_expansion(choices, monkeypatch):
     # Sharing a fixed witness adds a SELECT at each reference in the
     # expanded budget. A hit must not reconstruct that expansion.
     selection = Doc._base_manager.filter(prepare(USER, "shared")).values_list("pk", flat=True)
-    with capture(False) as (_, reference):
+    read.reset()  # Exclude the fixed-target probes used during preparation.
+    with capture(False) as (control, reference):
         expected = sorted(selection.all())
     with monkeypatch.context() as patcher:
         limits = rowscope._KEY_LIMITS[connection.vendor]
         patcher.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=2))
-        with capture() as (counts, sent):
+        # The unobserved refusal keeps an empty description. Filling it in
+        # must replace its charge, just as if it had been observed initially.
+        with override_settings(REBAC_ROW_SCOPE="keys"):
             assert sorted(selection.all()) == expected
+        with capture() as (counts, sent):
+            initial = counts.statements["bytes"]
+            assert sorted(selection.all()) == expected
+            complete = counts.statements["bytes"]
             with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt")):
                 assert sorted(selection.all()) == expected
+        assert counts.statements["entries"] == control.statements["entries"] + 1
+        assert counts.statements["bytes"] == complete > initial > control.statements["bytes"]
         assert counts.dispatched == {(DOC, "shared", "root", "compiled:size"): 2}
-        assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
+        assert {"builds": 0, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
         assert sent == reference * 2
+        read.reset()
+        with capture() as (fresh, _):
+            assert sorted(selection.all()) == expected
+        assert fresh.statements["bytes"] == complete
     with capture() as (counts, _):
         assert sorted(selection.all()) == expected
     assert counts.dispatched == {(DOC, "shared", "root", "lowered"): 1}
@@ -1274,7 +1287,7 @@ def test_size_refusal_asks_no_pairs_but_uses_later_answers(past_bound, monkeypat
     with capture() as (counts, sent):
         assert [list(q.all()) for q in pair] == [[1], [2]]
     assert not counts.facts and len(sent) == 2 and sent == original
-    assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
+    assert {"builds": 0, "hits": 2, "evictions": 0}.items() <= counts.statements.items()
     assert counts.dispatched == {(DOC, "pair", "root", "compiled:size"): 2}
     # An eligible permission can now supply one negative per reader. The
     # previous refusal must not mask a plan that fits with those answers.

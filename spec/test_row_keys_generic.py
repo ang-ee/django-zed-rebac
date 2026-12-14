@@ -554,7 +554,7 @@ def test_repeated_embedded_fallback(settings, reader, generic_lineage):
                 (DOC, "linked", "embedded", OUTCOME): 1,
                 (DOC, "read", "embedded", "compiled:backing"): 3,
             }
-            assert counts.statements == {"builds": 1, "hits": 3, "evictions": 0}
+            assert {"builds": 1, "hits": 3, "evictions": 0}.items() <= counts.statements.items()
             assert len(sql.encode()) <= control[0] and binds <= control[1]
 
             # The selected arm must still recheck the grant. Its sibling

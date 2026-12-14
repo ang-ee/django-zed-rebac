@@ -1878,6 +1878,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_AUDIT_DENIALS` | `False` | `bool` | Also write a `PermissionAuditEvent` row per denied write (see [Denied writes](#permissionauditevent--append-only-audit)). Off by default: denial traffic (an attacker fuzzing ids) can dominate the table. |
 | `REBAC_LINT_BARE_PREFETCH` | `True` | `bool` | Toggle for `rebac.W003` — the structural warning that an RBAC-bound model has an FK / O2O / M2M to another RBAC-bound model. A bare-string `select_related` can load unguarded joined rows; a bare-string `prefetch_related` follows the related manager's source pin, or ambient/non-strict scope when no pin exists. Enabled by default so the risky shape is visible; use `rebac_select_related()` / `rebac_prefetch_related()` or the Strawberry-Django optimizer for protected paths. |
 | `REBAC_EVALUATOR_CACHE_SIZE` | `10000` | `int` | Max entries in the per-scope evaluator's check cache, and the bound on its field-visibility memo (least recently used dropped first). |
+| `REBAC_KEPT_STATEMENT_BYTES` | `33554432` (32 MiB) | positive `int` | Per-process byte budget for [kept statements](#kept-statements-and-the-policy-fence). The next insertion applies a changed budget. |
 | `REBAC_EVALUATOR_SCOPE_REUSE` | `False` | `bool` | Opt in to evaluator decision reuse for live-backed types and transactions within one scope. Owned backing writes, unowned backing saves/deletes and library relationship writes invalidate; unowned bulk updates can remain stale until scope exit. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ENABLED` | `True` | `bool` | `False` enforces nothing: every caller, with an actor or without, reads and writes every row, and the library issues no permission statement. For a deployment with one trusted user, and for measuring an application's queries without the library's. System check `rebac.W011`. See [Unenforced deployments](#unenforced-deployments). |
 | `REBAC_ACTOR_PROFILES` | `True` | `bool` | Inside an evaluator scope, compile statements for the stored grants the actor can hold: one extra statement per scope, actor and database reads which stored relations name the actor, and arms outside that set are not compiled. See [Actor grant profiles](#actor-grant-profiles). |
@@ -3240,7 +3241,7 @@ reached through another relation receives the full predicate. NULL and
 undeclared content types leave independent grants such as `viewer` intact.
 The original WHERE remains in the selecting statement; there is no presence
 probe or table-wide content-type cache. The kept template includes the sorted
-column/type choices, within the existing 512-entry limit.
+column/type choices and shares the statement byte budget.
 
 `held()` and `held_many()` already receive bounded candidate ids. For generic
 backings they read those rows' content types and their natural keys together,
@@ -3534,9 +3535,23 @@ A statement is compiled once and kept as Django's SQL with placeholders.
 Its body and ordered id-set definitions are frozen SQL and parameter tuples,
 not retained Django query graphs. Embedding binds parameters and registers
 these definitions without asking Django to render the kept statement again.
-The statement cache retains at most 512 templates, including fixed-target
-probe templates, least recently used evicted first. These immutable fragments carry no query graphs. There is no byte budget;
-memory depends on the sizes of those bounded entries.
+The process keeps statements, fixed-target probes, Boolean constants and
+size-refusal descriptions in one LRU under `REBAC_KEPT_STATEMENT_BYTES`.
+Each hit refreshes recency. Each insertion reads the current budget and
+evicts the least recently used entries until the total fits. An entry
+larger than the budget serves the current call without displacing smaller
+entries. A reduced budget still applies on that attempt. Reset clears the
+entries and their byte total.
+
+Each entry is measured once when remembered. Python's `sys.getsizeof`
+counts the key tuple and the retained template, including its SQL body,
+definition names, SQL and template bytes, parameter tuples and values,
+and scope descriptions. Objects shared within one template count once.
+A Boolean or refusal has only a small fixed charge. Dispatch measurements
+belong to the observer so they cannot grow an entry after insertion.
+The budget excludes shared objects behind the key, model graphs, allocator
+overhead and the other caches.
+
 The assembled SQL text has its own 512-entry least-recently-used cache, keyed by
 connection alias and vendor, body SQL, ordered definition names/SQL/materialization and
 EXPLAIN options. Bound values are concatenated in definition order on every
@@ -3561,7 +3576,7 @@ compiler, which consults no answer outside it. An empty map shares today's
 template and cache entry. The mode stays out of `_Operation.shape` and
 `unprofiled`; there are no site paths or actor-bearing SQL signatures in this
 key. Per existing shape/profile, `q` questions permit at most `3^q` answer maps
-in the same 512-entry cache. The key preserves the chosen completeness;
+in the same byte budget. The key preserves the chosen completeness;
 guarded lowering still only narrows whatever the answers.
 The actor shape includes its type and relation suffix, canonical identity
 status, named id and authentication status. Actor id, application clock,
@@ -3571,8 +3586,7 @@ permission with constant arms has two more statements per shape: the
 constant arms alone, and the policy without them (see
 [Inline permission scopes](#inline-permission-scopes)).
 
-Two bounded caches per process hold the prepared policies and the statements,
-512 entries each, least recently used evicted first. A statement that
+Prepared policies have a separate 512-entry LRU per process. A statement that
 carries caveat verdicts is compiled at each use. A policy with an override
 deadline still ahead is prepared at each use; once its deadlines have passed it
 is kept again.
@@ -3678,8 +3692,8 @@ caveats are not read, so the profile is a superset of what the actor holds.
   or through stored subject sets. Every other actor's statements are compiled
   in full, as are every actor's outside an evaluator scope.
 - **Kept statements.** A statement is kept per profile and shared by every
-  actor with that profile. The 512-entry statement cache therefore holds fewer
-  permissions when many distinct profiles are in use.
+  actor with that profile. More distinct profiles can leave room for fewer
+  permissions in the statement cache.
 
 In keys mode a root or candidate scope can narrow a relation name that the
 profile holds on every type. After eligibility and pinned choices, before
@@ -4029,8 +4043,12 @@ witness, a bounded walk, an evaluator hit and a point decision are counted
 at their respective sites in `no_scope`. A root that raises `EmptyResultSet`
 counts there as `empty`. Subject lookup uses point decisions.
 
-`counts.statements` separately counts template `builds`, `hits` and
-`evictions` across operations. While counting, `PermissionEvaluator.stats()`
+`counts.statements` separately counts template `builds`, `hits`, `evictions`
+and `oversized` attempts to keep an entry larger than the budget. A refusal
+to keep an entry does not count as an eviction or change the read. The
+`bytes` and `entries` figures show the whole process's current store,
+including entries kept before counting started. They freeze at context exit.
+While counting, `PermissionEvaluator.stats()`
 also reports the three totals as `scope_dispatched`, `scope_rendered_not_sent`
 and `scope_no_scope` and the template counts with a `statement_` prefix.
 `counts.json_lines()` returns one line per dispatched scope containing the
@@ -4661,7 +4679,7 @@ a stronger order uses a stronger transaction protocol of its own.
   evaluator scope. Live-backed targets are always re-probed. Existing prepared
   maps never change at render. These choices only narrow a read. Extra probe
   statements and answer-map variants can offset smaller data statements;
-  probe templates share the 512-entry cache. A positive own witness skips
+  probe templates share the statement byte budget. A positive own witness skips
   reach preparation and pays the switch-off cost, or less when an earlier
   read's reach answer supplies it. Positive inherited choices remove questions
   confined to their omitted fallback arms; an empty result pins no answers

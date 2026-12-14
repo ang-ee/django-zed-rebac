@@ -1536,6 +1536,31 @@ def test_profile_absence_and_exceptions(stored):
     _compare(stored, "direct", {1}, profile=absent, negated=True, even=True, converging=True)
 
 
+@pytest.mark.contract("COST.caches-bounded")
+def test_small_constants_share_the_byte_budget(stored):
+    from rebac import SubjectRef, backend
+    from rebac.compile import read
+    from rebac.testing import count_scopes
+
+    op = read._Operation.begin(backend(), SubjectRef.of("shapes/person", "alice"), "default")
+    verdicts = op.verdicts(("spec/doc", "direct"))
+    with count_scopes() as counts:
+        assert op.statement(("constant", 0), verdicts, lambda: False) is False
+        cost = counts.statements["bytes"]
+        for index in range(1, 600):
+            assert op.statement(("constant", index), verdicts, lambda: False) is False
+        assert op.statement(("constant", 0), verdicts, lambda: pytest.fail("rebuilt")) is False
+    assert cost > 0
+    assert counts.statements == {
+        "builds": 600,
+        "hits": 1,
+        "evictions": 0,
+        "oversized": 0,
+        "entries": 600,
+        "bytes": 600 * cost,
+    }
+
+
 @pytest.mark.contract(
     "IDENT.non-canonical-wire-id",
     "IDENT.model-identities",

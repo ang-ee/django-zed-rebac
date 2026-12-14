@@ -8,6 +8,8 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from django.core.checks import run_checks
+from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, transaction
 from django.db.models import Count, Exists, F, OuterRef, Q
 from django.db.models.signals import pre_save
@@ -28,6 +30,7 @@ from rebac import (
     system_context,
     write_relationships,
 )
+from rebac.backends import reset_backend
 from rebac.compile import ctes
 from rebac.rowscope import explain
 from rebac.testing import count_scopes
@@ -589,9 +592,104 @@ def test_kept_hit_and_origin_partition():
     assert answer == (2, 2, 2)
     assert counts.dispatched == {scope("root"): 2, scope("embedded"): 1}
     # Two builds even after warming the identical control in the other mode.
-    assert counts.statements == {"builds": 2, "hits": 1, "evictions": 0}
+    assert {"builds": 2, "hits": 1, "evictions": 0}.items() <= counts.statements.items()
     with pytest.raises(TypeError):
         counts.dispatched[scope("root")] = 0
+
+
+@pytest.mark.contract(
+    "COST.caches-bounded", "SET.app-settings", "SET.raise-where-read", "SET.no-string-parsing"
+)
+def test_kept_statement_budget():
+    assert app_settings.REBAC_KEPT_STATEMENT_BYTES == 32 * 1024 * 1024
+    for invalid in (0, -1, True, "1024", 1.5, None):
+        with override_settings(REBAC_KEPT_STATEMENT_BYTES=invalid, REBAC_ROW_SCOPE=False):
+            with pytest.raises(ImproperlyConfigured, match="REBAC_KEPT_STATEMENT_BYTES"):
+                Doc.objects.with_actor(ACTOR).count()
+            issues = run_checks(tags=["rebac"], databases=[])
+            assert any(
+                i.id == "rebac.E028" and "REBAC_KEPT_STATEMENT_BYTES" in i.msg for i in issues
+            )
+
+
+@pytest.mark.contract("COST.caches-bounded", "SET.schema-invalidation")
+def test_statement_bytes_and_hit_recency(settings):
+    settings.REBAC_ROW_SCOPE = "keys" if settings.SPEC_MECHANISMS.startswith("keys") else False
+    docs = Doc.objects.with_actor(ACTOR)
+    first = docs.with_action("write")
+    large = docs.filter(pk__in=range(1, 129))
+    last = docs.with_action("delete")
+    with count_scopes() as counts:
+        assert first.count() == 1
+        small = counts.statements["bytes"]
+        assert large.count() == 2
+    budget = counts.statements["bytes"]
+    assert counts.statements["entries"] == 2 and budget > 2 * small > 0
+
+    # The two direct permissions have the same template size. Refresh the
+    # first, so inserting the last evicts the larger, more recent build.
+    with override_settings(REBAC_KEPT_STATEMENT_BYTES=budget), count_scopes() as measured:
+        assert first.count() == last.count() == first.count() == 1
+        assert measured.statements == {
+            "builds": 1,
+            "hits": 2,
+            "evictions": 1,
+            "oversized": 0,
+            "entries": 2,
+            "bytes": 2 * small,
+        }
+        assert large.count() == 2
+        assert measured.statements["builds"] == measured.statements["evictions"] == 2
+        assert measured.statements["bytes"] == budget
+        assert first.count() == 1
+        assert measured.statements["hits"] == 3
+        with pytest.raises(TypeError):
+            measured.statements["bytes"] = 0
+
+
+@pytest.mark.contract("COST.caches-bounded", "SET.schema-invalidation")
+def test_smaller_budget_evicts_on_insertion_and_reset_clears_store(settings):
+    settings.REBAC_ROW_SCOPE = "keys" if settings.SPEC_MECHANISMS.startswith("keys") else False
+    docs = Doc.objects.with_actor(ACTOR)
+    with count_scopes() as before:
+        assert docs.with_action("write").count() == 1
+        budget = before.statements["bytes"]
+        assert docs.count() == 2
+    with override_settings(REBAC_KEPT_STATEMENT_BYTES=budget), count_scopes() as counts:
+        assert docs.count() == 2
+        assert counts.statements["hits"] == 1
+        assert counts.statements["bytes"] == before.statements["bytes"] > budget
+        assert docs.with_action("delete").count() == 1
+        assert counts.statements["evictions"] == 2
+        assert counts.statements["entries"] == 1 and counts.statements["bytes"] == budget
+        reset_backend()
+        assert counts.statements["bytes"] == counts.statements["entries"] == 0
+    assert before.statements["entries"] == 2 and before.statements["bytes"] > budget
+
+
+@pytest.mark.contract("COST.caches-bounded")
+def test_oversized_template_runs_without_displacing_a_smaller_one(settings):
+    settings.REBAC_ROW_SCOPE = "keys" if settings.SPEC_MECHANISMS.startswith("keys") else False
+    docs = Doc.objects.with_actor(ACTOR)
+    small = docs.with_action("write")
+    with count_scopes() as initial:
+        assert small.count() == 1
+    budget = initial.statements["bytes"]
+    with override_settings(REBAC_KEPT_STATEMENT_BYTES=budget), count_scopes() as counts:
+        assert docs.count() == docs.count() == 2
+        assert small.count() == 1
+    assert counts.statements == {
+        "builds": 2,
+        "hits": 1,
+        "evictions": 0,
+        "oversized": 2,
+        "entries": 1,
+        "bytes": budget,
+    }
+    with override_settings(REBAC_KEPT_STATEMENT_BYTES=1), count_scopes() as refused:
+        assert docs.count() == 2
+    assert refused.statements["oversized"] == refused.statements["evictions"] == 1
+    assert refused.statements["entries"] == refused.statements["bytes"] == 0
 
 
 @pytest.mark.contract("COST.distinct-id-sets", "SEM.field-forward")
@@ -668,6 +766,8 @@ def test_point_and_scoped_witness(settings):
             assert after["scope_rendered_not_sent"] == 0
             assert after["scope_no_scope"] - before["scope_no_scope"] == 2
             assert after["statement_builds"] + after["statement_hits"] > 0
+            assert after["statement_entries"] > 0 and after["statement_bytes"] > 0
+            assert after["statement_oversized"] == 0
             return answer
 
     answer, counts = paired(run)

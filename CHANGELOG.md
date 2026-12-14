@@ -7,6 +7,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Added
 
+- `REBAC_KEPT_STATEMENT_BYTES` bounds compiled statements per process
+  (default 32 MiB). The `count_scopes()` context reports current bytes and
+  entries and counts oversized templates that serve a read without being kept.
 - `rebac scope-sizes` and `rebac.testing.scope_sizes()` compare permission
   statement sizes and timings with the compiled control on a database copy.
   `count_scopes()` now reports structural and physical counts at dispatch.

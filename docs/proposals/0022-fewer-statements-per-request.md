@@ -48,10 +48,10 @@ point check (`_point_result`, several statements per candidate).
 
 ## Related
 
-The per-process statement cache keeps 512 compiled statements (`_LIMIT`, `compile/read.py`). A read of one model
-by one grant profile can use 10 to 15 of them, so a process serving many users with distinct profiles may evict
-and rebuild statements during normal traffic. Since 0.39.2 a rebuild costs tens of milliseconds; whether the limit
-should be larger, or a setting, needs a measurement on such a deployment first.
+A read of one model by one grant profile can use 10 to 15 compiled statements.
+Distinct profiles can cause evictions and rebuilds during normal traffic.
+`REBAC_KEPT_STATEMENT_BYTES` now bounds this per-process store. Use
+`count_scopes()` to measure the working set and evictions.
 
 ## Before any of these is built
 

@@ -147,6 +147,9 @@ _DEFAULTS: dict[str, Any] = {
     # for workloads that genuinely benefit (rare); lower on
     # tight-memory hosts.
     "REBAC_EVALUATOR_CACHE_SIZE": 10_000,
+    # Per-process byte budget for compiled statement templates, including
+    # constant results and size-refusal descriptions. Applied at insertion.
+    "REBAC_KEPT_STATEMENT_BYTES": 32 * 1024 * 1024,
     # Explicitly accept one scope's decisions about live backings and transactions.
     "REBAC_EVALUATOR_SCOPE_REUSE": False,
     # Field-level read gate behavior for schema permissions named
@@ -285,6 +288,9 @@ _TYPES: dict[str, _Type] = {
     "REBAC_LOCAL_BACKEND_STORAGE": _one_of("denormalized", "registry", report="rebac.E006"),
     "REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE": _INT,
     "REBAC_EVALUATOR_CACHE_SIZE": _INT,
+    "REBAC_KEPT_STATEMENT_BYTES": _Type(
+        "a positive int", lambda value: _is_int(value) and value > 0
+    ),
     "REBAC_EVALUATOR_SCOPE_REUSE": _bool(closed=False),
     # Every field gate validates the mode and raises ValueError for any other value.
     "REBAC_FIELD_READ_MODE": _one_of(

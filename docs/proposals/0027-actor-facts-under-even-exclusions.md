@@ -391,7 +391,7 @@ only the old Boolean would let an eligible even-depth result escape into a conve
 Do not key by the unbounded counter value or by a new ancestor path that `_path` otherwise forgets.
 
 The ordinary TRUE-union and constant-arm proof memos remain policy/shape memos: their fresh compilers
-have the extension disabled and read no choices. Retention keys and the 512-entry statement-cache
+have the extension disabled and read no choices. Retention keys and the statement-cache
 budget do not change. Mode-specific statements and additional answer combinations can reduce reuse.
 
 ## Verification required of the build
@@ -570,7 +570,7 @@ tests and benchmark fixtures dominate the build. These are estimates, not a budg
   target paths, inherited-choice reach, shape-TRUE unions and unsupported source deadlines retain their
   unions. The whole-union TRUE proof still costs compilation.
 - More even-depth questions can cost one extra preparation statement and more kept variants, including
-  questions whose occurrences meet the convergence barrier. The 512-entry cache has no byte budget.
+  questions whose occurrences meet the convergence barrier. All variants share the statement byte budget.
   Pruned questions are not remembered by that read. A later read needing one can pay its own probe.
 - Facts can become stale across expiry, writes or rollback. Prepared maps stay pinned; long scopes can
   deny fallback grants until fresh preparation. No cross-statement database snapshot is promised.

@@ -10,9 +10,10 @@ from __future__ import annotations
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from itertools import batched
+from sys import getsizeof
 from threading import RLock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -115,7 +116,8 @@ _PROFILE_ROWS = 1000
 # The most subject sets whose relations a profile learns by name.
 _PROFILE_SETS = 64
 _RESOURCE_WIRE = Marker("resource wire id")
-_LIMIT = 512
+# Prepared policies and declared generic targets each have their own entry bound.
+_METADATA_ENTRIES = 512
 # The most literal identities a scoped read is bounded to; a longer list uses
 # the general scope (the size crossover, and the vendors' bind limits).
 _CANDIDATE_LIMIT = 256
@@ -154,16 +156,11 @@ class _Kept:
     row_size: rowscope._Size = field(default_factory=rowscope._Size)
     bound_only: bool = False
     description: dict[str, Any] | None = field(default=None, compare=False)
-    _physical: dict[str, Any] | None = field(default=None, compare=False)
 
     def figures(self) -> dict[str, Any]:
-        # Also works for templates kept before counting began. Only the
-        # immutable template's numbers are shared between observations.
-        physical = self._physical
-        if physical is None:
-            definitions, body = self._bind(self.params)
-            physical = ctes.figures(body, definitions, connections[self.using])
-            object.__setattr__(self, "_physical", physical)
+        # Observation must not grow a template after its insertion charge.
+        definitions, body = self._bind(self.params)
+        physical = ctes.figures(body, definitions, connections[self.using])
         return {"description": self.description, **physical}
 
     @property
@@ -226,14 +223,17 @@ def _candidate_slots(count: int) -> int:
 _policies: OrderedDict[tuple[Any, ...], _Policy] = OrderedDict()
 # A size entry holds only its refusal description (empty if unobserved).
 # The compiled statement lives under its own key in the same bounded store.
-_statements: OrderedDict[tuple[Any, ...], _Kept | bool | dict[str, Any]] = OrderedDict()
+_statements: OrderedDict[tuple[Any, ...], tuple[_Kept | bool | dict[str, Any], int]] = OrderedDict()
+_statement_bytes = 0
 
 
 def reset() -> None:
     """Forget every kept policy and statement (settings or registries changed)."""
+    global _statement_bytes
     with _lock:
         _policies.clear()
         _statements.clear()
+        _statement_bytes = 0
         _generic_types.clear()
     # What the switchable mechanisms keep is derived from a policy too (proposal 0020).
     for module, name in (("rebac.rowscope", "_built"), ("rebac.structural", "_PROOFS")):
@@ -401,7 +401,7 @@ def _policy(backend: LocalBackend) -> _Policy:
         # policy with one is prepared afresh at each construction boundary.
         with _lock:
             _policies[key] = policy
-            while len(_policies) > _LIMIT:
+            while len(_policies) > _METADATA_ENTRIES:
                 _policies.popitem(last=False)
     return policy
 
@@ -680,14 +680,16 @@ class _Operation:
         limits: rowscope._Size | None = None,
     ) -> _Kept | bool | None:
         with _lock:
-            kept = _statements.get(full)
+            entry = _statements.get(full)
+            if entry is None:
+                return None
+            kept, _ = entry
             assert not isinstance(kept, dict)
             if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
                 return None
-            if kept is not None:
-                _statements.move_to_end(full)
-                if counts := _counting(self.using):
-                    counts._statements["hits"] += 1
+            _statements.move_to_end(full)
+            if counts := _counting(self.using):
+                counts._statements["hits"] += 1
             return kept
 
     def statement(
@@ -769,12 +771,46 @@ class _Operation:
         return compiled
 
     def _remember(self, full: tuple[Any, ...], compiled: _Kept | bool | dict[str, Any]) -> None:
+        global _statement_bytes
+        # Only the key tuple itself belongs to the entry. Follow the frozen
+        # template and its containers, stopping at placeholders and ORM objects.
+        # Definition parameters also appear in the flattened parameter tuple.
+        size = getsizeof(full)
+        pending: list[Any] = [compiled]
+        seen: set[int] = set()
+        while pending:
+            part = pending.pop()
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            size += getsizeof(part)
+            if isinstance(part, (_Kept, ctes.Definition)):
+                for member in fields(part):
+                    pending.append(getattr(part, member.name))
+            elif isinstance(part, (tuple, list, set, frozenset)):
+                pending.extend(part)
+            elif isinstance(part, dict):
+                pending.extend(part)
+                pending.extend(part.values())
+
         with _lock:
-            _statements[full] = compiled
-            _statements.move_to_end(full)
-            while len(_statements) > _LIMIT:
-                _statements.popitem(last=False)
-                if counts := _counting(self.using):
+            budget = app_settings.REBAC_KEPT_STATEMENT_BYTES
+            counts = _counting(self.using)
+            if size > budget:
+                if counts is not None:
+                    counts._statements["oversized"] += 1
+            else:
+                # A concurrent build or a completed refusal can replace an entry.
+                previous = _statements.pop(full, None)
+                if previous is not None:
+                    _statement_bytes -= previous[1]
+                _statements[full] = compiled, size
+                _statement_bytes += size
+            # A smaller budget applies even if this entry didn't fit on its own.
+            while _statement_bytes > budget:
+                _, (_, removed) = _statements.popitem(last=False)
+                _statement_bytes -= removed
+                if counts is not None:
                     counts._statements["evictions"] += 1
 
     def bound(
@@ -1414,7 +1450,7 @@ def _declared_types(policy: _Policy, key: Key) -> TypeChoices:
     targets = tuple((name, tuple(sorted(values))) for name, values in sorted(found.items()))
     with _lock:
         _generic_types[memo] = targets
-        while len(_generic_types) > _LIMIT:
+        while len(_generic_types) > _METADATA_ENTRIES:
             _generic_types.popitem(last=False)
     return targets
 
@@ -2167,7 +2203,8 @@ def _scope_statement(
         # the readers' full profiles require different compiled templates.
         refusal = (*full, "size", limits)
         with _lock:
-            previous = _statements.get(refusal)
+            entry = _statements.get(refusal)
+            previous = entry[0] if entry is not None else None
             # Complete an unobserved refusal once when counting starts.
             if isinstance(previous, dict) and (refused is None or previous):
                 _statements.move_to_end(refusal)
