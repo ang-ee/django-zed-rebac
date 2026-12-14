@@ -384,13 +384,18 @@ def test_path_binds_are_counted_as_emitted(paths, monkeypatch, action):
             list(rows(USER, "via_path", model))
         binds += one[-1][1] - (3 + int(not connection.features.has_native_boolean_field) + 1)
     selects, levels = {"read": (4, 1), "shared": (6, 3), "behind_wire": (4, 4)}.get(action, (3, 3))
-    for limit, exact in (("_SUBQUERIES", selects), ("_NESTING", levels), ("_BINDS", binds)):
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    for limit, exact in (("selects", selects), ("depth", levels), ("binds", binds)):
         with monkeypatch.context() as patcher:
-            patcher.setattr(rowscope, limit, exact)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact})
+            )
             with capture() as (counts, _):
                 assert run() == expected
             assert counts.dispatched == {(*key, "root", "lowered"): 1}
-            patcher.setattr(rowscope, limit, exact - 1)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact - 1})
+            )
             with patch.object(
                 rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")
             ):

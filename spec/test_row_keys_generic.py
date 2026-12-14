@@ -407,13 +407,18 @@ def test_generic_binds_are_counted_as_emitted(pointers, monkeypatch, action, sel
         expected = run()
     binds = sent[-1][1]
     key = DOC, action
-    for limit, exact in (("_SUBQUERIES", selects), ("_NESTING", depth), ("_BINDS", binds)):
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    for limit, exact in (("selects", selects), ("depth", depth), ("binds", binds)):
         with monkeypatch.context() as patcher:
-            patcher.setattr(rowscope, limit, exact)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact})
+            )
             with capture() as (counts, _):
                 assert run() == expected
             assert counts.dispatched == {(*key, "root", OUTCOME): 1}
-            patcher.setattr(rowscope, limit, exact - 1)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact - 1})
+            )
             with patch.object(
                 rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")
             ):
@@ -843,13 +848,14 @@ def test_present_types_change_no_eligibility(parents, monkeypatch):
             assert list(rows(action="blocked")) == [3]
         assert not blocked.facts and len(sent) == 1
         assert blocked.dispatched == {(DOC, "blocked", "root", "compiled:exclusion"): 1}
-        with monkeypatch.context() as limits:
-            limits.setattr(rowscope, "_SUBQUERIES", 0)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        with monkeypatch.context() as patcher:
+            patcher.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
             with capture() as (refused, sent):
                 assert list(rows()) == [1, 3]
             assert not refused.facts and len(sent) == 1
             assert refused.dispatched == {(DOC, "read", "root", "compiled:size"): 1}
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 6)
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=6))
         with capture() as (root, _):
             assert list(rows()) == [1, 3]
         assert root.dispatched == {(DOC, "read", "root", OUTCOME): 1}

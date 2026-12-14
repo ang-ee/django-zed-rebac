@@ -143,10 +143,10 @@ type Column = models.Field[Any, Any]
 type ParentTypes = tuple[tuple[str, str], ...]
 type Origin = Literal["root", "candidates", "embedded", "other"]
 
-# Subqueries in one scope past which the compiled id sets are kept.
+# Correlated row conditions (proposal 0020).
 _SUBQUERIES = 24
-# Levels below the scoped row, and SQLite's default parameter ceiling.
 _NESTING = 8
+# SQLite's default parameter ceiling.
 _BINDS = 32_766
 # Built conditions, by policy, model, action, actor and alias; ``None`` for a
 # permission that keeps the compiled scope.
@@ -686,6 +686,15 @@ class _Size(NamedTuple):
         return any(value > maximum for value, maximum in zip(self, limits, strict=True))
 
 
+# Structural limits for both layouts. _Keys.limits applies the connection's
+# parameter ceiling and the assembler's placement rules to this row.
+_KEY_LIMITS = {
+    "postgresql": _Size(selects=512, depth=16, binds=_BINDS),
+    "sqlite": _Size(selects=512, depth=16, binds=_BINDS),
+    "mysql": _Size(selects=24, depth=8, binds=_BINDS),
+}
+
+
 def _preflight(
     operation: _Operation,
     model: type[models.Model],
@@ -734,11 +743,12 @@ def _preflight(
     )
     # Unanswered columns can match an earlier refusal. A kept success
     # contains only actual observations. Refine only lookups outside cuts.
+    limits = _Keys.limits(alias)
     if lookup is not None:
         previous = tuple((pair, known[pair]) for pair in sorted(lowered.intersection(known)))
         reason, kept = lookup(
             (projected, previous, candidate_types_read, frozenset(observations.items())),
-            _Keys.limits(alias),
+            limits,
         )
         if kept is not None:
             return reason, kept
@@ -753,12 +763,12 @@ def _preflight(
 
     def oversized(plan: _Keys) -> bool:
         extra = 0 if is_true(plan.root) else 1 + (slots or 0) + int(candidate_probe)
-        return plan.too_large(model, binds + extra, complete=refused is not None)
+        return plan.too_large(model, binds + extra, limits, complete=refused is not None)
 
     def size_refusal(plan: _Keys) -> tuple[str, None]:
         if refused is not None:
             refused.update(plan.description())
-            refused["refused_by"] = plan.size.first_over(_Keys.limits(alias)) or "expansion"
+            refused["refused_by"] = plan.size.first_over(limits) or "expansion"
         return "size", None
 
     # Discover direct lookups through the actual descent, after selections.
@@ -809,7 +819,7 @@ def _preflight(
             # If even removing every unobserved type cannot make this
             # scope fit, size is independent of presence. Ask nothing.
             smallest, _ = build({col: values or () for col, values in observations.items()})
-            if _SUBQUERIES < 2 or _NESTING < 1 or oversized(smallest):
+            if limits.selects < 2 or limits.depth < 1 or oversized(smallest):
                 return size_refusal(keys)
         # Visit the enclosing pointer first. Its answer can eliminate a
         # nested column entirely. Neither compiler gets these observations.
@@ -1470,16 +1480,15 @@ class _Keys:
     @staticmethod
     def limits(using: str) -> _Size:
         connection = connections[using]
-        limit = min(_BINDS, connection.features.max_query_params or _BINDS)
+        structural = _KEY_LIMITS[connection.vendor]
+        limit = min(structural.binds, connection.features.max_query_params or structural.binds)
         copies = ctes.counts_cte_copies(connection)
-        return _Size(
-            _SUBQUERIES,
-            _NESTING,
-            limit,
-            limit,
-            limit if copies else maxsize,
-            ctes._CURSOR_CEILING if copies else maxsize,
-            maxsize,
+        return structural._replace(
+            binds=limit,
+            named=limit,
+            placed=limit if copies else maxsize,
+            cursors=ctes._CURSOR_CEILING if copies else maxsize,
+            nesting=maxsize,
         )
 
     def description(self) -> dict[str, Any]:
@@ -1490,12 +1499,13 @@ class _Keys:
             delegated_references=sum(self._uses[ref] for ref in self._delegated),
         )
 
-    def too_large(self, model: type[models.Model], binds: int, *, complete: bool = False) -> bool:
+    def too_large(
+        self, model: type[models.Model], binds: int, limits: _Size, *, complete: bool = False
+    ) -> bool:
         """Count each expanded occurrence, including a fixed target's live queries."""
         if is_false(self.root):
             return False
         connection = connections[self.compiler.using]
-        limits = self.limits(self.compiler.using)
         # On copy-counting vendors the fence reads the table directly.
         fence = 1 + int(not ctes.counts_cte_copies(connection))
         if is_true(self.root):

@@ -763,11 +763,14 @@ def test_row_flag(oracle_channel, monkeypatch, filters, blocked):
                 counts.json_lines()
             )["arms"]
         # Use actual parameters at dispatch, including every copy of a JSON path.
-        monkeypatch.setattr(rowscope, "_BINDS", binds)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=binds))
         with capture() as (counts, _):
             assert root() == control
         assert counts.dispatched == {(*key, "root", "lowered"): 1}
-        monkeypatch.setattr(rowscope, "_BINDS", binds - 1)
+        monkeypatch.setitem(
+            rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=binds - 1)
+        )
         with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
             assert compare("size", root, key=key) == control
 
@@ -1367,12 +1370,17 @@ def wide(n):
     # Each alias retains its own lookup. Direct peers of the same shape
     # would now share a single subselect regardless of the width.
     relations = [f"reader_{i}" for i in range(n)]
+    # Intersect two unions so neither SQLite's compound SELECT limit on
+    # the control nor its expression depth on a flat OR decides this test.
+    aliases = [f"use_{name}" for name in relations]
     return policy(
         "\n".join(
             [
                 *(f"relation {name}: auth/user" for name in relations),
                 *(f"permission use_{name} = {name}" for name in relations),
-                "permission read = " + " + ".join(f"use_{name}" for name in relations),
+                "permission first = " + " + ".join(aliases[::2]),
+                "permission second = " + " + ".join(aliases[1::2]),
+                "permission read = (first & second)",
             ]
         )
     )
@@ -1400,8 +1408,37 @@ def deep(n):
 
 
 @pytest.mark.contract("KEYS.fallback", "KEYS.structure")
-@pytest.mark.parametrize(("policy_factory", "maximum"), [(wide, 24), (deep, 8), (generic_deep, 8)])
-def test_expanded_limits(policy_factory, maximum):
+def test_correlated_limits_are_independent():
+    assert (rowscope._SUBQUERIES, rowscope._NESTING) == (24, 8)
+    limits = rowscope._Keys.limits("default")
+    assert (limits.selects, limits.depth) == (
+        (24, 8) if connection.vendor == "mysql" else (512, 16)
+    )
+    for count in (24, 25):
+        with security_world(wide(count)), override_settings(REBAC_ROW_SCOPE=True):
+            plan = rowscope.explain(Doc, USER, "read")
+            assert plan["subqueries"] == count
+            assert plan["applies"] == (count == 24)
+            assert (rowscope.row_conditions(Doc, USER, "read", "default") is not None) == (
+                count == 24
+            )
+
+
+@pytest.mark.contract("KEYS.fallback", "KEYS.structure")
+def test_mysql_keys_limits():
+    limits = rowscope._KEY_LIMITS["mysql"]
+    assert (limits.selects, limits.depth) == (24, 8)
+
+
+@pytest.mark.contract("KEYS.fallback", "KEYS.structure")
+@pytest.mark.parametrize("vendor", ["native", "mysql"])
+@pytest.mark.parametrize("policy_factory", [wide, deep, generic_deep])
+def test_expanded_limits(monkeypatch, vendor, policy_factory):
+    if vendor == "mysql":
+        # Exercise the smaller budgets with the native compiler and database.
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, rowscope._KEY_LIMITS["mysql"])
+    limits = rowscope._Keys.limits("default")
+    maximum = limits.selects if policy_factory is wide else limits.depth
     with security_world(policy_factory(maximum)):
         with capture(False):
             expected = list(rows())
@@ -1424,11 +1461,12 @@ def test_diamond_counts_each_inline_occurrence(monkeypatch):
             return list(rows(action="shared"))
 
         # Both links need the shared target. Four expanded lookups, three distinct.
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 4)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=4))
         with capture() as (counts, _):
             assert run() == [3, 4]
         assert counts.dispatched == {(DOC, "shared", "root", "lowered"): 1}
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 3)
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=3))
         with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
             compare("size", run, key=(DOC, "shared"))
 

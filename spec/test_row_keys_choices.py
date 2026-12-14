@@ -207,10 +207,11 @@ def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
 
     with (
         override_settings(DATABASE_ROUTERS=[Elsewhere()] if reason == "alias" else []),
-        monkeypatch.context() as limits,
+        monkeypatch.context() as patcher,
     ):
         if reason == "size":
-            limits.setattr(rowscope, "_SUBQUERIES", 0)
+            limits = rowscope._KEY_LIMITS[connection.vendor]
+            patcher.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
         with override_settings(REBAC_CONSTANT_ARM_REACH=False), capture(False) as (_, original):
             assert run() == [1, 2, 3]
         assert len(original) == 1
@@ -229,7 +230,8 @@ def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
 def test_ineligible_candidates_skip_reach_and_point_attempt(choices, monkeypatch, action):
     reason = "exclusion" if action == "blocked" else "size"
     if reason == "size":
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
 
     def run():
         held = backend().held(subject=USER, action=action, resource_type=DOC, ids=IDS)
@@ -339,13 +341,18 @@ def test_choice_forms_are_counted_as_emitted(choices, action, actor, settings, m
         selects = 1 + int(registry) * (4 if postgres else 1) + int(action == "selected")
         depth = 1 + int(registry)
 
-    for limit, exact in (("_SUBQUERIES", selects), ("_NESTING", depth), ("_BINDS", binds)):
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    for limit, exact in (("selects", selects), ("depth", depth), ("binds", binds)):
         with monkeypatch.context() as patcher:
-            patcher.setattr(rowscope, limit, exact)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact})
+            )
             with capture() as (counts, _):
                 assert run() == expected
             assert counts.dispatched == {(*key, "root", "lowered"): 1}
-            patcher.setattr(rowscope, limit, exact - 1)
+            patcher.setitem(
+                rowscope._KEY_LIMITS, connection.vendor, limits._replace(**{limit: exact - 1})
+            )
             with patch.object(
                 rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")
             ):
@@ -911,7 +918,8 @@ def test_exact_kinds_before_grouping_and_sizing(settings, monkeypatch):
         assert {arm["kind"] for arm in event["arms"]} == {f"{DOC}#viewer", f"{DOC}#member"}
         assert len(actual[-1][0].encode()) <= len(baseline[0][0].encode())
         assert actual[-1][1] <= baseline[0][1]
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=1))
         with capture() as (refused, actual):
             assert list(selection.all()) == [1]
         assert not refused.facts and actual == baseline
@@ -1166,7 +1174,8 @@ def test_shared_conditions_cold_and_warm(action, settings, oracle_channel):
 @STRUCTURE
 def test_alias_chain_writes_each_condition_once(monkeypatch):
     # The grouped editor + manager also has a direct alias of editor.
-    monkeypatch.setattr(rowscope, "_SUBQUERIES", 2)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=2))
     with materialize(SHARED), capture() as (counts, sent):
         assert list(rows()) == [1, 2, 3]
     assert counts.dispatched == {(DOC, "read", "root", "lowered"): 1}
@@ -1189,8 +1198,9 @@ def test_kept_size_refusal_skips_expansion(choices, monkeypatch):
     selection = Doc._base_manager.filter(prepare(USER, "shared")).values_list("pk", flat=True)
     with capture(False) as (_, reference):
         expected = sorted(selection.all())
-    with monkeypatch.context() as limit:
-        limit.setattr(rowscope, "_SUBQUERIES", 2)
+    with monkeypatch.context() as patcher:
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        patcher.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=2))
         with capture() as (counts, sent):
             assert sorted(selection.all()) == expected
             with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt")):
@@ -1213,7 +1223,8 @@ def test_size_refusal_asks_no_pairs_but_uses_later_answers(past_bound, monkeypat
         return read._Profile(frozenset({(read.PROFILE_ANY, "viewer")}), profile.named)
 
     monkeypatch.setattr(read, "_read_profile", broad)
-    monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=1))
     pair = reader_queries("pair")
     with capture(False) as (_, original):
         assert [list(q.all()) for q in pair] == [[1], [2]]
@@ -1225,7 +1236,7 @@ def test_size_refusal_asks_no_pairs_but_uses_later_answers(past_bound, monkeypat
     # An eligible permission can now supply one negative per reader. The
     # previous refusal must not mask a plan that fits with those answers.
     with monkeypatch.context() as relaxed:
-        relaxed.setattr(rowscope, "_SUBQUERIES", 24)
+        relaxed.setitem(rowscope._KEY_LIMITS, connection.vendor, limits)
         with capture() as (counts, _):
             assert [list(q) for q in reader_queries("read")] == [[1], [2]]
         assert list(counts.facts.values()) == [1] * 6

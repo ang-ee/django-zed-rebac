@@ -25,7 +25,8 @@ pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.contract("KEY
 def test_complete_refusal_and_kept_control(monkeypatch):
     with materialize(stored_world()), override_settings(REBAC_ACTOR_PROFILES=False):
         # A refusal kept before any observer ran can have stopped at the first select.
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
         with override_settings(REBAC_ROW_SCOPE="keys"):
             expected = list(rows(action="shared"))
         with capture() as (counts, sent):
@@ -77,7 +78,8 @@ def test_both_placements_match_the_assembler(vendor):
 
 def test_lift_is_local_and_answers_match(monkeypatch):
     with materialize(LINKED), override_settings(REBAC_ACTOR_PROFILES=False):
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+        structural = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, structural._replace(selects=0))
         limits = rowscope._Keys.limits("default")
         records = list(
             testing.scope_sizes([Doc], [USER], actions={Doc: ["read"]}, lift_limits=True)

@@ -136,13 +136,15 @@ definitions in isolation, using the assembler's placement rules without
 constructing expanded text. Check both a template registered with its
 enclosing query and one rendered alone, including a second binding.
 An unbounded expansion or a count above an inclusive limit gives `size`.
-The following values stay in force pending measurement on the composed
-policy and a separate limits decision.
+Measurements on a composed application policy set the structural limits
+for PostgreSQL and SQLite. Both relationship layouts use the same limits.
+We will review them when we measure the anchored form.
 
 | Count | Maximum | Basis |
 |---|---|---|
-| Structural subselects, including repeated inline copies | 24 | The existing correlated planning heuristic. |
-| Structural levels below the scoped row | 8 | The existing allowance for nested filters. |
+| Structural sub-selects on PostgreSQL and SQLite, including repeated inline copies | 512 | With profiles and present types inside an evaluator scope, the largest lowered form was a file read with 342 structural sub-selects. Unpruned forms above 512 were structurally larger than their compiled fallback. |
+| Structural levels below the scoped row on PostgreSQL and SQLite | 16 | The composed policy reached 8 levels. In the adversarial arrow chains, SQLite first refused a lowered chain at 21 levels. |
+| Structural sub-selects and levels on MySQL | 24 sub-selects, 8 levels | MySQL was not measured. It keeps the earlier limits. |
 | Binds in the description and with definitions named | 32,766 | Use the connection's `features.max_query_params` if lower. Include padded slots and each copy of a JSON path. Charge each named definition once. |
 | Binds written in place on backends counting CTE copies | Same bind limit | Include every occurrence through the complete definition graph. |
 | Cursors written in place on those backends | 8,000 | The assembler's existing ceiling on FROM and JOIN items. |

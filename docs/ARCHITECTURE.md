@@ -3691,9 +3691,11 @@ selects one live union arm under the equality guards above.
   Lineage and a row's own attribute remain compiled. So do
   unenforced and non-identity single forward keys.
   The render also checks the database, actor,
-  context, pinned choices and expanded size before template lookup. The
-  limits are 24 lookups, eight levels below the scoped row and 32,766 binds
-  (or the connection's lower limit), including padded candidate slots.
+  context, pinned choices and expanded size before template lookup. In both
+  relationship layouts, `"keys"` permits up to 512 structural sub-selects
+  and 16 levels below the scoped row on PostgreSQL and SQLite. MySQL keeps
+  24 sub-selects and 8 levels. Count each inline copy. The bind limit is
+  32,766 or the connection's lower limit, including padded candidate slots.
   A delegated reference costs one lookup and one level. A separate
   physical bound includes its complete definitions. Use one disposable
   reference compiler per description, shared across pruning attempts.
@@ -3701,8 +3703,9 @@ selects one live union arm under the equality guards above.
   transform. Include each named definition once and, on backends that
   count copies, every in-place occurrence through the definition graph,
   including a second binding. Apply the assembler's 8,000 cursor ceiling
-  there. Track nesting after placement. Reject an unbounded expansion or
-  an excess as `size` before registration. The existing statement cache
+  there. Record nesting after placement without imposing a limit on it.
+  Reject an unbounded expansion or an excess as `size` before
+  registration. The existing statement cache
   remembers the refusal under the lowered inputs and limits, including
   for a profile with broad names. A changed observation can make it fit.
   The compiler emits a single-use lookup inline and names a repeated one.

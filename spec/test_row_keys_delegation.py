@@ -1138,13 +1138,14 @@ def test_reader_past_the_bound(linked, settings, monkeypatch):
 
 @STRUCTURE
 def test_delegated_reference_counts_one(linked, monkeypatch):
-    monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=1))
     kept, reason, _ = statement("read")
     assert not reason and kept.row_size.selects == kept.row_size.depth == 1
     assert kept.row_size.named == scope_binds(kept.params)
     with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
         assert statement("optional")[1] == "size"
-        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
         assert statement("read")[1] == "size"
 
 
@@ -1196,7 +1197,8 @@ def test_binary_diamond_behind_one_reference(linked, monkeypatch):
     ):
         assert statement(allow_keep=False)[1] == "size"
         monkeypatch.setattr(type(connection.features), "max_query_params", None)
-        monkeypatch.setattr(rowscope, "_BINDS", 65535)
+        limits = rowscope._KEY_LIMITS[connection.vendor]
+        monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=65535))
     sized = statement(allow_keep=False)[0].row_size
     assert sized.placed == sized.binds + 32768
 
@@ -1212,7 +1214,10 @@ def test_delegated_forms_are_counted_as_emitted(linked, slots, monkeypatch):
     assert size.placed == scope_binds(params)
     assert size.cursors >= len(ctes._FROM_ITEM.findall(sql))
     assert size.nesting >= ctes._levels(sql, [])[0]
-    monkeypatch.setattr(rowscope, "_BINDS", size.placed - 1)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(
+        rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=size.placed - 1)
+    )
     with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
         assert statement(model=FieldCollection, slots=slots)[1] == "size"
 
@@ -1263,7 +1268,10 @@ def test_composed_size_and_shared_lookup(flags, monkeypatch):
 @STRUCTURE
 def test_sized_then_refused_carries_nothing(linked, monkeypatch):
     baseline = statement("shared", mode="")[0]
-    monkeypatch.setattr(rowscope, "_BINDS", len(baseline.params) // 3)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(
+        rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=len(baseline.params) // 3)
+    )
     with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
         kept, reason, _ = statement("shared")
         assert reason == "size"
@@ -1279,7 +1287,8 @@ def test_sized_then_refused_carries_nothing(linked, monkeypatch):
 def test_refusal_is_not_paid_twice(linked, settings, monkeypatch):
     settings.REBAC_ACTOR_PROFILES = True
     monkeypatch.setattr(read, "_PROFILE_ROWS", 1)
-    monkeypatch.setattr(rowscope, "_BINDS", 8)
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(binds=8))
     with evaluator_scope():
         query = prepared("optional")
         with capture(False) as (_, control):
