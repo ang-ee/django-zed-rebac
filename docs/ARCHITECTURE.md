@@ -3548,9 +3548,9 @@ The statement-template key includes the policy, operation and permission, actor 
 alias and vendor, depth limit, active relationship model and scope model, and inside an evaluator
 scope the actor's grant profile (see [Actor grant profiles](#actor-grant-profiles)).
 The scope key also distinguishes the row-scope mode, effective origin,
-own-arm fold and positive inherited choices. After checking eligibility, a
-keys-mode embedded fallback uses the compiled mode's key. A lowered scope
-keeps its own key. Neither carries fetched membership lists or per-row fact
+own-arm fold and positive inherited choices. After checking eligibility, every
+keys-mode fallback uses the compiled mode's key, including its full reference
+profile. A lowered scope keeps its own key. Neither carries fetched membership lists or per-row fact
 verdicts. The
 [reach mechanism](#constant-arms-in-reach) adds exactly
 the sorted tuple of `(target_type, target_name, fixed_id, answer)` for all
@@ -3757,11 +3757,9 @@ selects one live union arm under the equality guards above.
   its column name or simplifying a nested subject-set membership. Reuse a
   matching target even when the other arm was visited first. Each incoming
   link retains its own filters and existence checks. The size
-  limits still charge a full copy at each reference. A compiled template
-  can retain the limits at which the expanded scope was refused when
-  the original profile has no broad relation names. On a hit, eligibility
-  and the current limits are checked again. A profile that can require
-  exact pairs always goes through the ordinary refinement decision.
+  limits still charge a full copy at each reference. A remembered size
+  refusal skips expansion only for the same lowering inputs and limits.
+  The compiled template lookup still uses the full reference profile.
 - **Generic keys (proposed).** Each lookup requires its target row on the
   statement's alias, even under ALL. For an indirect anchored end arm that
   target is the end alone. Without matching live readiness a fresh read
@@ -3822,20 +3820,21 @@ selects one live union arm under the equality guards above.
   `count_scopes()` includes the remaining policy codes in each compiled
   dispatch's `obstacles` field independently of that outcome.
 
-  Embedded reads prepare the compiler's own fixed-target choices when
-  reach is enabled, including on fallback. Dropping a choice can reopen
+  Every scope prepares the compiler's own fixed-target choices when
+  reach is enabled, including on policy, origin and size refusals.
+  Dropping a choice can reopen
   a sibling with a different reader binding and force the assembler to
   keep a local copy of every dependent definition at each use. The selected
   arm still rechecks its witness live. Equal bindings share the ordinary
   statement definitions, and incompatible bindings still stay local.
 
-  At roots and for candidates, before asking optional fixed-target or
-  exact-kind questions, check the policy and the operation's known
-  restrictions. Charge unanswered arms
-  at their live cost. When the outer query is still unknown, allow for
-  the maximum candidate slots before spending a reach query. A refusal
-  adds no probes to the ordinary compiled read, which still prepares its
-  profile and its own and inherited witnesses.
+  At roots and for candidates, before asking exact-kind questions, check
+  the policy and the operation's known restrictions. Charge unanswered
+  kinds at their live cost. The ordinary compiled read includes the
+  profile, own and inherited witnesses and any enabled reach batch.
+  A PostgreSQL template consisting only of a false planning bound keeps
+  that bound in compiled mode. A keys root can skip dispatch on the same
+  proof, even when the other mode built the template.
   A point check skips the optional row attempt when the scope is ineligible.
   Answers already obtained for eligible reads can make a later scope fit.
   Lineage and a row's own attribute remain compiled. So do
@@ -6897,9 +6896,12 @@ for comparison.
 
 The SQLite `keys` benchmark census renders each control and candidate with
 both the SQLite and PostgreSQL compilers. It compares bind counts and UTF-8
-bytes without executing the measured statements. Nightly covers every eligible
-permission in each layout's job. Dev and PR take every 64th eligible permission
-starting at zero-based index 39 and run both layouts in the same job. All
+bytes without executing the measured statements. For every compiled fallback
+compare the full template key, SQL bytes and ordered parameters with the
+compiled control. Nightly covers every permission in each layout's job.
+Dev and PR take every 64th permission starting at zero-based index 39
+separately for eligible permissions and those refused under both row-flag
+settings, and run both layouts in the same job. All
 profiles also exercise two forward keys to one stored relation, repeated
 uses under different permissions and a generic pointer to the same targets.
 These cases use a separate policy on the benchmark models so the original

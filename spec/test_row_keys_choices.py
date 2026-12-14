@@ -20,13 +20,14 @@ from rebac import (
     Consistency,
     ObjectRef,
     RelationshipTuple,
+    SubjectRef,
     Zookie,
     backend,
     evaluator_scope,
     rowscope,
     write_relationships,
 )
-from rebac.compile import read
+from rebac.compile import ctes, read
 from rebac.models import active_relationship_model
 from spec.app.models import Doc, Folder
 from spec.row_keys import DOC, IDS, OTHER, USER, capture, compare, rows, sweep
@@ -187,7 +188,7 @@ def test_disabled_reach_asks_nothing(choices, settings):
 
 
 @pytest.mark.contract("KEYS.fallback")
-@pytest.mark.parametrize("reason", ["exclusion", "alias", "size", "origin"])
+@pytest.mark.parametrize("reason", ["exclusion", "alias", "size", "origin", "enumeration"])
 def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
     class Elsewhere:
         def db_for_read(self, model, **hints):
@@ -196,6 +197,9 @@ def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
     action = "blocked" if reason == "exclusion" else "selected"
 
     def run():
+        if reason == "enumeration":
+            ids = backend().accessible(subject=USER, resource_type=DOC, action=action)
+            return sorted(map(int, ids))
         if reason == "origin":
             predicate = backend().permission_expression(
                 model=Doc, subject=USER, action=action, using="default", identity=F("pk")
@@ -212,22 +216,29 @@ def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
         if reason == "size":
             limits = rowscope._KEY_LIMITS[connection.vendor]
             patcher.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
-        with override_settings(REBAC_CONSTANT_ARM_REACH=False), capture(False) as (_, original):
-            assert run() == [1, 2, 3]
-        assert len(original) == 1
-        with capture() as (counts, sent):
+        with evaluator_scope(), capture(False, parameters=True) as (_, original):
             assert run() == [1, 2, 3]
             assert run() == [1, 2, 3]
+        # One probe, then two live reads. Enumeration also visits tuple-only ids.
+        if reason != "enumeration":
+            assert len(original) == 3
+        with evaluator_scope(), capture(parameters=True) as (counts, sent):
+            assert run() == [1, 2, 3]
+            assert run() == [1, 2, 3]
+            assert prepare(USER, "selected").answers == {QUESTION: True}
+    if reason == "enumeration":
+        reason = "origin"
     origin = "other" if reason == "origin" else "root"
     assert counts.dispatched == {(DOC, action, origin, "compiled:" + reason): 2}
-    assert not counts.facts and sent == original * 2
-    # A declined question is still unknown. It must not poison a later selection.
-    assert prepare(USER, "selected").answers == {QUESTION: True}
+    assert not counts.facts
+    for (sql, params), (text, values) in zip(sent, original, strict=True):
+        assert sql == text
+        assert ctes._same_params(params, values)
 
 
 @pytest.mark.contract("KEYS.fallback")
 @pytest.mark.parametrize("action", ["blocked", "selected"])
-def test_ineligible_candidates_skip_reach_and_point_attempt(choices, monkeypatch, action):
+def test_ineligible_candidates_keep_reach_and_skip_point_attempt(choices, monkeypatch, action):
     reason = "exclusion" if action == "blocked" else "size"
     if reason == "size":
         limits = rowscope._KEY_LIMITS[connection.vendor]
@@ -242,14 +253,18 @@ def test_ineligible_candidates_skip_reach_and_point_attempt(choices, monkeypatch
         return held, checked.allowed
 
     with (
-        override_settings(REBAC_CONSTANT_ARM_REACH=False, REBAC_CHECK_ROW_SCOPE=False),
-        capture(False) as (_, original),
+        evaluator_scope(),
+        override_settings(REBAC_CHECK_ROW_SCOPE=False),
+        capture(False, parameters=True) as (_, original),
     ):
         assert run() == ({"1", "2", "3"}, True)
-    with capture() as (counts, sent):
+    with evaluator_scope(), capture(parameters=True) as (counts, sent):
         assert run() == ({"1", "2", "3"}, True)
     assert counts.dispatched == {(DOC, action, "candidates", "compiled:" + reason): 1}
-    assert not counts.facts and len(sent) == 2 and sent == original
+    assert not counts.facts and len(sent) == 3
+    for (sql, params), (text, values) in zip(sent, original, strict=True):
+        assert sql == text
+        assert ctes._same_params(params, values)
 
 
 @pytest.mark.parametrize("actor,allowed", [(USER, True), (OTHER, False)])
@@ -853,12 +868,20 @@ def test_projected_key_shares_statements(readers):
 
 
 @pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
-def test_compiled_key_is_unchanged(readers):
+def test_compiled_key_is_unchanged(readers, monkeypatch):
     direct = reader_queries("direct")
     with capture(False) as (counts, _):
         for _ in range(2):
             assert [list(q.all()) for q in direct] == [[1], [3]]
     assert counts.statements == {"builds": 2, "hits": 2, "evictions": 0}
+    # The lowering inputs coincide, so the refusal can be shared. Its
+    # template must still be the one for each reader's full profile.
+    limits = rowscope._KEY_LIMITS[connection.vendor]
+    monkeypatch.setitem(rowscope._KEY_LIMITS, connection.vendor, limits._replace(selects=0))
+    with capture() as (counts, _):
+        assert [list(q.all()) for q in direct] == [[1], [3]]
+    assert counts.dispatched == {(DOC, "direct", "root", "compiled:size"): 2}
+    assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
 
 
 @EXACT
@@ -1045,6 +1068,26 @@ def test_aggregate_without_a_known_empty_value():
 
 @EMPTY
 @pytest.mark.contract("KEYS.fallback")
+@pytest.mark.parametrize("first", [False, "keys"])
+def test_shared_planner_bound_skips_only_keys_root(choices, settings, first):
+    settings.REBAC_ACTOR_PROFILES = True
+    actor = SubjectRef.of("auth/user", "3")
+    # The profile removes both the fixed target and the ordinary viewer.
+    # Prepare outside capture so the only possible dispatch is the root.
+    query = Doc._base_manager.filter(prepare(actor, "blocked"))
+    for mode in (first, False if first else "keys", first):
+        with capture(mode) as (counts, sent):
+            assert list(query.all()) == []
+        if mode:
+            assert not sent and counts.no_scope == {(DOC, "blocked", "root", "empty"): 1}
+        else:
+            [(sql, _)] = sent
+            assert ("(SELECT FALSE)" if connection.vendor == "postgresql" else "(1 = 0)") in sql
+    assert counts.statements["hits"] == 1
+
+
+@EMPTY
+@pytest.mark.contract("KEYS.fallback")
 def test_false_fallback_root_sends_nothing():
     with materialize(EMPTY_WORLD), evaluator_scope():
         with capture(False) as (_, reference):
@@ -1206,7 +1249,7 @@ def test_kept_size_refusal_skips_expansion(choices, monkeypatch):
             with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt")):
                 assert sorted(selection.all()) == expected
         assert counts.dispatched == {(DOC, "shared", "root", "compiled:size"): 2}
-        assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+        assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
         assert sent == reference * 2
     with capture() as (counts, _):
         assert sorted(selection.all()) == expected
@@ -1231,7 +1274,7 @@ def test_size_refusal_asks_no_pairs_but_uses_later_answers(past_bound, monkeypat
     with capture() as (counts, sent):
         assert [list(q.all()) for q in pair] == [[1], [2]]
     assert not counts.facts and len(sent) == 2 and sent == original
-    assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+    assert counts.statements == {"builds": 0, "hits": 2, "evictions": 0}
     assert counts.dispatched == {(DOC, "pair", "root", "compiled:size"): 2}
     # An eligible permission can now supply one negative per reader. The
     # previous refusal must not mask a plan that fits with those answers.

@@ -28,6 +28,7 @@ from rebac import (
     system_context,
     write_relationships,
 )
+from rebac.compile import ctes
 from rebac.rowscope import explain
 from rebac.testing import count_scopes
 from spec.app.models import CodedFolder, Doc, Folder, WriteChild, WritePost
@@ -113,7 +114,7 @@ def observed(mode, run, *, write=False):
     statements = []
 
     def capture(execute, sql, params, many, context):
-        statements.append(sql.encode())
+        statements.append((sql.encode(), tuple(params or ())))
         return execute(sql, params, many, context)
 
     if write:
@@ -147,7 +148,7 @@ def observed(mode, run, *, write=False):
             )
         else:
             assert event["arms"] == []
-        assert event["statement"] in {sha256(sql).hexdigest() for sql in statements}
+        assert event["statement"] in {sha256(sql).hexdigest() for sql, _ in statements}
     return answer, statements, counts
 
 
@@ -155,14 +156,16 @@ def paired(run, *, write=False):
     expected, control, _ = observed(False, run, write=write)
     actual, statements, counts = observed("keys", run, write=write)
     # Every unlowered statement, including probes, retains its exact bytes and order.
-    changed = {
-        event["statement"]
-        for event in map(json.loads, counts.json_lines().splitlines())
-        if event["outcome"] == "lowered"
-    }
-    for sql, original in zip(statements, control, strict=True):
-        if sha256(sql).hexdigest() not in changed:
+    events = [json.loads(line) for line in counts.json_lines().splitlines()]
+    changed = {event["statement"] for event in events if event["outcome"] == "lowered"}
+    compiled = {event["statement"] for event in events if event["outcome"].startswith("compiled:")}
+    for (sql, params), (original, values) in zip(statements, control, strict=True):
+        digest = sha256(sql).hexdigest()
+        if digest not in changed:
             assert sql == original
+        # Separate audit inserts bind their own event timestamps.
+        if digest in compiled:
+            assert ctes._same_params(params, values)
     assert actual == expected
     return actual, counts
 

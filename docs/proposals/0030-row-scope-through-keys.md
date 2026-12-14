@@ -161,9 +161,11 @@ A fallback uses the existing compiled statement unchanged, including
 `compiler.holds(key, at, Bound.LOWER)`, its errors, depth limit, statement
 clock and bounds. The builder never anticipates, catches or translates an
 error of that path. Count the reason even on a kept-statement hit.
-An embedded read prepares the same fixed-target answers as the compiler,
-including when the policy cannot lower. On fallback use the compiled
-template key for those choices. The enclosing statement shares equal
+Every read prepares the same fixed-target answers as the compiler,
+including when the policy cannot lower or the expansion exceeds a limit.
+Every fallback uses the compiled template key for those choices and the
+reference profile. For the same read, reader and origin, the SQL bytes and
+ordered parameters must match compiled mode. The enclosing statement shares equal
 id-set definitions with the same bound dependencies as in compiled mode.
 
 ### Delegation
@@ -296,7 +298,7 @@ off means no reach probes.
 
 The existing statement key retains the policy and fence, actor shape, alias,
 vendor, layout, depth, constraint, model, action, fold, inherited and reach
-choices, slots, restrictions and aliases. Include the mode, effective origin,
+choices, slots, restrictions and aliases. For a lowering include the mode, effective origin,
 profile projected on the permission's reach (including `PROFILE_ANY`), present
 types per path, anchor declarations and readiness. Include any exact kinds
 used to refine the profile. Bind values afresh at each render. A template

@@ -15,7 +15,7 @@ from datetime import datetime
 from itertools import batched
 from threading import RLock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
@@ -145,6 +145,7 @@ class _Kept:
     row_labels: tuple[tuple[str, str], ...] = ()
     unanchored: bool = False
     row_size: rowscope._Size = field(default_factory=rowscope._Size)
+    bound_only: bool = False
     description: dict[str, Any] | None = field(default=None, compare=False)
     _physical: dict[str, Any] | None = field(default=None, compare=False)
 
@@ -216,7 +217,9 @@ def _candidate_slots(count: int) -> int:
 
 
 _policies: OrderedDict[tuple[Any, ...], _Policy] = OrderedDict()
-_statements: OrderedDict[tuple[Any, ...], _Kept | bool] = OrderedDict()
+# A size entry holds only its refusal description (empty if unobserved).
+# The compiled statement lives under its own key in the same bounded store.
+_statements: OrderedDict[tuple[Any, ...], _Kept | bool | dict[str, Any]] = OrderedDict()
 
 
 def reset() -> None:
@@ -633,6 +636,7 @@ class _Operation:
     ) -> _Kept | bool | None:
         with _lock:
             kept = _statements.get(full)
+            assert not isinstance(kept, dict)
             if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
                 return None
             if kept is not None:
@@ -649,7 +653,7 @@ class _Operation:
             [],
             models.QuerySet[Any]
             | bool
-            | tuple[models.QuerySet[Any], bool]
+            | tuple[models.QuerySet[Any], bool | Literal["bound"]]
             | tuple[models.QuerySet[Any], bool, tuple[str, ...]]
             | tuple[models.QuerySet[Any], bool, tuple[str, ...], int],
         ],
@@ -660,6 +664,8 @@ class _Operation:
         """Compile SQL, kept when its only varying values are bound parameters.
 
         ``build`` returns the statement's root (``Compiler.statement``).
+        A scope can mark its predicate as a false PostgreSQL planning
+        bound. Keep the SQL and let the consuming root decide dispatch.
         """
         # A statement can be kept when nothing in it varies but the actor's
         # id, the clock and its candidate identities: that is, when it
@@ -703,10 +709,11 @@ class _Operation:
                     body,
                     (*[param for item in definitions for param in item.params], *body_params),
                     self.using,
-                    every,
+                    every is True,
                     cast(tuple[str, ...], extra[0]) if extra else (),
                     definitions=definitions,
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
+                    bound_only=every == "bound",
                     row_labels=lowered.arms if lowered is not None else (),
                     unanchored=lowered is not None and lowered.unanchored,
                     row_size=lowered.size if lowered is not None else rowscope._Size(),
@@ -716,7 +723,7 @@ class _Operation:
             self._remember(full, compiled)
         return compiled
 
-    def _remember(self, full: tuple[Any, ...], compiled: _Kept | bool) -> None:
+    def _remember(self, full: tuple[Any, ...], compiled: _Kept | bool | dict[str, Any]) -> None:
         with _lock:
             _statements[full] = compiled
             _statements.move_to_end(full)
@@ -1118,7 +1125,6 @@ def _constant_witnesses(
     inherited: bool = False,
     reach: Key | None = None,
     even_exclusion_facts: bool = False,
-    keys_scope: tuple[type[models.Model], rowscope.Origin] | None = None,
 ) -> tuple[tuple[bool | None, ...], dict[tuple[str, str, str], bool | None]]:
     """One Boolean per key, from its arms' witnesses: the uncached ones decided in one SELECT.
 
@@ -1280,44 +1286,11 @@ def _constant_witnesses(
             )
         question_positions[question] = index
 
-    def can_probe(known: list[bool | None]) -> bool:
-        # Apply already chosen witnesses before charging each unanswered
-        # arm in full. Never probe for kinds just to decide a reach probe.
-        assert keys_scope is not None and reach is not None
-        model, origin = keys_scope
-        pinned = {
-            question: answer
-            for question, index in question_positions.items()
-            if (answer := known[index]) is not None
-        }
-        # The enclosing query can still name candidates. Reserve room for
-        # their slots here. The actual render charges only the slots used.
-        reason, _ = rowscope._preflight(
-            operation,
-            model,
-            reach,
-            _model_at(model),
-            alias=operation.using,
-            origin=origin,
-            slots=_CANDIDATE_LIMIT,
-            candidate_probe=connections[operation.using].vendor == "postgresql",
-            probe=False,
-            reference=lambda: operation.compiler(
-                verdicts,
-                fold=reach if witnesses[0] is False else None,
-                witnessed=frozenset(decided),
-                answers=pinned,
-                even_exclusion_facts=even_exclusion_facts,
-            ),
-        )
-        return not reason
-
     answers = evaluator._constant_witness_batch(
         operation.backend,
         statements,
         decide,
         reach=retention,
-        can_probe=can_probe if keys_scope is not None else None,
     )
     for question, index in question_positions.items():
         reach_answers[question] = answers[index]
@@ -2145,15 +2118,19 @@ def _scope_statement(
         kept = operation._kept(full, limits)
         if kept is not None:
             return "", kept
-        # A size refusal also depends on known kinds and column observations.
-        # Reuse the frozen fallback under those inputs only at the same limits.
+        # These inputs can share the decision to skip expansion even when
+        # the readers' full profiles require different compiled templates.
         refusal = (*full, "size", limits)
-        previous = operation._kept(refusal)
-        # An unobserved refusal may have stopped its walk at the first
-        # ceiling. Complete it once, leaving the compiled control alone.
-        if refused is not None and isinstance(previous, _Kept) and previous.description is None:
-            return "", None
-        return "size", previous
+        with _lock:
+            previous = _statements.get(refusal)
+            # Complete an unobserved refusal once when counting starts.
+            if isinstance(previous, dict) and (refused is None or previous):
+                _statements.move_to_end(refusal)
+                if refused is not None:
+                    refused.update(previous)
+                refusal = None
+                return "size", None
+        return "", None
 
     lowered = None
     if not reason:
@@ -2172,21 +2149,19 @@ def _scope_statement(
             lookup=lookup if allow_keep and verdicts.empty else None,
         )
         if isinstance(plan, (_Kept, bool)):
-            if reason == "size":
-                return plan, "size", None
             return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
         lowered = plan
 
-    def build() -> bool | tuple[models.QuerySet[Any], bool]:
+    def build() -> bool | tuple[models.QuerySet[Any], bool | Literal["bound"]]:
         if lowered is None:
             compiler = reference()
             predicate = compiler.holds(key, at, Bound.LOWER)
         else:
             compiler = lowered.compiler
             predicate = lowered.emit()
-        # A PostgreSQL planning bound alone is also a proof of absence.
-        # Keep it in every statement that can still return rows.
-        if is_false(predicate) or (predicate is _BOUND and mode == "keys" and origin == "root"):
+        if is_false(predicate) or (
+            predicate is _BOUND and lowered is not None and origin == "root"
+        ):
             return False
         gate = operation.gate()
         if is_true(predicate):
@@ -2243,12 +2218,11 @@ def _scope_statement(
             # DELETE target. DISTINCT keeps this id set materialized, including
             # when the assembler writes a wide CTE's body in place.
             selected = compiler._ids(selected.distinct())
-        return compiler.statement(selected), False
+        return compiler.statement(selected), "bound" if predicate is _BOUND else False
 
-    # Only after preflight can an embedded fallback reuse the compiled
-    # template. Lowerings and size refusals keep their own inputs above.
-    # A keys root has different empty-result semantics for _BOUND.
-    template_mode = "" if mode == "keys" and origin == "embedded" and lowered is None else mode
+    # Only the lowering has its own mode. Every fallback uses the same
+    # template as a compiled read, even on a remembered size refusal.
+    template_mode = "" if mode == "keys" and lowered is None else mode
     statement = operation.statement(
         ("scope", template_mode, *scope_shape),
         verdicts,
@@ -2256,10 +2230,10 @@ def _scope_statement(
         allow_keep=allow_keep,
         lowered=lowered,
     )
+    if reason == "size" and refusal is not None:
+        operation._remember(refusal, refused or {})
     if refused and isinstance(statement, _Kept):
         statement = replace(statement, description=refused)
-    if reason == "size" and refusal is not None:
-        operation._remember(refusal, statement)
     return statement, reason, lowered.arms if lowered is not None else None
 
 
@@ -2568,12 +2542,16 @@ class _Scope(Expression):
             carrying_aliases=carrying_aliases,
         )
         params: tuple[Any, ...]
+        if (
+            mode == "keys"
+            and origin == "root"
+            and (isinstance(compiled, bool) or compiled.bound_only)
+        ):
+            if counts := _counting(connection.alias):
+                counts._no_scope[*key, origin, "empty"] += 1
+            raise EmptyResultSet
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
-            if mode == "keys" and origin == "root":
-                if counts := _counting(connection.alias):
-                    counts._no_scope[*key, origin, "empty"] += 1
-                raise EmptyResultSet
             fragment, params = "(1 = 0)", ()
         else:
             sql, params = compiled.render(
@@ -2667,21 +2645,11 @@ def scope_expression(
     key = (resource_type, action)
     policy = _policy(backend)
     reach = current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
-    keys_scope = None
-    mode, effective, reason = rowscope.eligibility(origin, writing=in_model_write(using))
-    # An embedding must pin the compiler's choices even if it cannot
-    # lower. Reopening a discarded arm can introduce a conflicting id-set
-    # binding and force every occurrence to repeat its entire local WITH.
-    if mode == "keys" and effective != "embedded":
-        # The ordinary compiler still owns its profile and first witness
-        # batch. Decide eligibility before either can influence the policy.
-        if reason or policy.row_plan(key).reason:
-            reach = False
-        elif reach:
-            reason, _ = rowscope._operation_reach(policy, key, model, actor, using, using)
-            reach = not reason
-            if reach:
-                keys_scope = model, effective
+    # Plan the original reach independently of the reader. A refusal still
+    # needs the compiler's fixed-target answers, including on a size miss.
+    _, _, reason = rowscope.eligibility(origin, writing=in_model_write(using))
+    if not reason:
+        policy.row_plan(key)
     operation = _Operation.begin(backend, actor, using, policy=policy)
     even_exclusion_facts = app_settings.REBAC_EVEN_EXCLUSION_FACTS
     targets: tuple[Key, ...] = ()
@@ -2702,7 +2670,6 @@ def scope_expression(
         inherited=True,
         even_exclusion_facts=even_exclusion_facts,
         reach=key if reach else None,
-        keys_scope=keys_scope,
     )
     inherited = tuple(
         target for target, decision in zip(targets, decisions, strict=True) if decision is True
@@ -3011,9 +2978,7 @@ def _accessible_branches(
                 fresh=self.fresh,
                 even_exclusion_facts=even_exclusion_facts,
                 reach=key
-                if current_evaluator() is not None
-                and app_settings.REBAC_CONSTANT_ARM_REACH
-                and rowscope.mode() != "keys"  # accessible() prepares an "other" scope.
+                if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
                 else None,
             )
             condition = Q(

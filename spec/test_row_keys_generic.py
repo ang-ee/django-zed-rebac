@@ -27,7 +27,7 @@ from rebac import (
     system_context,
     write_relationships,
 )
-from rebac.compile import read
+from rebac.compile import ctes, read
 from rebac.evaluator import PermissionEvaluator
 from spec.app.models import (
     CodedFolder,
@@ -473,14 +473,10 @@ def test_generic_unused_lineage(settings):
         assert json.loads(counts.json_lines())["arms"][0]["label"] == "kept:delegated"
 
 
-@pytest.mark.contract(
-    "KEYS.fallback", "KEYS.structure", "KEYS.pinned-choices", "COST.distinct-id-sets"
-)
-@pytest.mark.parametrize("reader", [USER, OTHER])
-def test_repeated_embedded_fallback(settings, reader):
+@pytest.fixture
+def generic_lineage(settings):
     # The intersection prevents both delegation and an inherited witness.
     # Reach alone can select the live admin arm instead of the lineage.
-    settings.REBAC_ACTOR_PROFILES = False
     settings.REBAC_CONSTANT_ARM_REACH = settings.REBAC_EVEN_EXCLUSION_FACTS = True
     with security_world("""
         definition auth/user {}
@@ -495,8 +491,10 @@ def test_repeated_embedded_fallback(settings, reader):
         definition spec/doc {
             relation page: tree/node // rebac:field=generic_parent
             relation permit: auth/user
+            relation alternate: auth/user
             permission linked = page->inherited
             permission read = (permit & page->read)
+            permission profiled = (read + alternate)
         }
     """):
         admin = RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)
@@ -515,46 +513,125 @@ def test_repeated_embedded_fallback(settings, reader):
                     ),
                 ]
             )
+        yield admin
 
-        for mode in (False, "keys"):
-            with override_settings(REBAC_ROW_SCOPE=mode), evaluator_scope():
-                # Register the lowered reader's lineage first. Reopening it
-                # for a different reader forces the entire fallback local.
-                linked = Doc.objects.with_actor(reader).with_action("linked").scoped()
-                visible = Doc.objects.with_actor(USER).scoped()
-                query = share_id_sets(Doc._base_manager.order_by("pk")).values_list(
+
+@pytest.mark.contract(
+    "KEYS.fallback", "KEYS.structure", "KEYS.pinned-choices", "COST.distinct-id-sets"
+)
+@pytest.mark.parametrize("reader", [USER, OTHER])
+def test_repeated_embedded_fallback(settings, reader, generic_lineage):
+    settings.REBAC_ACTOR_PROFILES = False
+    for mode in (False, "keys"):
+        with override_settings(REBAC_ROW_SCOPE=mode), evaluator_scope():
+            # Register the lowered reader's lineage first. Reopening it
+            # for a different reader forces the entire fallback local.
+            linked = Doc.objects.with_actor(reader).with_action("linked").scoped()
+            visible = Doc.objects.with_actor(USER).scoped()
+            query = share_id_sets(Doc._base_manager.order_by("pk")).values_list(
+                "pk",
+                Exists(linked.filter(pk=OuterRef("pk"))),
+                Exists(visible.filter(pk=OuterRef("pk"))),
+                Exists(visible.filter(pk=OuterRef("parent_id"))),
+                Exists(visible.filter(parent_id=OuterRef("pk"))),
+            )
+            with capture(mode) as (counts, sent):
+                assert list(query) == [
+                    (1, reader == USER, True, False, True),
+                    (2, reader == USER, True, True, False),
+                    (3, False, False, True, False),
+                ]
+            [(sql, binds)] = sent
+            text, params = query.query.sql_with_params()
+            assert (text, len(params)) == (sql, binds)
+            # Only the fallback reads permit. One bind marks its one
+            # definition, including when a nested WITH shadows a name.
+            assert params.count("permit") == params.count("viewer") == 1
+            if not mode:
+                control = len(sql.encode()), binds
+                continue
+            assert counts.dispatched == {
+                (DOC, "linked", "embedded", OUTCOME): 1,
+                (DOC, "read", "embedded", "compiled:backing"): 3,
+            }
+            assert counts.statements == {"builds": 1, "hits": 3, "evictions": 0}
+            assert len(sql.encode()) <= control[0] and binds <= control[1]
+
+            # The selected arm must still recheck the grant. Its sibling
+            # holds for USER but was left out of this prepared read.
+            backend().delete_relationship(generic_lineage)
+            assert all(not any(row[2:]) for row in query.all())
+
+
+@pytest.mark.contract("KEYS.fallback", "KEYS.pinned-choices", "KEYS.structure")
+def test_profiled_lineage_fallback(settings, generic_lineage, record_property):
+    # The profile omits alternate. This reader also holds viewer, so only
+    # the fixed-target answer can remove the lineage. Reproduce the former
+    # omission by disabling reach for roots and candidates alone.
+    for side, mode in (
+        ("unprofiled", False),
+        ("without_reach", "keys"),
+        ("control", False),
+        ("keys", "keys"),
+        ("reuse", False),
+    ):
+        if side != "reuse":
+            read.reset()
+        with (
+            evaluator_scope(),
+            override_settings(
+                REBAC_ACTOR_PROFILES=side != "unprofiled",
+                REBAC_CONSTANT_ARM_REACH=side != "without_reach",
+            ),
+            capture(mode, parameters=True) as (counts, sent),
+        ):
+            assert list(rows(action="profiled")) == [1, 2]
+            statements = {"root": sent[-1]}
+            assert held_on(Doc, ["1", "2", "3"], "profiled") == {"1", "2"}
+            statements["candidates"] = sent[-1]
+            # Embedded reads already pinned the compiler's answers.
+            with override_settings(REBAC_CONSTANT_ARM_REACH=True):
+                inner = rows(action="profiled").scoped()
+            assert list(inner.all()) == [1, 2]
+            statements["embedded"] = sent[-1]
+            query = Doc.objects.with_actor(USER).with_action("profiled").order_by("pk")
+            assert list(
+                query.values_list(
                     "pk",
-                    Exists(linked.filter(pk=OuterRef("pk"))),
-                    Exists(visible.filter(pk=OuterRef("pk"))),
-                    Exists(visible.filter(pk=OuterRef("parent_id"))),
-                    Exists(visible.filter(parent_id=OuterRef("pk"))),
+                    Exists(inner.filter(pk=OuterRef("parent_id"))),
+                    Exists(inner.filter(parent_id=OuterRef("pk"))),
                 )
-                with capture(mode) as (counts, sent):
-                    assert list(query) == [
-                        (1, reader == USER, True, False, True),
-                        (2, reader == USER, True, True, False),
-                        (3, False, False, True, False),
-                    ]
-                [(sql, binds)] = sent
-                text, params = query.query.sql_with_params()
-                assert (text, len(params)) == (sql, binds)
-                # Only the fallback reads permit. One bind marks its one
-                # definition, including when a nested WITH shadows a name.
-                assert params.count("permit") == params.count("viewer") == 1
-                if not mode:
-                    control = len(sql.encode()), binds
-                    continue
-                assert counts.dispatched == {
-                    (DOC, "linked", "embedded", OUTCOME): 1,
-                    (DOC, "read", "embedded", "compiled:backing"): 3,
-                }
-                assert counts.statements == {"builds": 1, "hits": 3, "evictions": 0}
-                assert len(sql.encode()) <= control[0] and binds <= control[1]
-
-                # The selected arm must still recheck the grant. Its sibling
-                # holds for USER but was left out of this prepared read.
-                backend().delete_relationship(admin)
-                assert all(not any(row[2:]) for row in query.all())
+            ) == [(1, False, True), (2, True, False)]
+            statements["combined"] = sent[-1]
+        outcome = "compiled:backing" if mode else "compiled:mode"
+        assert counts.dispatched == {
+            (DOC, "profiled", "root", outcome): 2,
+            (DOC, "profiled", "candidates", outcome): 1,
+            (DOC, "profiled", "embedded", outcome): 3,
+        }
+        assert not counts.facts
+        record_property(
+            f"spec.lineage_{side}",
+            {name: (len(sql.encode()), len(params)) for name, (sql, params) in statements.items()},
+        )
+        if side == "unprofiled":
+            assert all("alternate" in params for _, params in statements.values())
+            continue
+        if side == "without_reach":
+            unselected = statements
+            continue
+        if side == "control":
+            control = statements
+        if side == "reuse":
+            assert counts.statements["builds"] == 0
+        for name, (sql, params) in statements.items():
+            assert "alternate" not in params and "viewer" not in params
+            if name != "embedded":
+                before, binds = unselected[name]
+                assert "viewer" in binds and before != sql
+            text, values = control[name]
+            assert sql == text
+            assert ctes._same_params(params, values)
 
 
 @pytest.mark.contract("KEYS.fallback")

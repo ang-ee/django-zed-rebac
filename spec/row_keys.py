@@ -2,12 +2,15 @@
 
 from collections import Counter
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from django.db import connections
 from django.test import override_settings
+from django.utils import timezone
 
 from rebac import SubjectRef, backend
+from rebac.compile import ctes
 from rebac.testing import count_scopes
 from spec.app.models import Doc
 
@@ -49,11 +52,11 @@ def sweep(actor, action, *, model=Doc, ids=(*IDS, "99")):
 
 
 @contextmanager
-def capture(mode="keys", using="default"):
+def capture(mode="keys", using="default", *, parameters=False):
     statements = []
 
     def observe(execute, sql, params, many, context):
-        statements.append((sql, len(params or ())))
+        statements.append((sql, tuple(params or ()) if parameters else len(params or ())))
         return execute(sql, params, many, context)
 
     with (
@@ -67,11 +70,15 @@ def capture(mode="keys", using="default"):
 def compare(reason, run=None, *, key=READ, origin="root", using="default"):
     """Check the compiled result AND the fallback statement, on a build and on reuse."""
     run = run or (lambda: list(rows()))
-    with capture(False, using) as (_, original):
-        control = run()
-    with capture("keys", using) as (counts, actual):
-        assert run() == control
-        assert run() == control
+    # An expiry binds the statement clock. Give both reads the same instant.
+    with patch.object(timezone, "now", return_value=timezone.now()):
+        with capture(False, using, parameters=True) as (_, original):
+            control = run()
+        with capture("keys", using, parameters=True) as (counts, actual):
+            assert run() == control
+            assert run() == control
     assert counts.dispatched == {(*key, origin, "compiled:" + reason): 2}
-    assert actual == original * 2
+    for (sql, params), (text, values) in zip(actual, original * 2, strict=True):
+        assert sql == text
+        assert ctes._same_params(params, values)
     return control

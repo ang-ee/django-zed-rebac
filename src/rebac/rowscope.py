@@ -611,7 +611,7 @@ def _operation_reach(
     *,
     contextual: bool = False,
 ) -> tuple[str, frozenset[Key]]:
-    """Checks shared by preparation and render that need no reader facts."""
+    """Check policy and operation restrictions without reading any grants."""
     obstacle = policy.row_plan(key).reason
     if using != alias or walking._relationships().objects.db != alias:
         return "alias", frozenset()
@@ -756,7 +756,7 @@ def _preflight(
             (projected, previous, candidate_types_read, frozenset(observations.items())),
             limits,
         )
-        if kept is not None:
+        if reason or kept is not None:
             return reason, kept
 
     # Fence pk and revision, one more operand for a manual revision, two
@@ -814,7 +814,7 @@ def _preflight(
         ), questions
 
     # Answers from earlier scopes are free. Charge unknown arms in full
-    # before spending a statement, including when sizing a pending reach batch.
+    # before spending a statement, including for the optional point attempt.
     while True:
         keys, questions = build(observations)
         large = oversized(keys)

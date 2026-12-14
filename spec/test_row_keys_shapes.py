@@ -40,6 +40,7 @@ def _capture(project, layout, *partition):
     django.setup()
     from django.core.management import call_command
 
+    from rebac.compile import read
     from tests.scope_scale_limits import query_fingerprints
 
     assert connection.vendor == "sqlite" and connection.settings_dict["NAME"] == ":memory:"
@@ -47,6 +48,15 @@ def _capture(project, layout, *partition):
         call_command("migrate", app, verbosity=0)
     call_command("migrate", run_syncdb=True, verbosity=0)
     results = {}
+    templates = []
+    kept = read._Operation._kept
+
+    def lookup(operation, full, limits=None):
+        # Observe the actual compiled lookup, including the full profile.
+        # Lowered lookups and remembered size decisions have a different prefix.
+        if full[len(operation.shape)] == "scope":
+            templates.append((full, operation.actor))
+        return kept(operation, full, limits)
 
     @contextmanager
     def record(group):
@@ -54,18 +64,23 @@ def _capture(project, layout, *partition):
         # driver adaptation. Keep each pair and each repetition in order.
         digest = sha256()
         count = 0
+        dispatched = []
+        templates.clear()
 
         def capture(execute, sql, params, many, context):
             nonlocal count
             if sql.lstrip("(").startswith(("SELECT", "WITH")):
                 pair = query_fingerprints(sql, params or ())
+                if group in ("False", "keys"):
+                    dispatched.append((pair["sql_sha256"], pair["params_sha256"], tuple(templates)))
+                    templates.clear()
                 digest.update(bytes.fromhex(pair["sql_sha256"]))
                 digest.update(bytes.fromhex(pair["params_sha256"]))
                 count += 1
             return execute(sql, params, many, context)
 
         with connection.execute_wrapper(capture):
-            yield
+            yield dispatched
         assert count and group not in results
         results[group] = [count, digest.hexdigest()]
 
@@ -73,11 +88,14 @@ def _capture(project, layout, *partition):
     with (
         override_settings(DEBUG=False, REBAC_LOCAL_BACKEND_STORAGE=layout),
         patch("django.utils.timezone.now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
+        patch.object(read._Operation, "_kept", lookup)
+        if project in ("bench", "census", "every_link")
+        else nullcontext(),
     ):
         if project == "bench":
             results["w4"] = _benchmark(record)
         elif project in ("census", "every_link"):
-            return _census(*map(int, partition))
+            return _census(templates, *map(int, partition))
         elif project == "parent-links":
             _parent_links()
         elif project == "choices":
@@ -317,7 +335,7 @@ definition projects/project_binding {
 """
 
 
-def _census(shard, total):
+def _census(templates, shard, total):
     """Render the selected small-benchmark reads at the installed limits."""
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
@@ -338,9 +356,22 @@ def _census(shard, total):
     # vendors. An occurrence is a reference, not a copy of its named size.
     multiple = []
     if shard == 39 % total:
+        as_sql = read._Scope.as_sql
+
+        def fragment(scope, compiler, connection):
+            # In a mixed statement compare each fallback at its actual
+            # use site. Its lowered neighbours can change the outer SQL.
+            start = len(templates)
+            sql, params = as_sql(scope, compiler, connection)
+            if len(templates) > start:
+                assert len(templates) == start + 1
+                templates[start] = templates[start], sql, params
+            return sql, params
+
         for name, reach in product(("heavy", "light", "outsider", "admin"), (False, True)):
             actor = bench.actor(name)
             record = dict(reader=name, reach=reach, policy=settings.REBAC_BENCH_POLICY)
+            controls = {}
             for side, mode in (("control", False), ("current", "keys")):
                 with (
                     override_settings(
@@ -367,17 +398,46 @@ def _census(shard, total):
                         )
                     record[side] = {}
                     for vendor in ("sqlite", "postgresql"):
-                        with compiler_for(vendor), testing.count_scopes() as observed:
+                        with (
+                            compiler_for(vendor),
+                            testing.count_scopes() as observed,
+                            patch.object(read._Scope, "as_sql", fragment),
+                        ):
+                            templates.clear()
                             sql, params = query.query.clone().get_compiler(using="default").as_sql()
                         scopes = observed.rendered_not_sent
                         assert not observed.dispatched
                         assert sum(scopes.values()) == (2 if every_link else 3)
+                        compiled = sum(
+                            n
+                            for (*_, outcome), n in scopes.items()
+                            if outcome.startswith("compiled:")
+                        )
+                        assert len(templates) == compiled
+                        if not mode:
+                            controls[vendor] = sql, params, list(templates)
+                        else:
+                            text, values, originals = controls[vendor]
+                            for template, part, binds in templates:
+                                index = next(
+                                    i for i, item in enumerate(originals) if item[0] == template
+                                )
+                                _, original, parameters = originals.pop(index)
+                                assert part == original
+                                assert ctes._same_params(binds, parameters)
+                            if all(
+                                key[-1].startswith("compiled:") or key[-1] == "witness"
+                                for key in scopes
+                            ):
+                                assert sql == text
+                                assert ctes._same_params(params, values)
                         if mode and name == "heavy" and not every_link:
                             assert scopes == {
                                 ("workflows/run", "read", "embedded", "compiled:recursion"): 2,
                                 ("workflows/step_run", "read", "embedded", "lowered"): 1,
                             }
                         record[side][vendor] = dict(
+                            compiled=compiled,
                             sql_bytes=len(sql.encode()),
                             binds=len(params),
                             selects=sql.count("SELECT "),
@@ -387,7 +447,7 @@ def _census(shard, total):
     if every_link:
         return [], multiple
 
-    eligible = []
+    eligible, refused = [], []
     for definition in policy.schema.definitions:
         model = model_for_resource_type(definition.resource_type)
         if model is None or not model._meta.managed or not stores_rows(model):
@@ -398,8 +458,12 @@ def _census(shard, total):
                 without_flag = rowscope._policy_plan(policy.program, key)
             if not policy.row_plan(key).reason or not without_flag.reason:
                 eligible.append((model, permission.name))
+            else:
+                refused.append((model, permission.name))
     actions = {}
-    for model, action in eligible[shard::total]:
+    # Preserve K2's exact lowering sample. Apply the same stride separately
+    # to the permissions that always fall back, covering both lists nightly.
+    for model, action in eligible[shard::total] + refused[shard::total]:
         actions.setdefault(model, []).append(action)
     # Add the same cases once per layout in every profile. Preserve the
     # positions of the exported permissions, including every nightly shard.
@@ -432,6 +496,7 @@ def _census(shard, total):
                 patch.object(connections._connections, alias, db),
                 testing.count_scopes(using=alias) as observed,
             ):
+                templates.clear()
                 try:
                     sql, params = query.query.clone().get_compiler(using=alias).as_sql()
                 except EmptyResultSet:
@@ -439,6 +504,9 @@ def _census(shard, total):
                 else:
                     (scope,) = observed.rendered_not_sent
                     report = dict(outcome=scope[-1], sql_bytes=len(sql.encode()), binds=len(params))
+                    if scope[-1].startswith("compiled:"):
+                        (template,) = templates
+                        report["identity"] = sql, params, template
                     if selected is extra:
                         report.update(
                             selects=sql.count("SELECT "),
@@ -474,6 +542,21 @@ def _census(shard, total):
                     for record in testing.scope_sizes(
                         selected, map(bench.actor, names), actions=selected
                     ):
+                        # _size_batch has paired the same reader, origin and
+                        # width. Compare before any record leaves this process.
+                        for vendor in ("sqlite", "postgresql"):
+                            control, current = record["control"], record["current"]
+                            if vendor == "postgresql":
+                                control, current = control[vendor], current[vendor]
+                            baseline = control.pop("identity", None)
+                            if current["outcome"].startswith("compiled:"):
+                                sql, params, template = current.pop("identity")
+                                assert baseline is not None
+                                text, values, key = baseline
+                                assert template == key
+                                assert sql == text
+                                assert ctes._same_params(params, values)
+                                current["identical"] = True
                         assert record["equal"] and not record["issues"], record
                         record["same_projection"] = record.pop("equal")
                         record.pop("candidate")  # Identical to current without lifting limits.
@@ -525,12 +608,28 @@ def _benchmark(record):
         bench = data.load(policy, "tiny")
         with (
             override_settings(REBAC_ROW_SCOPE=mode),
-            record(str(mode)),
+            record(str(mode)) as dispatched,
             count_scopes() if mode == "keys" else nullcontext() as counts,
         ):
             scenarios(bench)
+        if mode is False:
+            control = Counter(dispatched)
         if mode == "keys":
             w4["after"] = fallbacks(counts)
+            # Pair actual dispatches too. Skip the three proved-empty roots
+            # by matching occurrences instead of zipping all statements.
+            fallback = Counter(
+                event["statement"]
+                for event in map(json.loads, counts.json_lines().splitlines())
+                if event.get("outcome", "").startswith("compiled:")
+            )
+            for item in dispatched:
+                digest, _, keys = item
+                if fallback[digest]:
+                    assert keys and control[item] > 0
+                    control[item] -= 1
+                    fallback[digest] -= len(keys)
+            assert not any(fallback.values()) and w4["after"]
     _delegated_sizes(bench.actor("heavy"))
 
     # Feed -> Channel -> Integration is the existing two-link primary key.

@@ -6155,7 +6155,7 @@ surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "At roots and for candidates, decide policy and known operation obstacles before optional fixed-target reach or exact-kind probes. Charge unanswered kinds at their live cost before probing. A refusal sends only the ordinary compiled read. Embedded reads keep the compiler's reach choices, template and statement sharing on fallback. spec/test_row_keys_choices.py covers policy, route, origin and size refusals. spec/test_row_keys_generic.py covers repeated embeddings."
+notes = "Decide policy and known operation obstacles before exact-kind probes. Charge unanswered kinds at their live cost before probing. Every fallback keeps the ordinary compiled read's reach answers, reference profile and full template key. Require identical SQL bytes and ordered parameters for the same read, reader and origin, including repeated embeddings. A proved-empty keys root still skips dispatch."
 
 [KEYS.size-record]
 statement = "While counting scopes, keep completed structural counts, the first exceeded quantity and the named, in-place and vendor costs of a statement on its template. Dispatch reports the whole statement's bytes and binds. Measure the compiled control with the same arithmetic. The testing matrix pairs answers and reports preparation, execution and errors without SQL, bind values, identities or plan text. Lifting limits is explicit and confined to the measurement."

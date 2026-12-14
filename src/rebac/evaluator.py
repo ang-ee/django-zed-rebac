@@ -345,7 +345,6 @@ class PermissionEvaluator:
         primary: frozenset[int] = frozenset(),
         reach: Mapping[int, tuple[tuple[Hashable, ...] | None, tuple[Hashable, ...] | None]]
         | None = None,
-        can_probe: Callable[[list[bool | None]], bool] | None = None,
     ) -> list[bool | None]:
         """Batch missing witnesses, sharing decisions between own and inherited reads.
 
@@ -374,8 +373,6 @@ class PermissionEvaluator:
         reuse/retention keys. A fresh Boolean is usable even when it cannot be retained.
         A current own answer can supply that same fact; advisory retention alone
         cannot. No reach consumer changes the own or inherited keeping rules.
-        Only a pending batch needs a size check. Declining it leaves every
-        unanswered question unknown, including for the next consumer.
         """
         reach = reach if reach is not None else {}
         answers: list[bool | None] = [None] * len(statements)
@@ -431,7 +428,7 @@ class PermissionEvaluator:
             pending.append(index)
         if any(answers[index] is True for index in primary):
             pending = []
-        if pending and (can_probe is None or can_probe(answers)):
+        if pending:
             for index, held in zip(pending, decide(pending), strict=True):
                 statement, kept = statements[index]
                 if index in cacheable:
