@@ -20,16 +20,19 @@ sets nor reads a level per transaction.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from types import MappingProxyType
 
 from django.db import connections, transaction
 
 from .errors import RebacError
 
-# The database aliases reading inside a snapshot.
-_aliases: ContextVar[frozenset[str]] = ContextVar("rebac_read_snapshot", default=frozenset())
+# A nested use of the same alias shares its outer snapshot's identity.
+_aliases: ContextVar[Mapping[str, object]] = ContextVar(
+    "rebac_read_snapshot", default=MappingProxyType({})
+)
 
 
 class SnapshotUnavailable(RebacError):
@@ -41,11 +44,16 @@ def covers(alias: str) -> bool:
     return alias in _aliases.get()
 
 
+def _identity(alias: str) -> object | None:
+    """An observation made before this isolated snapshot cannot serve it."""
+    return _aliases.get()[alias] if covers(alias) and isolated(alias) else None
+
+
 def broken(alias: str) -> None:
     """A library write on ``alias``: what is decided from here on may be rolled back."""
     current = _aliases.get()
     if alias in current:
-        _aliases.set(current - {alias})
+        _aliases.set({name: token for name, token in current.items() if name != alias})
 
 
 def isolated(alias: str) -> bool:
@@ -85,8 +93,9 @@ def read_snapshot(using: str | None = None) -> Iterator[None]:
             "relationship rows. Enter it before those writes, or after the transaction ends."
         )
     with transaction.atomic(using=alias):
-        token = _aliases.set(_aliases.get() | {alias})
+        _aliases.set({**_aliases.get(), alias: object()})
         try:
             yield
         finally:
-            _aliases.reset(token)
+            # Do not restore a different alias broken inside this block.
+            broken(alias)

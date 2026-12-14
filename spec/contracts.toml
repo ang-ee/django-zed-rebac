@@ -6145,7 +6145,7 @@ surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered. Counts, aggregates or held answers can be lower and an ordered slice can contain a different row."
+notes = "spec/test_row_keys_generic.py covers the first insertion, counts, slices, candidates, nested columns and owned writes. One natural-key observation per physical type column and policy in an evaluator unit. An open write keeps declared arms. A new isolated snapshot requires a fresh observation. Embedded scopes keep declared types even inside a snapshot in this pass."
 
 [KEYS.embedded-reference]
 statement = "An embedded scope uses the reference profile without exact-kind refinement. It keeps the declared parent types except for the isolated snapshot proof in KEYS.present-types. No new omission is allowed, including under negation, difference, a zero-count filter or a slice."
@@ -6154,7 +6154,7 @@ surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "spec/test_row_keys_choices.py covers embedded scopes after a negative pair probe, including a previously evaluated root reused as a difference operand. Parent types remain proposed."
+notes = "spec/test_row_keys_choices.py covers negative pair probes. spec/test_row_keys_generic.py covers declared arms after a first insertion, including under negation, a difference, a zero-count filter and a slice."
 
 # =====================================================================================
 # ANCHOR -- proposed generic parent anchors (proposal 0030)

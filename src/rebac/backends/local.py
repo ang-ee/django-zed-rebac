@@ -1444,10 +1444,10 @@ def mark_relationships_changed(*, using: str | None = None) -> None:
 
     written = _uncommitted_transactions()
     for connection in connections.all(initialized_only=True):
-        if _manual_transaction(connection):
+        outermost = _transaction_marker(connection)
+        if outermost is _MANUAL_TRANSACTION:
             written[connection.alias] = _MANUAL_TRANSACTION
-        elif connection.in_atomic_block and connection.atomic_blocks:
-            outermost = connection.atomic_blocks[0]
+        elif outermost is not None:
             if written.get(connection.alias) is not outermost:
                 written[connection.alias] = outermost
                 transaction.on_commit(
@@ -1470,8 +1470,17 @@ def _manual_transaction(connection: Any) -> bool:
     return not connection.get_autocommit()
 
 
-def _uncommitted_transactions() -> dict[str, object]:
-    written: dict[str, object] | None = getattr(_uncommitted_relationships, "written", None)
+def _transaction_marker(connection: BaseDatabaseWrapper) -> object | None:
+    """Identify the transaction owning a relationship or type-column write."""
+    if _manual_transaction(connection):
+        return _MANUAL_TRANSACTION
+    if connection.in_atomic_block and connection.atomic_blocks:
+        return connection.atomic_blocks[0]
+    return None
+
+
+def _uncommitted_transactions() -> dict[object, object]:
+    written: dict[object, object] | None = getattr(_uncommitted_relationships, "written", None)
     if written is None:
         written = _uncommitted_relationships.written = {}
     return written
@@ -1508,14 +1517,7 @@ def uncommitted_relationship_writes(using: str) -> bool:
     if recorded is None:
         return False
     connection = connections[using]
-    if recorded is _MANUAL_TRANSACTION:
-        still_open = _manual_transaction(connection)
-    else:
-        still_open = (
-            connection.in_atomic_block
-            and bool(connection.atomic_blocks)
-            and connection.atomic_blocks[0] is recorded
-        )
+    still_open = _transaction_marker(connection) is recorded
     if not still_open:
         del written[using]
     return still_open

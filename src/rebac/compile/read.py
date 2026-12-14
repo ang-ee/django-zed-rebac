@@ -248,6 +248,12 @@ class _Policy:
     )
     # Only structure, for the lifetime of this policy. Never reader choices.
     row_reasons: dict[Key, str | None] = field(default_factory=dict)
+    # Reach, subjects to route and generic columns. The routes themselves are live.
+    row_reach: dict[Key, tuple[frozenset[Key], tuple[str, ...], frozenset[rowscope.Column]]] = (
+        field(default_factory=dict)
+    )
+    # All declared targets of a column, including other permissions. No data.
+    parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = field(default_factory=dict)
 
     def row_reason(self, key: Key) -> str | None:
         if key not in self.program.dependencies:
@@ -458,6 +464,48 @@ class _Operation:
     def profile(self) -> frozenset[Key] | None:
         """The compiler only ever sees the reference keys."""
         return self.grants.keys if self.grants is not None else None
+
+    def present_types(
+        self, columns: Iterable[models.Field[Any, Any]], *, probe: bool = False
+    ) -> dict[models.Field[Any, Any], tuple[tuple[str, str], ...] | None]:
+        """Eligible columns only. None names a question still to be asked."""
+        from rebac import snapshot, watch
+
+        evaluator = current_evaluator()
+        if evaluator is None:
+            return {}
+        identity = snapshot._identity(self.using)
+        found: dict[models.Field[Any, Any], tuple[tuple[str, str], ...] | None] = {}
+        for column in columns:
+            key = self.using, column, self.policy.key
+            generation = watch._column_generation(self.using, column)
+            observation = evaluator._present_types.get(key)
+            if observation is not None:
+                if observation[:2] == (generation, identity):
+                    found[column] = observation[2]
+                    continue
+                del evaluator._present_types[key]
+            if generation is None:
+                continue
+            if not probe:
+                found[column] = None
+                continue
+            if not self.policy.parents:
+                declarations: dict[models.Field[Any, Any], set[tuple[str, str]]] = {}
+                watch.generic_columns(self.policy.schema, parents=declarations)
+                self.policy.parents.update(declarations)
+            declared = tuple(sorted(self.policy.parents[column]))
+            answer = _parent_types(self.using, column, declared)
+            if counts := _counting(self.using):
+                counts._fact(
+                    "present-types",
+                    self.policy.snapshot.revision,
+                    column.model._meta.label_lower,
+                    column.attname,
+                )
+            evaluator._present_types[key] = generation, identity, answer
+            found[column] = answer
+        return found
 
     @classmethod
     def begin(
@@ -1336,12 +1384,7 @@ def _declared_types(policy: _Policy, key: Key) -> TypeChoices:
             continue
         for resolved in resolve_field_backing(definition, relation):  # type: ignore[arg-type]
             if resolved.generic is not None:
-                field = resolved.source_model._meta.get_field(resolved.generic.ct_field)
-                target = resolved.target_model._meta
-                assert target.model_name is not None
-                found.setdefault(cast(Any, field).attname, set()).add(
-                    (target.app_label, target.model_name)
-                )
+                found.setdefault(resolved.type_column.attname, set()).add(resolved.target_key)
     targets = tuple((name, tuple(sorted(values))) for name, values in sorted(found.items()))
     with _lock:
         _generic_types[memo] = targets
@@ -1352,6 +1395,46 @@ def _declared_types(policy: _Policy, key: Key) -> TypeChoices:
 
 def _type_columns(policy: _Policy, key: Key) -> tuple[str, ...]:
     return tuple(column for column, _ in _declared_types(policy, key))
+
+
+def _parent_types(
+    using: str,
+    column: models.Field[Any, Any],
+    declared: tuple[tuple[str, str], ...],
+    *,
+    indexed: bool | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Read one column's natural keys in one independent ORM statement."""
+    opts = column.model._meta
+    name = column.name
+    if indexed is None:
+        indexed = bool(
+            getattr(column, "db_index", False)
+            or column.unique
+            or any(fields[0] == name for fields in opts.unique_together)
+            or any(
+                index.fields
+                and index.fields[0].removeprefix("-") == name
+                and index.condition is None
+                for index in (*opts.indexes, *opts.total_unique_constraints)
+            )
+        )
+    rows = column.model._base_manager.using(using).order_by()
+    app, model = f"{name}__app_label", f"{name}__model"
+    # For columns too wide for one projection use the single scan too.
+    limit = connections[using].features.max_query_params or 65_535
+    with ctes.isolated():
+        if indexed and len(declared) <= 1664 and 3 * len(declared) + 1 <= limit:
+            probes = [
+                Exists(rows.filter(**{app: label, model: target})) for label, target in declared
+            ]
+            root = SchemaGeneration.objects.using(using).filter(pk=1).order_by()
+            answers = next(iter(root.values_list(*probes)), None)
+            if answers is None:
+                return declared
+            return tuple(key for key, yes in zip(declared, answers, strict=True) if yes)
+        present = set(rows.values_list(app, model).distinct())
+        return tuple(key for key in declared if key in present)
 
 
 def _row_types(
@@ -1969,6 +2052,7 @@ def _scope_statement(
     even_exclusion_facts: bool = False,
     writing: bool = False,
     generic_types: TypeChoices = (),
+    candidate_types_read: bool = False,
     candidate_ref: Col | None = None,
 ) -> tuple[_Kept | bool, str, tuple[tuple[str, str], ...] | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
@@ -2048,6 +2132,9 @@ def _scope_statement(
         kept = operation._kept((*operation.unprofiled, "lowered", inputs, *statement_key), limits)
         if kept is not None:
             return kept
+        if origin in ("root", "candidates") and operation.policy.row_reach[key][2]:
+            # A new observation can make a previous size refusal fit.
+            return None
         # Eligibility has already been checked. Only a previous size
         # refusal at these same limits can serve as a compiled hit here.
         return operation._kept((*operation.shape, *statement_key), refused_at=limits)
@@ -2064,6 +2151,7 @@ def _scope_statement(
             slots=slots,
             reference=reference,
             candidate_probe=candidate_ref is not None,
+            candidate_types_read=candidate_types_read,
             lookup=lookup if allow_keep and verdicts.empty else None,
         )
         if isinstance(plan, (_Kept, bool)):
@@ -2315,6 +2403,7 @@ class _Scope(Expression):
         self.operation: _Operation | None = None
         self.lhs: Any = F(resource_id_attr(model))
         self.generic_types: TypeChoices = ()
+        self.candidate_types_read = False
         self.candidates: tuple[Any, ...] | None = None
 
     def get_source_expressions(self) -> list[Any]:
@@ -2440,6 +2529,7 @@ class _Scope(Expression):
             allow_keep=self.operation is None,
             writing=writing,
             generic_types=generic_types,
+            candidate_types_read=self.candidate_types_read,
             candidate_ref=candidate_ref,
             carrying_aliases=carrying_aliases,
         )
@@ -3157,9 +3247,8 @@ def _held(
         if context is None:
             key = resource_type, action
             policy = _policy(backend)
-            types = _row_types(
-                using, resource_type, _type_columns(policy, key), sorted(pending), named=True
-            )
+            columns = _type_columns(policy, key)
+            types = _row_types(using, resource_type, columns, sorted(pending), named=True)
             generic_types = (
                 _present_types(_declared_types(policy, key), types.values()) if types else ()
             )
@@ -3173,6 +3262,11 @@ def _held(
                 using=using,
                 origin=origin,
             )
+            if columns and isinstance(scope, _Scope):
+                # _present_types deliberately omits a column when the
+                # candidates include every declared type. That is still
+                # an exact choice at this reference, even with an empty map.
+                scope.candidate_types_read = True
             for identity_value, allowed in _row_verdicts(
                 model, identity, native, scope, using, generic_types=generic_types
             ):

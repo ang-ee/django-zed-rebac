@@ -134,6 +134,8 @@ if TYPE_CHECKING:
     from .compile.read import _Kept, _Operation, _Policy
 
 Key = tuple[str, str]
+type Column = models.Field[Any, Any]
+type ParentTypes = tuple[tuple[str, str], ...]
 type Origin = Literal["root", "candidates", "embedded", "other"]
 
 # Subqueries in one scope past which the compiled id sets are kept.
@@ -505,17 +507,29 @@ def _operation_reach(
     if type(at.key) not in _NATIVE_INTEGER_FIELDS:
         return "backing", frozenset()
 
-    reach = policy.program.reachable(key)
-    for type_, name in sorted(reach):
-        definition = policy.schema.get_definition(type_)
-        relation = member(definition, name) if definition else None
-        if isinstance(relation, Relation) and isinstance(
-            relation.backing, (FieldBinding, AttributeBinding)
-        ):
-            for subject in relation.allowed_subjects:
-                target = model_for_subject_type(subject.type)
-                if target is not None and target[0]._base_manager.db != alias:
-                    return "alias", frozenset()
+    if key not in policy.row_reach:
+        reach = policy.program.reachable(key)
+        subjects: list[str] = []
+        columns: set[Column] = set()
+        for type_, name in sorted(reach):
+            definition = policy.schema.get_definition(type_)
+            if definition is None:
+                continue
+            relation = member(definition, name)
+            if not isinstance(relation, Relation) or not isinstance(
+                relation.backing, (FieldBinding, AttributeBinding)
+            ):
+                continue
+            subjects.extend(subject.type for subject in relation.allowed_subjects)
+            for field in resolve_field_backing(definition, relation):
+                if field.generic is not None:
+                    columns.add(field.type_column)
+        policy.row_reach[key] = reach, tuple(subjects), frozenset(columns)
+    reach, routes, _ = policy.row_reach[key]
+    for subject_type in routes:
+        target = model_for_subject_type(subject_type)
+        if target is not None and target[0]._base_manager.db != alias:
+            return "alias", frozenset()
     return "", reach
 
 
@@ -531,6 +545,7 @@ def _preflight(
     reference: Callable[[], Compiler],
     candidate_probe: bool,
     probe: bool = True,
+    candidate_types_read: bool = False,
     lookup: Callable[[tuple[Any, ...], tuple[int, int, int]], _Kept | bool | None] | None = None,
 ) -> tuple[str, _Keys | _Kept | bool | None]:
     """Recheck eligibility even on a hit. Never compile a trial fallback."""
@@ -557,12 +572,23 @@ def _preflight(
     )
     grants = operation.grants if origin in ("root", "candidates") else None
     known = grants.kinds if grants is not None else {}
-    if lookup is not None:
+    _, _, columns = policy.row_reach[key]
+    observations = (
+        operation.present_types(columns)
+        if columns and probe and origin in ("root", "candidates")
+        else {}
+    )
+    # A declared template cannot settle an unanswered question. A column
+    # used only in a fixed target may drop out of this tentative key below.
+    if lookup is not None and None not in observations.values():
         # A previous permission may also have asked a pair used here only
         # inside a fixed target. On a miss the descent below narrows this
         # tentative key to the pairs actually used.
         previous = tuple((pair, known[pair]) for pair in sorted(reach.intersection(known)))
-        kept = lookup((projected, previous), _Keys.limits(alias))
+        kept = lookup(
+            (projected, previous, candidate_types_read, frozenset(observations.items())),
+            _Keys.limits(alias),
+        )
         if kept is not None:
             return "", kept
 
@@ -581,10 +607,12 @@ def _preflight(
     # Discover direct lookups through the actual descent, after selections.
     # An arrow source and the inside of a fixed target do not ask a question.
     compiler = reference()
-    keys = _Keys(compiler, key, at)
-    questions = keys.questions if grants is not None else set()
 
-    def refined() -> _Keys:
+    def build(present: dict[Column, ParentTypes | None]) -> tuple[_Keys, set[Key]]:
+        plan = _Keys(compiler, key, at, present=present, typed=candidate_types_read)
+        questions = plan.questions if grants is not None else set()
+        if questions.isdisjoint(known):
+            return plan, questions
         # Only stored lookup descriptions see the exact profile. The reference
         # compiler builds whole predicates and owns all registered sets.
         assert grants is not None
@@ -598,22 +626,43 @@ def _preflight(
                 and (pair not in questions or known.get(pair, True))
             )
         )
-        return _Keys(compiler, key, at, descriptions)
+        return _Keys(
+            compiler, key, at, descriptions, present=present, typed=candidate_types_read
+        ), questions
 
     # Answers from earlier scopes are free. Charge unknown arms in full
     # before spending a statement, including when sizing a pending reach batch.
-    if not questions.isdisjoint(known):
-        keys = refined()
-    if oversized(keys):
-        return "size", None
+    while True:
+        keys, questions = build(observations)
+        large = oversized(keys)
+        pending = keys.pending_column()
+        if pending is None:
+            if large:
+                return "size", None
+            break
+        if large:
+            # If even removing every unobserved type cannot make this
+            # scope fit, size is independent of presence. Ask nothing.
+            smallest, _ = build({col: values or () for col, values in observations.items()})
+            if _SUBQUERIES < 2 or _NESTING < 1 or oversized(smallest):
+                return "size", None
+        # Visit the enclosing pointer first. Its answer can eliminate a
+        # nested column entirely. Neither compiler gets these observations.
+        observations.pop(pending)
+        observations.update(operation.present_types((pending,), probe=True))
     if probe and grants is not None and not questions <= known.keys():
         grants.probe(operation, questions)
         if questions <= known.keys():
-            narrowed = refined()
+            narrowed, _ = build(observations)
             # Regrouping a union must not force a fallback after the probe.
             if not oversized(narrowed):
                 keys = narrowed
-    keys.inputs = projected, tuple((pair, known.get(pair)) for pair in sorted(questions))
+    keys.inputs = (
+        projected,
+        tuple((pair, known.get(pair)) for pair in sorted(questions)),
+        candidate_types_read,
+        frozenset(keys.applied.items()),
+    )
     return "", keys
 
 
@@ -626,9 +675,20 @@ class _Keys:
     """
 
     def __init__(
-        self, compiler: Compiler, key: Key, at: At, descriptions: Compiler | None = None
+        self,
+        compiler: Compiler,
+        key: Key,
+        at: At,
+        descriptions: Compiler | None = None,
+        *,
+        present: dict[Column, ParentTypes | None] | None = None,
+        typed: bool = False,
     ) -> None:
         self.compiler = compiler
+        self._present = present or {}
+        self._typed = typed
+        self.applied: dict[Column, ParentTypes] = {}
+        self._pending: dict[F, Column] = {}
         self._descriptions = descriptions or compiler
         self.questions: set[Key] = set()
         self.inputs: tuple[Any, ...] = ()
@@ -681,6 +741,14 @@ class _Keys:
     @property
     def unanchored(self) -> bool:
         return not self._uses.keys().isdisjoint(self._generic_guards)
+
+    def pending_column(self) -> Column | None:
+        """Sizing discovers the surviving arms, outermost first."""
+        if self._pending:
+            for ref in self._uses:
+                if ref in self._pending:
+                    return self._pending[ref]
+        return None
 
     @property
     def arms(self) -> tuple[tuple[str, str], ...]:
@@ -904,6 +972,25 @@ class _Keys:
         using = self.compiler.using
         model = field.source_model
         name = field.allowed.type
+        column = field.type_column
+        point = self.compiler.point
+        decided = at.candidates and (
+            self._typed
+            or (
+                point is not None
+                and point.ref is at.ref
+                and any(key == column.attname for key, _ in point.choices)
+            )
+        )
+        label = "needed"
+        if not decided:
+            present = self._present.get(column)
+            if present is None:
+                label = "kept:declared"
+            else:
+                self.applied[column] = present
+                if field.target_key not in present:
+                    return _FALSE
         if target is None:
             # The compiler owns the canonical actor comparison, including
             # point choices, the natural key and the existence check.
@@ -913,7 +1000,6 @@ class _Keys:
             if is_false(child):
                 return _FALSE
         else:
-            point = self.compiler.point
             if point is not None and not point.may_name(field, at, using):
                 return _FALSE
             identity = field.target_id_attr
@@ -941,7 +1027,9 @@ class _Keys:
             projection = field.target_model._base_manager.using(using).order_by().values("pk")
             self._paths[ref] = field, ((name, target),), projection
             kind += f"->{target}"
-        self._labels[ref] = ((kind, "needed"),)
+        self._labels[ref] = ((kind, label),)
+        if label == "kept:declared" and column in self._present:
+            self._pending[ref] = column
         if at.row:
             self._local_rows[ref] = model
         else:
@@ -1063,7 +1151,9 @@ class _Keys:
             else:
                 self._local_rows[merged] = self._local_rows[first]
             kind = " + ".join(self._labels[ref][0][0] for ref in refs)
-            self._labels[merged] = ((kind, "needed"),)
+            self._labels[merged] = ((kind, self._labels[first][0][1]),)
+            if first in self._pending:
+                self._pending[merged] = self._pending[first]
             for ref in refs:
                 del children[ref]
             children[merged] = None

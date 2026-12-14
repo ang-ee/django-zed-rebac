@@ -2,26 +2,33 @@
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db import connection
+from django.db import connection, models, transaction
 from django.db.models import Count, Exists, OuterRef
 from django.test import override_settings
 
 from rebac import (
+    Consistency,
     ObjectRef,
     RelationshipTuple,
     SubjectRef,
+    Zookie,
     backend,
     evaluator_scope,
     rowscope,
+    snapshot,
     system_context,
+    write_relationships,
 )
-from spec.app.models import CodedFolder, Doc, Folder, GenericEdge
+from rebac.compile import read
+from rebac.evaluator import PermissionEvaluator
+from spec.app.models import CodedFolder, Doc, Folder, FolderProfile, GenericEdge, Key, TreeScope
 from spec.row_keys import DOC, OTHER, USER, capture, compare, rows, sweep
 from spec.row_keys import compiled_candidates as compiled_candidates
 from spec.scenarios.data import Row, Subject
@@ -177,7 +184,7 @@ def test_generic_target_must_exist(pointers, action, settings):
     # 5 points to a granted but absent folder. Only the folder defines listed.
     sql, arms = check(action, [2] if action == "direct" else [2, 11])
     assert selects(sql, ContentType) == selects(sql, Folder) == 1
-    assert sum(a["label"] == "needed" for a in arms) == 1
+    assert sum(a["label"] == "kept:declared" for a in arms) == 1
 
 
 TWO_POINTERS = """
@@ -225,6 +232,9 @@ def test_generic_type_lookup_on_the_statements_alias():
         sql, _ = check("everyone", [1], using="second")
         assert selects(sql, ContentType) == 1
         assert "app_label" in sql and "model" in sql
+        with evaluator_scope(), capture(using="second") as (counts, _):
+            assert list(rows(action="everyone").using("second")) == [1]
+        assert probe_count(counts) == 1
 
 
 @pytest.mark.contract("KEYS.equal-rows", "COST.exact-generic-pruning")
@@ -276,7 +286,7 @@ def test_generic_one_guard_per_declared_type(pointers):
     assert selects(sql, Folder) == 1
     # Outer query, scoped rows and the doc target.
     assert selects(sql, Doc) == 3
-    assert [a["label"] for a in arms].count("needed") == 2
+    assert [a["label"] for a in arms].count("kept:declared") == 2
     assert [a["label"] for a in arms].count("kept:unknown") == 8
 
 
@@ -417,7 +427,9 @@ def test_generic_routing_and_exclusion(pointers):
 
 
 @pytest.mark.contract("KEYS.fallback")
-def test_generic_unused_lineage():
+def test_generic_unused_lineage(settings):
+    # Keep the empty reader's profile from proving the compiled root false.
+    settings.REBAC_ACTOR_PROFILES = False
     with security_world("""
         definition auth/user {}
         definition tree/node {
@@ -430,6 +442,10 @@ def test_generic_unused_lineage():
             permission read = link->read
         }
     """):
+        with evaluator_scope(), capture() as (counts, _):
+            assert list(rows()) == []
+        assert not counts.facts
+        assert counts.dispatched == {(DOC, "read", "root", "compiled:backing"): 1}
         compare("backing")
 
 
@@ -449,3 +465,462 @@ def test_generic_text_key(monkeypatch):
         }
     """):
         compare("backing")
+
+
+PRESENT = pytest.mark.contract("KEYS.present-types", "KEYS.structure")
+PARENTS = (Folder, Doc, CodedFolder, FolderProfile, TreeScope)
+PARENT_WORLD = world(
+    """
+    definition auth/user {}
+    definition spec/folder {
+        relation viewer: auth/user
+    }
+    definition spec/codedfolder {
+        relation viewer: auth/user
+    }
+    definition spec/folderprofile {
+        relation viewer: auth/user
+    }
+    definition tree/scope {
+        relation viewer: auth/user
+    }
+    definition spec/doc {
+        relation viewer: auth/user
+        relation shelf: spec/folder // rebac:field=generic_parent
+        relation parent: spec/folder | spec/doc | spec/codedfolder | spec/folderprofile | tree/scope // rebac:field={"path":"generic_parent","generic":true}
+        relation fixed: spec/doc // rebac:const=1
+        relation fixed_here: spec/doc // rebac:const={"target_id":"1","filters":{"label":""}}
+        relation previous: spec/doc // rebac:field=generic_parent
+        permission narrow = shelf->viewer
+        permission read = parent->viewer
+        permission nested = previous->read
+        permission constant_multi = fixed->read
+        permission filtered_constant = fixed_here->read
+        permission blocked = (read - viewer)
+    }
+    definition spec/genericedge {
+        relation doc: spec/doc // rebac:field=target
+        relation other_doc: spec/doc // rebac:field=other
+        permission read = doc->read
+        permission alternate = other_doc->read
+    }
+    """,
+    [
+        edge("spec/folder:1#viewer@auth/user:1"),
+        edge("spec/folder:1#viewer@auth/user:2"),
+        edge("spec/doc:1#viewer@auth/user:1"),
+        edge("spec/codedfolder:1#viewer@auth/user:1"),
+    ],
+    projected=[
+        edge("spec/doc:1#shelf@spec/folder:1"),
+        edge("spec/doc:1#parent@spec/folder:1"),
+        edge("spec/doc:3#parent@spec/doc:1"),
+        edge("spec/doc:3#previous@spec/doc:1"),
+        *(edge(f"spec/genericedge:{i}#doc@spec/doc:{i}") for i in (1, 2, 3)),
+        *(edge(f"spec/genericedge:{i}#other_doc@spec/doc:{i}") for i in (1, 2, 3)),
+        *(edge(f"spec/doc:{i}#fixed@spec/doc:1") for i in (1, 3, 4, 5)),
+    ],
+)
+
+
+@pytest.fixture
+def parents(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = settings.SPEC_MECHANISMS == "keys-reach"
+    with security_world(PARENT_WORLD.zed):
+        with system_context(reason="present parent types"):
+            folder = Folder.objects.create(pk=1)
+            ignored = Key.objects.create(pk=1)
+            third = CodedFolder.objects.create(pk=1)
+            first = Doc.objects.create(pk=1, generic_parent=folder)
+            Doc.objects.create(pk=3, generic_parent=first)
+            Doc.objects.create(pk=4, object_id=1)
+            Doc.objects.create(pk=5, generic_parent=ignored)
+            doc = ContentType.objects.get_for_model(Doc)
+            for i in (1, 2, 3):
+                GenericEdge.objects.create(
+                    pk=i, content_type=doc, object_id=i, other_content_type=doc, other_object_id=i
+                )
+        write_relationships(
+            RelationshipTuple(
+                ObjectRef(e.type, e.id), e.relation, SubjectRef.of(e.subject.type, e.subject.id)
+            )
+            for e in PARENT_WORLD.facts
+        )
+        yield ContentType.objects.get_for_model(third).pk
+
+
+def parent_arms(counts):
+    return [
+        [a for a in event["arms"] if "[" in a["kind"]]
+        for line in counts.json_lines().splitlines()
+        if "arms" in (event := json.loads(line))
+    ]
+
+
+def probe_count(counts):
+    return sum(n for (kind, _), n in counts.facts.items() if kind == "present-types")
+
+
+@PRESENT
+@pytest.mark.contract("KEYS.equal-rows", "SEM.gfk-multi-type")
+@pytest.mark.spicedb
+def test_present_types_prune_root_and_candidates(parents, oracle_channel):
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(PARENT_WORLD)
+    with evaluator_scope():
+        for model, ids in ((Doc, ("1", "3", "4", "5")), (GenericEdge, ("1", "2", "3"))):
+            kind = model._meta.rebac_resource_type
+            for actor in (USER, OTHER, USER, OTHER):
+                held = {i for i in ids if oracle.check(subject(str(actor)), "read", kind, i)}
+                expected = set(map(int, held))
+                with capture(False) as (_, reference):
+                    control = sweep(actor, "read", model=model, ids=ids)
+                with capture() as (counts, actual):
+                    result = sweep(actor, "read", model=model, ids=ids)
+                assert (
+                    result
+                    == control
+                    == (Counter(expected), expected, len(held), bool(held), held, held)
+                )
+                assert counts.dispatched == {
+                    (kind, "read", "root", OUTCOME): 4,
+                    (kind, "read", "candidates", OUTCOME): 2,
+                }
+                for arms in parent_arms(counts):
+                    assert len(arms) == 2 + int(model is GenericEdge)
+                    assert all(a["label"] == "needed" for a in arms)
+                # The first root pays for the column. Compare the data
+                # statements, including both candidate CASE projections.
+                assert len(actual) == len(reference) + probe_count(counts)
+                for (sql, binds), (original, params) in zip(
+                    actual[probe_count(counts) :], reference, strict=True
+                ):
+                    assert len(sql.encode()) <= len(original.encode()) and binds <= params
+                    if selects(sql, ContentType):
+                        assert selects(sql, ContentType) == 2 + int(model is GenericEdge)
+                        assert selects(sql, Folder) == 1
+                        assert selects(sql, Doc) >= 2
+                        assert all(selects(sql, target) == 0 for target in PARENTS[2:])
+
+
+def unobserved_insert(type_id):
+    # A consumer's plain QuerySet bypasses all owned managers and signals.
+    models.QuerySet(model=Doc, using="default").bulk_create(
+        [Doc(pk=2, content_type_id=type_id, object_id=1)]
+    )
+
+
+def held_on(model, ids, action="read"):
+    return backend().held(
+        subject=USER, resource_type=model._meta.rebac_resource_type, action=action, ids=ids
+    )
+
+
+@PRESENT
+@pytest.mark.parametrize("separate", [False, True], ids=["historical", "postgres-read-committed"])
+def test_first_insertion_between_probe_and_render(parents, separate):
+    if separate and connection.vendor != "postgresql":
+        pytest.skip("two connections under PostgreSQL READ COMMITTED")
+
+    def insert():
+        try:
+            unobserved_insert(parents)
+        finally:
+            connection.close()
+
+    with transaction.atomic(), evaluator_scope():
+        with capture() as (cold, _):
+            assert list(rows()) == [1, 3]
+        assert probe_count(cold) == 1
+        if separate:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(insert).result()
+        else:
+            unobserved_insert(parents)
+        with capture(False):
+            assert list(rows()) == [1, 2, 3]
+            assert rows().count() == 3 and list(rows()[1:2]) == [2]
+            assert held_on(GenericEdge, ["2"]) == {"2"}
+        with capture() as (warm, _):
+            assert list(rows()) == [1, 3]
+            assert rows().count() == 2 and list(rows()[1:2]) == [3]
+            assert held_on(Doc, ["2"]) == {"2"}
+            assert held_on(GenericEdge, ["2"]) == set()
+            assert list(rows().filter(content_type_id=parents)) == [2]
+        assert not warm.facts
+    with evaluator_scope(), capture():
+        assert list(rows()) == [1, 2, 3]
+        assert held_on(GenericEdge, ["2"]) == {"2"}
+
+
+@PRESENT
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("method", ["save", "update", "bulk_create", "delete"])
+def test_owned_write_discards_the_observation(parents, settings, reuse, method):
+    settings.REBAC_EVALUATOR_SCOPE_REUSE = reuse
+    if method == "delete":
+        unobserved_insert(parents)
+    with evaluator_scope():
+        with capture() as (cold, _):
+            before = list(rows())
+        assert probe_count(cold) == 1
+        for rollback in (True, False):
+            with transaction.atomic():
+                with system_context(reason="owned generic write"):
+                    if method == "save":
+                        Doc(pk=2, content_type_id=parents, object_id=1).save()
+                    elif method == "update":
+                        Doc.objects.filter(pk=4).update(content_type_id=parents)
+                    elif method == "bulk_create":
+                        Doc.objects.bulk_create([Doc(pk=2, content_type_id=parents, object_id=1)])
+                    else:
+                        Doc.objects.filter(pk=2).delete()
+                with capture() as (during, _):
+                    changed = list(rows())
+                assert not during.facts
+                assert [a["label"] for a in parent_arms(during)[0]] == ["kept:declared"] * 5
+                assert changed == {"delete": [1, 3], "update": [1, 3, 4]}.get(method, [1, 2, 3])
+                transaction.set_rollback(rollback)
+            with capture() as (after, _):
+                assert list(rows()) == (before if rollback else changed)
+            assert probe_count(after) == 1
+            assert len(parent_arms(after)[0]) == 2 + int(rollback == (method == "delete"))
+
+
+@PRESENT
+@pytest.mark.contract("KEYS.embedded-reference")
+def test_embedded_keeps_declared_types(parents):
+    def run():
+        inner = rows()
+        outer = Doc._base_manager.order_by("pk").values_list("pk", flat=True)
+        match = Exists(inner.filter(pk=OuterRef("pk")))
+        return (
+            list(outer.exclude(pk__in=inner)),
+            list(outer.filter(~match)),
+            list(outer.annotate(total=Count("pk", filter=match)).filter(total=0)),
+            list(outer.exclude(pk__in=inner[1:2])),
+            sorted(outer.order_by().difference(inner.order_by())),
+        )
+
+    with evaluator_scope():
+        with capture():
+            assert list(rows()) == [1, 3]
+        unobserved_insert(parents)
+        with capture(False):
+            control = run()
+        with capture() as (counts, _):
+            assert run() == control == ([4, 5],) * 3 + ([1, 3, 4, 5], [4, 5])
+        assert not counts.facts
+        assert counts.dispatched == {(DOC, "read", "embedded", OUTCOME): 6}
+        for arms in parent_arms(counts):
+            assert [a["label"] for a in arms] == ["kept:declared"] * 5
+
+
+@PRESENT
+@pytest.mark.contract("KEYS.embedded-reference")
+def test_snapshot_opened_after_an_observation(parents):
+    with evaluator_scope(), capture() as (counts, _):
+        assert list(rows()) == [1, 3]
+        unobserved_insert(parents)
+        for i in (1, 2):
+            with snapshot.read_snapshot():
+                assert snapshot.covers("default")
+                with snapshot.read_snapshot():
+                    assert list(rows()) == ([1, 2, 3] if snapshot.isolated("default") else [1, 3])
+                assert probe_count(counts) == 1 + i * int(snapshot.isolated("default"))
+                with capture() as (embedded, _):
+                    assert list(rows().scoped()) == [1, 2, 3]
+                assert not embedded.facts
+                assert [a["label"] for a in parent_arms(embedded)[0]] == ["kept:declared"] * 5
+                write_relationships(
+                    [RelationshipTuple(ObjectRef(FOLDER, str(70 + i)), "viewer", USER)]
+                )
+                assert not snapshot.covers("default")
+                with capture() as (broken, _):
+                    assert list(rows().scoped()) == [1, 2, 3]
+                assert not broken.facts and len(parent_arms(broken)[0]) == 5
+
+
+@PRESENT
+@pytest.mark.parametrize("reuse", [False, True])
+def test_one_probe_per_column_per_unit(parents, settings, reuse):
+    settings.REBAC_EVALUATOR_SCOPE_REUSE = reuse
+    evaluator = PermissionEvaluator()
+    for _ in range(2):
+        with evaluator_scope(evaluator):
+            with capture() as (candidate, sent):
+                assert held_on(Doc, ["1", "3"]) == {"1", "3"}
+                assert held_on(GenericEdge, ["1"], "read") == {"1"}
+            # The second candidate column contains every declared type.
+            # Both candidates use their own choices. Only the nested Doc
+            # column is observed, once, inside the second query.
+            assert len(sent) == 5 and probe_count(candidate) == 1
+            # A candidate names a Doc at the root. The same physical
+            # column below it must still admit the folder arm.
+            with capture() as (nested, sent):
+                assert held_on(Doc, ["3"], "nested") == {"3"}
+            assert not nested.facts and len(sent) == 2
+            assert len(parent_arms(nested)[0]) == 3
+            evaluator.invalidate()
+            with capture() as (counts, sent):
+                assert list(rows(action="narrow")) == [1]
+                assert list(rows(OTHER)) == [1]
+                assert list(rows()) == [1, 3]
+                with evaluator_scope(evaluator):
+                    assert list(rows(model=GenericEdge)) == [1, 3]
+                    assert list(rows(model=GenericEdge, action="alternate")) == [1, 3]
+            assert len(sent) == 8 and list(counts.facts.values()) == [1, 1, 1]
+            assert probe_count(counts) == 3
+            assert len(parent_arms(counts)[2]) == 2
+            with system_context(reason="unrelated field"):
+                Doc.objects.filter(pk=1).update(label="renamed")
+            with capture() as (warm, sent):
+                assert list(rows()) == [1, 3]
+            assert len(sent) == 1 and not warm.facts
+    with capture() as (outside, _):
+        assert list(rows()) == [1, 3]
+    assert not outside.facts
+    assert [a["label"] for a in parent_arms(outside)[0]] == ["kept:declared"] * 5
+
+
+@PRESENT
+@pytest.mark.contract("ROUTE.one-alias-per-statement", "KEYS.fallback")
+def test_present_types_kept_hit_still_checks_routes(parents):
+    class Router:
+        moved = False
+
+        def db_for_read(self, model, **hints):
+            return "elsewhere" if self.moved and model is Folder else "default"
+
+    router = Router()
+    with (
+        override_settings(DATABASE_ROUTERS=[router]),
+        evaluator_scope(),
+        capture() as (counts, sent),
+    ):
+        selection = (
+            Doc._base_manager.filter(
+                read.scope_expression(
+                    backend=backend(),
+                    model=Doc,
+                    action="read",
+                    actor=USER,
+                    using="default",
+                    origin="root",
+                )
+            )
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        assert list(selection.all()) == [1, 3]
+        with patch.object(read.CompileProgram, "reachable", side_effect=AssertionError("rewalked")):
+            assert list(selection.all()) == [1, 3]
+        assert counts.statements["hits"] == 1
+        router.moved = True
+        assert list(selection.all()) == [1, 3]
+    assert counts.dispatched == {
+        (DOC, "read", "root", OUTCOME): 2,
+        (DOC, "read", "root", "compiled:alias"): 1,
+    }
+    assert len(sent) == 4 and probe_count(counts) == 1
+
+
+@PRESENT
+@pytest.mark.contract("KEYS.fallback")
+def test_present_types_change_no_eligibility(parents, monkeypatch):
+    with evaluator_scope():
+        with capture() as (blocked, sent):
+            assert list(rows(action="blocked")) == [3]
+        assert not blocked.facts and len(sent) == 1
+        assert blocked.dispatched == {(DOC, "blocked", "root", "compiled:exclusion"): 1}
+        with monkeypatch.context() as limits:
+            limits.setattr(rowscope, "_SUBQUERIES", 0)
+            with capture() as (refused, sent):
+                assert list(rows()) == [1, 3]
+            assert not refused.facts and len(sent) == 1
+            assert refused.dispatched == {(DOC, "read", "root", "compiled:size"): 1}
+        monkeypatch.setattr(rowscope, "_SUBQUERIES", 6)
+        with capture() as (root, _):
+            assert list(rows()) == [1, 3]
+        assert root.dispatched == {(DOC, "read", "root", OUTCOME): 1}
+        with capture() as (embedded, sent):
+            assert list(rows().scoped()) == [1, 3]
+        assert not embedded.facts and len(sent) == 1
+        assert embedded.dispatched == {(DOC, "read", "embedded", "compiled:size"): 1}
+
+
+@PRESENT
+@pytest.mark.parametrize("action", ["constant_multi", "filtered_constant"])
+def test_present_types_stay_out_of_compiler_built_predicates(parents, action):
+    with evaluator_scope():
+        with capture():
+            assert list(rows()) == [1, 3]
+        unobserved_insert(parents)
+
+        # Both compiler-built forms ask about the fixed row with every
+        # declared target, even after the builder observed only two.
+        def emit(expression):
+            query = Doc._base_manager.filter(expression).order_by().values_list("pk", flat=True)
+            with capture() as (counts, sent):
+                assert sorted(query) == [1, 2, 3, 4, 5]
+            assert not counts.facts
+            return sent[-1]
+
+        expressions = [
+            read.scope_expression(
+                backend=backend(),
+                model=Doc,
+                action=action,
+                actor=USER,
+                using="default",
+                origin=origin,
+            )
+            for origin in ("root", "embedded")
+        ]
+        root, embedded = map(emit, expressions)
+        assert root == embedded and selects(root[0], ContentType) == 5
+        assert all(not expr.generic_types for expr in expressions)
+
+
+@PRESENT
+@pytest.mark.parametrize(
+    "options", [{"consistency": Consistency.FULLY_CONSISTENT}, {"at_zookie": Zookie("local", "1")}]
+)
+def test_explicit_consistency_reaches_no_scope(parents, settings, options):
+    settings.REBAC_CHECK_ROW_SCOPE = settings.REBAC_CONSTANT_ARM_REACH = True
+    with (
+        evaluator_scope(),
+        capture() as (counts, _),
+        patch.object(
+            read,
+            "_row_scope_yes",
+            side_effect=AssertionError("explicit consistency reached a scope"),
+        ),
+    ):
+        assert backend().has_access(
+            subject=USER, resource=ObjectRef(DOC, "1"), action="read", **options
+        )
+    assert not counts.facts and not counts.dispatched
+
+
+@PRESENT
+@pytest.mark.parametrize("indexed", [True, False])
+def test_present_types_probe_forms(parents, monkeypatch, indexed):
+    column = Doc._meta.get_field("content_type")
+    monkeypatch.setattr(column, "db_index", indexed)
+    declared = tuple((model._meta.app_label, model._meta.model_name) for model in PARENTS)
+    with capture() as (_, sent):
+        answers = [
+            read._parent_types("default", column, declared, indexed=form)
+            for form in (True, False, None)
+        ]
+    assert answers == [declared[:2]] * 3
+    assert len(sent) == 3 and sent[2] == sent[0 if indexed else 1]
+    assert "EXISTS" in sent[0][0] and "DISTINCT" in sent[1][0]
+    if not indexed:
+        for fields, selected in ((["label", "content_type"], 1), (["-content_type", "label"], 0)):
+            monkeypatch.setattr(Doc._meta, "indexes", [models.Index(fields=fields)])
+            with capture() as (_, actual):
+                assert read._parent_types("default", column, declared) == declared[:2]
+            assert actual == [sent[selected]]

@@ -16,6 +16,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   Generic pointers with integer primary keys check the content type and
   the target's own rows at each hop, including for all-row permissions.
   These scopes report `lowered:unanchored`.
+  In an evaluator scope, root and candidate reads can omit generic parent
+  types absent from the pointer column. Embedded reads retain declared
+  types. An owned write invalidates the observation. A type first stored
+  by another process can be missed until invalidation or scope exit.
   A filtered constant can also exclude rows by a local flag when the
   resource identity is unique and non-null and the target uses only built-ins.
   Keys scopes honour inherited selections and fixed-target reach answers,

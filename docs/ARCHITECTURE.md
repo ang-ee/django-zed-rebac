@@ -3687,6 +3687,35 @@ selects one live union arm under the equality guards above.
   pointer and type with the same filters for all its actions in one select.
   An intersection keeps its own arms. Literal type constraints and candidate
   type choices narrow the granting arms only at the original root reference.
+  At roots and in candidate reads inside an evaluator scope, a generic
+  arm can also be omitted when its **column** holds no row of that type.
+  A literal or candidate type choice at the original reference takes
+  precedence there. A traversal below that row can use the column fact
+  independently. Embedded scopes keep every declared type even in an
+  isolated snapshot. Compiler-built predicates, including fixed targets,
+  never receive column observations.
+
+  One lazy statement per database, concrete owning model, type field and
+  policy reads the natural keys of the declared types present, across all
+  permissions and readers. With a leading index it asks one existence
+  question per type in the same statement. Otherwise it reads distinct
+  natural keys. No database-local content-type id is retained. The lowered
+  template key includes the applied sets by column. The size limits charge
+  the surviving arms. The policy check still considers every declared arm.
+  The `present-types` fact counter records each probe.
+
+  The observation ends on evaluator invalidation or outermost scope exit.
+  An isolated read snapshot has its own identity. Opening another snapshot
+  cannot reuse the earlier proof. An owned insert, update or delete that
+  can change a type field discards its observation regardless of evaluator
+  reuse. Until the transaction ends reads keep the declared arms for that
+  column. A write outside these owners, including raw SQL, an unowned bulk
+  change or another process's commit, can first introduce a type between
+  probe and use. Until invalidation or unit end this can lose qualifying
+  rows before ordering and slicing, lower a count or omit a held id.
+  A slice can show the next row. Applications must keep unobserved writes
+  out of the probe-to-use interval in the same transaction.
+
   A direct actor comparison also checks type, canonical identity and existence.
   A direct constant compares the fixed
   object with that subject. A fixed arrow rechecks its target live,

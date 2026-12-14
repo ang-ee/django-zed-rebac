@@ -117,6 +117,20 @@ class ResolvedFieldBacking(_SourceFilters):
     def source_id_attr(self) -> str:
         return resource_id_attr(self.source_model)
 
+    @property
+    def type_column(self) -> models.Field[Any, Any]:
+        """The physical owner is the field's model, including through a proxy or child."""
+        assert self.generic is not None
+        column = self.source_model._meta.get_field(self.generic.ct_field)
+        assert isinstance(column, models.Field)
+        return column
+
+    @property
+    def target_key(self) -> tuple[str, str]:
+        target = self.target_model._meta
+        assert target.model_name is not None
+        return target.app_label, target.model_name
+
     def generic_q(self, using: str, *, exists: bool = True) -> Q:
         """The rows of a GenericForeignKey backing that name a row of the target model.
 

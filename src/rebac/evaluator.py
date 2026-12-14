@@ -130,6 +130,7 @@ class PermissionEvaluator:
         "_constant_reach",
         "_constant_witnesses",
         "_max_size",
+        "_present_types",
         "_profiles",
         "_schema_scope",
         "_visibility_decisions",
@@ -158,6 +159,11 @@ class PermissionEvaluator:
         # The stored relation keys an actor can hold, per backend, database and
         # actor, with the relationship generation it was read at (proposal 0019).
         self._profiles: dict[Hashable, tuple[int, _Profile | None]] = {}
+        # A column observation belongs to the unit, independently of its
+        # readers. Its generation and snapshot must still match at use.
+        self._present_types: dict[
+            Hashable, tuple[int, object | None, tuple[tuple[str, str], ...]]
+        ] = {}
         self._max_size = max_size
         self._schema_scope = SchemaScope()
 
@@ -227,6 +233,7 @@ class PermissionEvaluator:
         self._constant_witnesses.clear()
         self._constant_reach.clear()
         self._profiles.clear()
+        self._present_types.clear()
         self._visibility_decisions.clear()
         self._schema_scope.clear()
 
@@ -528,6 +535,7 @@ def evaluator_scope(
                 # The opt-in's decisions belong only to this scope lifetime.
                 evaluator.invalidate()
             else:
+                evaluator._present_types.clear()
                 evaluator._schema_scope.clear()
         try:
             _current_evaluator.reset(token)
