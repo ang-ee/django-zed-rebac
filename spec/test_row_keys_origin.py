@@ -163,9 +163,11 @@ def paired(run, *, write=False):
         digest = sha256(sql).hexdigest()
         if digest not in changed:
             assert sql == original
-        # Separate audit inserts bind their own event timestamps.
-        if digest in compiled:
-            assert ctes._same_params(params, values)
+            # A wholly compiled statement binds the compiled mode's values. A
+            # statement that also carries a lowered scope binds its own, and
+            # separate audit inserts bind their own event timestamps.
+            if digest in compiled:
+                assert ctes._same_params(params, values)
     assert actual == expected
     return actual, counts
 
