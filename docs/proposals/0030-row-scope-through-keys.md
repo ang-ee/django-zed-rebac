@@ -82,13 +82,21 @@ or looking up a kept statement. Neither constructs a trial fallback.
 For a type and action, read the **original effective reach**, opening aliases,
 including relations, subject sets and every declared arrow target. Evaluate
 this function once per policy, independently of the reader, profiles, pins
-and data. It neither builds with nor changes the fallback compiler. An empty
-table cannot erase a policy obstacle. For example, an unused generic parent
-arm that reaches a lineage backing still counts as `backing`.
+and data. It neither builds with nor changes the fallback compiler. The
+result is a plan. It lists each obstacle by code and policy key, with
+the cause of a backing refusal. Each delegation point names the rule
+containing the arrow, the relation, the target key and all the obstacles
+in the target's original reach. An empty table cannot erase any of them.
+
+The **lowered reach** excludes the occurrences inside delegated targets.
+If a second path reaches the same key outside those targets, its obstacles
+remain. An empty list of remaining obstacles permits lowering. Where a
+single reason is required, take the first of `exclusion`, `recursion`,
+`caveat`, `expiry`, `override`, `subject-shape`, `backing` that remains.
 
 | Reason | Obstacle in the reach |
 |---|---|
-| `exclusion` | A subtraction, including behind an alias, unless it excludes the row flag described below. An omission on the excluded side could admit. |
+| `exclusion` | A subtraction in the lowered reach, including behind an alias, unless it excludes the row flag described below. An omission on the excluded side could admit. |
 | `recursion` | A key in `program.recursive` or `program.alias_cycles`. The compiler owns convergence and depth. |
 | `caveat` | A relation permits a caveated subject. |
 | `expiry` | A relation is declared `with expiration`. |
@@ -119,17 +127,26 @@ makes an unsupported policy eligible.
 | `pinned-choice` | The builder cannot apply a pinned selection or reach answer exactly as the compiler does, including at any prefix of an anchor route. |
 | `anchor-routes` | In the selected anchored form, routes with the same first hop and end type disagree on the end actions after pinning, including empty against nonempty. |
 | `recursion` | A policy generation published after the `rebac.E034` check introduces a cycle in the selected anchor graph. |
-| `size` | The **expanded** form exceeds a limit on subselects, nesting levels or bind parameters. Count each inline expansion through a diamond and this render's actual candidate slots and binds. |
+| `size` | The expanded outer form or the complete physical scope exceeds a limit. Count each inline expansion through a diamond and this render's padded candidate slots and actual parameters. |
 
-Three private module constants in `rebac.rowscope` bound each expanded
-scope. The key builder returns `size` before emitting SQL if any count
-exceeds its inclusive limit.
+The structural budget charges one subselect and one level per reference
+to a delegated set. The physical budget includes the definitions behind
+every reference. Before emission measure the lowered part and the compiler's
+definitions in isolation, using the assembler's placement rules without
+constructing expanded text. Check both a template registered with its
+enclosing query and one rendered alone, including a second binding.
+An unbounded expansion or a count above an inclusive limit gives `size`.
+The following values stay in force pending measurement on the composed
+policy and a separate limits decision.
 
 | Count | Maximum | Basis |
 |---|---|---|
-| Subselects, including repeated inline copies | 24 | The existing row-scope bound. |
-| Nested subselect levels, with the outer query at zero | 8 | A conservative allowance for filters as SQLite adds expression depth across nested queries. |
-| Bind parameters, including candidate slots | 32,766 | SQLite's default. Use the connection's `features.max_query_params` if lower. Count the backend's actual filter parameters, including each copy of a JSON path. |
+| Structural subselects, including repeated inline copies | 24 | The existing correlated planning heuristic. |
+| Structural levels below the scoped row | 8 | The existing allowance for nested filters. |
+| Binds in the description and with definitions named | 32,766 | Use the connection's `features.max_query_params` if lower. Include padded slots and each copy of a JSON path. Charge each named definition once. |
+| Binds written in place on backends counting CTE copies | Same bind limit | Include every occurrence through the complete definition graph. |
+| Cursors written in place on those backends | 8,000 | The assembler's existing ceiling on FROM and JOIN items. |
+| Nesting after placement | Record only | A proxy for expression depth. Actual backend preparation is measured separately. |
 
 The enclosing query still faces the database's limits. The compiler also
 limits SQLite expansion to 8,000 cursors and 2,000,000 characters. See
@@ -143,19 +160,44 @@ error of that path. Count the reason even on a kept-statement hit.
 
 ### Delegation
 
-An obstacle keeps the whole permission compiled unless one arm can use the
-compiler's own target id set alongside lowered arms. That arm must be a
-**positive, unfiltered, untagged arrow outside every intersection**. Its
-target's sole obstacle must be `backing` for lineage or an attribute, or
-`recursion` in the target permission. A physical anchor cycle keeps the
-whole permission compiled. Use the operation's own `Compiler` with its path, pins
-and memos intact. Never copy or reset them. For example, a union can then
-delegate its lineage-backed folder arm and lower its other parent arm.
+Only a supported **field-backed arrow** may use the compiler's set of
+target model rows. Check the incoming relation's identity, links and
+existence independently. Apply its filters on the source side, in the
+same join as the target on a multi-valued path. Stored and fixed arrows
+retain their wire identities. A wire subject can have grants without a
+model row. The row-independent fixed-target helper may start its own
+traversal, but cannot supply a delegated row set.
 
-Any other backing obstacle or another reason anywhere in the target reach
-keeps the whole permission compiled. So do `exclusion`, `caveat`, `expiry`,
-`override`, `subject-shape`, `anchor-routes`, `size`, `pinned-choice`, `alias`
-and `origin` anywhere in the decision.
+Decide each occurrence along its entire path. Neither operand of an
+intersection, an excluded operand nor a tagged subtree allows a cut.
+The granting operand of a row-flag exclusion stays positive. Plan the
+target first, at any depth. If it can lower with its own cuts, keep
+those cuts. Otherwise delegate the target whole only when **all** its
+original obstacles are lineage or attribute backings, recursion or
+exclusion. Treat a recursive component as one boundary. Never look for
+cuts inside it. Unsupported keys, unresolved backings, caveats, expiry,
+overrides and unsupported subject shapes stay whole-permission refusals.
+Operation refusals still apply to the entire scope.
+
+Use the compiler's field-target traversal at its own row reference,
+at LOWER, with depth possible, under the actual visits from the root.
+Enter with the ordinary wildcard constraint, outside negation and
+convergence. Keep the exact root point reference and apply its literal
+or candidate choices before asking a target. Preserve the fold,
+inherited selections, pinned answers, actor identity, even-exclusion
+setting and reference profile. An inherited selection of the target
+itself retains only its live witness. The compiler owns internal bound
+flips and anti-joins. Neither refined kinds nor observations of present
+types enter its predicates or memo. Separate inline and named memo
+entries. Project the kept profile over the original reach, including
+delegated dependencies and broad relation names.
+
+Describe and size on a disposable compiler with that same configuration.
+Ask the serving compiler once per surviving target key at emission.
+Reuse the target's id set at each occurrence under the common live gate.
+A refused description leaves no definitions on the fallback compiler.
+An empty target drops its arm. Preserve the compiler's planning bound
+and the incoming form's existence check for an all-row target.
 
 ## The forms
 
@@ -182,6 +224,7 @@ actor as a parameter in its proper domain on each render.
 | Stored relation on the row | `identity__in` the matching relationship resource ids | Match resource type, relation, subject type, suffix, fixed id, caveat alternatives and liveness. Read only live, uncaveated rows naming the actor, a declared wildcard of its type or a qualifying set. A wildcard is a row, never an all-row proof. Preserve the compiler's profile exceptions for wildcards and undecidable sets. |
 | Stored subject set | Nest the same lookup on the set's relation under `subject_id__in` | Match the typed relation at each of up to two set hops, including a role holding a group. Each membership must still hold. |
 | Stored arrow | `identity__in` the live link rows' resource ids with the target condition on their subjects | Read both the link and target in the statement, including tuple-only targets. Never apply profile absence to the link. |
+| Delegated field target | Test membership in the compiler's target ids, with the source filters and link guards | One set per target key. Keep one type guard for generic alternatives. A set of existing rows needs no enclosing existence select. |
 | Enforced forward key | `fk_id__in` the target ids, directly the relationship lookup for a stored target relation | One target type, one enforced FK or one-to-one to its identity, integer keys and single-valued source filters. Keep the filters and reject null links. A stored target needs no target-table join. |
 | Column naming the actor | `Q(owner_id=actor)` with the source filters | Compare a plain subject of the declared type using its canonical native identity. A noncanonical id cannot match by coercion. |
 | Reverse, multi-hop or many-to-many path, or a filter crossing a to-many relation | `pk__in` the primary keys from `ResolvedFieldBacking.queryset`. Pass the target rows' ids as `target_ids` for an arrow, or the canonical native actor operand as `target_operand` for an exact comparison. | Require integer primary keys on both sides. Constrain each arm's filters and target in one join inside its own source query. Two arms may match different rows. An arrow reads the target's own rows even when its condition holds for every row. |
@@ -338,6 +381,13 @@ Count builds, kept-statement hits and evictions separately in
 without another build. `rebac.rowscope.explain` reports a **prediction**
 from the policy function for a fresh root, with an optional origin. It has
 no operation or pins and cannot report what ran.
+
+Include the plan's remaining obstacle codes on a compiled dispatch and
+label a delegated arm `kept:delegated`. Record expanded selects, distinct
+lookups, levels, binds, delegated definitions and references, the first
+limit exceeded, and binds, cursors, length and nesting for named and
+in-place forms. A refusal retains the completed counts. Measure compiled
+controls in the counting context only. Export no SQL or parameter values.
 
 ## Anchors
 
@@ -535,6 +585,11 @@ It never asks an end. A null anchor supplies no end grant and leaves these
 own rules intact. Each end is asked once per group by `T`, and a direct
 end is asked for **every** action that reaches it.
 
+An end's own subtraction stays inside its target predicate. Containment
+never looks through a subtraction. A delegated intermediate permission
+that still follows the parent cannot serve as `mid` whole. Isolate its
+own contribution exactly or fall back.
+
 Reduce an end lookup only on proof from that end's rules under the same
 pins. For example, `read` may reach `{read, comment, write, manage}` through
 same-type references. Ask for all four unless another requested action
@@ -595,7 +650,11 @@ Run the `SEM.*` SpiceDB contracts under this value on both layouts. Keep
 the compiled control with `REBAC_ROW_SCOPE = False`.
 
 Test every size limit at the maximum and one over, including repeated
-diamonds and the actual candidate slots. Test two and three nested set
+diamonds behind one delegated reference and the actual candidate slots.
+Compare delegated definitions to the reference compiler's under the
+same choices, including nested exclusions, revoke races, broad profiles,
+negated embeddings and shared targets. Check both identity domains, all
+positions that forbid delegation and the deepest eligible cuts. Test two and three nested set
 references. Revoke each link and nested witness in turn between preparation
 and execution. Exercise both the parent-type and exact-kind races, including
 public candidate misses followed by joined-row and field gates. Test

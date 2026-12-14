@@ -3646,10 +3646,28 @@ selects one live union arm under the equality guards above.
 - **`rebac.rowscope.explain(model, actor, action)`** says whether a permission is written as row conditions, with
   how many subqueries, and each obstacle by the relation it sits on.
   In `"keys"` mode it reports `prediction=True` for a fresh root or the
-  supplied `origin=`. It checks the policy for the requested action and
-  reports the current obstacle without preparing a read or consulting pins.
+  supplied `origin=`. It checks the policy for the requested action
+  without preparing a read or consulting pins.
   The [fallback decision](./proposals/0030-row-scope-through-keys.md#the-fallback-decision)
   examines the original reach, including unused arrow targets.
+  The policy plan lists `obstacles` with their codes and policy keys.
+  For `backing` it distinguishes `lineage`, `attribute`, an unsupported
+  `key` and an `unresolved` declaration. Each entry in `delegations`
+  identifies the rule containing a field arrow, its relation, its target
+  and the target's complete obstacle list. Source filters belong to the
+  incoming relation. A tag, either operand of an intersection and the
+  excluded side of a subtraction prohibit delegation along that path.
+  Stored and fixed arrows keep their wire identities.
+
+  Plan supported row targets deepest first, treating each recursive
+  component as a single boundary. An obstacle inside a planned target
+  still matters on a second path that reaches it outside that target.
+  `applies` and `blocked` describe the lowered reach. Until the emitter
+  supports these delegations, a scope requiring one still dispatches the
+  original compiled statement with its original first reason.
+  `count_scopes()` includes the remaining policy codes in each compiled
+  dispatch's `obstacles` field independently of that outcome.
+
   Before asking optional fixed-target or exact-kind questions, check the
   policy and the operation's known restrictions. Charge unanswered arms
   at their live cost. When the outer query is still unknown, allow for

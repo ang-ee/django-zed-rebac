@@ -102,7 +102,7 @@ def _selection_paths():
             model = model_for_resource_type(definition.resource_type)
             for permission in definition.permissions:
                 key = definition.resource_type, permission.name
-                if policy.row_reason(key):
+                if policy.row_plan(key).reason:
                     continue
                 answers = dict.fromkeys(policy.program.constant_questions(key), True)
                 if answers:

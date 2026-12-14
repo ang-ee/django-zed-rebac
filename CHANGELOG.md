@@ -38,7 +38,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   renders and paths that bypass scope rendering. It reports statement builds,
   hits and evictions, with totals in `PermissionEvaluator.stats()` while
   counting. In keys mode `rebac.rowscope.explain()` labels its prediction
-  for the requested origin.
+  for the requested origin. Its policy plan identifies each remaining
+  obstacle and each field arrow that could use a compiler-built target set.
+  Compiled dispatches report all remaining policy codes. Scopes requiring
+  a delegated set still use the compiled statement.
 
 ## [0.50.4] - 2026-12-11
 

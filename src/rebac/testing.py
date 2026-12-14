@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from django.db import connections, router
 
@@ -20,6 +20,9 @@ from .resources import model_resource_type, to_object_ref
 from .schema import parse_zed
 from .schema.ast import Schema
 from .types import CheckItem, ObjectRef
+
+if TYPE_CHECKING:
+    from .compile.read import _Policy
 
 
 def install_schema(
@@ -106,6 +109,7 @@ __all__ = ["assert_decisions", "count_scopes", "install_schema"]
 
 type _Observation = tuple[str, str, str, str]
 type _Arms = tuple[tuple[str, str], ...]
+type _Rendered = tuple[_Observation, _Arms, tuple[str, ...]]
 
 
 class _ScopeCounts:
@@ -115,8 +119,8 @@ class _ScopeCounts:
         self._using = using
         self._unit = unit
         self._active = True
-        self._pending: list[tuple[str, tuple[_Observation, _Arms]]] = []
-        self._events: list[tuple[str, _Observation, _Arms]] = []
+        self._pending: list[tuple[str, _Rendered]] = []
+        self._events: list[tuple[str, _Rendered]] = []
         self._dispatched: Counter[_Observation] = Counter()
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
@@ -147,8 +151,14 @@ class _ScopeCounts:
         digest = sha256(json.dumps((self._using, *identity)).encode()).hexdigest()
         self._facts[kind, digest] += 1
 
-    def _render(self, fragment: str, observation: _Observation, arms: _Arms = ()) -> None:
-        self._pending.append((fragment, (observation, arms)))
+    def _render(
+        self, fragment: str, observation: _Observation, arms: _Arms = (), *, policy: _Policy
+    ) -> None:
+        resource, action, _, outcome = observation
+        obstacles = (
+            policy.row_plan((resource, action)).codes if outcome.startswith("compiled:") else ()
+        )
+        self._pending.append((fragment, (observation, arms, obstacles)))
         self._rendered[observation] += 1
 
     def _dispatch(
@@ -160,7 +170,8 @@ class _ScopeCounts:
             remaining: dict[str, int] = {}
             claimed = []
             for index in reversed(range(len(self._pending))):
-                fragment, (key, arms) = self._pending[index]
+                fragment, record = self._pending[index]
+                key = record[0]
                 if fragment not in remaining:
                     remaining[fragment] = sql.count(fragment)
                 if remaining[fragment]:
@@ -170,10 +181,10 @@ class _ScopeCounts:
                     if not self._rendered[key]:
                         del self._rendered[key]
                     self._dispatched[key] += 1
-                    claimed.append((key, arms))
+                    claimed.append(record)
             if claimed:
                 digest = sha256(sql.encode()).hexdigest()
-                self._events.extend((digest, key, arms) for key, arms in reversed(claimed))
+                self._events.extend((digest, record) for record in reversed(claimed))
         return execute(sql, params, many, context)
 
     def json_lines(self) -> str:
@@ -189,12 +200,17 @@ class _ScopeCounts:
                         "origin": origin,
                         "outcome": outcome,
                         "arms": [{"kind": kind, "label": label} for kind, label in arms],
+                        **({"obstacles": obstacles} if outcome.startswith("compiled:") else {}),
                     },
                     sort_keys=True,
                     ensure_ascii=False,
                 )
                 + "\n"
-                for digest, (resource_type, action, origin, outcome), arms in self._events
+                for digest, (
+                    (resource_type, action, origin, outcome),
+                    arms,
+                    obstacles,
+                ) in self._events
             )
             + "".join(
                 json.dumps(

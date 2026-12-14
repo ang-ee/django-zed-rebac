@@ -1182,10 +1182,11 @@ def test_policy_does_not_use_the_fallback_compiler():
         before = {
             name: dict(value) for name, value in vars(compiler).items() if isinstance(value, dict)
         }
-        with patch.object(rowscope, "_policy_reason", wraps=rowscope._policy_reason) as reason:
-            assert op.policy.row_reason(READ) == "exclusion"
-            assert op.policy.row_reason(READ) == "exclusion"
-            reason.assert_called_once_with(op.policy.program, READ)
+        with patch.object(rowscope, "_policy_plan", wraps=rowscope._policy_plan) as decide:
+            plan = op.policy.row_plan(READ)
+            assert plan.codes == ("exclusion",)
+            assert op.policy.row_plan(READ) is plan
+            decide.assert_called_once_with(op.policy.program, READ)
         assert all(getattr(compiler, name) == value for name, value in before.items())
         assert not compiler._id_sets
 

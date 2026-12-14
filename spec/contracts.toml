@@ -6059,7 +6059,7 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [KEYS.structure]
-statement = "A lowered scope adds only the fence, one lookup per held arm, one condition per key arm and one live witness per constant arm, including required guards and delegated targets. Each reverse, multi-hop or many-to-many path arm binds its filters and its target in one join in a separate source subquery. Compare a canonical native actor exactly or select matching target rows, naming a repeated target set once. No repeated condition, removable arm, unexpected fallback or dispatch for a root proved empty. An anchored end is read once per nonempty group and never inside mid. Within a unit, repeating a fact read or a statement with identical text and binds requires a write, generation change or mandatory refresh. Timings do not gate acceptance."
+statement = "A lowered scope adds only the fence, one lookup per held arm, one condition per key arm and one live witness per constant arm, including required guards and delegated targets. Each reverse, multi-hop or many-to-many path arm binds its filters and its target in one join in a separate source subquery. Compare a canonical native actor exactly or select matching target rows, naming a repeated target set once. Each delegated reference counts one select and one level structurally. Count its complete definitions and repeated copies physically, with backend binds and padded slots. No repeated condition, removable arm, unexpected fallback or dispatch for a root proved empty. An anchored end is read once per nonempty group and never inside mid. Within a unit, repeating a fact read or a statement with identical text and binds requires a write, generation change or mandatory refresh. Timings do not gate acceptance."
 source = "docs/proposals/0030-row-scope-through-keys.md § How it is accepted"
 surfaces = ["queryset", "held", "check", "command"]
 oracle = "documented"
@@ -6077,13 +6077,21 @@ priority = "P1"
 notes = "Classify each render before template lookup. Count only fragments in dispatched statements, apart from unused renders and paths without a scope."
 
 [KEYS.fallback]
-statement = "An unsupported construct in the original effective reach, relations included, or an ineligible operation keeps the compiled statement and its errors unchanged. Count the fallback reason. Subtraction gives exclusion except for KEYS.row-flag. A third consecutive stored set hop gives subject-shape. Exceeding any expanded subselect, nesting or bind limit gives size before emitting the scope. Only an arm eligible for delegation under proposal 0030 may keep the compiler's target id set while its siblings are lowered."
+statement = "An obstacle remaining in the lowered reach or an ineligible operation keeps the compiled statement and its errors unchanged. Plan all original occurrences before reader choices. Report every remaining policy obstacle and the first reason in stable order. Subtraction gives exclusion except for KEYS.row-flag and occurrences inside KEYS.delegated-target. A third consecutive stored set hop gives subject-shape. Exceeding a structural or physical bound gives size before emission."
 source = "docs/proposals/0030-row-scope-through-keys.md § The fallback decision"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Decide policy and known operation obstacles before optional fixed-target reach or exact-kind probes. Charge unanswered kinds at their live cost before probing. A refusal sends only the ordinary compiled read. spec/test_row_keys_choices.py covers policy, route, origin and size refusals."
+
+[KEYS.delegated-target]
+statement = "Only a supported field arrow at the compiler's target model row can delegate. Keep source filters and link guards. Neither intersection operand, an excluded side, a tagged path nor a wire target qualifies. Cut deepest first, outside recursive components, only for targets whose original obstacles are lineage, attribute, recursion or exclusion. Apply reference point choices at their original occurrence. Once per surviving target at emission, ask the serving compiler under its actual visits, lower bound, depth state, pins, fold and reference profile. Keep exact kinds, present types, refined predicates and inline memo entries out of the set. Its live witnesses share the outer gate. Sizing leaves no definitions on the serving compiler."
+source = "docs/proposals/0030-row-scope-through-keys.md § Delegation"
+surfaces = ["queryset", "held", "check"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
 
 [KEYS.row-flag]
 statement = "On its declaring model's own row with a unique non-null resource identity, an untagged subtraction X - r->p may exclude a matching filtered constant to the same type. The arrow is untagged, the sole subject is plain, uncaveated and unexpiring, and p reaches only built-ins and nil through positive expressions. A false target leaves X unchanged. A true target excludes only a true filter. Preserve JSON null, SQL NULL, enclosing links and existence guards, including in negated embedded scopes. Count the actual backend binds of each expanded filter. An anonymous actor stays compiled with subject-shape."

@@ -67,6 +67,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from graphlib import TopologicalSorter
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -109,6 +110,7 @@ from .field_backing import (
     resolve_attribute_backing,
     resolve_const_backing,
     resolve_field_backing,
+    resolve_lineage_backing,
 )
 from .resources import model_for_resource_type, model_for_subject_type, model_resource_type
 from .schema.ast import (
@@ -134,6 +136,7 @@ if TYPE_CHECKING:
     from .compile.read import _Kept, _Operation, _Policy
 
 Key = tuple[str, str]
+type _Arrow = tuple[Key, str, Key]
 type Column = models.Field[Any, Any]
 type ParentTypes = tuple[tuple[str, str], ...]
 type Origin = Literal["root", "candidates", "embedded", "other"]
@@ -236,10 +239,11 @@ def explain(
 
         _, effective, reason = eligibility(origin)
         policy = _policy(local)
+        plan = _Plan()
         if not resource_type or (resource_type, action) not in policy.program.dependencies:
             reason = "no local policy for the action"
         elif not reason:
-            reason = policy.row_reason((resource_type, action)) or ""
+            plan = policy.row_plan((resource_type, action))
             if (
                 type(model_identity_fields(model, resource_id_attr(model))[1])
                 not in _NATIVE_INTEGER_FIELDS
@@ -248,9 +252,11 @@ def explain(
         return {
             "prediction": True,
             "origin": effective,
-            "applies": not reason,
+            "applies": not reason and not plan.obstacles,
             "subqueries": None,
-            "blocked": [reason] if reason else [],
+            "blocked": [reason] if reason else list(plan.codes),
+            "obstacles": [item.describe() for item in plan.obstacles],
+            "delegations": [item.describe() for item in plan.delegations],
         }
     if not isinstance(local, LocalBackend) or not resource_type:
         return {"applies": False, "subqueries": None, "blocked": ["no local policy for the model"]}
@@ -318,170 +324,281 @@ def _joined_path(field: ResolvedFieldBacking) -> bool:
     )
 
 
-def _policy_reason(program: CompileProgram, root: Key) -> str | None:
-    """An obstacle anywhere in the original dispatch graph, before reader choices.
+# First refusal at dispatch. The plan retains every cause, including
+# several obstacles on the same policy key.
+_REASONS = ("exclusion", "recursion", "caveat", "expiry", "override", "subject-shape", "backing")
 
-    Reach includes the relations an arrow reads as well as every declared
-    target. Only consecutive subject-set edges consume the two-hop allowance.
+
+@dataclass(frozen=True, order=True, slots=True)
+class _Obstacle:
+    code: str
+    key: Key
+    cause: str = ""
+
+    def describe(self) -> dict[str, str]:
+        result = {"code": self.code, "key": "#".join(self.key)}
+        if self.cause:
+            result["cause"] = self.cause
+        return result
+
+    @property
+    def delegable(self) -> bool:
+        return self.code in ("exclusion", "recursion") or self.cause in ("attribute", "lineage")
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class _Delegation:
+    key: Key
+    relation: str
+    target: Key
+    obstacles: tuple[_Obstacle, ...]
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "key": "#".join(self.key),
+            "relation": self.relation,
+            "target": "#".join(self.target),
+            "obstacles": [item.describe() for item in self.obstacles],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    obstacles: tuple[_Obstacle, ...] = ()
+    delegations: tuple[_Delegation, ...] = ()
+    # Until the emitter can honour a cut, dispatch still needs the first
+    # reason in the original reach. Compute it once with the policy.
+    reason: str | None = None
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(item.code for item in self.obstacles))
+
+
+def _row_flag(program: CompileProgram, key: Key, expr: PermBinOp, tags: set[int]) -> bool:
+    """The excluded flag must test this one row and depend only on actor shape."""
+    arrow = expr.right
+    if not isinstance(arrow, PermArrow) or id(expr) in tags or id(arrow) in tags:
+        return False
+    definition = program.schema.get_definition(key[0])
+    assert definition is not None
+    flag = member(definition, arrow.via)
+    if (
+        not isinstance(flag, Relation)
+        or not isinstance(flag.backing, ConstBinding)
+        or not flag.backing.filters
+        or flag.with_expiration
+        or flag.allowed_subjects != (AllowedSubject(key[0]),)
+    ):
+        return False
+    # A missing model already blocks this relation as unresolved. On a
+    # resolved model the anti-join excludes every occurrence of an identity
+    # if any row with that identity matches.
+    model = model_for_resource_type(key[0])
+    if model is not None:
+        identity, _ = model_identity_fields(model, resource_id_attr(model))
+        if not identity.unique or identity.null:
+            return False
+    for target in program.reachable((key[0], arrow.target)):
+        permission = member(definition, target[1])
+        if not isinstance(permission, Permission) or target in program.alias_cycles:
+            return False
+        pending = [permission.expression]
+        while pending:
+            part = pending.pop()
+            if id(part) in tags or isinstance(part, PermArrow):
+                return False
+            if isinstance(part, PermBinOp):
+                if part.op == "-":
+                    return False
+                pending.extend((part.left, part.right))
+    return True
+
+
+def _backing_cause(
+    definition: Definition, relation: Relation, *, actor_column: bool, fixed: bool
+) -> str:
+    backing = relation.backing
+    if isinstance(backing, LineageBinding):
+        return "lineage" if resolve_lineage_backing(definition, relation) else "unresolved"
+    if isinstance(backing, AttributeBinding):
+        if resolve_attribute_backing(definition, relation) is None:
+            return "unresolved"
+        return "" if fixed else "attribute"
+    if isinstance(backing, ConstBinding):
+        return "" if resolve_const_backing(definition, relation) else "unresolved"
+    if not isinstance(backing, FieldBinding) or not walking.backing_obstacle(
+        definition, relation, actor_column=actor_column
+    ):
+        return ""
+    arms = resolve_field_backing(definition, relation)
+    if not arms:
+        return "unresolved"
+    if all(arm.generic is not None for arm in arms):
+        # Resolution checks every declared arm against the pointer.
+        if walking._integer_identity(arms[0].source_model) is None or any(
+            walking._integer_identity(arm.target_model, arm.target_id_attr) is None for arm in arms
+        ):
+            return "key"
+    elif (
+        len(arms) != 1
+        or not _joined_path(arms[0])
+        or walking._integer_identity(arms[0].source_model) is None
+        or walking._integer_identity(
+            arms[0].target_model, arms[0].target_id_attr if actor_column else None
+        )
+        is None
+    ):
+        return "key"
+    return ""
+
+
+def _policy_plan(program: CompileProgram, root: Key) -> _Plan:
+    """Split the original graph only at eligible field arrows, then decide deepest first.
+
+    Each piece starts on a model row. The walk inside it distinguishes a
+    reference reached in different positions, including the same permission
+    reached inside and outside an intersection. No reader choices enter.
     """
     reach = program.reachable(root)
-    obstacles: set[str] = set()
-    if not reach.isdisjoint(program.recursive) or not reach.isdisjoint(program.alias_cycles):
-        obstacles.add("recursion")
+    vias = {via for key in reach for via in program.via_dependencies.get(key, ())}
     tagged = program.tagged
     tags = tagged.arms.keys() | tagged.sites.keys() if tagged else set()
-    vias = {via for key in reach for via in program.via_dependencies.get(key, ())}
-    # The same key can be reached on a model row, on a tuple's wire id,
-    # behind a fixed arrow, or as the built-in-only target of a row flag.
-    todo = [(root, "row")]
-    seen: set[tuple[Key, str]] = set()
-    while todo:
-        key, position = todo.pop()
-        if (key, position) in seen:
+    recursive = program.recursive | program.alias_cycles
+    pieces: dict[Key, tuple[set[_Obstacle], set[_Arrow]]] = {}
+    order: TopologicalSorter[Key] = TopologicalSorter()
+    starts = [root]
+    while starts:
+        start = starts.pop()
+        if start in pieces:
             continue
-        seen.add((key, position))
-        definition = program.schema.get_definition(key[0])
-        if definition is None:
-            continue
-        found = member(definition, key[1])
-        if position == "flag" and (
-            not isinstance(found, Permission) or key in program.alias_cycles
-        ):
-            return "exclusion"
-        if found is None:
-            continue
-        if isinstance(found, Relation):
-            if isinstance(found.backing, FieldBinding):
-                actor_column = key not in vias
-                if walking.backing_obstacle(definition, found, actor_column=actor_column):
-                    arms = resolve_field_backing(definition, found)
-                    if arms and all(arm.generic is not None for arm in arms):
-                        # Resolution is atomic and establishes that the pointer
-                        # holds the canonical target's primary key for every arm.
-                        if walking._integer_identity(arms[0].source_model) is None or any(
-                            walking._integer_identity(arm.target_model, arm.target_id_attr) is None
-                            for arm in arms
-                        ):
-                            obstacles.add("backing")
-                    elif (
-                        len(arms) != 1
-                        or not _joined_path(arms[0])
-                        or walking._integer_identity(arms[0].source_model) is None
-                        or walking._integer_identity(
-                            arms[0].target_model, arms[0].target_id_attr if actor_column else None
-                        )
-                        is None
-                    ):
-                        obstacles.add("backing")
-            elif isinstance(found.backing, ConstBinding):
-                if resolve_const_backing(definition, found) is None:
-                    obstacles.add("backing")
-            elif isinstance(found.backing, AttributeBinding):
-                if position != "fixed" or resolve_attribute_backing(definition, found) is None:
-                    obstacles.add("backing")
-            elif found.backing is not None:
-                obstacles.add("backing")
-            if found.with_expiration:
-                obstacles.add("expiry")
-            for allowed in found.allowed_subjects:
-                if allowed.with_caveat:
-                    obstacles.add("caveat")
-                if isinstance(found.backing, (FieldBinding, ConstBinding)) and (
-                    allowed.wildcard or allowed.id or allowed.relation
-                ):
-                    obstacles.add("subject-shape")
-                if not allowed.relation:
-                    continue
-                todo.append(
-                    ((allowed.type, allowed.relation), "fixed" if position == "fixed" else "wire")
+        obstacles: set[_Obstacle] = set()
+        arrows: set[_Arrow] = set()
+        todo = [(start, "row", True)]
+        seen: set[tuple[Key, str, bool]] = set()
+        while todo:
+            key, position, positive = todo.pop()
+            if key in recursive:
+                # Inspect the entire component for obstacles, never for cuts.
+                obstacles.add(_Obstacle("recursion", key))
+                positive = False
+            if (key, position, positive) in seen:
+                continue
+            seen.add((key, position, positive))
+            definition = program.schema.get_definition(key[0])
+            if definition is None:
+                continue
+            found = member(definition, key[1])
+            if isinstance(found, Relation):
+                cause = _backing_cause(
+                    definition, found, actor_column=key not in vias, fixed=position == "fixed"
                 )
-                target = program.schema.get_definition(allowed.type)
-                nested = member(target, allowed.relation) if target else None
-                if (
-                    allowed.id
-                    or allowed.wildcard
-                    or not isinstance(nested, Relation)
-                    or nested.backing is not None
-                ):
-                    obstacles.add("subject-shape")
-                # A set of sets may have a direct member, but no third set.
-                if any(
-                    program.dependencies.get(child.target)
-                    for child in program.dependencies.get((allowed.type, allowed.relation), ())
-                ):
-                    obstacles.add("subject-shape")
-            continue
-        pending = [(found.expression, False)]
-        while pending:
-            expr, inside_subtraction = pending.pop()
-            if id(expr) in tags:
-                if position == "flag":
-                    return "exclusion"
-                obstacles.add("override")
-            if isinstance(expr, PermBinOp):
-                if expr.op != "-":
-                    pending.extend(
-                        ((expr.left, inside_subtraction), (expr.right, inside_subtraction))
-                    )
-                    continue
-                arrow = expr.right
-                if (
-                    position != "row"
-                    or inside_subtraction
-                    or id(expr) in tags
-                    or not isinstance(arrow, PermArrow)
-                    or id(arrow) in tags
-                ):
-                    return "exclusion"
-                flag = member(definition, arrow.via)
-                if (
-                    not isinstance(flag, Relation)
-                    or not isinstance(flag.backing, ConstBinding)
-                    or not flag.backing.filters
-                    or flag.with_expiration
-                    or flag.allowed_subjects != (AllowedSubject(key[0]),)
-                ):
-                    return "exclusion"
-                # The compiled anti-join excludes *every* occurrence of
-                # an identity if any row with that identity matches.
-                model = model_for_resource_type(key[0])
-                if model is None:
-                    obstacles.add("backing")
-                else:
-                    identity, _ = model_identity_fields(model, resource_id_attr(model))
-                    if not identity.unique or identity.null:
-                        return "exclusion"
-                pending.append((expr.left, True))
-                todo.append(((key[0], arrow.via), position))
-                todo.append(((key[0], arrow.target), "flag"))
-            elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
-                todo.append(((key[0], expr.name), position))
-            elif isinstance(expr, PermArrow):
-                if position == "flag":
-                    return "exclusion"
-                via = member(definition, expr.via)
-                if isinstance(via, Relation):
-                    todo.append(((key[0], expr.via), position))
-                    if position == "fixed" or isinstance(via.backing, ConstBinding):
-                        child_position = "fixed"
+                if cause:
+                    obstacles.add(_Obstacle("backing", key, cause))
+                if found.with_expiration:
+                    obstacles.add(_Obstacle("expiry", key))
+                for allowed in found.allowed_subjects:
+                    if allowed.with_caveat:
+                        obstacles.add(_Obstacle("caveat", key))
+                    if isinstance(found.backing, (FieldBinding, ConstBinding)) and (
+                        allowed.wildcard or allowed.id or allowed.relation
+                    ):
+                        obstacles.add(_Obstacle("subject-shape", key))
+                    if not allowed.relation:
+                        continue
+                    child = allowed.type, allowed.relation
+                    todo.append((child, "fixed" if position == "fixed" else "wire", positive))
+                    owner = program.schema.get_definition(allowed.type)
+                    nested = member(owner, allowed.relation) if owner else None
+                    if (
+                        allowed.id
+                        or allowed.wildcard
+                        or not isinstance(nested, Relation)
+                        or nested.backing is not None
+                        # A third consecutive subject-set edge is unsupported.
+                        or any(
+                            program.dependencies.get(dep.target)
+                            for dep in program.dependencies.get(child, ())
+                        )
+                    ):
+                        obstacles.add(_Obstacle("subject-shape", key))
+                continue
+            if found is None:
+                continue
+            pending = [(found.expression, positive, False)]
+            while pending:
+                expr, eligible, inside_subtraction = pending.pop()
+                if id(expr) in tags:
+                    obstacles.add(_Obstacle("override", key))
+                    eligible = False
+                if isinstance(expr, PermBinOp):
+                    if expr.op == "-":
+                        if (
+                            position != "row"
+                            or inside_subtraction
+                            or not _row_flag(program, key, expr, tags)
+                        ):
+                            obstacles.add(_Obstacle("exclusion", key))
+                            eligible = False
+                        pending.append((expr.left, eligible, True))
+                        pending.append((expr.right, False, True))
                     else:
-                        child_position = "row" if isinstance(via.backing, FieldBinding) else "wire"
+                        for part in (expr.left, expr.right):
+                            pending.append((part, eligible and expr.op == "+", inside_subtraction))
+                elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
+                    todo.append(((key[0], expr.name), position, eligible))
+                elif isinstance(expr, PermArrow):
+                    via = member(definition, expr.via)
+                    if not isinstance(via, Relation):
+                        continue
+                    relation = key[0], expr.via
+                    # Inspect the relation on the source side even if its
+                    # target can later be cut. Its own obstacles stay here.
+                    todo.append((relation, position, eligible))
+                    fixed = position == "fixed" or isinstance(via.backing, ConstBinding)
+                    field = isinstance(via.backing, FieldBinding)
                     for subject in via.allowed_subjects:
+                        target = subject.type, expr.target
                         if subject.id or subject.wildcard or subject.relation:
-                            obstacles.add("subject-shape")
-                        todo.append(((subject.type, expr.target), child_position))
-    # Stable precedence, including for cycles that would also exceed the set limit.
-    for reason in (
-        "recursion",
-        "caveat",
-        "expiry",
-        "override",
-        "subject-shape",
-        "backing",
-    ):
-        if reason in obstacles:
-            return reason
-    return None
+                            obstacles.add(_Obstacle("subject-shape", relation))
+                        if field and eligible and not fixed:
+                            arrows.add((key, expr.via, target))
+                        else:
+                            child_position = "fixed" if fixed else "row" if field else "wire"
+                            todo.append((target, child_position, eligible and not fixed))
+        pieces[start] = obstacles, arrows
+        targets = [target for _, _, target in sorted(arrows)]
+        order.add(start, *targets)
+        starts.extend(targets)
+
+    plans: dict[Key, _Plan] = {}
+    for start in order.static_order():
+        obstacles, arrows = pieces[start]
+        blocked = {o.key for o in obstacles}
+        cuts: set[_Delegation] = set()
+        for key, relation_name, target in sorted(arrows):
+            child_plan = plans[target]
+            if (
+                (key[0], relation_name) not in blocked
+                and child_plan.obstacles
+                and all(o.delegable for o in child_plan.obstacles)
+            ):
+                all_causes = set(child_plan.obstacles)
+                for cut in child_plan.delegations:
+                    all_causes.update(cut.obstacles)
+                cuts.add(_Delegation(key, relation_name, target, _ordered(all_causes)))
+            else:
+                obstacles.update(child_plan.obstacles)
+                cuts.update(child_plan.delegations)
+        codes = {o.code for o in obstacles}
+        codes.update(o.code for cut in cuts for o in cut.obstacles)
+        reason = next((code for code in _REASONS if code in codes), None)
+        plans[start] = _Plan(_ordered(obstacles), tuple(sorted(cuts)), reason)
+    return plans[root]
+
+
+def _ordered(obstacles: set[_Obstacle]) -> tuple[_Obstacle, ...]:
+    return tuple(sorted(obstacles, key=lambda o: (_REASONS.index(o.code), o.key, o.cause)))
 
 
 def _operation_reach(
@@ -495,7 +612,7 @@ def _operation_reach(
     contextual: bool = False,
 ) -> tuple[str, frozenset[Key]]:
     """Checks shared by preparation and render that need no reader facts."""
-    obstacle = policy.row_reason(key)
+    obstacle = policy.row_plan(key).reason
     if using != alias or walking._relationships().objects.db != alias:
         return "alias", frozenset()
     if actor.optional_relation or not actor.subject_id or is_anonymous_actor(actor):

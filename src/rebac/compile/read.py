@@ -247,7 +247,7 @@ class _Policy:
         default_factory=list
     )
     # Only structure, for the lifetime of this policy. Never reader choices.
-    row_reasons: dict[Key, str | None] = field(default_factory=dict)
+    row_plans: dict[Key, rowscope._Plan] = field(default_factory=dict)
     # Reach, subjects to route and generic columns. The routes themselves are live.
     row_reach: dict[Key, tuple[frozenset[Key], tuple[str, ...], frozenset[rowscope.Column]]] = (
         field(default_factory=dict)
@@ -255,12 +255,12 @@ class _Policy:
     # All declared targets of a column, including other permissions. No data.
     parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = field(default_factory=dict)
 
-    def row_reason(self, key: Key) -> str | None:
+    def row_plan(self, key: Key) -> rowscope._Plan:
         if key not in self.program.dependencies:
-            return None
-        if key not in self.row_reasons:
-            self.row_reasons[key] = rowscope._policy_reason(self.program, key)
-        return self.row_reasons[key]
+            return rowscope._Plan()
+        if key not in self.row_plans:
+            self.row_plans[key] = rowscope._policy_plan(self.program, key)
+        return self.row_plans[key]
 
     @property
     def schema(self) -> Schema:
@@ -1659,7 +1659,7 @@ def _row_scope_yes(
     if keys:
         # The ordinary point check already checks the own witness. Only
         # inherited choices and reach answers can justify an extra attempt.
-        if in_model_write(using) or policy.row_reason(key):
+        if in_model_write(using) or policy.row_plan(key).reason:
             return None
         if not policy.program.inherited_targets(key) and not (
             app_settings.REBAC_CONSTANT_ARM_REACH
@@ -2579,7 +2579,7 @@ class _Scope(Expression):
                 if lowered is not None
                 else f"compiled:{reason}"
             )
-            counts._render(fragment, (*key, origin, outcome), lowered or ())
+            counts._render(fragment, (*key, origin, outcome), lowered or (), policy=self.policy)
         return fragment, params
 
 
@@ -2632,7 +2632,7 @@ def scope_expression(
     if mode == "keys":
         # The ordinary compiler still owns its profile and first witness
         # batch. Decide eligibility before either can influence the policy.
-        if reason or policy.row_reason(key):
+        if reason or policy.row_plan(key).reason:
             reach = False
         elif reach:
             reason, _ = rowscope._operation_reach(
@@ -2758,7 +2758,11 @@ class _CorrelatedScope(Expression):
         )
         if isinstance(compiled, bool):
             if counts := _counting(connection.alias):
-                counts._render("(1 = 0)", (*self.key, origin, f"compiled:{reason}"))
+                counts._render(
+                    "(1 = 0)",
+                    (*self.key, origin, f"compiled:{reason}"),
+                    policy=self.operation.policy,
+                )
             return "(1 = 0)", ()
         values = self.operation.bound(compiled.params)
         definitions, body = compiled._bind(tuple(values))
@@ -2774,7 +2778,9 @@ class _CorrelatedScope(Expression):
             fragment = f"({lhs} IN {sql})"
             params = (*lhs_params, *params)
         if counts := _counting(connection.alias):
-            counts._render(fragment, (*self.key, origin, f"compiled:{reason}"))
+            counts._render(
+                fragment, (*self.key, origin, f"compiled:{reason}"), policy=self.operation.policy
+            )
         return fragment, params
 
 
