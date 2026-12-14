@@ -212,6 +212,10 @@ read into Python.
 shape and identity rules once. Both emitters use that definition on the
 active relationship layout. Emit a single use inline. For repeated uses,
 name the condition once through the compiler's existing id-set emitter.
+This includes a subject set reached both inside a live fixed check and
+through a row, and an identical target already named inside a delegated
+set. Sharing requires the same bound operands. A choice or a filter on
+the incoming link stays at that link.
 The factoring itself leaves compiled statements unchanged.
 `_Walk.stored_shapes` returns id strings and cannot serve as this definition.
 
@@ -685,7 +689,10 @@ delegated target belong to those conditions. Assert one end lookup per
 nonempty group and none inside `mid`, no repeated condition, no removable
 arm, no unexpected fallback and no dispatch for a root proved empty.
 A direct share plus an enforced key to a stored relation needs just the
-fence and two relationship lookups. In the acceptance workload, count
+fence and two relationship lookups. On both layouts, compare each lowered
+benchmark statement with its compiled control at the installed limits.
+Neither the number of bound parameters nor the UTF-8 byte count may grow.
+Include roots, embedded uses and every candidate width. In the acceptance workload, count
 repeated reads of a fact or identical statements with identical binds
 within one unit. Require zero repeats unless a write, a generation change
 or a freshness rule requires another read. Statement size and timings are

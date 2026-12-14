@@ -2204,19 +2204,26 @@ def _scope_statement(
             # memberships stay uncorrelated and may be hashed once per statement.
             predicate = Q(Coalesce(predicate, False, output_field=models.BooleanField()))
         selected = rows.filter(Q(Exists(gate)) & predicate).order_by().values(identity)
-        if carrying_aliases is not None:
+        # Key paths can refer to the same source many times. Give that
+        # table one short local name, also inside the candidate probe.
+        key_paths = lowered is not None and (
+            lowered._columns or lowered._paths.keys() - lowered._direct.keys()
+        )
+        if carrying_aliases is not None or key_paths:
             local = set(selected.query.alias_map)
-            names = local | carrying_aliases
+            names = local | (carrying_aliases or set())
             # change_aliases removes and appends each renamed FROM item. A
             # candidate predicate can add joins, so rename its entire FROM
             # sequence in Django's order to keep the base table before them.
             renamed = (
                 list(selected.query.alias_map)
-                if candidate_ref is not None
-                else sorted(local & carrying_aliases)
+                if candidate_ref is not None or key_paths
+                else sorted(local & (carrying_aliases or set()))
             )
             aliases: dict[str | None, str] = {
-                alias: safe_name(f"rebac_projected_resource_{index}", names)
+                alias: safe_name(
+                    f"_k{index}" if key_paths else f"rebac_projected_resource_{index}", names
+                )
                 for index, alias in enumerate(renamed)
             }
             selected.query.change_aliases(aliases)

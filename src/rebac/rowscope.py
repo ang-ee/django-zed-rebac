@@ -78,6 +78,7 @@ from django.db.models import Exists, F, OuterRef, Q, Value
 from django.db.models.functions import Cast, Coalesce
 from django.db.models.lookups import In, IsNull, Lookup
 from django.db.models.sql import Query
+from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.where import WhereNode
 
 from . import walk as walking
@@ -971,6 +972,19 @@ class _Keys:
             for ref, (_, asked, projection) in self._paths.items()
             if len(asked) == 1 and ref not in self._direct
         }
+        # Several incoming columns can ask the same compound question.
+        # Keep its conjunction together on the target row. Naming each leaf
+        # separately would still repeat the fixed check at every reference.
+        for field, asked, remote in self._columns.values():
+            row = At(asked[0], F(field.target_id_attr), remote.key, True)
+            body = self._terms.get((asked, row, None, False))
+            if body is not None and asked not in joined:
+                projection = (
+                    field.target_model._base_manager.using(compiler.using)
+                    .order_by()
+                    .values(field.target_id_attr)
+                )
+                joined[asked] = body, projection
         self._mixed = False
         for column, (field, asked, remote) in self._columns.items():
             if asked not in joined:
@@ -1007,11 +1021,24 @@ class _Keys:
         """Only the live recheck is independent of the incoming link."""
         if is_true(predicate) or is_false(predicate) or predicate is _BOUND:
             return predicate
+        inherited = question if len(question) == 2 else None
+        if len(question) == 2:
+            # Different inherited permissions can select the same single
+            # fixed arrow. Its live predicate is independent of both links.
+            arms = self.compiler.constant_arms(question)
+            if len(arms) == 1 and isinstance(arrow := arms[0], PermArrow):
+                definition = self.compiler.schema.get_definition(question[0])
+                assert definition is not None
+                relation = member(definition, arrow.via)
+                assert isinstance(relation, Relation)
+                fixed = resolve_const_backing(definition, relation)
+                assert fixed is not None and not fixed.filters
+                question = (fixed.target_resource_type, arrow.target, fixed.target_id)
         if question not in self._witnesses:
             ref = self._witnesses[question] = F(f"_rebac_lookup_{len(self._lookups)}")
             self._lookups[ref] = predicate
             self._labels[ref] = (
-                ((f"{question[0]}#{question[1]}", "kept:witness"),) if len(question) == 2 else ()
+                ((f"{inherited[0]}#{inherited[1]}", "kept:witness"),) if inherited else ()
             )
         return Q(self._witnesses[question])
 
@@ -1053,12 +1080,33 @@ class _Keys:
     ) -> tuple[Q, bool]:
         key = (remote.resource_type, target)
         sizing = self._sizing
-        if (
-            sizing is None
-            or key in self.compiler.witnessed
-            or (source, field.relation.name, key) not in sizing.cuts
-        ):
+        if sizing is None or key in self.compiler.witnessed:
             return self._holds(key, remote), False
+        if (source, field.relation.name, key) not in sizing.cuts:
+            child = self._holds(key, remote)
+            # A surviving cut can already own this very target deeper
+            # inside its traversal. Require the ordinary row memo at the
+            # actual visits, with no refined fact in the lowered reach.
+            reference = sizing.compiler
+            if (
+                reference is None
+                or not self._targets
+                or remote.row
+                or is_false(child)
+                or is_true(child)
+                or child is _BOUND
+                or self._present
+                or not self.compiler.program.reachable(key).isdisjoint(self.questions)
+            ):
+                return child, False
+            row = At(key[0], F(field.target_id_attr), remote.key, True)
+            memo = reference._memo_key(key, row, Bound.LOWER, self._visits, True)
+            if (
+                memo not in reference._memo
+                or reference._path(key, self._visits)
+                or reference.witnessed.intersection(reference.program.inherited_targets(key))
+            ):
+                return child, False
         asked = sizing.describe(key, field, self._visits)
         projection = sizing.projections[key]
         if isinstance(projection, Q):
@@ -1168,6 +1216,13 @@ class _Keys:
                     condition = Q(**{f"{column}__isnull": False})
                 elif not delegated:
                     forward = field, (remote.resource_type, target), remote
+                    if any(asked == forward[1] for _, asked, _ in self._columns.values()) and any(
+                        isinstance(part, Q) for part in condition.children
+                    ):
+                        self._holds(
+                            forward[1],
+                            At(remote.resource_type, F(field.target_id_attr), scalar, True),
+                        )
                 if filters:
                     condition = _and(Q(**filters), condition)
         else:
@@ -1434,16 +1489,54 @@ class _Keys:
             for arm in self._labels[child]
         }
         pointers: dict[tuple[Any, ...], list[F]] = {}
+        columns: dict[tuple[Any, ...], list[F]] = {}
         for child in tuple(children):
             if not isinstance(child, F):
                 continue
             if len(self._labels[child]) == 1 and self._labels[child][0] in grouped:
                 del children[child]
+            elif child in self._columns and not self._joins.get(child):
+                field, asked, remote = self._columns[child]
+                # Distinct fixed choices may resolve to the very same live
+                # check. Otherwise keep separate questions separate. Splitting
+                # a compound target here can bury a formerly shared subquery.
+                choice = (
+                    self._terms[asked, remote, None, False]
+                    if asked in self.compiler.witnessed
+                    else asked
+                )
+                columns.setdefault(
+                    (self._sources.get(child), field.source_model, remote, choice), []
+                ).append(child)
             elif child in self._generic_guards and child in self._paths:
                 field, _, _ = self._paths[child]
                 filters = tuple((k, type(v), v) for k, v in sorted(field.filters.items()))
                 pointer = field.generic, field.allowed.type, filters
                 pointers.setdefault(pointer, []).append(child)
+
+        for refs in columns.values():
+            if len(refs) < 2:
+                continue
+            # The same column asks the same question with different
+            # incoming filters. Keep it once, under their disjunction.
+            first = refs[0]
+            field, asked, remote = self._columns[first]
+            target = self._terms[asked, remote, None, False]
+            merged = F(f"_rebac_lookup_{len(self._lookups)}")
+            guarded = all(self._columns[ref][0].filters for ref in refs)
+            if guarded:
+                guards = _or(*(Q(**self._columns[ref][0].filters) for ref in refs))
+                target = guards & target
+                self._filter_cost[merged] = sum(self._filter_cost.get(ref, 0) for ref in refs)
+            self._lookups[merged] = target
+            self._labels[merged] = tuple(arm for ref in refs for arm in self._labels[ref])
+            if first in self._sources:
+                self._sources[merged] = self._sources[first]
+            elif guarded:
+                self._local_rows[merged] = field.source_model
+            for ref in refs:
+                del children[ref]
+            children[merged] = None
 
         for refs in pointers.values():
             if len(refs) < 2:
@@ -1676,7 +1769,9 @@ class _Keys:
                             # Convert the shared wire projection at the native boundary.
                             selects += 1
                             level += 1
-                    if self._delegated and self._uses[node] == 1:
+                    if self._uses[node] == 1 and (
+                        self._delegated or (self._witnesses and shape.at.key is None)
+                    ):
                         # The lookup can reuse a definition of a delegated set.
                         # Allow a reference as well as its full body.
                         wrappers += 1
@@ -1693,7 +1788,7 @@ class _Keys:
             elif isinstance(node, Query):
                 # A fixed check shared with a target can refer to its
                 # named projections instead of repeating their bodies.
-                if self._delegated:
+                if self._delegated or self._witnesses:
                     wrappers += 1
                 selects += 1
                 level += 1
@@ -1759,14 +1854,39 @@ class _Keys:
                 assert isinstance(answer, models.QuerySet)
                 delegated[key] = answer
             emitted[marker] = Q(**{f"{column}__in": delegated[key]})
-        if delegated:
-            for question, ref in self._witnesses.items():
-                if len(question) == 3 and ref in self._uses:
-                    shared = self.compiler._existing_constant(
-                        question, repeated=ref in self._named_witnesses
-                    )
-                    if shared is not None:
-                        emitted[ref] = shared
+        # Fixed checks are described inline for sizing. When one reaches a
+        # wire set also used by a surviving arm, let the reference compiler
+        # name its nested sets now. Only _ids can establish an actual match
+        # (including profile pruning and every bound operand).
+        wire_keys = (
+            {
+                key
+                for (key, at, target, _), part in self._terms.items()
+                if at.key is None
+                and target is None
+                and any(isinstance(child, F) and child in self._uses for child in part.children)
+            }
+            if self._witnesses
+            else set()
+        )
+        for question, ref in self._witnesses.items():
+            if len(question) != 3 or ref not in self._uses:
+                continue
+            repeated = ref in self._named_witnesses
+            if delegated:
+                shared = self.compiler._existing_constant(question, repeated=repeated)
+                if shared is not None:
+                    emitted[ref] = shared
+                    continue
+            if wire_keys and not wire_keys.isdisjoint(
+                self.compiler.program.reachable(question[:2])
+            ):
+                check = self.compiler.constant_target(question)
+                if repeated:
+                    self._named_witnesses[ref] = self.compiler._fixed_rows(check)
+                else:
+                    emitted[ref] = check
+        joined: dict[F, Any] = {}
         targets: dict[tuple[Key, ...], models.QuerySet[Any]] = {}
         named: dict[F, models.QuerySet[Any]] = {}
         references = self._uses.copy()
@@ -1776,7 +1896,14 @@ class _Keys:
             if ref not in self._uses or ref in emitted:
                 continue
             if ref in self._named_witnesses:
-                emitted[ref] = Q(Exists(self.compiler._ids(self._named_witnesses[ref])))
+                fixed_ids = self.compiler._ids(self._named_witnesses[ref])
+                # A named fixed check has at most one row, projecting
+                # either the non-null singleton key or EXISTS's literal.
+                # Refer to that projection instead of binding it again.
+                if self._columns:
+                    emitted[ref] = Q(IsNull(models.Subquery(fixed_ids), False))
+                else:
+                    emitted[ref] = Q(Exists(fixed_ids))
                 continue
             lookup = self._lookups[ref]
             owner = self._shared.get(ref, ref)
@@ -1815,20 +1942,46 @@ class _Keys:
                                 **{f"{field.target_values_path()}__in": targets[asked]}
                             )
                         elif _joined_path(field):
+                            # A chain of parent links can resolve entirely
+                            # to the source column. Django already trimmed
+                            # every join while sizing this exact path.
+                            if (
+                                self._sources[ref][0].row
+                                and field.single_valued
+                                and not self._joins[ref]
+                            ):
+                                emitted[ref] = Q(**field.filters) & Q(
+                                    **field.target_in_filter(targets[asked])
+                                )
+                                continue
                             ids = (
                                 field.queryset(using=using, target_ids=targets[asked])
                                 .order_by()
                                 .values(field.source_id_attr)
                             )
                         else:
-                            emitted[ref] = self.compiler._inline_match(
-                                self._sources[ref][0], targets[asked]
-                            )
+                            emitted[ref] = Q(In(self._sources[ref][0].ref, targets[asked]))
                             continue
                     else:
                         ids = projection
                 if ref in self._sources:
                     at, model = self._sources[ref]
+                    if ref in self._columns and uses == 1:
+                        field, question_key, remote = self._columns[ref]
+                        # The incoming FK already carries the parent key.
+                        # A fixed check only needs that column's null guard,
+                        # even when another branch names the same check.
+                        if (
+                            question_key in self.compiler.witnessed
+                            and not field.filters
+                            and field.field is model._meta.pk
+                            and field.source_id_attr == "pk"
+                            and at.key is remote.key
+                        ):
+                            replacements = emitted.copy()
+                            replacements[remote.ref] = at.ref
+                            emitted[ref] = cast(Q, lookup.replace_expressions(replacements))
+                            continue
                     if ids is None:
                         ids = (
                             model._base_manager.using(using)
@@ -1841,20 +1994,13 @@ class _Keys:
                     elif delegated and ref in self._paths and not self._paths[ref][1]:
                         # A joined actor lookup can also occur inside a target.
                         ids = self.compiler._ids(ids, existing_only=True)
-                    # A path starts on non-null primary keys. A positive
-                    # field hop to a delegated arm can also use the compiler's
-                    # ordinary column IN projection: a NULL link cannot select
-                    # a row. A wire conversion still needs its own guard.
-                    direct = (at.row and ref in self._paths) or (
-                        at.key is not None
-                        and self._delegated
-                        and any(
-                            isinstance(part, F) and part in self._delegated
-                            for part in lookup.children
-                        )
-                    )
+                    # A positive native link is tested in WHERE. NULL can
+                    # never select the source. A wire reference still needs
+                    # the codec's guarded conversion.
                     condition = (
-                        Q(In(at.ref, ids)) if direct else self.compiler._inline_match(at, ids)
+                        Q(In(at.ref, ids))
+                        if at.key is not None
+                        else self.compiler._inline_match(at, ids)
                     )
                 elif ref in self._local_rows and uses > 1:
                     # The predicate belongs to this physical row, even when
@@ -1871,7 +2017,34 @@ class _Keys:
                 continue
             assert lookup.last is not None
             if emitted:
-                lookup = replace(lookup, last=cast(Q, lookup.last.replace_expressions(emitted)))
+                last = lookup.last
+                replacements = emitted
+                if joined:
+                    for part in last.flatten():
+                        if not isinstance(part, F) or part not in joined:
+                            continue
+                        # One of the two consumers can join the shared set
+                        # inside the tuple projection. Keep direct subjects
+                        # on a miss. Multiplicity cannot escape the outer IN.
+                        cte = joined[part]
+                        column = cte.col.resource_id
+                        rows = cte.join(lookup.rows, subject_id=column, _join_type=LOUTER)
+                        lookup = replace(lookup, rows=rows)
+                        replacements = {**replacements, part: Q(IsNull(column, False))}
+                lookup = replace(lookup, last=cast(Q, last.replace_expressions(replacements)))
+            if wire_keys and lookup.at.key is None and uses == 1:
+                rows, _ = self.compiler._tuple_identity_rows(lookup.at, lookup.rows, lookup.last)
+                ids = self.compiler._ids(rows, existing_only=True)
+                if ids is not rows:
+                    joined[ref] = next(
+                        cte
+                        for cte in self.compiler._id_set_names.values()
+                        if cte.name == ids.query.base_table
+                    )
+                    emitted[ref] = self.compiler._membership(
+                        lookup.at.ref, ids, materialized=False, converted=False
+                    )
+                    continue
             if owner in self._wire_sets:
                 # Keep one wire lookup for every incoming domain. Only
                 # native consumers need the compiler's guarded conversion.

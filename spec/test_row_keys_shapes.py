@@ -19,12 +19,12 @@ from django.test import override_settings
 pytestmark = pytest.mark.contract("KEYS.equal-rows")
 
 
-def _capture(project, layout):
+def _capture(project, layout, *partition):
     """Replay the tiny benchmark or retained plan shapes in a fresh SQLite process."""
     import django
 
     os.environ["DJANGO_SETTINGS_MODULE"] = (
-        "tests.settings_bench" if project in ("bench", "choices") else "tests.settings"
+        "tests.settings_bench" if project in ("bench", "choices", "census") else "tests.settings"
     )
     os.environ["REBAC_BENCH_STORAGE"] = layout
     os.environ.pop("REBAC_TEST_POSTGRES_URL", None)
@@ -68,6 +68,8 @@ def _capture(project, layout):
     ):
         if project == "bench":
             results["w4"] = _benchmark(record)
+        elif project == "census":
+            return _census(*map(int, partition))
         elif project == "parent-links":
             _parent_links()
         elif project == "choices":
@@ -268,6 +270,105 @@ def _delegated_sizes(actor):
                     ]
                     assert len(kept.sql.encode()) <= len(control.sql.encode()), key
                     assert len(kept.params) <= len(control.params), key
+
+
+def _census(shard, total):
+    """Pair every eligible small-benchmark read at the installed limits."""
+    from django.conf import settings
+    from django.core.exceptions import EmptyResultSet
+
+    from rebac import backend, rowscope, testing
+    from rebac.compile import read
+    from rebac.resources import model_for_resource_type, stores_rows
+    from tests.bench import data
+    from tests.benchapp import models as standins
+
+    testing.install_schema(standins.POLICY)
+    policy = read._policy(backend())
+    bench = data.load(settings.REBAC_BENCH_POLICY, "small")
+    data.build(bench)
+    eligible = []
+    for definition in policy.schema.definitions:
+        model = model_for_resource_type(definition.resource_type)
+        if model is None or not model._meta.managed or not stores_rows(model):
+            continue
+        for permission in definition.permissions:
+            key = definition.resource_type, permission.name
+            with patch.object(rowscope, "_row_flag", return_value=False):
+                without_flag = rowscope._policy_plan(policy.program, key)
+            if not policy.row_plan(key).reason or not without_flag.reason:
+                eligible.append((model, permission.name))
+    actions = {}
+    for model, action in eligible[shard::total]:
+        actions.setdefault(model, []).append(action)
+
+    # Execute SQLite. Compile the same prepared choices with PostgreSQL's
+    # placement rules, keeping all data-dependent probes on the fixture.
+    sqlite = connections["default"]
+    with compiler_for("postgresql"):
+        postgres = connections["default"]
+    measure = testing._size_read
+
+    def native(call):
+        def probe(*args, **kwargs):
+            with patch.object(connections._connections, "default", sqlite):
+                return call(*args, **kwargs)
+
+        return probe
+
+    def pair(alias, build):
+        def prepare():
+            nonlocal query
+            query = build()
+            return query
+
+        query = None
+        report, answer = measure(alias, prepare)
+        assert "error" not in report and query is not None, report
+        with (
+            patch.object(connections._connections, "default", postgres),
+            testing.count_scopes() as observed,
+        ):
+            try:
+                sql, params = query.query.clone().get_compiler(using=alias).as_sql()
+            except EmptyResultSet:
+                report["postgresql"] = dict(outcome="empty", sql_bytes=0, binds=0)
+            else:
+                _, (obs, _, _, size) = observed._pending[-1]
+                report["postgresql"] = dict(
+                    outcome=obs[-1], sql_bytes=len(sql.encode()), binds=len(params), size=size
+                )
+        return report, answer
+
+    records = []
+    with (
+        patch.object(testing, "_size_read", pair),
+        patch.object(read, "_parent_types", native(read._parent_types)),
+        patch.object(read, "_profile_probes", native(read._profile_probes)),
+        patch.object(read, "_read_profile", native(read._read_profile)),
+    ):
+        for names, profiles in (
+            (("heavy", "light", "outsider", "admin"), True),
+            (("heavy",), False),
+        ):
+            with override_settings(REBAC_ACTOR_PROFILES=profiles):
+                for record in testing.scope_sizes(
+                    actions, map(bench.actor, names), actions=actions
+                ):
+                    assert record["equal"] and not record["issues"], record
+                    record.pop("candidate")  # Identical to current without lifting limits.
+                    record["reader"] = names[record["reader"]] if profiles else "unprofiled"
+                    for side in ("control", "current"):
+                        native_read = record[side]
+                        for form in (native_read, native_read["postgresql"]):
+                            size = form.pop("size", None)
+                            if size:
+                                form["placed"] = size["placed"]
+                    records.append(record)
+    # Five readers, two row-flag states, two mechanisms, two pruning
+    # states, and root, embedded and three candidate widths.
+    assert len(records) == len(eligible[shard::total]) * 200 > 0
+    return records
 
 
 def _benchmark(record):
@@ -757,6 +858,8 @@ if __name__ == "__main__":
 # L3 skips the three empty keys roots in changes (heavy, light, outsider).
 # L10 lowers the three keys project selections in tasks (heavy, light,
 # outsider), delegating source_proposal->read_track. The task reads still compile.
+# W1 shares the live fixed checks and shortens positive key references.
+# Only the two bench keys digests change.
 _PARENT = {
     "plans": {
         "denormalized": {
@@ -801,14 +904,14 @@ _PARENT = {
             "False": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
             "True": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
             "always": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
-            "keys": [227, "530c0497ca20c814b019e864460e4f5cb6f48f4c0c3b03f0bada14c25f3a8d0b"],
+            "keys": [227, "6a36365120d7ee9e26be581fd604b1abd1e7b69d87b8bff52274f1aebadc46d7"],
             "named": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
         },
         "registry": {
             "False": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
             "True": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
             "always": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
-            "keys": [227, "19c527f09330dd472c6d4640271b491129ea46362920d800c5fffd82a09b92cc"],
+            "keys": [227, "f5767b85da2e7d026887aa794959b323908702fffccec81fac80092c45d4e63b"],
             "named": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
         },
     },
@@ -862,6 +965,39 @@ def test_parent_statements(settings, project, tmp_path):
         )
     expected = _PARENT[project][layout]
     assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.size-record")
+@pytest.mark.parametrize("shard", range(16))
+def test_lowered_benchmark_sizes(settings, shard, tmp_path):
+    # Each SQLite keys job covers its own layout and both SQL compilers.
+    if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
+        pytest.skip("the SQLite keys cells run both renderers")
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "spec.test_row_keys_shapes",
+            "census",
+            settings.SPEC_LAYOUT,
+            str(shard),
+            "16",
+        ],
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    (tmp_path / "sizes.json").write_bytes(output)
+    overruns = []
+    for row in json.loads(output):
+        for vendor in ("sqlite", "postgresql"):
+            control, current = row["control"], row["current"]
+            if vendor == "postgresql":
+                control, current = control[vendor], current[vendor]
+            if current["outcome"].startswith("lowered") and (
+                current["binds"] > control["binds"] or current["sql_bytes"] > control["sql_bytes"]
+            ):
+                overruns.append((vendor, row))
+    assert len(overruns) == 0, overruns[:1]
 
 
 @pytest.mark.contract("KEYS.structure", "KEYS.origin", "IDENT.id-attr-scalar", "SEM.field-forward")
