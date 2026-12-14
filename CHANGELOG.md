@@ -13,6 +13,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   columns and fixed targets. Source filters and live witnesses still apply.
   Reverse, multi-hop and many-to-many paths bind the filters and target
   of each arm to the same related row in a separate subquery.
+  Generic pointers with integer primary keys check the content type and
+  the target's own rows at each hop, including for all-row permissions.
+  These scopes report `lowered:unanchored`.
   A filtered constant can also exclude rows by a local flag when the
   resource identity is unique and non-null and the target uses only built-ins.
   Keys scopes honour inherited selections and fixed-target reach answers,
@@ -25,6 +28,7 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   have one definition. A root proved empty, including by the fallback,
   lets Django return the terminal's empty value without a data query.
   Unsupported reads keep the compiled statement and report the reason.
+  Refused scopes skip speculative reach and exact-kind queries.
   The default and existing correlated modes are unchanged.
 - `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused
   renders and paths that bypass scope rendering. It reports statement builds,

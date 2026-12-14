@@ -6083,7 +6083,7 @@ surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered."
+notes = "Decide policy and known operation obstacles before optional fixed-target reach or exact-kind probes. Charge unanswered kinds at their live cost before probing. A refusal sends only the ordinary compiled read. spec/test_row_keys_choices.py covers policy, route, origin and size refusals."
 
 [KEYS.row-flag]
 statement = "On its declaring model's own row with a unique non-null resource identity, an untagged subtraction X - r->p may exclude a matching filtered constant to the same type. The arrow is untagged, the sole subject is plain, uncaveated and unexpiring, and p reaches only built-ins and nil through positive expressions. A false target leaves X unchanged. A true target excludes only a true filter. Preserve JSON null, SQL NULL, enclosing links and existence guards, including in negated embedded scopes. Count the actual backend binds of each expanded filter. An anonymous actor stays compiled with subject-shape."
@@ -6100,7 +6100,7 @@ surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered."
+notes = "spec/test_row_keys_generic.py covers the unanchored form. Use one natural-key type guard and one select of existing target rows per pointer, declared target and source filter within a positive union. Preserve reference type choices at the exact granting root only. A surviving generic arm at any hop reports lowered:unanchored. Anchors remain proposed."
 
 [KEYS.grants-in-statement]
 statement = "A statement admits a row only on facts it reads itself. A nested ALL conjoins the selected arm's live witness with all its guards. A reader fact cannot replace it with TRUE. Under READ COMMITTED a grant or membership revoked and committed before the statement starts admits nothing in it, even if the scope was prepared before revocation."

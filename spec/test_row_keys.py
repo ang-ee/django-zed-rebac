@@ -1106,10 +1106,9 @@ def test_other_key_and_backing_shapes(monkeypatch):
 @pytest.mark.parametrize(
     ("model", "target", "path"),
     [
-        (Doc, "spec/folder", '{"path":"generic_parent","generic":true}'),
         (CodedFolder, "spec/codedfolder", "parent"),
     ],
-    ids=["generic", "non-identity"],
+    ids=["non-identity"],
 )
 def test_unsupported_key_paths(model, target, path):
     source = model._meta.rebac_resource_type
@@ -1291,6 +1290,15 @@ def wide(n):
     )
 
 
+def generic_deep(n):
+    return policy(
+        "relation link: spec/doc // rebac:field=generic_parent\n"
+        "permission read = link->step1\n"
+        + "".join(f"permission step{i} = link->step{i + 1}\n" for i in range(1, n))
+        + f"permission step{n} = authenticated"
+    )
+
+
 def deep(n):
     # n - 1 distinct stored arrows followed by one direct grant.
     return policy(
@@ -1304,14 +1312,15 @@ def deep(n):
 
 
 @pytest.mark.contract("KEYS.fallback", "KEYS.structure")
-@pytest.mark.parametrize(("policy_factory", "maximum"), [(wide, 24), (deep, 8)])
+@pytest.mark.parametrize(("policy_factory", "maximum"), [(wide, 24), (deep, 8), (generic_deep, 8)])
 def test_expanded_limits(policy_factory, maximum):
     with security_world(policy_factory(maximum)):
         with capture(False):
             expected = list(rows())
         with capture() as (counts, _):
             assert list(rows()) == expected
-        assert counts.dispatched == {(*READ, "root", "lowered"): 1}
+        outcome = "lowered:unanchored" if policy_factory is generic_deep else "lowered"
+        assert counts.dispatched == {(*READ, "root", outcome): 1}
     with (
         security_world(policy_factory(maximum + 1)),
         patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")),
@@ -1370,8 +1379,9 @@ def test_actual_binds_including_padded_slots(monkeypatch):
         (PATHS, "two_keys"),
         (PATHS, "wire_then_key"),
         (PATHS, "filtered_fixed"),
+        (generic_deep(2), "read"),
     ],
-    ids=["direct", "union", "two-keys", "wire-then-key", "fixed"],
+    ids=["direct", "union", "two-keys", "wire-then-key", "fixed", "generic"],
 )
 def test_bind_ceiling(monkeypatch, zed, action):
     with security_world(zed):

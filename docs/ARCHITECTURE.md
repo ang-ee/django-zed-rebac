@@ -3649,8 +3649,16 @@ selects one live union arm under the equality guards above.
   supplied `origin=`. It checks the policy for the requested action and
   reports the current obstacle without preparing a read or consulting pins.
   The [fallback decision](./proposals/0030-row-scope-through-keys.md#the-fallback-decision)
-  examines the original reach, including unused arrow targets. Generic
-  keys, lineage and a row's own attribute remain compiled. So do
+  examines the original reach, including unused arrow targets.
+  Before asking optional fixed-target or exact-kind questions, check the
+  policy and the operation's known restrictions. Charge unanswered arms
+  at their live cost. When the outer query is still unknown, allow for
+  the maximum candidate slots before spending a reach query. A refusal
+  adds no probes to the ordinary compiled read, which still prepares its
+  profile and its own and inherited witnesses.
+  A point check skips the optional row attempt when the scope is ineligible.
+  Answers already obtained for eligible reads can make a later scope fit.
+  Lineage and a row's own attribute remain compiled. So do
   unenforced and non-identity single forward keys.
   The render also checks the database, actor,
   context, pinned choices and expanded size before template lookup. The
@@ -3671,6 +3679,15 @@ selects one live union arm under the equality guards above.
   filters and the target together, leaving the selecting query unchanged.
   The target is the exact native actor operand or the ids of matching
   target rows. Repeated target sets are named once.
+  A generic pointer requires integer primary keys on the source and every
+  declared target. On the statement's database each arm checks its source
+  filters and the content type by natural key, then looks up the object id
+  among the target's own rows. This checks existence once at every hop,
+  even for a permission held on all rows. A positive union asks the same
+  pointer and type with the same filters for all its actions in one select.
+  An intersection keeps its own arms. Literal type constraints and candidate
+  type choices narrow the granting arms only at the original root reference.
+  A direct actor comparison also checks type, canonical identity and existence.
   A direct constant compares the fixed
   object with that subject. A fixed arrow rechecks its target live,
   including an audience derived from a subject attribute. A nested
@@ -3768,8 +3785,10 @@ observes one connection. The read-only mappings `counts.dispatched`,
 fragment in a dispatched statement claims one pending render. A discarded
 branch or compile-only render stays unclaimed. A positive own witness
 reports `witness`. Other scopes report `compiled:origin` for `other`,
-`compiled:mode` outside keys mode, and `lowered` or `compiled:<reason>` in
-keys mode. Structural delivery, correlated row conditions, a point
+`compiled:mode` outside keys mode, and `lowered`, `lowered:unanchored` or
+`compiled:<reason>` in keys mode. A surviving generic pointer at any
+level of a lowered condition gives `lowered:unanchored` on builds and
+kept hits alike. Structural delivery, correlated row conditions, a point
 witness, a bounded walk, an evaluator hit and a point decision are counted
 at their respective sites in `no_scope`. A root that raises `EmptyResultSet`
 counts there as `empty`. Subject lookup uses point decisions.

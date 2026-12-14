@@ -671,7 +671,7 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
             statements = []
 
             def capture(execute, sql, params, many, context):
-                statements.append((sql, tuple(params or ())))
+                statements.append((sql, len(params or ())))
                 return execute(sql, params, many, context)
 
             with connection.execute_wrapper(capture):
@@ -686,16 +686,16 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
             # undeclared type, on the compiled path. The optional bounded walk
             # can prove the candidates without that statement. Oracle answers
             # remain unconditional, as in the other bounded shape tests above.
-            decisions = [sql for sql, _ in statements if GenericEdge._meta.db_table in sql]
-            compiled = settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}
-            if compiled:
+            decisions = [s for s in statements if GenericEdge._meta.db_table in s[0]]
+            uses_scope = settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}
+            if uses_scope:
                 assert len(decisions) == 2
                 for kind, model in targets.items():
-                    assert (model._meta.db_table in decisions[-1]) == (kind in kept)
+                    assert (model._meta.db_table in decisions[-1][0]) == (kind in kept)
             if presence == "full":
-                # The public ordinary scope, in the same Boolean projection as
-                # a bounded read, is the pre-pruning statement. Compare raw SQL,
-                # without importing the compiler or normalizing its text.
+                # The public projection stays compiled. With every type present
+                # the compiled candidate has the same text. A lowered candidate
+                # must retain every type and fit within the projection's size.
                 predicate = backend().permission_expression(
                     model=GenericEdge,
                     subject=actor,
@@ -718,8 +718,14 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
                 statements.clear()
                 with connection.execute_wrapper(capture):
                     assert {str(pk) for pk, allowed in ordinary if allowed} == wanted
-                if compiled:
-                    assert statements[-1][0] == decisions[-1]
+                if settings.SPEC_MECHANISMS in {"keys", "keys-reach"}:
+                    candidate, candidate_binds = decisions[-1]
+                    projection, projection_binds = statements[-1]
+                    assert all(model._meta.db_table in projection for model in targets.values())
+                    assert len(candidate.encode()) <= len(projection.encode())
+                    assert candidate_binds <= projection_binds
+                elif uses_scope:
+                    assert statements[-1][0] == decisions[-1][0]
             selected = ids(GenericEdge._base_manager.filter(restriction))
             predicate = backend().queryset_filter(
                 model=GenericEdge, subject=actor, action="read", using="default"

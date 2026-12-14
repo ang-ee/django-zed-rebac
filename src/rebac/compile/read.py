@@ -138,6 +138,7 @@ class _Kept:
     definitions: tuple[ctes.Definition, ...] = ()
     arms: int = 0
     row_labels: tuple[tuple[str, str], ...] = ()
+    unanchored: bool = False
     row_size: tuple[int, int, int] = (0, 0, 0)
     refused_at: tuple[int, int, int] | None = None
 
@@ -654,6 +655,7 @@ class _Operation:
                     definitions=definitions,
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
                     row_labels=lowered.arms if lowered is not None else (),
+                    unanchored=lowered is not None and lowered.unanchored,
                     row_size=lowered.size if lowered is not None else (0, 0, 0),
                     refused_at=refused_at,
                 )
@@ -1060,6 +1062,7 @@ def _constant_witnesses(
     inherited: bool = False,
     reach: Key | None = None,
     even_exclusion_facts: bool = False,
+    keys_scope: tuple[type[models.Model], rowscope.Origin] | None = None,
 ) -> tuple[tuple[bool | None, ...], dict[tuple[str, str, str], bool | None]]:
     """One Boolean per key, from its arms' witnesses: the uncached ones decided in one SELECT.
 
@@ -1221,11 +1224,44 @@ def _constant_witnesses(
             )
         question_positions[question] = index
 
+    def can_probe(known: list[bool | None]) -> bool:
+        # Apply already chosen witnesses before charging each unanswered
+        # arm in full. Never probe for kinds just to decide a reach probe.
+        assert keys_scope is not None and reach is not None
+        model, origin = keys_scope
+        pinned = {
+            question: answer
+            for question, index in question_positions.items()
+            if (answer := known[index]) is not None
+        }
+        # The enclosing query can still name candidates. Reserve room for
+        # their slots here. The actual render charges only the slots used.
+        reason, _ = rowscope._preflight(
+            operation,
+            model,
+            reach,
+            _model_at(model),
+            alias=operation.using,
+            origin=origin,
+            slots=_CANDIDATE_LIMIT,
+            candidate_probe=connections[operation.using].vendor == "postgresql",
+            probe=False,
+            reference=lambda: operation.compiler(
+                verdicts,
+                fold=reach if witnesses[0] is False else None,
+                witnessed=frozenset(decided),
+                answers=pinned,
+                even_exclusion_facts=even_exclusion_facts,
+            ),
+        )
+        return not reason
+
     answers = evaluator._constant_witness_batch(
         operation.backend,
         statements,
         decide,
         reach=retention,
+        can_probe=can_probe if keys_scope is not None else None,
     )
     for question, index in question_positions.items():
         reach_answers[question] = answers[index]
@@ -1534,8 +1570,39 @@ def _row_scope_yes(
     codec = identity_codec(model, identity)
     if not codec.is_canonical(resource.resource_id, using=using):
         return None
-    operation = _Operation.begin(backend, actor, using)
     key = resource.resource_type, action
+    policy = _policy(backend)
+    keys = rowscope.mode() == "keys"
+    if keys:
+        # The ordinary point check already checks the own witness. Only
+        # inherited choices and reach answers can justify an extra attempt.
+        if in_model_write(using) or policy.row_reason(key):
+            return None
+        if not policy.program.inherited_targets(key) and not (
+            app_settings.REBAC_CONSTANT_ARM_REACH
+            and policy.program.constant_questions(
+                key, even_exclusion_facts=app_settings.REBAC_EVEN_EXCLUSION_FACTS
+            )
+        ):
+            return None
+    operation = _Operation.begin(backend, actor, using, policy=policy)
+    if keys:
+        # This whole attempt, including its inherited batch, is optional.
+        # A refused attempt goes straight to the ordinary point statement.
+        reason, _ = rowscope._preflight(
+            operation,
+            model,
+            key,
+            _model_at(model),
+            alias=using,
+            origin="candidates",
+            slots=1,
+            candidate_probe=connections[using].vendor == "postgresql",
+            probe=False,
+            reference=lambda: operation.compiler(operation.verdicts(key)),
+        )
+        if reason:
+            return None
     if _constant_witness(operation, key, recheck=True):
         if counts := _counting(using):
             counts._no_scope[*key, "other", "witness"] += 1
@@ -2416,6 +2483,8 @@ class _Scope(Expression):
             outcome = (
                 "witness"
                 if self.witness
+                else "lowered:unanchored"
+                if isinstance(compiled, _Kept) and compiled.unanchored
                 else "lowered"
                 if lowered is not None
                 else f"compiled:{reason}"
@@ -2466,7 +2535,23 @@ def scope_expression(
     if resource_type is None:
         return Value(False, output_field=models.BooleanField())
     key = (resource_type, action)
-    operation = _Operation.begin(backend, actor, using, policy=_policy(backend))
+    policy = _policy(backend)
+    reach = current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
+    keys_scope = None
+    mode, effective, reason = rowscope.eligibility(origin, writing=in_model_write(using))
+    if mode == "keys":
+        # The ordinary compiler still owns its profile and first witness
+        # batch. Decide eligibility before either can influence the policy.
+        if reason or policy.row_reason(key):
+            reach = False
+        elif reach:
+            reason, _ = rowscope._operation_reach(
+                policy, key, _model_at(model), actor, using, using
+            )
+            reach = not reason
+            if reach:
+                keys_scope = model, effective
+    operation = _Operation.begin(backend, actor, using, policy=policy)
     even_exclusion_facts = app_settings.REBAC_EVEN_EXCLUSION_FACTS
     targets: tuple[Key, ...] = ()
     if current_evaluator() is not None and operation.context is None:
@@ -2485,9 +2570,8 @@ def scope_expression(
         (key, *targets),
         inherited=True,
         even_exclusion_facts=even_exclusion_facts,
-        reach=key
-        if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
-        else None,
+        reach=key if reach else None,
+        keys_scope=keys_scope,
     )
     inherited = tuple(
         target for target, decision in zip(targets, decisions, strict=True) if decision is True
@@ -2787,7 +2871,9 @@ def _accessible_branches(
                 fresh=self.fresh,
                 even_exclusion_facts=even_exclusion_facts,
                 reach=key
-                if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
+                if current_evaluator() is not None
+                and app_settings.REBAC_CONSTANT_ARM_REACH
+                and rowscope.mode() != "keys"  # accessible() prepares an "other" scope.
                 else None,
             )
             condition = Q(

@@ -13,7 +13,8 @@ import pytest
 from django.apps import apps
 from django.db import connection, transaction
 from django.db.migrations.state import ProjectState
-from django.db.models import Count, Exists, OuterRef, Q, Sum
+from django.db.models import Count, Exists, F, OuterRef, Q, Sum
+from django.test import override_settings
 
 from rebac import (
     Consistency,
@@ -27,7 +28,7 @@ from rebac import (
 )
 from rebac.compile import read
 from rebac.models import active_relationship_model
-from spec.app.models import Doc
+from spec.app.models import Doc, Folder
 from spec.row_keys import DOC, IDS, OTHER, USER, capture, compare, rows, sweep
 from spec.row_keys import compiled_candidates as compiled_candidates
 from spec.scenarios.data import Row
@@ -61,9 +62,11 @@ definition spec/doc {
     relation linked: spec/folder
     relation alternate: spec/folder
     relation permit: auth/user:*
+    relation banned: auth/user
     permission read = folder->read
     permission filtered = marked->read
     permission selected = (folder->read & permit)
+    permission blocked = (selected - banned)
     permission aliased = (folder->aliased & permit)
     permission single = linked->read
     permission shared = (linked->read + alternate->read)
@@ -181,6 +184,70 @@ def test_disabled_reach_asks_nothing(choices, settings):
         expr = prepare(USER, "selected")
         assert not expr.inherited and not expr.answers
         assert not statements
+
+
+@pytest.mark.contract("KEYS.fallback")
+@pytest.mark.parametrize("reason", ["exclusion", "alias", "size", "origin"])
+def test_refusal_sends_only_the_compiled_read(choices, monkeypatch, reason):
+    class Elsewhere:
+        def db_for_read(self, model, **hints):
+            return "elsewhere" if model is Folder else "default"
+
+    action = "blocked" if reason == "exclusion" else "selected"
+
+    def run():
+        if reason == "origin":
+            predicate = backend().permission_expression(
+                model=Doc, subject=USER, action=action, using="default", identity=F("pk")
+            )
+            return list(
+                Doc._base_manager.filter(predicate).order_by("pk").values_list("pk", flat=True)
+            )
+        return list(rows(USER, action))
+
+    with (
+        override_settings(DATABASE_ROUTERS=[Elsewhere()] if reason == "alias" else []),
+        monkeypatch.context() as limits,
+    ):
+        if reason == "size":
+            limits.setattr(rowscope, "_SUBQUERIES", 0)
+        with override_settings(REBAC_CONSTANT_ARM_REACH=False), capture(False) as (_, original):
+            assert run() == [1, 2, 3]
+        assert len(original) == 1
+        with capture() as (counts, sent):
+            assert run() == [1, 2, 3]
+            assert run() == [1, 2, 3]
+    origin = "other" if reason == "origin" else "root"
+    assert counts.dispatched == {(DOC, action, origin, "compiled:" + reason): 2}
+    assert not counts.facts and sent == original * 2
+    # A declined question is still unknown. It must not poison a later selection.
+    assert prepare(USER, "selected").answers == {QUESTION: True}
+
+
+@pytest.mark.contract("KEYS.fallback")
+@pytest.mark.parametrize("action", ["blocked", "selected"])
+def test_ineligible_candidates_skip_reach_and_point_attempt(choices, monkeypatch, action):
+    reason = "exclusion" if action == "blocked" else "size"
+    if reason == "size":
+        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+
+    def run():
+        held = backend().held(subject=USER, action=action, resource_type=DOC, ids=IDS)
+        # read also has an inherited witness. A size refusal must precede
+        # that optional batch when the caller just needs a point answer.
+        point = "read" if reason == "size" else action
+        checked = backend().check_access(subject=USER, action=point, resource=ObjectRef(DOC, "1"))
+        return held, checked.allowed
+
+    with (
+        override_settings(REBAC_CONSTANT_ARM_REACH=False, REBAC_CHECK_ROW_SCOPE=False),
+        capture(False) as (_, original),
+    ):
+        assert run() == ({"1", "2", "3"}, True)
+    with capture() as (counts, sent):
+        assert run() == ({"1", "2", "3"}, True)
+    assert counts.dispatched == {(DOC, action, "candidates", "compiled:" + reason): 1}
+    assert not counts.facts and len(sent) == 2 and sent == original
 
 
 @pytest.mark.parametrize("actor,allowed", [(USER, True), (OTHER, False)])
@@ -1129,23 +1196,35 @@ def test_kept_size_refusal_skips_expansion(choices, monkeypatch):
 
 
 @EXACT
-def test_kept_size_refusal_cannot_skip_exact_pairs(past_bound, monkeypatch):
-    original = read._read_profile
+@pytest.mark.contract("KEYS.fallback")
+def test_size_refusal_asks_no_pairs_but_uses_later_answers(past_bound, monkeypatch):
+    read_profile = read._read_profile
 
     def broad(policy, actor, using):
-        profile = original(policy, actor, using)
+        profile = read_profile(policy, actor, using)
         return read._Profile(frozenset({(read.PROFILE_ANY, "viewer")}), profile.named)
 
     monkeypatch.setattr(read, "_read_profile", broad)
-    monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+    monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
     pair = reader_queries("pair")
-    with capture(False):
+    with capture(False) as (_, original):
         assert [list(q.all()) for q in pair] == [[1], [2]]
-    with capture() as (counts, _):
+    with capture() as (counts, sent):
         assert [list(q.all()) for q in pair] == [[1], [2]]
-    assert list(counts.facts.values()) == [1] * 4
+    assert not counts.facts and len(sent) == 2 and sent == original
     assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
     assert counts.dispatched == {(DOC, "pair", "root", "compiled:size"): 2}
+    # An eligible permission can now supply one negative per reader. The
+    # previous refusal must not mask a plan that fits with those answers.
+    with monkeypatch.context() as relaxed:
+        relaxed.setattr(rowscope, "_SUBQUERIES", 24)
+        with capture() as (counts, _):
+            assert [list(q) for q in reader_queries("read")] == [[1], [2]]
+        assert list(counts.facts.values()) == [1] * 6
+    with capture() as (counts, _):
+        assert [list(q.all()) for q in pair] == [[1], [2]]
+    assert not counts.facts
+    assert counts.dispatched == {(DOC, "pair", "root", "lowered"): 2}
 
 
 @STRUCTURE
