@@ -6258,7 +6258,7 @@ The matrix runner is shared by CI and local release verification. For example,
 reproduces a PR shard. `pytest-split --splitting-algorithm=least_duration` reads
 `.github/workflows/spec-durations.json`; it partitions by node ID independently
 of random ordering. The weights are the maximum completed per-node PR timings
-from GitHub run 47587004833, retaining earlier weights for unobserved node IDs.
+from GitHub run 49178875624, retaining earlier weights for unobserved node IDs.
 The committed input must stay unchanged for a whole matrix.
 Use `--spec-durations-output=PATH` to record timings separately; CI uploads them
 and prints each shard's actual wall time and seed in the job summary. Refresh
