@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from collections import Counter
@@ -274,13 +275,50 @@ def _delegated_sizes(actor):
                     assert len(kept.params) <= len(control.params), key
 
 
+# File and folder each have a forward key to a drive. The subtraction
+# delegates the folder arm. In shared the direct arm comes first. In split
+# only the stored leaf is common, with two uses outside the delegated arm.
+# A binding reaches the same pair through a generic pointer.
+_SHARED_DRIVE = """
+definition auth/user {}
+definition auth/group {
+    relation member: auth/user
+}
+definition storage/drive {
+    relation editor: auth/group#member | auth/user
+    relation owner: auth/user // rebac:field=owner
+    permission inspect = (owner + editor)
+    permission edit = editor
+}
+definition storage/folder {
+    relation drive: storage/drive // rebac:field=drive
+    relation blocked: auth/user
+    permission inspect = (drive->inspect - blocked)
+}
+definition storage/file {
+    relation drive: storage/drive // rebac:field=drive
+    relation folder: storage/folder // rebac:field=folder
+    relation viewer: auth/user | auth/group#member
+    relation owner: auth/user // rebac:field=owner
+    permission shared = ((drive->inspect + folder->inspect) + viewer)
+    permission split = (((drive->edit & owner) + (drive->edit & viewer)) + folder->inspect)
+}
+definition projects/project_binding {
+    relation drive: storage/drive // rebac:field=target
+    relation folder: storage/folder // rebac:field=target
+    relation viewer: auth/user | auth/group#member
+    permission indirect = ((drive->inspect + folder->inspect) + viewer)
+}
+"""
+
+
 def _census(shard, total):
     """Render the selected small-benchmark reads at the installed limits."""
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
 
     from rebac import backend, rowscope, testing
-    from rebac.compile import read
+    from rebac.compile import ctes, read
     from rebac.resources import model_for_resource_type, stores_rows
     from tests.bench import data
     from tests.benchapp import models as standins
@@ -303,6 +341,15 @@ def _census(shard, total):
     actions = {}
     for model, action in eligible[shard::total]:
         actions.setdefault(model, []).append(action)
+    # Add the same cases once per layout in every profile. Preserve the
+    # positions of the exported permissions, including every nightly shard.
+    extra = {
+        standins.MODELS["storage.File"]: ["shared", "split"],
+        standins.MODELS["projects.ProjectBinding"]: ["indirect"],
+    }
+    samples = [actions]
+    if shard == 39 % total:
+        samples.append(extra)
 
     # Both compilers see the same choices. Only the fixture supplies the
     # candidate identities and data-dependent probes needed for pruning.
@@ -332,6 +379,14 @@ def _census(shard, total):
                 else:
                     (scope,) = observed.rendered_not_sent
                     report = dict(outcome=scope[-1], sql_bytes=len(sql.encode()), binds=len(params))
+                    if selected is extra:
+                        report.update(
+                            selects=sql.count("SELECT "),
+                            nesting=ctes._levels(sql, [])[0],
+                            editors=params.count("editor"),
+                            groups=params.count("auth/group"),
+                            memberships=params.count("member"),
+                        )
                 if observed.dispatched:
                     report["error"] = "UnexpectedDispatch"
                 assert "error" not in report and query is not None, report
@@ -348,29 +403,40 @@ def _census(shard, total):
         patch.object(read, "_profile_probes", native(read._profile_probes)),
         patch.object(read, "_read_profile", native(read._read_profile)),
     ):
-        for names, profiles in (
-            (("heavy", "light", "outsider", "admin"), True),
-            (("heavy",), False),
-        ):
-            with override_settings(REBAC_ACTOR_PROFILES=profiles):
-                for record in testing.scope_sizes(
-                    actions, map(bench.actor, names), actions=actions
-                ):
-                    assert record["equal"] and not record["issues"], record
-                    record["same_projection"] = record.pop("equal")
-                    record.pop("candidate")  # Identical to current without lifting limits.
-                    record["reader"] = names[record["reader"]] if profiles else "unprofiled"
-                    records.append(record)
+        for selected in samples:
+            if selected is extra:
+                testing.install_schema(_SHARED_DRIVE)
+            for names, profiles in (
+                (("heavy", "light", "outsider", "admin"), True),
+                (("heavy",), False),
+            ):
+                with override_settings(REBAC_ACTOR_PROFILES=profiles):
+                    for record in testing.scope_sizes(
+                        selected, map(bench.actor, names), actions=selected
+                    ):
+                        assert record["equal"] and not record["issues"], record
+                        record["same_projection"] = record.pop("equal")
+                        record.pop("candidate")  # Identical to current without lifting limits.
+                        record["reader"] = names[record["reader"]] if profiles else "unprofiled"
+                        records.append(record)
     # Five readers, two row-flag states, two mechanisms, two pruning
     # states, and root, embedded and three candidate widths.
-    assert len(records) == len(eligible[shard::total]) * 200 > 0
+    permissions = sum(len(names) for sample in samples for names in sample.values())
+    assert len(records) == permissions * 200 > 0
     return records
 
 
 def _benchmark(record):
     from django.conf import settings
 
-    from rebac import evaluator_scope, walk
+    from rebac import (
+        ObjectRef,
+        RelationshipTuple,
+        SubjectRef,
+        evaluator_scope,
+        system_context,
+        walk,
+    )
     from rebac._id import integer_primary_key
     from rebac.compile import read
     from rebac.testing import count_scopes, install_schema
@@ -455,6 +521,76 @@ def _benchmark(record):
                 assert counts.dispatched == {("posts/feed", action, "root", outcome): 1}, (
                     counts.dispatched
                 )
+
+    # Exercise the new census shape separately from the frozen dispatches.
+    # Only the group grants access. The third file's folder denies this reader.
+    local = install_schema(_SHARED_DRIVE)
+    reader = bench.actor("outsider")
+    group = ObjectRef("auth/group", "900001")
+    files = standins.MODELS["storage.File"]
+    folders = standins.MODELS["storage.Folder"]
+    drives = standins.MODELS["storage.Drive"]
+    with system_context(reason="separate direct, inherited and blocked group grants"):
+        drives._base_manager.filter(pk__in=[1, 2]).update(owner_id=None)
+        folders._base_manager.filter(pk__in=[1, 2]).update(drive_id=1)
+        files._base_manager.filter(pk=1).update(
+            drive_id=1, folder_id=None, owner_id=reader.subject_id
+        )
+        files._base_manager.filter(pk=2).update(drive_id=2, folder_id=1)
+        files._base_manager.filter(pk=3).update(drive_id=2, folder_id=2)
+        local.write_relationships(
+            [
+                RelationshipTuple(group, "member", reader),
+                RelationshipTuple(
+                    ObjectRef("storage/drive", "1"), "editor", SubjectRef(group, "member")
+                ),
+                RelationshipTuple(ObjectRef("storage/folder", "2"), "blocked", reader),
+            ]
+        )
+    for action in ("shared", "split"):
+        key = "storage/file", action
+        op = read._Operation.begin(local, reader, "default", use_profile=False)
+        kept, reason, _ = read._scope_statement(
+            op, files, key, mode="keys", origin="root", alias="default", reason="", allow_keep=False
+        )
+        assert not reason
+        (editors,) = [d for d in kept.definitions if "editor" in d.params]
+        (members,) = [
+            d
+            for d in kept.definitions
+            if "auth/group" in d.params and "editor" not in d.params and "viewer" not in d.params
+        ]
+        assert members.name in editors.sql
+        assert kept.params.count("editor") == 1
+        assert kept.params.count("member") == 3  # one definition and two subject suffixes
+        control = None
+        for mode in (False, "keys"):
+            with override_settings(REBAC_ROW_SCOPE=mode, REBAC_ACTOR_PROFILES=False):
+                rows = (
+                    files.objects.with_actor(reader)
+                    .with_action(action)
+                    .values_list("pk", flat=True)
+                )
+                raw = connection.connection
+                limit = sqlite3.SQLITE_LIMIT_EXPR_DEPTH
+                previous = raw.getlimit(limit)
+                try:
+                    if mode:
+                        raw.setlimit(limit, kept.row_size.height)
+                    with count_scopes() as counts:
+                        found = set(rows.order_by("pk"))
+                    if mode:
+                        assert counts.dispatched == {(*key, "root", "lowered"): 1}
+                finally:
+                    raw.setlimit(limit, previous)
+                if control is None:
+                    control = found
+                assert found == control
+                assert found & {1, 2, 3} == {1, 2}
+                assert set(rows.scoped()) == found
+                assert local.held(
+                    subject=reader, action=action, resource_type=key[0], ids=["1", "2", "3"]
+                ) == {"1", "2"}
     return w4
 
 
@@ -963,7 +1099,7 @@ def test_parent_statements(settings, project, tmp_path):
     assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
 
 
-@pytest.mark.contract("KEYS.structure", "KEYS.size-record")
+@pytest.mark.contract("KEYS.structure", "KEYS.size-record", "KEYS.delegated-target")
 @pytest.mark.parametrize(
     ("layout", "shard", "stride"),
     # Nightly has a SQLite keys job per layout. The single PR job must cover
@@ -995,6 +1131,12 @@ def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path):
             control, current = row["control"], row["current"]
             if vendor == "postgresql":
                 control, current = control[vendor], current[vendor]
+            if "editors" in control:
+                assert current["outcome"].startswith("lowered"), row
+                if not row["pruned"]:
+                    # One membership body and its two subject-set uses.
+                    assert current["editors"] == 1, row
+                    assert current["groups"] == current["memberships"] == 3, row
             if current["outcome"].startswith("lowered") and (
                 current["binds"] > control["binds"] or current["sql_bytes"] > control["sql_bytes"]
             ):

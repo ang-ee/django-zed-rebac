@@ -3614,7 +3614,12 @@ selects one live union arm under the equality guards above.
 - **Shared conditions.** On one row, a lowered positive union includes each
   condition once through same-type aliases. An intersection or a row-flag
   subtraction keeps its own operands. Distinct uses of a shared lookup
-  reference one named id set, including a path's source rows. The size
+  reference one named id set, including a path's source rows. Two field
+  arms can reach the same stored relation through different source models.
+  When one arm delegates, match the compiler's projection before shortening
+  its column name or simplifying a nested subject-set membership. Reuse a
+  matching target even when the other arm was visited first. Each incoming
+  link retains its own filters and existence checks. The size
   limits still charge a full copy at each reference. A compiled template
   can retain the limits at which the expanded scope was refused when
   the original profile has no broad relation names. On a hit, eligibility
@@ -6590,9 +6595,12 @@ The SQLite `keys` benchmark census renders each control and candidate with
 both the SQLite and PostgreSQL compilers. It compares bind counts and UTF-8
 bytes without executing the measured statements. Nightly covers every eligible
 permission in each layout's job. Dev and PR take every 64th eligible permission
-starting at zero-based index 39 and run both layouts in the same job. Each
-selected permission retains every reader, mechanism, row-flag state, pruning
-state, origin and candidate width.
+starting at zero-based index 39 and run both layouts in the same job. All
+profiles also exercise two forward keys to one stored relation, repeated
+uses under different permissions and a generic pointer to the same targets.
+These cases use a separate policy on the benchmark models so the original
+sample stays fixed. Each selected permission retains every reader, mechanism,
+row-flag state, pruning state, origin and candidate width.
 
 Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
 a same-vendor second database, and registry with SQLite second. Both use the

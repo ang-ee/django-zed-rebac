@@ -959,9 +959,58 @@ class _Keys:
         self._wire_sets: set[F] = set()
         self.root = self._holds(key, at)
 
-        # A pure delegated arm already selects existing rows. A mixed
-        # disjunction still filters the target projection in the usual way.
         if self._delegated:
+            # Only now have we seen every cut. A direct key can precede the
+            # arm that already selects its target, including when pruning
+            # leaves just an actor column. Reuse the reference projection
+            # at the original visits, never a predicate from another profile.
+            assert sizing is not None and sizing.compiler is not None
+            reference = sizing.compiler
+            definitions = {item.name for item in reference._id_sets}
+            for ref in (*self._columns, *self._paths):
+                if ref in self._columns:
+                    field, asked, _ = self._columns[ref]
+                else:
+                    field, questions, _ = self._paths[ref]
+                    if len(questions) != 1 or field.generic is None:
+                        continue
+                    asked = questions[0]
+                projected = asked, field.target_id_attr
+                candidate = self._targets.get(projected)
+                if candidate is None:
+                    continue
+                _, scalar = model_identity_fields(field.target_model, field.target_id_attr)
+                row = At(asked[0], F(field.target_id_attr), scalar, True)
+                visits = candidate.visits
+                memo = reference._memo_key(asked, row, Bound.LOWER, visits, True)
+                if (
+                    memo not in reference._memo
+                    or reference._path(asked, visits)
+                    or reference.witnessed.intersection(reference.program.inherited_targets(asked))
+                    or not reference.program.reachable(asked).isdisjoint(self.questions)
+                ):
+                    continue
+                # A memoized predicate alone need not have a named row set
+                # (e.g. a relation used in a union). Don't introduce a new
+                # target SELECT for it. Its stored leaves can still share.
+                existing = sizing.projections[sizing.describe(asked, field, visits)]
+                if isinstance(existing, Q) or existing[2].base_table not in definitions:
+                    continue
+                marker = F(f"_rebac_lookup_{len(self._lookups)}")
+                self._lookups[marker] = _TRUE
+                self._labels[marker] = ()
+                if ref in self._columns:
+                    del self._columns[ref]
+                    self._delegated[marker] = projected, field.target_values_path()
+                    self._lookups[ref] = Q(**field.filters) & Q(marker)
+                else:
+                    self._delegated[marker] = projected, field.target_id_attr
+                    self._lookups[ref] = Q(marker)
+                self._labels[ref] = tuple((kind, "kept:delegated") for kind, _ in self._labels[ref])
+            # Retain only the descriptions used for emission. A pure
+            # delegated arm already selects existing rows. A mixed
+            # disjunction still filters the ordinary target projection.
+            self._targets = {p: sizing.targets[p] for p, _ in self._delegated.values()}
             for ref in self._paths:
                 child = self._lookups[ref]
                 if (
@@ -1095,36 +1144,22 @@ class _Keys:
             return self._holds(key, remote), False
         if (source, field.relation.name, key) not in sizing.cuts:
             child = self._holds(key, remote)
-            # A surviving cut can already own this very target deeper
-            # inside its traversal. Keep unresolved broad names visible
-            # during discovery. After refinement _stored sees exact pairs
-            # and asks no questions. Reuse is still safe: only the reference
-            # compiler's live row set at these visits can supply the ids.
-            reference = sizing.compiler
+            # Keep the incoming visits until the other arms have been
+            # described. Never replace a present-type choice with a set
+            # computed without it.
             if (
-                reference is None
-                or not self._targets
-                or remote.row
-                or is_false(child)
-                or is_true(child)
-                or child is _BOUND
-                or self._present
-                or not self.compiler.program.reachable(key).isdisjoint(self.questions)
+                not self._present
+                and (not remote.row or field.generic is not None)
+                and not is_false(child)
+                and not is_true(child)
+                and child is not _BOUND
             ):
-                return child, False
-            row = At(key[0], F(field.target_id_attr), remote.key, True)
-            memo = reference._memo_key(key, row, Bound.LOWER, self._visits, True)
-            if (
-                memo not in reference._memo
-                or reference._path(key, self._visits)
-                or reference.witnessed.intersection(reference.program.inherited_targets(key))
-            ):
-                return child, False
+                self._targets.setdefault((key, field.target_id_attr), _Target(field, self._visits))
+            return child, False
         projected = sizing.describe(key, field, self._visits)
         projection = sizing.projections[projected]
         if isinstance(projection, Q):
             return projection, False
-        self._targets[projected] = sizing.targets[projected]
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
         self._lookups[ref] = _TRUE
         self._labels[ref] = ()
@@ -1710,9 +1745,12 @@ class _Keys:
                         # The wire body is named. A single native consumer
                         # still projects its conversion inline above it.
                         named = self._uses[ref] > 1
-                # A wire lookup rejects NULL on each side of IN. A shared
-                # native projection instead uses positive membership alone.
-                wire = not native and (not named or owner in self._wire_sets)
+                # A matching delegated parent keeps the compiler's wire
+                # guards, even when a positive reference elsewhere drops
+                # them. Bound both null tests until the SQL signatures match.
+                wire = not native and (
+                    not named or owner in self._wire_sets or bool(self._delegated)
+                )
                 if wire:
                     where.add((3, 0, 0), Q.AND)
                 lookup = membership(
@@ -2218,6 +2256,37 @@ class _Keys:
                 emitted[ref] = condition
                 continue
             assert lookup.last is not None
+            # A cut can already own this tuple projection. Compare before
+            # shortening its native alias, joining a set or dropping the
+            # wire null checks. The latter are part of the *parent's* SQL
+            # signature. Keep the shorter references on a miss.
+            fixed_set = bool(wire_keys) and lookup.at.key is None and uses == 1
+            if (delegated or fixed_set) and owner not in self._wire_sets:
+                replacements = emitted
+                for part in lookup.last.flatten():
+                    if not isinstance(part, F) or part not in named:
+                        continue
+                    nested = self._lookups[part]
+                    if isinstance(nested, _StoredShape) and nested.at.key is None:
+                        membership = self.compiler._membership(
+                            nested.at.ref, named[part], materialized=False, converted=False
+                        )
+                        replacements = {**replacements, part: membership}
+                last = cast(Q, lookup.last.replace_expressions(replacements))
+                rows, converted = self.compiler._tuple_identity_rows(lookup.at, lookup.rows, last)
+                ids = self.compiler._ids(
+                    rows, materialized=lookup.at.candidates and converted, existing_only=True
+                )
+                if ids is not rows:
+                    named[ref] = ids
+                    if fixed_set:
+                        joined[ref] = next(
+                            cte
+                            for cte in self.compiler._id_set_names.values()
+                            if cte.name == ids.query.base_table
+                        )
+                    emitted[ref] = Q(In(lookup.at.ref, ids))
+                    continue
             if emitted:
                 last = lookup.last
                 replacements = emitted
@@ -2234,19 +2303,6 @@ class _Keys:
                         lookup = replace(lookup, rows=rows)
                         replacements = {**replacements, part: Q(IsNull(column, False))}
                 lookup = replace(lookup, last=cast(Q, last.replace_expressions(replacements)))
-            if wire_keys and lookup.at.key is None and uses == 1:
-                rows, _ = self.compiler._tuple_identity_rows(lookup.at, lookup.rows, lookup.last)
-                ids = self.compiler._ids(rows, existing_only=True)
-                if ids is not rows:
-                    joined[ref] = next(
-                        cte
-                        for cte in self.compiler._id_set_names.values()
-                        if cte.name == ids.query.base_table
-                    )
-                    emitted[ref] = self.compiler._membership(
-                        lookup.at.ref, ids, materialized=False, converted=False
-                    )
-                    continue
             if owner in self._wire_sets:
                 # Keep one wire lookup for every incoming domain. Only
                 # native consumers need the compiler's guarded conversion.
@@ -2265,7 +2321,9 @@ class _Keys:
             emitted[ref] = (
                 self.compiler._named_membership(lookup, inline_guard=True)
                 if uses > 1
-                else self.compiler._inline_membership(lookup, reuse=bool(delegated))
+                else self.compiler._inline_membership(
+                    lookup, reuse=bool(delegated) and owner in self._wire_sets
+                )
             )
         return cast(Q, self.root.replace_expressions(emitted)) if emitted else self.root
 
