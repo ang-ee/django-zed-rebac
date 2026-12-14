@@ -384,7 +384,13 @@ class Command(BaseCommand):
         p_explain.add_argument("target", help="e.g. blog/post.read")
 
         p_sweep = sub.add_parser(
-            "sweep", help="Compare cold, warm and interleaved reads on a fixed test fixture."
+            "sweep",
+            help="Compare cold, warm and interleaved reads on a fixed test fixture.",
+            description=(
+                "Both sides require REBAC_ENABLED=True. If the candidate and current settings "
+                "resolve to identical values, the sweep refuses to run and shows the requested "
+                "and resolved values for each setting. 'default' means no override was supplied."
+            ),
         )
         p_sweep.add_argument(
             "--model",
