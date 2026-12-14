@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 from django.apps import apps
@@ -1433,7 +1433,7 @@ def test_diamond_counts_each_inline_occurrence(monkeypatch):
             compare("size", run, key=(DOC, "shared"))
 
 
-@pytest.mark.contract("KEYS.fallback", "KEYS.structure")
+@pytest.mark.contract("KEYS.fallback", "KEYS.structure", "KEYS.size-record")
 def test_actual_binds_including_padded_slots(monkeypatch):
     assert rowscope._BINDS == 32_766
     with materialize(stored_world()):
@@ -1447,13 +1447,17 @@ def test_actual_binds_including_padded_slots(monkeypatch):
         assert counts.dispatched == {(*key, "root", "lowered"): 1}
         # The three outer query literals aren't part of the scope. Inside
         # the scope these three ids use four slots, including the spare.
-        scope_binds = sent[-1][1] - 3
-        monkeypatch.setattr(type(connection.features), "max_query_params", scope_binds)
+        scope_binds = json.loads(counts.json_lines())["size"]["description"]["binds"]
+        assert scope_binds == sent[-1][1] - 3
+        # A data descriptor overrides both SQLite's property and PostgreSQL's
+        # cached value on the already open connection.
+        limit = PropertyMock(return_value=scope_binds)
+        monkeypatch.setattr(type(connection.features), "max_query_params", limit)
         with capture() as (counts, _):
             assert run() == [1]
         assert counts.dispatched == {(*key, "root", "lowered"): 1}
         assert counts.statements["hits"] == 1
-        monkeypatch.setattr(type(connection.features), "max_query_params", scope_binds - 1)
+        limit.return_value = scope_binds - 1
         with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
             assert compare("size", run, key=key) == [1]
 

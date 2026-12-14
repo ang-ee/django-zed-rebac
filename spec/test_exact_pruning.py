@@ -23,6 +23,7 @@ from rebac import (
     write_relationships,
 )
 from rebac.field_visibility import redacted_fields
+from rebac.testing import count_scopes
 from spec.app.models import CodedFolder, Doc, Folder, GenericEdge, Key
 from spec.scenarios.review import edge, subject, world
 from spec.security import security_world
@@ -468,7 +469,11 @@ def test_batch_shape_shares_equal_permissions_and_bounds_one_scope(oracle_channe
 
 
 @pytest.mark.contract(
-    "COST.held-many-shared", "COST.exact-generic-pruning", "ENF.field-redacted-fields-pure"
+    "COST.held-many-shared",
+    "COST.exact-generic-pruning",
+    "ENF.field-redacted-fields-pure",
+    "KEYS.origin",
+    "KEYS.present-types",
 )
 def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
     schema = SCHEMA.replace(
@@ -476,7 +481,11 @@ def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
     )
     with materialized(oracle_channel, schema=schema) as (oracle, _types, _folder):
         readable = expected(oracle, "alice", "read__label", (row[0] for row in ROWS))
-        with library.observation_scope(), CaptureQueriesContext(connection) as capture:
+        with (
+            library.observation_scope(),
+            count_scopes() as counts,
+            CaptureQueriesContext(connection) as capture,
+        ):
             page = list(scoped("alice", "read").on_field_deny("redact").order_by("pk")[:8])
         assert {row.pk for row in page} >= {1, 3, 4, 6}
         for row in page:
@@ -485,9 +494,18 @@ def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
             queries = [
                 entry["sql"] for entry in capture if GenericEdge._meta.db_table in entry["sql"]
             ]
-            # Root page, exact types, then one gate scope: both declared types
-            # are present alongside NULL and an undeclared type.
-            assert len(queries) == 3
+            # Only the lowered root can probe the column, once per evaluator.
+            # The gate still reads exact page types and one compiled projection.
+            keys = settings.SPEC_MECHANISMS in {"keys", "keys-reach"}
+            probes = sum(n for (kind, _), n in counts.facts.items() if kind == "present-types")
+            assert probes == int(keys and settings.SPEC_SCOPE == "request")
+            if keys:
+                assert counts.dispatched[TYPE, "read", "root", "lowered:unanchored"] == 1
+            assert counts.dispatched[TYPE, "read__label", "other", "compiled:origin"] == 1
+            assert len(queries) == 3 + probes
+            # Any column probe must precede the page that loads the label.
+            assert connection.ops.quote_name("label") in queries[probes]
+            assert ContentType._meta.db_table in queries[probes + 1]
 
 
 # Adversarial shapes from the independent W2 review, projected from these rows.

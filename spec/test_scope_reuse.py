@@ -125,14 +125,13 @@ def test_no_scope_no_reuse(reuse_world, surface):
 @pytest.mark.parametrize("shape", ["two", "three", "overlap", "nested"])
 def test_sibling_admission_inside_atomic(reuse_world, shape, record_property):
     list(admission_shape(shape))
-    with evaluator_scope(), transaction.atomic():
-        with CaptureQueriesContext(connection) as captured:
-            (root,) = admission_shape(shape)
-        assert_admission_delivery(root, shape)
     batches = [("10",)] if shape == "nested" else [("10", "11")]
     if shape == "overlap":
         batches.append(("12",))
-    assert_admission_batches(captured, batches, record_property)
+    with evaluator_scope(), transaction.atomic():
+        with assert_admission_batches(batches, record_property):
+            (root,) = admission_shape(shape)
+        assert_admission_delivery(root, shape)
 
 
 @pytest.mark.parametrize("surface", ["check", "held", "held_many"])
