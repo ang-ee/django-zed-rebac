@@ -2438,6 +2438,12 @@ multi-table parent-link primary keys, and relation `attname` attributes expose
 their stored values. Relation descriptors returning model objects are rejected.
 The relation's underlying target field owns column conversion; a parent-link
 primary key needs no consumer-specific identity override.
+For key-based row scopes, the bounded walk and finite recursive paths, an
+integer primary key includes a chain of primary-key one-to-one parent links
+ending at a stock Django integer primary key. Each query uses its own model's
+key column. An ordinary one-to-one key, a non-key link or a custom integer
+field does not qualify. The compiled scope can still bound a read by a
+separate unique integer identity.
 Model identity resolution rejects `None` and empty strings before constructing
 an object reference, and `to_subject_ref()` rejects them for every kind of
 principal. Empty resource IDs are model-level backend-check sentinels,

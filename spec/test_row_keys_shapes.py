@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -66,12 +67,117 @@ def _capture(project, layout):
         patch("django.utils.timezone.now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
     ):
         if project == "bench":
-            _benchmark(record)
+            results["w4"] = _benchmark(record)
+        elif project == "parent-links":
+            _parent_links()
         elif project == "choices":
             _selection_paths()
         else:
             _plans(record)
     return results
+
+
+def _parent_links():
+    """The testapp has both a foreign key to a child and a child's own parent link."""
+    from django.contrib.auth import get_user_model
+
+    from rebac import (
+        ObjectRef,
+        RelationshipTuple,
+        SubjectRef,
+        evaluator_scope,
+        rowscope,
+        system_context,
+    )
+    from rebac._id import integer_primary_key
+    from rebac.testing import count_scopes, install_schema
+    from tests.testapp.models import (
+        NativeParentLinkedBranch,
+        NativeParentLinkedChild,
+        NativeParentLinkedRecord,
+        ParentLinkedChild,
+        TextIdentityPrimaryPost,
+    )
+
+    link = NativeParentLinkedChild._meta.pk
+    assert integer_primary_key(NativeParentLinkedChild, "pk") is link
+    assert integer_primary_key(ParentLinkedChild, "pk") is None  # encoded integer
+    with patch.object(link, "foreign_related_fields", (TextIdentityPrimaryPost._meta.pk,)):
+        assert integer_primary_key(NativeParentLinkedChild, "pk") is None
+
+    local = install_schema("""
+        definition auth/user {}
+        definition test/nativeparentlinkedresource {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition test/nativeparentlinkedbranch {
+            relation base: test/nativeparentlinkedresource // rebac:field=nativeparentlinkedresource_ptr
+            permission read = base->read
+        }
+        definition test/nativeparentlinkedchild {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition test/nativeparentlinkedrecord {
+            relation child: test/nativeparentlinkedchild // rebac:field=child
+            permission read = child->read
+            permission own = child
+        }
+    """)
+    with system_context(reason="distinct source and target ids"):
+        owner = get_user_model().objects.create(username="reader")
+        for pk in (1, 2):
+            NativeParentLinkedChild.objects.create(id=pk, owner=owner)
+            NativeParentLinkedRecord.objects.create(pk=pk + 10, child_id=pk)
+            NativeParentLinkedBranch.objects.create(id=pk + 20)
+    user = SubjectRef.of("auth/user", str(owner.pk))
+    child = SubjectRef.of("test/nativeparentlinkedchild", "2")
+    local.write_relationships(
+        [
+            RelationshipTuple(ObjectRef("test/nativeparentlinkedchild", "1"), "viewer", user),
+            RelationshipTuple(ObjectRef("test/nativeparentlinkedresource", "22"), "viewer", user),
+        ]
+    )
+
+    def check(model, action, actor, ids, expected):
+        kind = model._meta.rebac_resource_type
+        question = dict(subject=actor, action=action, resource_type=kind, ids=ids)
+
+        def select():
+            rows = model.objects.with_actor(actor).with_action(action).order_by("pk")
+            return (
+                list(rows.values_list("pk", flat=True)),
+                local.held(**question),
+                list(rows.scoped().values_list("pk", flat=True)),
+            )
+
+        with override_settings(REBAC_ROW_SCOPE=False), evaluator_scope():
+            control = select()
+        with override_settings(REBAC_ROW_SCOPE="keys"), evaluator_scope(), count_scopes() as counts:
+            plan = rowscope.explain(model, actor, action)
+            assert plan["applies"] and not plan["obstacles"] and not plan["delegations"], plan
+            assert select() == control == ([expected], {str(expected)}, [expected])
+            assert select() == control
+        assert counts.dispatched == {
+            (kind, action, origin, "lowered"): 2 for origin in ("root", "candidates", "embedded")
+        }, counts.dispatched
+        with override_settings(REBAC_BOUNDED_WALK="decide"), count_scopes() as counts:
+            assert local.held(**question) == control[1]
+        assert not counts.dispatched
+        assert counts.no_scope == {(kind, action, "candidates", "walk"): 1}
+
+    for reach in (False, True):
+        with override_settings(
+            REBAC_CONSTANT_ARM_REACH=reach,
+            REBAC_EVEN_EXCLUSION_FACTS=reach,
+            REBAC_CHECK_ROW_SCOPE=reach,
+            REBAC_BOUNDED_WALK=False,
+            REBAC_EVALUATOR_SCOPE_REUSE=False,
+        ):
+            check(NativeParentLinkedRecord, "read", user, ["11", "12"], 11)
+            check(NativeParentLinkedRecord, "own", child, ["11", "12"], 12)
+            check(NativeParentLinkedBranch, "read", user, ["21", "22"], 22)
 
 
 def _selection_paths():
@@ -167,22 +273,92 @@ def _delegated_sizes(actor):
 def _benchmark(record):
     from django.conf import settings
 
-    from rebac import evaluator_scope
-    from rebac.testing import install_schema
+    from rebac import evaluator_scope, walk
+    from rebac._id import integer_primary_key
+    from rebac.compile import read
+    from rebac.testing import count_scopes, install_schema
     from tests.bench import data
     from tests.benchapp import models as standins
 
     install_schema(standins.POLICY)
     policy = settings.REBAC_BENCH_POLICY
     data.build(data.load(policy, "tiny"))
+
+    def scenarios(bench):
+        for scenario in bench.profile.SCENARIOS.values():
+            for who in ("heavy", "light", "outsider", "admin"):
+                with evaluator_scope():
+                    scenario(bench, bench.actor(who))
+
+    def fallbacks(counts):
+        found = Counter()
+        for (kind, action, _, outcome), n in counts.dispatched.items():
+            if outcome.startswith("compiled:"):
+                found[f"{kind}#{action} {outcome.removeprefix('compiled:')}"] += n
+        return found
+
+    w4 = {}
     for mode in (False, "keys", True, "always", "named"):
         bench = data.load(policy, "tiny")
-        with override_settings(REBAC_ROW_SCOPE=mode), record(str(mode)):
-            for scenario in bench.profile.SCENARIOS.values():
-                for who in ("heavy", "light", "outsider", "admin"):
-                    with evaluator_scope():
-                        scenario(bench, bench.actor(who))
+        with (
+            override_settings(REBAC_ROW_SCOPE=mode),
+            record(str(mode)),
+            count_scopes() if mode == "keys" else nullcontext() as counts,
+        ):
+            scenarios(bench)
+        if mode == "keys":
+            w4["after"] = fallbacks(counts)
     _delegated_sizes(bench.actor("heavy"))
+
+    # Feed -> Channel -> Integration is the existing two-link primary key.
+    # Exercise it separately from the frozen scenarios, which never select a feed.
+    feed = standins.MODELS["posts.Feed"]
+    link = feed._meta.pk
+    assert link.target_field.remote_field.parent_link
+    assert integer_primary_key(feed, "pk") is link
+    with patch.object(link.target_field.remote_field, "parent_link", False):
+        assert integer_primary_key(feed, "pk") is None
+    pk = feed._base_manager.order_by("pk").values_list("pk", flat=True).first()
+    assert pk is not None
+    # This permission follows both links to the grandparent's transfer permission.
+    action = "write__owner"
+    selection = (
+        feed.objects.with_actor(bench.actor("admin"))
+        .with_action(action)
+        .filter(pk=pk)
+        .values_list("pk", flat=True)
+    )
+    query = selection.query
+    assert read._known_identities(feed, query.resolve_ref("pk"), query.where, "default") == (pk,)
+    with override_settings(REBAC_ROW_SCOPE=False):
+        with patch.object(read, "_known_identities", return_value=None):
+            control = list(selection.all())
+        assert list(selection.all()) == control == [pk]
+
+    # Replay the old walk's direct-column restriction against the same rows.
+    # Start each plan from the policy, without a kept decision from the other run.
+    identity = walk._integer_identity
+
+    def direct_only(*args):
+        field = identity(*args)
+        return None if field is not None and field.is_relation else field
+
+    with override_settings(REBAC_ROW_SCOPE="keys"):
+        for phase, resolve in (("before", direct_only), ("after", identity)):
+            read.reset()
+            with patch.object(walk, "_integer_identity", resolve):
+                if phase == "before":
+                    with count_scopes() as counts:
+                        scenarios(data.load(policy, "tiny"))
+                    w4[phase] = fallbacks(counts)
+                with count_scopes() as counts:
+                    assert list(selection.all()) == control
+                w4[phase + "_feed"] = fallbacks(counts)
+                outcome = "compiled:backing" if phase == "before" else "lowered"
+                assert counts.dispatched == {("posts/feed", action, "root", outcome): 1}, (
+                    counts.dispatched
+                )
+    return w4
 
 
 def _plans(record):
@@ -668,7 +844,7 @@ _PARENT = {
         ),
     ],
 )
-def test_parent_statements(settings, project):
+def test_parent_statements(settings, project, tmp_path):
     # Each project has its own installed models. Run the same module as the
     # parent capture with a fresh process (also fixes hash order and sequences).
     layout = settings.SPEC_LAYOUT
@@ -678,7 +854,24 @@ def test_parent_statements(settings, project):
         cwd=Path(__file__).resolve().parents[1],
         text=True,
     )
-    assert json.loads(output) == _PARENT[project][layout]
+    groups = json.loads(output)
+    if project == "bench":
+        fallbacks = groups.pop("w4")
+        (tmp_path / "w4.json").write_text(
+            json.dumps(fallbacks, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+        )
+    expected = _PARENT[project][layout]
+    assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.origin", "IDENT.id-attr-scalar", "SEM.field-forward")
+def test_parent_link_scopes(settings):
+    subprocess.run(
+        [sys.executable, "-m", "spec.test_row_keys_shapes", "parent-links", settings.SPEC_LAYOUT],
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
 
 
 _POLICY = """

@@ -62,7 +62,7 @@ from typing import TYPE_CHECKING, Any, cast
 from django.db import models
 from django.db.models import Exists, Q
 
-from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from ._id import integer_primary_key, resource_id_attr
 from .actors import is_anonymous_actor
 from .clock import application_now
 from .codec import identity_codec
@@ -937,11 +937,7 @@ def _integer_identity(
     """The model's identity column when a wire id is that column's integer, spelled plainly."""
     if subject_attr is None and model_for_resource_type_of(model) is None:
         return None
-    identity = subject_attr or resource_id_attr(model)
-    field, scalar = model_identity_fields(model, identity)
-    if field is not scalar or type(scalar) not in _NATIVE_INTEGER_FIELDS or not scalar.primary_key:
-        return None
-    return scalar
+    return integer_primary_key(model, subject_attr or resource_id_attr(model))
 
 
 def model_for_resource_type_of(model: type[models.Model]) -> Any:

@@ -34,7 +34,7 @@ from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact, In, IntegerFieldExact, IsNull, LessThan
 from django_cte import CTE, with_cte
 
-from .._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from .._id import integer_primary_key, model_identity_fields, resource_id_attr
 from ..actors import is_anonymous_actor
 from ..codec import identity_codec
 from ..composition import TaggedComposition
@@ -1429,8 +1429,8 @@ class Compiler:
         ):
             return None
         identity = resource_id_attr(model)
-        _, field = model_identity_fields(model, identity)
-        row_at = At(key[0], F(identity), field, True)
+        _, scalar = model_identity_fields(model, identity)
+        row_at = At(key[0], F(identity), scalar, True)
         inside = {key: 1}
 
         def base_at(where: At) -> list[Q]:
@@ -1462,8 +1462,7 @@ class Compiler:
                 .values_list(identity, flat=True)
             )
 
-        if bound is Bound.LOWER and self._finite_path(model, identity, resolved, source):
-            _, scalar = model_identity_fields(model, identity)
+        if bound is Bound.LOWER and self._finite_path(model, identity, scalar, resolved, source):
 
             def path_rows(cte: CTE) -> QuerySet[Any]:
                 first = (
@@ -1514,6 +1513,7 @@ class Compiler:
         self,
         model: type[models.Model],
         identity: str,
+        scalar: models.Field[Any, Any],
         resolved: ResolvedFieldBacking,
         source: QuerySet[Any],
     ) -> bool:
@@ -1523,12 +1523,10 @@ class Compiler:
         path's column, so both must be plain columns of stock integer fields
         compared by Django's own lookups, reached through forward keys only.
         """
-        query_field, scalar = model_identity_fields(model, identity)
+        query_field = integer_primary_key(model, identity)
         if not (
             self.depth_limit > 1
-            and query_field is model._meta.pk
-            and query_field is scalar
-            and type(scalar) in _NATIVE_INTEGER_FIELDS
+            and query_field is not None
             and identity != "_rebac_depth"
             and connections[self.using].vendor in ("postgresql", "sqlite")
         ):
@@ -1549,32 +1547,32 @@ class Compiler:
             return False
         target_field = target.target
         if not (
-            own.target is scalar
+            own.target is query_field
             and own.output_field is scalar
             and (
-                (target_field is scalar and target.output_field is scalar)
+                (target_field is query_field and target.output_field is scalar)
                 or (
                     isinstance(target_field, models.ForeignKey)
                     and type(target_field) in (models.ForeignKey, models.OneToOneField)
                     and target_field is resolved.field
-                    and target_field.target_field is scalar
+                    and target_field.target_field is query_field
                     and (target.output_field is scalar or target.output_field is target_field)
                 )
             )
         ):
             return False
-        compared = target.output_field
-        exact, membership = (
-            (RelatedExact, RelatedIn)
-            if isinstance(compared, (models.ForeignKey, models.OneToOneField))
-            else (IntegerFieldExact, In)
-        )
-        return (
-            scalar.get_lookup("exact") is IntegerFieldExact
-            and scalar.get_lookup("in") is In
-            and compared.get_lookup("exact") is exact
-            and compared.get_lookup("in") is membership
-        )
+        for compared in (scalar, query_field, target.output_field):
+            exact, membership = (
+                (RelatedExact, RelatedIn)
+                if isinstance(compared, (models.ForeignKey, models.OneToOneField))
+                else (IntegerFieldExact, In)
+            )
+            if (
+                compared.get_lookup("exact") is not exact
+                or compared.get_lookup("in") is not membership
+            ):
+                return False
+        return True
 
     def _flat_self_tuple(
         self,

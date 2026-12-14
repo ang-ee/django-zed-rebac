@@ -40,7 +40,12 @@ from django.utils import timezone
 from django_cte import CTE, with_cte
 
 from rebac import rowscope
-from rebac._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from rebac._id import (
+    _NATIVE_INTEGER_FIELDS,
+    integer_primary_key,
+    model_identity_fields,
+    resource_id_attr,
+)
 from rebac.actors import is_anonymous_actor
 from rebac.codec import identity_codec
 from rebac.composition import TaggedComposition, compose_tagged, split_stale_overrides
@@ -2300,14 +2305,22 @@ def _known_identities(
     if type(lhs) is not Col:
         return None
     identity = resource_id_attr(model)
-    field, scalar = model_identity_fields(model, identity)
-    if type(scalar) not in _NATIVE_INTEGER_FIELDS:
-        return None
-    if field is not scalar and (
-        type(field) not in (models.ForeignKey, models.OneToOneField)
-        or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
-    ):
-        return None
+    if lhs.target is model._meta.pk:
+        field = integer_primary_key(model, identity)
+        if field is None:
+            return None
+        scalar = field.get_col(lhs.alias).output_field
+    else:
+        # A separate unique identity can also bound the compiled read.
+        # Its column may be a single ordinary key to the integer scalar.
+        field, scalar = model_identity_fields(model, identity)
+        if type(scalar) not in _NATIVE_INTEGER_FIELDS:
+            return None
+        if field is not scalar and (
+            type(field) not in (models.ForeignKey, models.OneToOneField)
+            or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
+        ):
+            return None
     if not field.unique or lhs.target is not field or lhs.output_field is not scalar:
         return None
     codec = identity_codec(model, identity)
@@ -2651,9 +2664,7 @@ def scope_expression(
         if reason or policy.row_plan(key).reason:
             reach = False
         elif reach:
-            reason, _ = rowscope._operation_reach(
-                policy, key, _model_at(model), actor, using, using
-            )
+            reason, _ = rowscope._operation_reach(policy, key, model, actor, using, using)
             reach = not reason
             if reach:
                 keys_scope = model, effective

@@ -26,6 +26,7 @@ from rebac import (
     system_context,
     write_relationships,
 )
+from rebac._id import integer_primary_key
 from rebac.actors import anonymous_actor
 from rebac.backends import reset_backend
 from rebac.compile import read
@@ -38,7 +39,9 @@ from spec.app.models import (
     Doc,
     FlagRow,
     Folder,
+    FolderProfile,
     LooseRef,
+    TreeChild,
     TreeNode,
     WriteTask,
 )
@@ -1075,6 +1078,90 @@ def test_actual_second_database():
         write_relationships([RelationshipTuple(ObjectRef(DOC, "1"), "viewer", USER)])
         with route_to("default"):
             assert compare("alias", lambda: list(rows().using("second")), using="second") == [1]
+
+
+@pytest.mark.contract("IDENT.id-attr-scalar", "KEYS.fallback")
+def test_integer_primary_key(monkeypatch):
+    link = TreeChild._meta.pk
+    assert integer_primary_key(TreeNode, "pk") is TreeNode._meta.pk
+    assert integer_primary_key(TreeChild, "pk") is link
+    assert integer_primary_key(TreeChild, link.attname) is link
+    assert integer_primary_key(TreeChild, link.name) is None
+    assert integer_primary_key(TreeChild, "id") is None  # the inherited primary key
+    assert integer_primary_key(TreeChild, "missing") is None
+    assert integer_primary_key(FlagRow, "flag") is None
+
+    with monkeypatch.context() as change:
+        change.setattr(link, "primary_key", False)
+        assert integer_primary_key(TreeChild, "pk") is None
+    with monkeypatch.context() as change:
+        change.setattr(link.remote_field, "parent_link", False)
+        assert integer_primary_key(TreeChild, "pk") is None
+        query = TreeChild._base_manager.filter(pk=1).query
+        assert (
+            read._known_identities(TreeChild, query.resolve_ref("pk"), query.where, "default")
+            is None
+        )
+
+
+@pytest.mark.contract("COST.bounded-pk-read", "KEYS.fallback")
+@pytest.mark.parametrize(("model", "attr"), [(FlagRow, "flag"), (FolderProfile, "folder_id")])
+def test_unique_integer_identity_bounds_only_the_compiled_read(monkeypatch, model, attr):
+    monkeypatch.setattr(model._meta, "rebac_id_attr", attr, raising=False)
+    kind = model._meta.rebac_resource_type
+    with security_world(DIRECT.replace(DOC, kind)), override_settings(REBAC_ROW_SCOPE="keys"):
+        query = model._base_manager.filter(**{attr: 1}).query
+        assert read._known_identities(model, query.resolve_ref(attr), query.where, "default") == (
+            1,
+        )
+        assert rowscope.explain(model, USER, "read")["blocked"] == ["backing"]
+        compare("backing", lambda: list(rows(model=model)), key=(kind, "read"))
+
+
+@pytest.mark.contract("KEYS.equal-rows", "KEYS.structure", "SEM.field-forward")
+@pytest.mark.parametrize("reach", [False, True], ids=["keys", "keys-reach"])
+def test_child_reads_through_its_primary_parent_link(settings, reach):
+    settings.REBAC_CONSTANT_ARM_REACH = reach
+    settings.REBAC_EVEN_EXCLUSION_FACTS = reach
+    settings.REBAC_CHECK_ROW_SCOPE = reach
+    with security_world("""
+        definition auth/user {}
+        definition tree/node {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition tree/child {
+            relation node: tree/node // rebac:field=treenode_ptr
+            permission read = node->read
+        }
+    """):
+        with system_context(reason="two children and a parent without a child"):
+            TreeChild.objects.create(id=1)
+            TreeChild.objects.create(id=2)
+            TreeNode.objects.create(pk=3)
+        write_relationships(
+            [RelationshipTuple(ObjectRef("tree/node", str(pk)), "viewer", USER) for pk in (1, 3)]
+        )
+
+        def select():
+            return (
+                list(rows(model=TreeChild)),
+                backend().held(
+                    subject=USER, resource_type="tree/child", action="read", ids=["1", "2"]
+                ),
+                list(rows(model=TreeChild).scoped()),
+            )
+
+        with capture(False), evaluator_scope():
+            control = select()
+        with capture() as (counts, _), evaluator_scope():
+            plan = rowscope.explain(TreeChild, USER, "read")
+            assert plan["applies"] and not plan["obstacles"]
+            assert select() == control == ([1], {"1"}, [1])
+        assert counts.dispatched == {
+            ("tree/child", "read", origin, "lowered"): 1
+            for origin in ("root", "candidates", "embedded")
+        }
 
 
 @pytest.mark.contract("KEYS.fallback")

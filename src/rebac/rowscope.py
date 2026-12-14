@@ -81,7 +81,7 @@ from django.db.models.sql import Query
 from django.db.models.sql.where import WhereNode
 
 from . import walk as walking
-from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from ._id import integer_primary_key, model_identity_fields, resource_id_attr
 from .actors import is_anonymous_actor
 from .codec import _Conversion, identity_codec
 from .compile import ctes
@@ -246,10 +246,7 @@ def explain(
             reason = "no local policy for the action"
         elif not reason:
             plan = policy.row_plan((resource_type, action))
-            if (
-                type(model_identity_fields(model, resource_id_attr(model))[1])
-                not in _NATIVE_INTEGER_FIELDS
-            ):
+            if integer_primary_key(model, resource_id_attr(model)) is None:
                 reason = "backing"
         return {
             "prediction": True,
@@ -604,7 +601,7 @@ def _ordered(obstacles: set[_Obstacle]) -> tuple[_Obstacle, ...]:
 def _operation_reach(
     policy: _Policy,
     key: Key,
-    at: At,
+    model: type[models.Model],
     actor: SubjectRef,
     using: str,
     alias: str,
@@ -621,7 +618,9 @@ def _operation_reach(
         return "caveat", frozenset()
     if obstacle:
         return obstacle, frozenset()
-    if type(at.key) not in _NATIVE_INTEGER_FIELDS:
+    # _model_at stores the scalar on At.key. Only the model tells us
+    # whether the statement reads it through its own primary key.
+    if integer_primary_key(model, resource_id_attr(model)) is None:
         return "backing", frozenset()
 
     if key not in policy.row_reach:
@@ -708,7 +707,7 @@ def _preflight(
     reason, reach = _operation_reach(
         policy,
         key,
-        at,
+        model,
         operation.actor,
         operation.using,
         alias,
