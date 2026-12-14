@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Iterable
 from contextlib import nullcontext
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
 from django.db import models, router
@@ -14,7 +14,7 @@ from django.db import models, router
 from ._id import resource_id_attr
 from .conf import app_settings
 from .resources import model_resource_type
-from .schema.ast import Schema
+from .schema.ast import Definition, Schema
 from .schema.walker import field_gated_actions
 from .types import CheckResult, FieldDenyMode, ObjectRef, PermissionResult, SubjectRef
 
@@ -165,6 +165,24 @@ def check_field_access(
         )
 
 
+def gated_actions(
+    model: type[models.Model], definition: Definition, verb: Literal["read", "write"]
+) -> frozenset[str]:
+    """Declared gates that match a field on this model.
+
+    Reads accept the projection aliases. Writes normalise the dirty field
+    to its declared name before looking up the permission.
+    """
+    actions = field_gated_actions(definition, verb)
+    if verb == "write":
+        return actions.intersection(f"write__{field.name}" for field in model._meta.concrete_fields)
+    return frozenset(
+        action
+        for action in actions
+        if _model_field_name(model, action.removeprefix("read__")) is not None
+    )
+
+
 def gated_read_fields(model: type[models.Model]) -> frozenset[str]:
     """Field names on ``model`` protected by declared ``read__<field>`` permissions."""
     rebac_type = model_resource_type(model)
@@ -173,13 +191,11 @@ def gated_read_fields(model: type[models.Model]) -> frozenset[str]:
     definition = backend_schema().get_definition(rebac_type)
     if definition is None:
         return frozenset()
-    prefix = "read__"
-    fields: set[str] = set()
-    for action in field_gated_actions(definition, "read"):
-        field_name = _model_field_name(model, action.removeprefix(prefix))
-        if field_name is not None:
-            fields.add(field_name)
-    return frozenset(fields)
+    return frozenset(
+        name
+        for action in gated_actions(model, definition, "read")
+        if (name := _model_field_name(model, action.removeprefix("read__"))) is not None
+    )
 
 
 def visible_id_sets(

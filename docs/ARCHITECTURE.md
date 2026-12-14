@@ -756,7 +756,7 @@ from rebac.errors import LineageValidationError  # Django ValidationError and Re
 from rebac.memberships import grant, revoke, members_of, containers_of   # direct `member` tuples
 from rebac.roles  import grant, revoke, roles_of, members_of   # role-as-namespace helpers
 from rebac.testing import install_schema, assert_decisions   # test helpers: a current schema; a decision table
-from rebac.testing import count_scopes  # observe permission work on one connection
+from rebac.testing import count_scopes, scope_sizes  # observe or compare permission work
 ```
 
 For an operation without a pinned actor, `is_sudo()` answers whether ambient
@@ -3863,7 +3863,9 @@ also reports the three totals as `scope_dispatched`, `scope_rendered_not_sent`
 and `scope_no_scope` and the template counts with a `statement_` prefix.
 `counts.json_lines()` returns one line per dispatched scope containing the
 caller-supplied unit, the SHA-256 digest of the statement text before binding,
-resource type, action, origin, outcome and an `arms` list. Lowered lookups
+resource type, action, origin, outcome and an `arms` list. Each line also
+includes the whole statement's byte and parameter counts and the scope's
+`size` record (see [Measuring scope sizes](#measuring-scope-sizes)). Lowered lookups
 carry their policy kind and a label of `needed`, `kept:witness` for a
 live constant target or `kept:unknown` when the profile could not decide
 their absence. Empty roots have separate counts by unit, type, action and
@@ -6074,6 +6076,7 @@ python manage.py rebac sync --prune-stale --check  # read-only retirement/drift 
 python manage.py rebac check                      # doctor: refuses the sources sync would refuse before writing; no writes
 python manage.py rebac build-zed                  # emit effective.zed for SpiceDB
 python manage.py rebac explain blog/post.read     # print compiled expression
+python manage.py rebac scope-sizes --reader auth/user:42 --output sizes.jsonl
 python manage.py rebac grant storage/role:viewer auth/user:42  # idempotent member grant; --caveat NAME --caveat-context JSON
 python manage.py rebac revoke storage/role:viewer auth/user:42 # print identity deletion count; --strict fails on 0 (--caveat is deprecated)
 python manage.py rebac relationships --resource storage/role:viewer # tuple listing; --subject TYPE:ID[#rel] --relation NAME --limit N
@@ -6399,6 +6402,54 @@ These four are highest-impact. The full Odoo 19 research note (with file/line ci
 ---
 
 ## Testing
+
+### Measuring scope sizes
+
+Run `rebac scope-sizes --reader auth/user:42 --lift-limits --output sizes.jsonl`
+in a **dedicated process on a stationary database copy**. Repeat `--reader`
+and optionally `--model app.Model`. With DEBUG off, also pass
+`--i-know-this-resets-kept-statements`. This runs full reads and, on
+PostgreSQL, EXPLAIN ANALYZE. It changes settings temporarily and clears kept
+statements. Never run it alongside requests. No setting lifts the limits.
+
+`rebac.testing.scope_sizes(models=None, readers=(), *, actions=None, lift_limits=False)`
+yields one dictionary per model, permission, reader ordinal (zero based in
+input order), origin and combination of mechanisms. It selects concrete
+resource models and non-field permissions by default. Pass a mapping from
+model to permission names to override that selection. It uses the model's
+read route and the active relationship route. Roots and embedded filters
+read resource identities. Candidate projections use the first 1, 16 and 256
+non-null identities in order, repeating the last to fill a batch on short
+tables. An empty table uses a synthetic identity. `sampled` counts actual
+distinct identities. The candidate route is the relationship read alias.
+`pruned` uses a fresh evaluator with the configured actor profile switch.
+The unpruned case leaves the evaluator closed and uses all declared types.
+No identities, parameters, statement text or raw plans are returned.
+
+Each row pairs `control` (compiled) with `candidate` for keys and keys-reach,
+with and without pruning and with the row flag on and off. `current` reports
+the actual decision under the installed limits. Without lifting it is also the
+candidate. With `lift_limits=True`
+the candidate runs again with the size checks lifted. Compare `equal` and
+the error classes before interpreting sizes. Times are milliseconds.
+Preparation covers building the query through dispatch. Execution covers
+the database call and fetching the answers. PostgreSQL planning and execution
+times, planning memory where available and node types come from a separate
+execution of the same queryset through Django's explain API.
+
+The scope record counts expanded selects, distinct lookups, levels, binds,
+delegated definitions and references on the description, including on a
+size refusal. `refused_by` names the first quantity over its limit.
+A compiled statement without a lowered description has no structural counts.
+Physical costs describe the **actual template**, even on fallback. `named`
+counts each definition once, `in_place` expands every reference and
+`placed` measures this vendor's placement. Each gives bytes, binds, selects,
+cursor estimate and nesting. Whole-statement totals include the surrounding
+application query. A constant false fragment has no template or lookups.
+Its physical counts include the fragment itself. Empty roots dispatch
+nothing.
+
+### Specification
 
 The executable specification in `spec/` is the library's correctness gate.
 It observes only documented public APIs. Its generator writes Zed and facts

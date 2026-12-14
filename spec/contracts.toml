@@ -6085,6 +6085,14 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
 notes = "Decide policy and known operation obstacles before optional fixed-target reach or exact-kind probes. Charge unanswered kinds at their live cost before probing. A refusal sends only the ordinary compiled read. spec/test_row_keys_choices.py covers policy, route, origin and size refusals."
 
+[KEYS.size-record]
+statement = "While counting scopes, keep completed structural counts, the first exceeded quantity and the named, in-place and vendor costs of a statement on its template. Dispatch reports the whole statement's bytes and binds. Measure the compiled control with the same arithmetic. The testing matrix pairs answers and reports preparation, execution and errors without SQL, bind values, identities or plan text. Lifting limits is explicit and confined to the measurement."
+source = "docs/ARCHITECTURE.md § Measuring scope sizes"
+surfaces = ["queryset", "held"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
+priority = "P1"
+
 [KEYS.delegated-target]
 statement = "Only a supported field arrow at the compiler's target model row can delegate. Keep source filters and link guards. Neither intersection operand, an excluded side, a tagged path nor a wire target qualifies. Cut deepest first, outside recursive components, only for targets whose original obstacles are lineage, attribute, recursion or exclusion. Apply reference point choices at their original occurrence. Once per surviving target at emission, ask the serving compiler under its actual visits, lower bound, depth state, pins, fold and reference profile. Keep exact kinds, present types, refined predicates and inline memo entries out of the set. Its live witnesses share the outer gate. Sizing leaves no definitions on the serving compiler. Share a named target across occurrences. Keep the compiler’s inherited selections in place. A target already selecting its rows needs no extra existence select. Count a surviving delegation as kept:delegated."
 source = "docs/proposals/0030-row-scope-through-keys.md § Delegation"

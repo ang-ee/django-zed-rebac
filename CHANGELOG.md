@@ -7,6 +7,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Added
 
+- `rebac scope-sizes` and `rebac.testing.scope_sizes()` compare permission
+  statement sizes and timings with the compiled control on a database copy.
+  `count_scopes()` now reports structural and physical counts at dispatch.
 - Experimental `REBAC_ROW_SCOPE = "keys"` classifies scopes by purpose and
   lowers supported unions and intersections to live key lookups, including
   stored arrows, two levels of subject sets, enforced forward keys, actor

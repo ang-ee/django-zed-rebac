@@ -140,6 +140,18 @@ class _Kept:
     row_labels: tuple[tuple[str, str], ...] = ()
     unanchored: bool = False
     row_size: rowscope._Size = field(default_factory=rowscope._Size)
+    description: dict[str, Any] | None = field(default=None, compare=False)
+    _physical: dict[str, Any] | None = field(default=None, compare=False)
+
+    def figures(self) -> dict[str, Any]:
+        # Also works for templates kept before counting began. Only the
+        # immutable template's numbers are shared between observations.
+        physical = self._physical
+        if physical is None:
+            definitions, body = self._bind(self.params)
+            physical = ctes.figures(body, definitions, connections[self.using])
+            object.__setattr__(self, "_physical", physical)
+        return {"description": self.description, **physical}
 
     @property
     def sql(self) -> str:
@@ -693,6 +705,7 @@ class _Operation:
                     row_labels=lowered.arms if lowered is not None else (),
                     unanchored=lowered is not None and lowered.unanchored,
                     row_size=lowered.size if lowered is not None else rowscope._Size(),
+                    description=lowered.description() if lowered is not None else None,
                 )
         if keep:
             self._remember(full, compiled)
@@ -2119,6 +2132,7 @@ def _scope_statement(
     )
 
     refusal: tuple[Any, ...] | None = None
+    refused: dict[str, Any] | None = {} if not reason and _counting(operation.using) else None
 
     def lookup(inputs: tuple[Any, ...], limits: rowscope._Size) -> tuple[str, _Kept | bool | None]:
         nonlocal refusal
@@ -2129,7 +2143,12 @@ def _scope_statement(
         # A size refusal also depends on known kinds and column observations.
         # Reuse the frozen fallback under those inputs only at the same limits.
         refusal = (*full, "size", limits)
-        return "size", operation._kept(refusal)
+        previous = operation._kept(refusal)
+        # An unobserved refusal may have stopped its walk at the first
+        # ceiling. Complete it once, leaving the compiled control alone.
+        if refused is not None and isinstance(previous, _Kept) and previous.description is None:
+            return "", None
+        return "size", previous
 
     lowered = None
     if not reason:
@@ -2144,6 +2163,7 @@ def _scope_statement(
             reference=reference,
             candidate_probe=candidate_ref is not None,
             candidate_types_read=candidate_types_read,
+            refused=refused,
             lookup=lookup if allow_keep and verdicts.empty else None,
         )
         if isinstance(plan, (_Kept, bool)):
@@ -2220,6 +2240,8 @@ def _scope_statement(
         allow_keep=allow_keep,
         lowered=lowered,
     )
+    if refused and isinstance(statement, _Kept):
+        statement = replace(statement, description=refused)
     if reason == "size" and refusal is not None:
         operation._remember(refusal, statement)
     return statement, reason, lowered.arms if lowered is not None else None
@@ -2567,7 +2589,13 @@ class _Scope(Expression):
                 if lowered is not None
                 else f"compiled:{reason}"
             )
-            counts._render(fragment, (*key, origin, outcome), lowered or (), policy=self.policy)
+            counts._render(
+                fragment,
+                (*key, origin, outcome),
+                lowered or (),
+                policy=self.policy,
+                size=compiled.figures() if isinstance(compiled, _Kept) else None,
+            )
         return fragment, params
 
 
@@ -2767,7 +2795,10 @@ class _CorrelatedScope(Expression):
             params = (*lhs_params, *params)
         if counts := _counting(connection.alias):
             counts._render(
-                fragment, (*self.key, origin, f"compiled:{reason}"), policy=self.operation.policy
+                fragment,
+                (*self.key, origin, f"compiled:{reason}"),
+                policy=self.operation.policy,
+                size=compiled.figures(),
             )
         return fragment, params
 
@@ -3195,18 +3226,29 @@ def _row_verdicts(
     size = _CANDIDATE_LIMIT if generic_types else 500
     for start in range(0, len(values), size):
         chunk = values[start : start + size]
-        expression = scope
-        if generic_types:
-            assert isinstance(scope, _Scope)
-            expression = scope.copy()
-            expression.generic_types = generic_types
-            expression.candidates = tuple(chunk)
-        verdict = models.Case(
-            models.When(expression, then=models.Value(True)),
-            default=models.Value(False),
-            output_field=models.BooleanField(),
-        )
-        yield from rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
+        yield from _row_verdict_query(rows, identity, chunk, scope, generic_types)
+
+
+def _row_verdict_query(
+    rows: models.QuerySet[Any],
+    identity: str,
+    chunk: list[Any],
+    scope: Q | Expression,
+    generic_types: TypeChoices,
+) -> models.QuerySet[Any, tuple[Any, bool]]:
+    """The bounded projection, also used to measure specific candidate widths."""
+    expression = scope
+    if generic_types:
+        assert isinstance(scope, _Scope)
+        expression = scope.copy()
+        expression.generic_types = generic_types
+        expression.candidates = tuple(chunk)
+    verdict = models.Case(
+        models.When(expression, then=models.Value(True)),
+        default=models.Value(False),
+        output_field=models.BooleanField(),
+    )
+    return rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
 
 
 def _held(

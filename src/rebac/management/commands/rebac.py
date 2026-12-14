@@ -6,6 +6,7 @@ python manage.py rebac sync --force-overwrite   # destructive; overwrites admin 
 python manage.py rebac sync --prune-stale --yes # retire removed package policy
 python manage.py rebac check                    # validate without writes
 python manage.py rebac build-zed                # emit effective.zed
+python manage.py rebac scope-sizes --reader auth/user:42 --lift-limits --output sizes.jsonl
 python manage.py rebac explain <type>.<perm>    # print compiled expression
 python manage.py rebac migrate-storage --to denormalized   # recommended storage cutover
 python manage.py rebac grant storage/role:viewer auth/user:42
@@ -382,6 +383,17 @@ class Command(BaseCommand):
         p_explain = sub.add_parser("explain", help="Print compiled expression for <type>.<perm>")
         p_explain.add_argument("target", help="e.g. blog/post.read")
 
+        sizes = sub.add_parser(
+            "scope-sizes", help="Measure paired reads on a stationary database copy."
+        )
+        sizes.add_argument("--model", action="append", metavar="app.Model")
+        sizes.add_argument("--reader", action="append", required=True, metavar="TYPE:ID[#relation]")
+        sizes.add_argument("--output", required=True, help="Write the paired JSON lines here.")
+        sizes.add_argument(
+            "--lift-limits", action="store_true", help="Also measure past today's size limits."
+        )
+        sizes.add_argument("--i-know-this-resets-kept-statements", action="store_true")
+
         p_mig = sub.add_parser(
             "migrate-storage",
             help="Copy rows between denormalized and registry storage shapes.",
@@ -531,6 +543,8 @@ class Command(BaseCommand):
             self._handle_build_zed(options)
         elif cmd == "explain":
             self._handle_explain(options)
+        elif cmd == "scope-sizes":
+            self._handle_scope_sizes(options)
         elif cmd == "migrate-storage":
             self._handle_migrate_storage(options)
         elif cmd == "unset-ids":
@@ -549,6 +563,36 @@ class Command(BaseCommand):
                 raise CommandError(str(exc)) from exc
         else:
             raise CommandError(f"Unknown subcommand: {cmd}")
+
+    def _handle_scope_sizes(self, options: dict[str, Any]) -> None:
+        from contextlib import closing
+
+        from django.conf import settings
+
+        from ...testing import scope_sizes
+
+        if not settings.DEBUG and not options["i_know_this_resets_kept_statements"]:
+            raise CommandError(
+                "With DEBUG off, scope-sizes requires --i-know-this-resets-kept-statements."
+            )
+        try:
+            targets = (
+                [apps.get_model(label) for label in options["model"]] if options["model"] else None
+            )
+            readers = [_subject_ref(value) for value in options["reader"]]
+        except (LookupError, ValueError) as exc:
+            raise CommandError("Invalid model or reader.") from exc
+        records = scope_sizes(targets, readers, lift_limits=options["lift_limits"])
+        total = issues = 0
+        try:
+            with closing(records), Path(options["output"]).open("w", encoding="utf-8") as output:
+                for record in records:
+                    output.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+                    total += 1
+                    issues += bool(record["issues"])
+        except (ValueError, OSError) as exc:
+            raise CommandError(str(exc)) from exc
+        self.stdout.write(f"{total} records, {issues} with issues")
 
     # ---------- relationships ----------
 

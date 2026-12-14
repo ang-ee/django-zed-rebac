@@ -181,19 +181,8 @@ def assemble(
     """
     if not body[0]:
         return body
-    if definitions and connection.vendor == "postgresql":
-        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
-    if definitions and counts_cte_copies(connection):
-        # The statement around a second binding cannot be rewritten once a
-        # nested WITH defines its names again, so that binding never keeps one.
-        budget = 0 if second else _CURSOR_BUDGET
-        body, definitions = _in_place(
-            body,
-            definitions,
-            connection.ops.quote_name,
-            keep=frozenset(item.name for item in definitions if not item.template),
-            budget=budget,
-        )
+    if definitions and (texts := _placement(body, definitions, connection, second)):
+        body, definitions = _in_place(body, definitions, texts)
     if not definitions and not explain:
         if _RECURSION_HINT in body[0]:
             return _recursion_hint(body[0]), body[1]
@@ -249,43 +238,63 @@ def counts_cte_copies(connection: Any) -> bool:
     )
 
 
-def _in_place(
+def _texts(
     body: SQL,
     definitions: tuple[Definition, ...],
     quote: Callable[[str], str],
-    *,
-    keep: frozenset[str],
-    budget: int | None = None,
-) -> tuple[SQL, tuple[Definition, ...]]:
-    """Place definitions outside ``keep``; optionally bound SQLite's copied text.
-
-    Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, the explicit keep-set otherwise. Values
-    follow the text: a set written at several places binds its values at each.
-    """
-    texts: tuple[_Text, ...] = (
+    keep: frozenset[str] = frozenset(),
+) -> tuple[_Text, ...]:
+    return (
         *(
-            (
-                None if item.name in keep else quote(item.name),
-                item.sql,
-                len(item.params),
-            )
+            (None if item.name in keep else quote(item.name), item.sql, len(item.params))
             for item in definitions
         ),
         (None, body[0], len(body[1])),
     )
+
+
+def _placement(
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    connection: Any,
+    second: bool = False,
+) -> tuple[_Text, ...] | None:
+    """One vendor decision for assembly and measurement. Unnamed inputs stay in place."""
+    quote = connection.ops.quote_name
+    budget = None
+    if connection.vendor == "postgresql":
+        keep = _single_use(body, definitions, quote)
+        if keep is None:
+            return None
+    elif counts_cte_copies(connection):
+        # A second binding must not shadow names used by the outer statement.
+        budget = 0 if second else _CURSOR_BUDGET
+        keep = frozenset(item.name for item in definitions if not item.template)
+    else:
+        return None
+    texts = _texts(body, definitions, quote, keep)
     unfolded = _unfolded(texts)
     if unfolded is None:
-        return body, definitions
-    cursors, size = unfolded.cursors, unfolded.length
-    if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
-        return body, definitions
+        return None
+    if budget is not None and (
+        not budget <= unfolded.cursors <= _CURSOR_CEILING or unfolded.length > _IN_PLACE_SIZE
+    ):
+        return None
+    return texts
+
+
+def _in_place(
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    texts: tuple[_Text, ...],
+) -> tuple[SQL, tuple[Definition, ...]]:
+    """Bind once per occurrence, retaining the unnamed definitions in order."""
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
     *applications, (sql, order) = _placed(texts)
     kept = tuple(
         replace(item, sql=placed_sql, params=tuple(pool[position] for position in placed_order))
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if item.name in keep),
+            (item for index, item in enumerate(definitions) if texts[index][0] is None),
             applications,
             strict=True,
         )
@@ -338,28 +347,22 @@ def _reference_counts(texts: tuple[_Text, ...]) -> tuple[int, ...] | None:
 
 def _single_use(
     body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
-) -> tuple[SQL, tuple[Definition, ...]]:
-    """Place PostgreSQL's single-use id sets before planning expands their chains.
+) -> frozenset[str] | None:
+    """Identify which names survive placement of PostgreSQL's single-use id sets before planning expands their chains.
 
     Only model-candidate conversions request MATERIALIZED during compilation;
     multiply referenced sets retain the planner's default. Application CTEs,
     policy fences and explicit materialization choices keep their names.
     A nested binding that shadows a name keeps its existing placement.
     """
-    counts = _reference_counts(
-        (
-            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
-            (None, body[0], len(body[1])),
-        )
-    )
+    counts = _reference_counts(_texts(body, definitions, quote))
     if counts is None:
-        return body, definitions
-    keep = frozenset(
+        return None
+    return frozenset(
         item.name
         for item, count in zip(definitions, counts[:-1], strict=True)
         if not _place_once(item, count)
     )
-    return _in_place(body, definitions, quote, keep=keep)
 
 
 def _place_once(item: Definition, count: int) -> bool:
@@ -372,6 +375,12 @@ class _Expansion(NamedTuple):
     binds: int
     nesting: int
     named: int
+    selects: int = 0
+
+
+def _frame(match: re.Match[str]) -> tuple[str, str]:
+    # An unaliased set keeps its name, which its columns are qualified by.
+    return f"{match[1]} (", f") {match[3] or match[2]}"
 
 
 _SELECT = re.compile(r"\bSELECT\b|[()]")
@@ -429,6 +438,8 @@ def _unfolded(
     levels: tuple[int, ...] = (),
     copies: bool = True,
     once: tuple[bool, ...] = (),
+    *,
+    details: bool = False,
 ) -> _Expansion | None:
     """Sum a definition graph in order. No text is copied and no value is kept.
 
@@ -437,10 +448,11 @@ def _unfolded(
     depth. Discard definitions belonging only to discarded arms.
     """
     token, sets = _references(texts)
-    if not sets and not levels:
+    if not sets and not levels and not details:
         return None
     edges: list[list[tuple[int, int]]] = []
     heights: list[int] = []
+    framing: dict[int, int] = {}
     for index, (_name, sql, count) in enumerate(texts):
         referred: list[int] = []
         positions: list[int] = []
@@ -452,6 +464,13 @@ def _unfolded(
                 elif match[2]:
                     referred.append(sets[match[2]])
                     positions.append(match.start())
+                    if details:
+                        opening, closing = _frame(match)
+                        framing[index] = (
+                            framing.get(index, 0)
+                            + len((opening + closing).encode())
+                            - len(match[0].encode())
+                        )
                 elif match[4] and not match[5]:
                     # A nested WITH shadows a name.
                     return None
@@ -467,31 +486,78 @@ def _unfolded(
             for other, _ in edges[index]:
                 uses[other] += 1
 
-    cursors = length = binds = nesting = named = 0
+    cursors = length = binds = nesting = named = selects = 0
     placed: dict[int, _Expansion] = {}
     for index, (name, sql, count) in enumerate(texts):
         if not uses[index]:
             continue
         named += count
         items = len(_FROM_ITEM.findall(sql))
-        size = len(sql)
+        # Ordinary placement uses its existing character budget. The
+        # observer counts UTF-8 bytes including the actual replacement frame.
+        size = len(sql.encode()) + framing.get(index, 0) if details else len(sql)
+        queries = sql.count("SELECT ") if details else 0
         height = heights[index]
         for other, offset in edges[index]:
             if other in placed:
                 child = placed[other]
                 items += child.cursors
                 size += child.length
+                queries += child.selects
                 count += child.binds
                 height = max(height, offset + child.nesting)
         if name and (copies or (once and once[index] and uses[index] == 1)):
-            placed[index] = _Expansion(items, size, count, height, 0)
+            placed[index] = _Expansion(items, size, count, height, 0, queries)
         else:
             cursors += items
             length += size
+            selects += queries
             binds += count
             level = levels[index - len(sets)] if levels and name is None else 0
             nesting = max(nesting, level + height)
-    return _Expansion(cursors, length, binds, nesting, named)
+    return _Expansion(cursors, length, binds, nesting, named, selects)
+
+
+def figures(body: SQL, definitions: tuple[Definition, ...], connection: Any) -> dict[str, Any]:
+    """Count the template in each placement. Never write out a copy of a referenced set."""
+
+    def cost(texts: tuple[_Text, ...]) -> dict[str, int] | None:
+        expanded = _unfolded.__wrapped__(texts, details=True)
+        if expanded is None:
+            return None  # A nested WITH shadows a name.
+        # Only the frame belongs to django-cte. Ask it for that overhead
+        # with the original definitions, before inserting any copies.
+        kept = tuple(
+            (item.name, item.sql, item.materialized)
+            for index, item in enumerate(definitions)
+            if texts[index][0] is None
+        )
+        length = expanded.length
+        if kept:
+            sql = _assembled_sql(connection.alias, connection.vendor, body[0], kept, None)
+            length += (
+                len(sql.encode())
+                - len(body[0].encode())
+                - sum(len(text.encode()) for _, text, _ in kept)
+            )
+        return dict(
+            bytes=length,
+            binds=expanded.binds,
+            cursors=expanded.cursors,
+            nesting=expanded.nesting,
+            selects=expanded.selects,
+        )
+
+    quote = connection.ops.quote_name
+    named = cost(_texts(body, definitions, quote, frozenset(item.name for item in definitions)))
+    inline = placed = named
+    if definitions:
+        copies = _texts(body, definitions, quote)
+        inline = cost(copies)
+        placement = _placement(body, definitions, connection)
+        if placement:
+            placed = inline if placement == copies else cost(placement)
+    return dict(definitions=len(definitions), named=named, in_place=inline, placed=placed)
 
 
 @lru_cache(maxsize=64)
@@ -515,8 +581,8 @@ def _placed(texts: tuple[_Text, ...]) -> tuple[tuple[str, tuple[int, ...]], ...]
                 positions.append(taken)
                 taken += 1
             elif match[2]:
-                # An unaliased set keeps its name, which its columns are qualified by.
-                reference = (f"{match[1]} (", sets[match[2]], f") {match[3] or match[2]}")
+                opening, closing = _frame(match)
+                reference = (opening, sets[match[2]], closing)
                 pieces.append((sql[start : match.start()], tuple(positions), reference))
                 positions = []
                 start = match.end()

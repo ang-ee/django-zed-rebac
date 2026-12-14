@@ -662,6 +662,27 @@ class _Size(NamedTuple):
     cursors: int = 0
     nesting: int = 0
 
+    def description(
+        self, *, distinct: int = 0, delegated_definitions: int = 0, delegated_references: int = 0
+    ) -> dict[str, Any]:
+        return dict(
+            **self._asdict(),
+            distinct=distinct,
+            delegated_definitions=delegated_definitions,
+            delegated_references=delegated_references,
+            refused_by=None,
+        )
+
+    def first_over(self, limits: _Size) -> str | None:
+        return next(
+            (
+                name
+                for name, value, ceiling in zip(self._fields, self, limits, strict=True)
+                if value > ceiling
+            ),
+            None,
+        )
+
     def exceeds(self, limits: _Size) -> bool:
         return any(value > maximum for value, maximum in zip(self, limits, strict=True))
 
@@ -679,6 +700,7 @@ def _preflight(
     candidate_probe: bool,
     probe: bool = True,
     candidate_types_read: bool = False,
+    refused: dict[str, Any] | None = None,
     lookup: Callable[[tuple[Any, ...], _Size], tuple[str, _Kept | bool | None]] | None = None,
 ) -> tuple[str, _Keys | _Kept | bool | None]:
     """Recheck eligibility even on a hit. Never compile a trial fallback."""
@@ -732,7 +754,13 @@ def _preflight(
 
     def oversized(plan: _Keys) -> bool:
         extra = 0 if is_true(plan.root) else 1 + (slots or 0) + int(candidate_probe)
-        return plan.too_large(model, binds + extra)
+        return plan.too_large(model, binds + extra, complete=refused is not None)
+
+    def size_refusal(plan: _Keys) -> tuple[str, None]:
+        if refused is not None:
+            refused.update(plan.description())
+            refused["refused_by"] = plan.size.first_over(_Keys.limits(alias)) or "expansion"
+        return "size", None
 
     # Discover direct lookups through the actual descent, after selections.
     # An arrow source and the inside of a fixed target do not ask a question.
@@ -776,14 +804,14 @@ def _preflight(
         pending = keys.pending_column()
         if pending is None:
             if large:
-                return "size", None
+                return size_refusal(keys)
             break
         if large:
             # If even removing every unobserved type cannot make this
             # scope fit, size is independent of presence. Ask nothing.
             smallest, _ = build({col: values or () for col, values in observations.items()})
             if _SUBQUERIES < 2 or _NESTING < 1 or oversized(smallest):
-                return "size", None
+                return size_refusal(keys)
         # Visit the enclosing pointer first. Its answer can eliminate a
         # nested column entirely. Neither compiler gets these observations.
         observations.pop(pending)
@@ -1455,7 +1483,15 @@ class _Keys:
             maxsize,
         )
 
-    def too_large(self, model: type[models.Model], binds: int) -> bool:
+    def description(self) -> dict[str, Any]:
+        delegated = {key for ref, (key, _) in self._delegated.items() if ref in self._uses}
+        return self.size.description(
+            distinct=len(self._uses) - len(self._shared),
+            delegated_definitions=len(delegated),
+            delegated_references=sum(self._uses[ref] for ref in self._delegated),
+        )
+
+    def too_large(self, model: type[models.Model], binds: int, *, complete: bool = False) -> bool:
         """Count each expanded occurrence, including a fixed target's live queries."""
         if is_false(self.root):
             return False
@@ -1676,7 +1712,9 @@ class _Keys:
                 binds += 1
             elif hasattr(node, "get_source_expressions"):
                 pending.extend((part, level) for part in node.get_source_expressions())
-            if selects > limits.selects or level > limits.depth or binds > limits.binds:
+            if not complete and (
+                selects > limits.selects or level > limits.depth or binds > limits.binds
+            ):
                 return True
             if level > deepest:
                 deepest = level
@@ -1689,6 +1727,9 @@ class _Keys:
             assert self._sizing is not None and self._sizing.compiler is not None
             measured = ctes.measure(self._sizing.compiler._id_sets, references, connection)
             if measured is None:
+                self.size = _Size(
+                    selects, deepest, binds, named, placed, cursors, nesting + wrappers
+                )
                 return True
             named += measured.named
             placed += measured.binds

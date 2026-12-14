@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from hashlib import sha256
+from itertools import product
+from sys import maxsize
+from time import perf_counter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
+from unittest.mock import patch
 
+from django.apps import apps
 from django.db import connections, router
+from django.db.models import Model, QuerySet
+from django.test import override_settings
 
 from . import backends
-from .actors import ActorLike, to_subject_ref
+from ._id import model_identity_fields, resource_id_attr
+from .actors import ActorLike, enforcing, to_subject_ref
 from .backends.local import LocalBackend
-from .evaluator import _scope_counts
-from .resources import model_resource_type, to_object_ref
+from .evaluator import _current_evaluator, _scope_counts, evaluator_scope
+from .resources import model_resource_type, stores_rows, to_object_ref
 from .schema import parse_zed
 from .schema.ast import Schema
-from .types import CheckItem, ObjectRef
+from .types import CheckItem, ObjectRef, SubjectRef
 
 if TYPE_CHECKING:
     from .compile.read import _Policy
+    from .rowscope import Origin
 
 
 def install_schema(
@@ -104,12 +114,12 @@ def assert_decisions(
         raise AssertionError("\n".join([f"{len(failures)} decision(s) differ:", *failures]))
 
 
-__all__ = ["assert_decisions", "count_scopes", "install_schema"]
+__all__ = ["assert_decisions", "count_scopes", "install_schema", "scope_sizes"]
 
 
 type _Observation = tuple[str, str, str, str]
 type _Arms = tuple[tuple[str, str], ...]
-type _Rendered = tuple[_Observation, _Arms, tuple[str, ...]]
+type _Rendered = tuple[_Observation, _Arms, tuple[str, ...], dict[str, Any]]
 
 
 class _ScopeCounts:
@@ -120,7 +130,7 @@ class _ScopeCounts:
         self._unit = unit
         self._active = True
         self._pending: list[tuple[str, _Rendered]] = []
-        self._events: list[tuple[str, _Rendered]] = []
+        self._events: list[tuple[str, int, int, _Rendered]] = []
         self._dispatched: Counter[_Observation] = Counter()
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
@@ -152,13 +162,29 @@ class _ScopeCounts:
         self._facts[kind, digest] += 1
 
     def _render(
-        self, fragment: str, observation: _Observation, arms: _Arms = (), *, policy: _Policy
+        self,
+        fragment: str,
+        observation: _Observation,
+        arms: _Arms = (),
+        *,
+        policy: _Policy,
+        size: dict[str, Any] | None = None,
     ) -> None:
         resource, action, _, outcome = observation
         obstacles = (
             policy.row_plan((resource, action)).codes if outcome.startswith("compiled:") else ()
         )
-        self._pending.append((fragment, (observation, arms, obstacles)))
+        if size is None:
+            # A false predicate in a projection or embedded query has no
+            # template. The enclosing statement still sends the fragment.
+            from . import rowscope
+            from .compile import ctes
+
+            size = ctes.figures((fragment, ()), (), connections[self._using])
+            size["description"] = (
+                rowscope._Size().description() if outcome.startswith("lowered") else None
+            )
+        self._pending.append((fragment, (observation, arms, obstacles, size)))
         self._rendered[observation] += 1
 
     def _dispatch(
@@ -184,7 +210,10 @@ class _ScopeCounts:
                     claimed.append(record)
             if claimed:
                 digest = sha256(sql.encode()).hexdigest()
-                self._events.extend((digest, record) for record in reversed(claimed))
+                length = len(sql.encode())
+                self._events.extend(
+                    (digest, length, len(params or ()), record) for record in reversed(claimed)
+                )
         return execute(sql, params, many, context)
 
     def json_lines(self) -> str:
@@ -195,6 +224,9 @@ class _ScopeCounts:
                     {
                         "unit": self._unit,
                         "statement": digest,
+                        "sql_bytes": length,
+                        "binds": binds,
+                        "size": size,
                         "resource_type": resource_type,
                         "action": action,
                         "origin": origin,
@@ -206,10 +238,11 @@ class _ScopeCounts:
                     ensure_ascii=False,
                 )
                 + "\n"
-                for digest, (
+                for digest, length, binds, (
                     (resource_type, action, origin, outcome),
                     arms,
                     obstacles,
+                    size,
                 ) in self._events
             )
             + "".join(
@@ -253,6 +286,361 @@ def count_scopes(*, using: str = "default", unit: str | None = None) -> Iterator
             counts._pending.clear()
 
 
+class _ModelReport(TypedDict):
+    label: str
+    resource_type: str
+    actions: list[str]
+    database: str
+
+
+def _sweep_targets(
+    schema: Schema,
+    models: Iterable[type[Model]] | None,
+    actions: Mapping[type[Model], Iterable[str]] | None,
+) -> dict[type[Model], _ModelReport]:
+    """Freeze sweep coverage and read routes before either side runs."""
+    from .field_visibility import gated_actions
+
+    selected = {model: sorted(names) for model, names in (actions or {}).items()}
+    if models is None:
+        models = (m for m in apps.get_models() if stores_rows(m) and model_resource_type(m))
+    targets: dict[type[Model], _ModelReport] = {}
+    for model in sorted(models, key=lambda m: m._meta.label):
+        label = model._meta.label
+        resource_type = model_resource_type(model)
+        if resource_type is None:
+            raise ValueError(f"{label} has no resource type")
+        definition = schema.get_definition(resource_type)
+        if definition is None:
+            names = []
+        elif model in selected:
+            names = selected[model]
+        else:
+            gates = gated_actions(model, definition, "read") | gated_actions(
+                model, definition, "write"
+            )
+            names = sorted(p.name for p in definition.permissions if p.name not in gates)
+        targets[model] = {
+            "label": label,
+            "resource_type": resource_type,
+            "actions": names,
+            "database": model._default_manager.db,
+        }
+    return targets
+
+
+def _size_query(
+    model: type[Model],
+    resource: str,
+    action: str,
+    subject: SubjectRef,
+    alias: str,
+    origin: Origin,
+    candidates: list[Any],
+    pruned: bool,
+) -> QuerySet[Any, Any]:
+    from .codec import identity_codec
+    from .compile import read
+    from .compile.predicate import TypeChoices
+
+    active = backends.backend()
+    identity = resource_id_attr(model)
+    rows = model._base_manager.using(alias).order_by()
+    scope = read.scope_expression(
+        backend=active, model=model, action=action, actor=subject, using=alias, origin=origin
+    )
+    if origin == "candidates":
+        choices: TypeChoices = ()
+        if isinstance(scope, read._Scope):
+            scope.candidates = tuple(candidates)
+            key = resource, action
+            if pruned and (columns := read._type_columns(scope.policy, key)):
+                codec = identity_codec(model)
+                ids = sorted({codec.wire(value, using=alias) for value in candidates})
+                types = read._row_types(alias, resource, columns, ids, named=True)
+                if types:
+                    choices = read._present_types(
+                        read._declared_types(scope.policy, key), types.values()
+                    )
+                scope.candidate_types_read = True
+        return read._row_verdict_query(rows, identity, candidates, scope, choices)
+    selected = rows.filter(scope)
+    if origin == "embedded":
+        selected = rows.filter(pk__in=selected.values("pk"))
+    return selected.values_list(identity, flat=True)
+
+
+def _plan_numbers(query: QuerySet[Any, Any]) -> dict[str, Any]:
+    """A separate Django EXPLAIN. Retain no predicates, relation names or costs with literals."""
+    version = connections[query.db].get_database_version()
+    options = {"memory": True} if version >= (17,) else {}
+    plan = json.loads(
+        query.explain(format="json", analyze=True, summary=True, timing=False, **options)
+    )
+    if isinstance(plan, list):
+        plan = plan[0]
+    shape = []
+    pending = [(0, plan["Plan"])]
+    while pending:
+        depth, node = pending.pop()
+        shape.append([depth, node["Node Type"]])
+        pending.extend((depth + 1, child) for child in reversed(node.get("Plans", ())))
+    return {
+        "planning_ms": plan.get("Planning Time"),
+        "execution_ms": plan.get("Execution Time"),
+        "memory_kb": {
+            name: value
+            for name, value in plan.get("Planning Memory", {}).items()
+            if isinstance(value, (float, int))
+        },
+        "shape": shape,
+    }
+
+
+def _size_read(
+    alias: str, build: Callable[[], QuerySet[Any, Any]]
+) -> tuple[dict[str, Any], Counter[Any] | None]:
+    """One real dispatch. Auxiliary facts are part of preparation, never the measured SELECT."""
+    connection = connections[alias]
+    result: dict[str, Any] = {"prepared": False, "ran": False}
+    start = perf_counter()
+    sent: float | None = None
+
+    def clock(execute: Callable[..., Any], sql: str, params: Any, many: bool, context: Any) -> Any:
+        nonlocal sent
+        if not counts._events:
+            return execute(sql, params, many, context)
+        sent = perf_counter()
+        result["prepare_ms"] = (sent - start) * 1000
+        value = execute(sql, params, many, context)
+        result["prepared"] = True
+        return value
+
+    answers: Counter[Any] | None = None
+    query: QuerySet[Any, Any] | None = None
+    with count_scopes(using=alias) as counts, connection.execute_wrapper(clock):
+        try:
+            query = build()
+            answers = Counter(query.iterator())
+            result["ran"] = bool(counts._events)
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+        end = perf_counter()
+        if counts._events:
+            _, length, binds, (observation, _, _, size) = counts._events[-1]
+            result.update(outcome=observation[-1], size=size, sql_bytes=length, binds=binds)
+        elif counts._pending:
+            _, (observation, _, _, size) = counts._pending[-1]
+            result.update(outcome=observation[-1], size=size)
+        elif any(key[-1] == "empty" for key in counts.no_scope):
+            result.update(outcome="empty", sql_bytes=0, binds=0)
+        elif answers is not None:
+            result["error"] = "MissingDispatch"
+        if sent is None:
+            result["prepare_ms"] = (end - start) * 1000
+        else:
+            result["execute_ms"] = (end - sent) * 1000
+    if answers is not None:
+        result["rows"] = sum(answers.values())
+        if query is not None and result["ran"] and connection.vendor == "postgresql":
+            try:
+                result["plan"] = _plan_numbers(query)
+            except Exception as exc:
+                result["plan_error"] = type(exc).__name__
+    return result, answers
+
+
+def _size_batch(
+    model: type[Model],
+    target: _ModelReport,
+    using: str,
+    action: str,
+    subject: SubjectRef,
+    values: list[Any],
+    sampled: int,
+    sample_error: str | None,
+    *,
+    reach: bool,
+    pruned: bool,
+    lift_limits: bool,
+) -> list[dict[str, Any]]:
+    """One reader and action. Finish the pair before yielding anything or changing readers."""
+    from . import rowscope
+    from .conf import app_settings
+
+    profiles = app_settings.REBAC_ACTOR_PROFILES and pruned
+    origins: tuple[tuple[Origin, int], ...] = (
+        ("root", 0),
+        ("candidates", 1),
+        ("candidates", 16),
+        ("candidates", 256),
+        ("embedded", 0),
+    )
+    records: list[dict[str, Any]] = []
+    control: list[Counter[Any] | None] = []
+
+    def unlimited(using: str) -> rowscope._Size:
+        return rowscope._Size(maxsize, maxsize, maxsize, maxsize, maxsize, maxsize, maxsize)
+
+    sides = ("control", "current", "candidate") if lift_limits else ("control", "current")
+    for side in sides:
+        # Each side starts with independent observations. Keep the current
+        # ceilings for the control and for the actual fallback decision.
+        with (
+            override_settings(
+                REBAC_ROW_SCOPE=False if side == "control" else "keys",
+                REBAC_ACTOR_PROFILES=profiles,
+                REBAC_CONSTANT_ARM_REACH=reach,
+                REBAC_EVEN_EXCLUSION_FACTS=reach,
+                REBAC_CHECK_ROW_SCOPE=reach,
+            ),
+            evaluator_scope() if pruned else _current_evaluator.set(None),
+            patch.object(rowscope._Keys, "limits", staticmethod(unlimited))
+            if side == "candidate"
+            else nullcontext(),
+        ):
+            for index, (origin, slots) in enumerate(origins):
+                alias = using if slots else target["database"]
+                if side == "control":
+                    records.append(
+                        dict(
+                            action=action,
+                            database=alias,
+                            vendor=connections[alias].vendor,
+                            origin=origin,
+                            slots=slots,
+                            sampled=min(slots, sampled),
+                            pruned=pruned,
+                            profiles=profiles,
+                            mechanisms="keys-reach" if reach else "keys",
+                            issues=[],
+                        )
+                    )
+                record = records[index]
+                if slots and sample_error:
+                    report, answer = {"error": sample_error, "prepared": False, "ran": False}, None
+                else:
+                    report, answer = _size_read(
+                        alias,
+                        partial(
+                            _size_query,
+                            model,
+                            target["resource_type"],
+                            action,
+                            subject,
+                            alias,
+                            origin,
+                            values[:slots],
+                            pruned,
+                        ),
+                    )
+                record[side] = report
+                if "error" in report or "plan_error" in report:
+                    record["issues"].append(side)
+                if side == "control":
+                    control.append(answer)
+                else:
+                    same = answer is not None and answer == control[index]
+                    record["equal"] = same and record.get("equal", True)
+                    if not same and "error" not in report:
+                        record["issues"].append(f"{side} differs")
+    if not lift_limits:
+        for record in records:
+            record["candidate"] = record["current"]
+    return records
+
+
+def scope_sizes(
+    models: Iterable[type[Model]] | None = None,
+    readers: Iterable[ActorLike] = (),
+    *,
+    actions: Mapping[type[Model], Iterable[str]] | None = None,
+    lift_limits: bool = False,
+) -> Generator[dict[str, Any]]:
+    """Compare each read with the compiled control in a dedicated database-copy process.
+
+    Reader ordinals refer to input order. Consume or close the iterator. Like
+    compare_mechanisms this resets kept statements and changes process settings.
+    """
+    from uuid import UUID
+
+    from . import rowscope
+    from .codec import identity_codec
+    from .compile import read
+    from .conf import app_settings
+    from .models import active_relationship_model
+
+    subjects = list(map(to_subject_ref, readers))
+    if not enforcing() or not subjects:
+        raise ValueError("scope-sizes requires enforcement and at least one reader")
+    using = active_relationship_model().objects.db
+    snapshot = backends.backend()._schema_snapshot()
+    targets = _sweep_targets(snapshot.schema, models, actions)
+    try:
+        for flags in (True, False):
+            read.reset()
+            for model, target in targets.items():
+                base = dict(
+                    model=target["label"],
+                    resource_type=target["resource_type"],
+                    policy_revision=snapshot.revision,
+                    layout=app_settings.REBAC_LOCAL_BACKEND_STORAGE,
+                    row_flag=flags,
+                    lifted=lift_limits,
+                )
+                if not target["actions"]:
+                    yield {**base, "issues": ["no actions"]}
+                    continue
+                identity = resource_id_attr(model)
+                sample_error = None
+                sampled = 0
+                try:
+                    values = list(
+                        model._base_manager.using(using)
+                        .exclude(**{f"{identity}__isnull": True})
+                        .order_by(identity)
+                        .values_list(identity, flat=True)
+                        .distinct()[:256]
+                    )
+                    sampled = len(values)
+                    if not values:
+                        codec = identity_codec(model)
+                        _, field = model_identity_fields(model, identity)
+                        value = "0" if codec.is_canonical("0", using=using) else str(UUID(int=0))
+                        values.append(field.to_python(value))
+                    values.extend([values[-1]] * (256 - len(values)))
+                except Exception as exc:
+                    # A missing table or an unsupported identity must leave
+                    # an explicit gap, without suppressing the other origins.
+                    sample_error = type(exc).__name__
+                    values = []
+                for action, reader, reach, pruned in product(
+                    target["actions"], range(len(subjects)), (False, True), (False, True)
+                ):
+                    with (
+                        nullcontext()
+                        if flags
+                        else patch.object(rowscope, "_row_flag", lambda *args: False)
+                    ):
+                        records = _size_batch(
+                            model,
+                            target,
+                            using,
+                            action,
+                            subjects[reader],
+                            values,
+                            sampled,
+                            sample_error,
+                            reach=reach,
+                            pruned=pruned,
+                            lift_limits=lift_limits,
+                        )
+                    for record in records:
+                        yield {**base, "reader": reader, **record}
+    finally:
+        read.reset()
+
+
 def compare_mechanisms(
     run: Callable[[], Any],
     mechanisms: Mapping[str, Sequence[Any]],
@@ -276,12 +664,7 @@ def compare_mechanisms(
     It changes settings and clears the library's kept statements, so it is for
     a test or a benchmark, never a running application.
     """
-    from itertools import product
     from statistics import median
-    from time import perf_counter
-
-    from django.db import connections
-    from django.test import override_settings
 
     from .compile import read
 
