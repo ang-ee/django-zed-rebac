@@ -442,11 +442,15 @@ def test_generic_unused_lineage(settings):
             permission read = link->read
         }
     """):
-        with evaluator_scope(), capture() as (counts, _):
-            assert list(rows()) == []
-        assert not counts.facts
-        assert counts.dispatched == {(DOC, "read", "root", "compiled:backing"): 1}
-        compare("backing")
+        # The field target can now keep the compiler's lineage. Embedded
+        # reads retain it even when the generic source has no rows.
+        with capture(False) as (_, control):
+            assert list(rows().scoped()) == []
+        with capture() as (counts, sent):
+            assert list(rows().scoped()) == []
+        assert not counts.facts and sent == control
+        assert counts.dispatched == {(DOC, "read", "embedded", OUTCOME): 1}
+        assert json.loads(counts.json_lines())["arms"][0]["label"] == "kept:delegated"
 
 
 @pytest.mark.contract("KEYS.fallback")

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from django.db import connection
+from django.db import connection, connections
 from django.db.models import Exists, F, OuterRef, Q, Value
 from django.test import override_settings
 
@@ -107,9 +107,61 @@ def _selection_paths():
                 answers = dict.fromkeys(policy.program.constant_questions(key), True)
                 if answers:
                     assert model is not None, key
-                    compiler = operation.compiler(operation.verdicts(key), answers=answers)
-                    rowscope._Keys(compiler, key, read._model_at(model))
+
+                    def reference(key=key, answers=answers):
+                        return operation.compiler(operation.verdicts(key), answers=answers)
+
+                    points = policy.row_plan(key).delegations
+                    rowscope._Keys(
+                        reference(),
+                        key,
+                        read._model_at(model),
+                        sizing=rowscope._Targets(reference, points),
+                    )
     assert checked
+
+
+@contextmanager
+def compiler_for(vendor):
+    if vendor == connection.vendor:
+        yield
+        return
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    db = DatabaseWrapper(connection.settings_dict.copy(), alias="default")
+    db.pg_version = 170000
+    with patch.object(connections._connections, "default", db):
+        yield
+
+
+def _delegated_sizes(actor):
+    """A delegated set can share a join or fixed check with a lowered arm."""
+    from rebac import backend
+    from rebac.compile import read
+    from rebac.resources import model_for_resource_type
+
+    op = read._Operation.begin(backend(), actor, "default", use_profile=False)
+    for definition in op.policy.schema.definitions:
+        for permission in definition.permissions:
+            key = definition.resource_type, permission.name
+            plan = op.policy.row_plan(key)
+            if plan.reason or not plan.delegations:
+                continue
+            model = model_for_resource_type(key[0])
+            for vendor in ("sqlite", "postgresql"):
+                with compiler_for(vendor):
+                    args = dict(origin="root", alias="default", allow_keep=False)
+                    kept, reason, _ = read._scope_statement(
+                        op, model, key, mode="keys", reason="", **args
+                    )
+                    if reason:
+                        assert reason == "size", key
+                        continue
+                    control = read._scope_statement(op, model, key, mode="", reason="mode", **args)[
+                        0
+                    ]
+                    assert len(kept.sql.encode()) <= len(control.sql.encode()), key
+                    assert len(kept.params) <= len(control.params), key
 
 
 def _benchmark(record):
@@ -130,6 +182,7 @@ def _benchmark(record):
                 for who in ("heavy", "light", "outsider", "admin"):
                     with evaluator_scope():
                         scenario(bench, bench.actor(who))
+    _delegated_sizes(bench.actor("heavy"))
 
 
 def _plans(record):
@@ -526,7 +579,8 @@ if __name__ == "__main__":
 # ec0bd128, before factoring predicate.py. Each value pairs the dispatch count
 # with the digest of (SQL digest, parameter digest) pairs in dispatch order.
 # L3 skips the three empty keys roots in changes (heavy, light, outsider).
-# Other benchmark scopes still hit an obstacle or a positive own witness.
+# L10 lowers the three keys project selections in tasks (heavy, light,
+# outsider), delegating source_proposal->read_track. The task reads still compile.
 _PARENT = {
     "plans": {
         "denormalized": {
@@ -571,14 +625,14 @@ _PARENT = {
             "False": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
             "True": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
             "always": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
-            "keys": [227, "6ee97397d0916c32ccf8e458a253596feae54a6474e1222dbbcdb1d4c1fab680"],
+            "keys": [227, "530c0497ca20c814b019e864460e4f5cb6f48f4c0c3b03f0bada14c25f3a8d0b"],
             "named": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
         },
         "registry": {
             "False": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
             "True": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
             "always": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
-            "keys": [227, "5cdd0198e2ec9c091783c530ad4d48d8aab5d5448edf09f298613023fa79af7f"],
+            "keys": [227, "19c527f09330dd472c6d4640271b491129ea46362920d800c5fffd82a09b92cc"],
             "named": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
         },
     },
@@ -591,7 +645,11 @@ _PARENT = {
         pytest.param(
             "bench",
             marks=pytest.mark.contract(
-                "SURF.held-equals-check", "COST.check-statements", "COST.scope-one-predicate"
+                "SURF.held-equals-check",
+                "COST.check-statements",
+                "COST.scope-one-predicate",
+                "KEYS.structure",
+                "KEYS.delegated-target",
             ),
         ),
         pytest.param(

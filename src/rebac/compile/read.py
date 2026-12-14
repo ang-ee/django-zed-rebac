@@ -139,8 +139,7 @@ class _Kept:
     arms: int = 0
     row_labels: tuple[tuple[str, str], ...] = ()
     unanchored: bool = False
-    row_size: tuple[int, int, int] = (0, 0, 0)
-    refused_at: tuple[int, int, int] | None = None
+    row_size: rowscope._Size = field(default_factory=rowscope._Size)
 
     @property
     def sql(self) -> str:
@@ -249,9 +248,9 @@ class _Policy:
     # Only structure, for the lifetime of this policy. Never reader choices.
     row_plans: dict[Key, rowscope._Plan] = field(default_factory=dict)
     # Reach, subjects to route and generic columns. The routes themselves are live.
-    row_reach: dict[Key, tuple[frozenset[Key], tuple[str, ...], frozenset[rowscope.Column]]] = (
-        field(default_factory=dict)
-    )
+    row_reach: dict[
+        Key, tuple[frozenset[Key], tuple[str, ...], frozenset[rowscope.Column], frozenset[Key]]
+    ] = field(default_factory=dict)
     # All declared targets of a column, including other permissions. No data.
     parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = field(default_factory=dict)
 
@@ -613,21 +612,11 @@ class _Operation:
     def _kept(
         self,
         full: tuple[Any, ...],
-        limits: tuple[int, int, int] | None = None,
-        *,
-        refused_at: tuple[int, int, int] | None = None,
+        limits: rowscope._Size | None = None,
     ) -> _Kept | bool | None:
         with _lock:
             kept = _statements.get(full)
-            if refused_at is not None and (
-                not isinstance(kept, _Kept) or kept.refused_at != refused_at
-            ):
-                return None
-            if (
-                limits is not None
-                and isinstance(kept, _Kept)
-                and any(cost > limit for cost, limit in zip(kept.row_size, limits, strict=True))
-            ):
+            if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
                 return None
             if kept is not None:
                 _statements.move_to_end(full)
@@ -650,7 +639,6 @@ class _Operation:
         *,
         allow_keep: bool = True,
         lowered: rowscope._Keys | None = None,
-        refused_at: tuple[int, int, int] | None = None,
     ) -> _Kept | bool:
         """Compile SQL, kept when its only varying values are bound parameters.
 
@@ -704,18 +692,20 @@ class _Operation:
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
                     row_labels=lowered.arms if lowered is not None else (),
                     unanchored=lowered is not None and lowered.unanchored,
-                    row_size=lowered.size if lowered is not None else (0, 0, 0),
-                    refused_at=refused_at,
+                    row_size=lowered.size if lowered is not None else rowscope._Size(),
                 )
         if keep:
-            with _lock:
-                _statements[full] = compiled
-                _statements.move_to_end(full)
-                while len(_statements) > _LIMIT:
-                    _statements.popitem(last=False)
-                    if counts is not None:
-                        counts._statements["evictions"] += 1
+            self._remember(full, compiled)
         return compiled
+
+    def _remember(self, full: tuple[Any, ...], compiled: _Kept | bool) -> None:
+        with _lock:
+            _statements[full] = compiled
+            _statements.move_to_end(full)
+            while len(_statements) > _LIMIT:
+                _statements.popitem(last=False)
+                if counts := _counting(self.using):
+                    counts._statements["evictions"] += 1
 
     def bound(
         self,
@@ -2128,16 +2118,18 @@ def _scope_statement(
         )
     )
 
-    def lookup(inputs: tuple[Any, ...], limits: tuple[int, int, int]) -> _Kept | bool | None:
-        kept = operation._kept((*operation.unprofiled, "lowered", inputs, *statement_key), limits)
+    refusal: tuple[Any, ...] | None = None
+
+    def lookup(inputs: tuple[Any, ...], limits: rowscope._Size) -> tuple[str, _Kept | bool | None]:
+        nonlocal refusal
+        full = (*operation.unprofiled, "lowered", inputs, *statement_key)
+        kept = operation._kept(full, limits)
         if kept is not None:
-            return kept
-        if origin in ("root", "candidates") and operation.policy.row_reach[key][2]:
-            # A new observation can make a previous size refusal fit.
-            return None
-        # Eligibility has already been checked. Only a previous size
-        # refusal at these same limits can serve as a compiled hit here.
-        return operation._kept((*operation.shape, *statement_key), refused_at=limits)
+            return "", kept
+        # A size refusal also depends on known kinds and column observations.
+        # Reuse the frozen fallback under those inputs only at the same limits.
+        refusal = (*full, "size", limits)
+        return "size", operation._kept(refusal)
 
     lowered = None
     if not reason:
@@ -2155,7 +2147,7 @@ def _scope_statement(
             lookup=lookup if allow_keep and verdicts.empty else None,
         )
         if isinstance(plan, (_Kept, bool)):
-            if isinstance(plan, _Kept) and plan.refused_at is not None:
+            if reason == "size":
                 return plan, "size", None
             return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
         lowered = plan
@@ -2221,19 +2213,15 @@ def _scope_statement(
             selected = compiler._ids(selected.distinct())
         return compiler.statement(selected), False
 
-    # The existing compiled key includes the full reference profile and
-    # no exact answers. A broad name could change size after a new probe.
-    refused_at = None
-    if reason == "size" and not any(kind == PROFILE_ANY for kind, _ in operation.profile or ()):
-        refused_at = rowscope._Keys.limits(alias)
     statement = operation.statement(
         statement_key,
         verdicts,
         build,
         allow_keep=allow_keep,
         lowered=lowered,
-        refused_at=refused_at,
     )
+    if reason == "size" and refusal is not None:
+        operation._remember(refusal, statement)
     return statement, reason, lowered.arms if lowered is not None else None
 
 

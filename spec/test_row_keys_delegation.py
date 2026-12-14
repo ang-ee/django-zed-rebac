@@ -2,23 +2,48 @@
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
+from django.contrib.contenttypes.models import ContentType
+from django.db import connection, transaction
+from django.db.models import Count, Exists, OuterRef
 from django.test import override_settings
 
-from rebac import backend, evaluator_scope, rowscope
-from rebac.compile import read
+from rebac import (
+    ObjectRef,
+    RelationshipTuple,
+    backend,
+    evaluator_scope,
+    rowscope,
+    system_context,
+    write_relationships,
+)
+from rebac.compile import ctes, read
+from rebac.compile.predicate import Bound, Compiler
 from rebac.compile.program import CompileProgram
 from rebac.composition import ArmTag, TaggedComposition
 from rebac.schema import parse_zed
-from spec.app.models import Doc, Folder, GenericEdge, TreeNode, TreeNullable
-from spec.row_keys import DOC, OTHER, USER, capture, compare, rows, sweep
+from rebac.testing import install_schema
+from spec.app.models import (
+    Doc,
+    FieldCollection,
+    FieldLink,
+    Folder,
+    GenericEdge,
+    TreeNode,
+    TreeNullable,
+)
+from spec.row_keys import DOC, IDS, OTHER, USER, capture, compare, rows, sweep
 from spec.row_keys import compiled_candidates as compiled_candidates
 from spec.scenarios.data import Row
 from spec.scenarios.library import materialize
 from spec.scenarios.review import edge, subject, world
 from spec.security import security_world
 from spec.surfaces.spicedb import SpiceDB
+from spec.test_row_keys_shapes import compiler_for
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -297,6 +322,10 @@ def test_wire_identity_arrows_never_delegate(constant, oracle_channel, settings)
         assert not Folder._base_manager.exists()
         # The operation without an evaluator cannot select an own witness.
         assert compare("exclusion") == [1]
+        # Plant a model-row lookup at this wire identity. The existing
+        # grant has no row there, so this would lose the root.
+        wrong = Folder._base_manager.filter(pk=99, pk__in=rows(model=Folder))
+        assert list(Doc._base_manager.filter(Exists(wrong))) == []
         plan = predict()
         assert not plan.delegations and plan.codes == ("exclusion",)
         with evaluator_scope():
@@ -473,3 +502,881 @@ def test_nested_field_target_and_fixed_predicate():
         assert (cut.key, cut.target) == ((DOC, "item"), (FOLDER, "read"))
         fixed = predict(action="constant")
         assert not fixed.delegations and fixed.codes == ("exclusion",)
+
+
+STRUCTURE = pytest.mark.contract("KEYS.structure")
+EQUAL = pytest.mark.contract("KEYS.equal-rows")
+QUESTION = ("spec/role", "member", "admin")
+ADMIN = RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)
+VIEWER = RelationshipTuple(ObjectRef(FOLDER, "1"), "viewer", USER)
+LINKS = """
+definition auth/user {}
+definition spec/role {
+    relation member: auth/user
+}
+definition spec/folder {
+    relation viewer: auth/user
+    relation blocked: auth/user
+    relation hidden: auth/user
+    relation editor: auth/user
+    relation previous: spec/folder // rebac:field=parent
+    relation admin: spec/role // rebac:const=admin
+    permission read = (viewer - blocked)
+    permission twice = (read - hidden)
+    permission either = (viewer - (blocked + hidden))
+    permission edit = (editor - blocked)
+    permission recursive = (viewer + previous->recursive)
+    permission admin_read = (admin->member + read)
+    permission pinned = (admin_read - hidden)
+    permission deeper = (previous->admin_read + (hidden - viewer))
+    permission never = (nil - blocked)
+}
+definition spec/doc {
+    relation viewer: auth/user
+    relation editor: auth/user
+    relation folder: spec/folder // rebac:field=folder
+    relation filtered: spec/folder // rebac:field={"path":"folder","filters":{"label":"doc-1"}}
+    relation parent_doc: spec/doc // rebac:field=parent
+    relation ptr: spec/folder // rebac:field=generic_parent
+    relation other: spec/doc // rebac:field=generic_parent
+    relation raw: spec/doc
+    relation admin: spec/role // rebac:const=admin
+    permission read = folder->read
+    permission again = folder->twice
+    permission either = folder->either
+    permission filtered_read = filtered->read
+    permission recurse = folder->recursive
+    permission generic = ptr->read
+    permission several = (ptr->read + ptr->edit)
+    permission mixed = (ptr->read + ptr->editor)
+    permission different = (ptr->read + other->read)
+    permission through_key = parent_doc->read
+    permission through_wire = raw->read
+    permission combined = ((viewer & editor) + read)
+    permission shared = (read + generic)
+    permission double = (read + folder->edit)
+    permission repeated = (read + read)
+    permission constant = folder->admin_read
+    permission inside = folder->pinned
+    permission deeper = folder->deeper
+    permission both = (admin->member + inside)
+    permission optional = (viewer + read)
+    permission empty = folder->never
+}
+definition spec/fieldcollection {
+    relation parents: spec/folder // rebac:field={"path":"fieldlink__folder","filters":{"fieldlink__data__mark":true}}
+    permission read = parents->read
+}
+"""
+LINKED = world(
+    LINKS,
+    [
+        edge("spec/folder:1#viewer@auth/user:1"),
+        edge("spec/folder:2#viewer@auth/user:2"),
+        edge("spec/folder:2#editor@auth/user:1"),
+        edge("spec/folder:3#viewer@auth/user:1"),
+        edge("spec/folder:3#blocked@auth/user:1"),
+        edge("spec/folder:2#hidden@auth/user:2"),
+        edge("spec/doc:4#viewer@auth/user:1"),
+        edge("spec/doc:4#editor@auth/user:1"),
+        edge("spec/doc:4#raw@spec/doc:1"),
+        edge("spec/doc:1#raw@spec/doc:2"),
+    ],
+    [
+        Row(FOLDER, "1"),
+        Row(FOLDER, "2", parent="1"),
+        Row(FOLDER, "3"),
+        Row(DOC, "1", folder="1", generic_parent=subject("spec/folder:1")),
+        Row(DOC, "2", folder="2", parent="1", generic_parent=subject("spec/folder:2")),
+        Row(DOC, "3", folder="3", parent="2", generic_parent=subject("spec/doc:1")),
+        Row(DOC, "4", generic_parent=subject("spec/folder:99")),
+    ],
+    projected=[
+        *(edge(f"spec/doc:{i}#folder@spec/folder:{i}") for i in "123"),
+        *(edge(f"spec/doc:{i}#ptr@spec/folder:{i}") for i in "12"),
+        edge("spec/folder:2#previous@spec/folder:1"),
+        edge("spec/doc:1#filtered@spec/folder:1"),
+        edge("spec/doc:2#parent_doc@spec/doc:1"),
+        edge("spec/doc:3#parent_doc@spec/doc:2"),
+        edge("spec/doc:3#other@spec/doc:1"),
+        *(edge(f"spec/folder:{i}#admin@spec/role:admin") for i in "123"),
+        *(edge(f"spec/doc:{i}#admin@spec/role:admin") for i in IDS),
+    ],
+)
+GENERIC = ("generic", "several", "mixed", "different", "shared")
+FORMS = (
+    "read",
+    "filtered_read",
+    "recurse",
+    "through_key",
+    "through_wire",
+    "combined",
+    "double",
+    "repeated",
+    *GENERIC,
+)
+
+
+@pytest.fixture
+def linked(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    settings.REBAC_CONSTANT_ARM_REACH = settings.SPEC_MECHANISMS == "keys-reach"
+    with materialize(LINKED):
+        yield
+
+
+def events(counts):
+    return [json.loads(line) for line in counts.json_lines().splitlines() if '"arms"' in line]
+
+
+def delegated(counts):
+    return [
+        a["kind"]
+        for event in events(counts)
+        for a in event["arms"]
+        if a["label"] == "kept:delegated"
+    ]
+
+
+def scope_binds(params):
+    # Django compares the outer Boolean to True on SQLite. This bind
+    # belongs to the scope but is outside its frozen id projection.
+    return len(params) + int(not connection.features.has_native_boolean_field)
+
+
+def smaller(actual, control):
+    assert len(actual[0].encode()) <= len(control[0].encode())
+    assert actual[1] <= control[1]
+
+
+@EQUAL
+@STRUCTURE
+@pytest.mark.spicedb
+def test_delegated_cold_and_warm(linked, oracle_channel):
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(LINKED)
+    with evaluator_scope():
+        for action in FORMS:
+            for actor in (USER, OTHER, USER, OTHER):
+                held = {i for i in IDS if oracle.check(subject(str(actor)), action, DOC, i)}
+                ids = set(map(int, held))
+                with capture(False):
+                    control = sweep(actor, action, ids=IDS)
+                with capture() as (counts, _):
+                    observed = sweep(actor, action, ids=IDS)
+                assert observed == control == (Counter(ids), ids, len(ids), bool(ids), held, held)
+                outcome = "lowered:unanchored" if action in GENERIC else "lowered"
+                assert counts.dispatched == {
+                    (DOC, action, "root", outcome): 4,
+                    (DOC, action, "candidates", outcome): 2,
+                }, (action, counts.dispatched)
+                assert delegated(counts)
+                for event in events(counts):
+                    kinds = [arm["kind"] for arm in event["arms"]]
+                    assert len(set(kinds)) == len(kinds)
+                    assert all(arm["label"] != "removable" for arm in event["arms"])
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.embedded-reference")
+def test_delegated_embedded_contexts(linked):
+    def run():
+        inner = rows(action="different")
+        outer = Doc._base_manager.order_by("pk").values_list("pk", flat=True)
+        held = Exists(inner.filter(pk=OuterRef("pk")))
+        return (
+            list(outer.exclude(pk__in=inner)),
+            list(outer.filter(~held)),
+            list(outer.annotate(n=Count("pk", filter=held)).filter(n=0)),
+            list(outer.exclude(pk__in=inner[:1])),
+            sorted(outer.order_by().difference(inner.order_by())),
+        )
+
+    with evaluator_scope():
+        with capture(False):
+            control = run()
+        with capture() as (counts, _):
+            assert run() == control == ([2, 4],) * 3 + ([2, 3, 4], [2, 4])
+        assert not counts.facts
+        assert len(delegated(counts)) == 12
+        assert counts.dispatched == {(DOC, "different", "embedded", "lowered:unanchored"): 6}
+
+
+@EQUAL
+@pytest.mark.parametrize("even", [False, True])
+@pytest.mark.parametrize("reach", [False, True])
+def test_delegated_exclusion_polarity(linked, settings, even, reach):
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
+    settings.REBAC_CONSTANT_ARM_REACH = reach
+    settings.REBAC_ACTOR_PROFILES = True
+    with evaluator_scope():
+        for action in ("read", "again", "either"):
+            for actor in (USER, OTHER, USER, OTHER):
+                with capture(False):
+                    control = sweep(actor, action)
+                with capture() as (counts, _):
+                    assert sweep(actor, action) == control
+                assert control[1] == ({1} if actor == USER else {2} if action == "read" else set())
+                assert delegated(counts)
+
+
+def prepared(action="read", actor=USER):
+    expr = read.scope_expression(
+        backend=backend(), model=Doc, action=action, actor=actor, using="default", origin="root"
+    )
+    return Doc._base_manager.filter(expr).order_by("pk").values_list("pk", flat=True)
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.grants-in-statement")
+@pytest.mark.parametrize("separate", [False, True], ids=["local", "postgres-read-committed"])
+@pytest.mark.parametrize("change", ["revoke", "block", "move", "delete"])
+def test_delegated_reads_its_facts_in_the_statement(linked, change, separate):
+    if separate and connection.vendor != "postgresql":
+        pytest.skip("two connections under PostgreSQL READ COMMITTED")
+
+    def write():
+        try:
+            with system_context(reason="change after permission preparation"):
+                if change == "revoke":
+                    backend().delete_relationship(VIEWER)
+                elif change == "block":
+                    write_relationships(
+                        [RelationshipTuple(ObjectRef(FOLDER, "1"), "blocked", USER)]
+                    )
+                elif change == "move":
+                    Doc.objects.filter(pk=1).update(object_id=3)
+                else:
+                    Folder.objects.filter(pk=1).delete()
+        finally:
+            if separate:
+                connection.close()
+
+    with transaction.atomic(), evaluator_scope(), override_settings(REBAC_ROW_SCOPE="keys"):
+        query = prepared("generic")
+        assert list(query.all()) == [1]
+        if separate:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(write).result()
+        else:
+            write()
+        with capture(False):
+            assert list(query.all()) == []
+        with capture() as (counts, _):
+            assert list(query.all()) == []
+        assert delegated(counts)
+
+
+def statement(action="read", *, model=Doc, op=None, mode="keys", **kwargs):
+    op = op or read._Operation.begin(backend(), USER, "default", use_profile=False)
+    return read._scope_statement(
+        op,
+        model,
+        (model._meta.rebac_resource_type, action),
+        mode=mode,
+        origin="root",
+        reason="" if mode == "keys" else "mode",
+        alias="default",
+        **kwargs,
+    )
+
+
+@STRUCTURE
+@pytest.mark.parametrize("vendor", ["native", "postgresql"])
+def test_delegated_definitions_are_the_compilers(linked, vendor):
+    op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+    with compiler_for(connection.vendor if vendor == "native" else vendor):
+        for model, action in [*((Doc, action) for action in FORMS), (FieldCollection, "read")]:
+            baseline, _, _ = statement(action, model=model, op=op, mode="", allow_keep=False)
+            kept, reason, labels = statement(action, model=model, op=op, allow_keep=False)
+            assert not reason and any(label == "kept:delegated" for _, label in labels), action
+            smaller((kept.sql, len(kept.params)), (baseline.sql, len(baseline.params)))
+            expected = {d.name: (d.sql, d.params) for d in baseline.definitions}
+            assert len({d.name for d in kept.definitions}) == len(kept.definitions)
+            for item in kept.definitions:
+                assert (item.sql, item.params) == expected[item.name], action
+            assert (
+                kept.sql.count(
+                    "FROM " + connection.ops.quote_name(read.SchemaGeneration._meta.db_table)
+                )
+                == 1
+            )
+            if action in ("read", "generic", "several", "repeated"):
+                assert Folder._meta.db_table not in kept.body
+            if action in ("mixed", "several"):
+                assert kept.body.count("django_content_type") == 1
+
+
+@STRUCTURE
+@pytest.mark.parametrize("vendor", ["native", "postgresql"])
+def test_shared_fixed_subject_set(vendor):
+    policy = LINKS.replace(
+        "definition spec/role {\n    relation member: auth/user",
+        "definition spec/team { relation member: auth/user }\n"
+        "definition spec/role {\n    relation member: auth/user | spec/team#member",
+    )
+    with security_world(policy):
+        op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+        with compiler_for(connection.vendor if vendor == "native" else vendor):
+            kept, reason, _ = statement("both", op=op, allow_keep=False)
+            control = statement("both", op=op, mode="", allow_keep=False)[0]
+            assert not reason
+            smaller((kept.sql, len(kept.params)), (control.sql, len(control.params)))
+            # The live fixed check outside the set must not expand the
+            # team's membership again when the target already named it.
+            (team,) = [
+                d
+                for d in kept.definitions
+                if "spec/team" in d.params and "spec/role" not in d.params
+            ]
+            assert sum(d.sql.count(team.name) for d in kept.definitions) + kept.body.count(
+                team.name
+            ) == (1 if connection.vendor == "postgresql" else 2)
+            sql, params = kept._alone(*kept._bind(kept.params), second=True)
+            assert kept.row_size.placed >= scope_binds(params)
+            assert kept.row_size.cursors >= len(ctes._FROM_ITEM.findall(sql))
+            assert kept.row_size.nesting >= ctes._levels(sql, [])[0]
+
+
+@EQUAL
+@STRUCTURE
+def test_delegated_path(linked):
+    with system_context(reason="two independent join filters"):
+        for pk in (1, 2):
+            group = FieldCollection.objects.create(pk=pk)
+            for target in (1, 2):
+                FieldLink.objects.create(
+                    collection=group, folder_id=target, data={"mark": pk == target}
+                )
+    with evaluator_scope():
+        for actor in (USER, OTHER, USER, OTHER):
+            with capture(False):
+                control = sweep(actor, "read", model=FieldCollection, ids=("1", "2"))
+            with capture() as (counts, _):
+                assert sweep(actor, "read", model=FieldCollection, ids=("1", "2")) == control
+            assert control[1] == ({1} if actor == USER else {2})
+            assert len(delegated(counts)) == 6
+
+
+@EQUAL
+@STRUCTURE
+def test_composed_dispatch(settings):
+    settings.REBAC_ACTOR_PROFILES = False
+    with security_world(SHAPES):
+        with system_context(reason="tree rows"):
+            page = TreeNode.objects.create(pk=1, path="/000001/")
+            shelf = TreeNullable.objects.create(pk=2, path="/000002/")
+            Doc.objects.create(pk=1, generic_parent=page)
+            GenericEdge.objects.create(pk=1, target=page)
+            GenericEdge.objects.create(pk=2, target=shelf)
+            GenericEdge.objects.create(pk=3, target=Doc.objects.get(pk=1))
+            write_relationships(
+                [
+                    RelationshipTuple(
+                        ObjectRef(resource, "1" if resource == PAGE else "2"), "viewer", USER
+                    )
+                    for resource in (PAGE, SHELF)
+                ]
+            )
+
+        with evaluator_scope():
+            for model in (Doc, GenericEdge):
+                for action in ACTIONS:
+                    for actor in (USER, OTHER, USER, OTHER):
+                        with capture(False):
+                            control = sweep(actor, action, model=model, ids=IDS)
+                        with capture() as (counts, _):
+                            assert sweep(actor, action, model=model, ids=IDS) == control
+                        assert control[1] == (
+                            set() if actor == OTHER else {1} if model is Doc else {1, 2, 3}
+                        )
+                        assert delegated(counts) and all(
+                            k[-1] == "lowered:unanchored" for k in counts.dispatched
+                        )
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.pinned-choices", "KEYS.grants-in-statement")
+@pytest.mark.parametrize(
+    ("action", "choice", "inherited", "expected"),
+    [
+        ("inside", True, (), []),
+        ("inside", False, (), [1]),
+        ("constant", None, ((FOLDER, "admin_read"),), []),
+        ("deeper", None, ((FOLDER, "admin_read"),), []),
+    ],
+)
+def test_pins_inside_a_delegated_target(linked, action, choice, inherited, expected):
+    if choice is not False:
+        write_relationships([ADMIN])
+    with evaluator_scope():
+        expr = read.scope_expression(
+            backend=backend(), model=Doc, action=action, actor=USER, using="default", origin="root"
+        )
+        # Exercise each pinned state independently of witness discovery order.
+        expr.inherited = inherited
+        expr.answers = {} if choice is None else {QUESTION: choice}
+        query = Doc._base_manager.filter(expr).order_by("pk").values_list("pk", flat=True)
+        if choice is not False:
+            backend().delete_relationship(ADMIN)
+        with capture(False) as (_, reference):
+            control = list(query.all())
+        with capture() as (counts, sent):
+            assert list(query.all()) == control == expected
+        assert bool(delegated(counts)) == (action != "constant")
+        assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+        smaller(sent[-1], reference[-1])
+        if action == "deeper":
+            kept, _, _ = statement(action, inherited=inherited)
+            assert Folder._meta.db_table in kept.body
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.generic-target")
+def test_reference_type_choices_before_delegation(linked):
+    folder = ContentType.objects.get_for_model(Folder)
+    doc = ContentType.objects.get_for_model(Doc)
+    for mode in (False, "keys"):
+        with capture(mode) as (counts, _):
+            assert list(rows(action="different").filter(content_type=folder)) == [1]
+            assert backend().held(
+                subject=USER, resource_type=DOC, action="different", ids=("1",)
+            ) == {"1"}
+        if mode:
+            assert len(delegated(counts)) == 2
+            assert all("ptr" in kind for kind in delegated(counts))
+    original = read._row_verdicts
+
+    def moved(*args, **kwargs):
+        assert kwargs["generic_types"]
+        with system_context(reason="parent changes after candidate observation"):
+            Doc.objects.filter(pk=1).update(content_type=doc)
+        return original(*args, **kwargs)
+
+    for mode in (False, "keys"):
+        with system_context(reason="restore candidate"):
+            Doc.objects.filter(pk=1).update(content_type=folder)
+        with capture(mode), patch.object(read, "_row_verdicts", moved):
+            assert (
+                backend().held(subject=USER, resource_type=DOC, action="different", ids=("1",))
+                == set()
+            )
+        assert 1 in rows(action="different")
+
+
+@STRUCTURE
+@pytest.mark.contract("KEYS.grants-in-statement")
+def test_one_gate(linked):
+    kept, _, _ = statement("shared")
+    table = read.SchemaGeneration._meta.db_table
+    assert kept.sql.count("FROM " + connection.ops.quote_name(table)) == 1
+    assert all(table not in d.sql for d in kept.definitions if not d.independent)
+    query = prepared("shared")
+    with capture():
+        assert list(query.all()) == [1]
+    backend().set_schema(
+        parse_zed(
+            LINKS.replace("permission read = folder->read", "permission read = authenticated")
+        )
+    )
+    for mode in (False, "keys"):
+        with capture(mode):
+            assert list(query.all()) == []
+
+
+@STRUCTURE
+def test_asked_once_at_emit(linked, monkeypatch):
+    calls = []
+    emit = rowscope._Keys.emit
+    target = Compiler._target_ids
+    serving = []
+
+    def ask(compiler, type_, name, model, identity, bound, visits, depth_possible):
+        if (type_, name) == (FOLDER, "read"):
+            assert bound is Bound.LOWER and depth_possible
+            assert (
+                not compiler._negated
+                and not compiler._converging
+                and not compiler._wildcard_constraint
+            )
+            assert visits[(DOC, "shared")] == 1
+            assert visits["#hops", ""] == 1 and not compiler._path((type_, name), visits)
+            calls.append(compiler)
+        return target(compiler, type_, name, model, identity, bound, visits, depth_possible)
+
+    def record(plan):
+        assert plan.compiler not in calls and not plan.compiler._id_sets
+        serving.append(plan.compiler)
+        return emit(plan)
+
+    monkeypatch.setattr(Compiler, "_target_ids", ask)
+    monkeypatch.setattr(rowscope._Keys, "emit", record)
+    kept, _, _ = statement("shared")
+    assert statement("shared")[0] is kept
+    assert (
+        len(calls) == 2
+        and len(serving) == 1
+        and calls[0] is not serving[0]
+        and calls[1] is serving[0]
+    )
+    assert len(kept.row_labels) == 2
+    monkeypatch.setattr(Compiler, "_target_ids", target)
+    assert statement("empty")[0] is False and not serving[-1]._id_sets
+    install_schema(
+        LINKS.replace(
+            "permission empty =",
+            "permission dropped = (read + authenticated)\n    permission empty =",
+        )
+    )
+    every, _, _ = statement("dropped")
+    assert every.every and not serving[-1]._id_sets
+
+
+@STRUCTURE
+def test_memo_and_state_are_as_found(linked, monkeypatch):
+    compilers = []
+    original = Compiler.holds
+
+    def hold(compiler, key, at, *args, **kwargs):
+        if key == (DOC, "both"):
+            compilers.append(compiler)
+        return original(compiler, key, at, *args, **kwargs)
+
+    monkeypatch.setattr(Compiler, "holds", hold)
+    original_emit = rowscope._Keys.emit
+
+    def emit(keys):
+        compilers.append(keys.compiler)
+        return original_emit(keys)
+
+    monkeypatch.setattr(rowscope._Keys, "emit", emit)
+    for mode in ("", "keys"):
+        statement("both", mode=mode, even_exclusion_facts=True, answers={QUESTION: None})
+    compiled, serving = compilers
+    assert serving._folded == compiled._folded and serving.answers == compiled.answers
+    assert serving.even_exclusion_facts and not serving._negated and not serving._converging
+    assert serving._wildcard_constraint == compiled._wildcard_constraint
+    target = (FOLDER, "pinned")
+    reach = serving.program.reachable(target)
+    assert {k for k in serving._memo if k[0] in reach and not k[-2]} == {
+        k for k in compiled._memo if k[0] in reach
+    }
+    assert {k[-2] for k in serving._memo if k[0] == QUESTION[:2]} == {False, True}
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.pinned-choices", "KEYS.exact-kinds")
+def test_wrong_configuration_is_caught(linked):
+    def result():
+        expr = read.scope_expression(
+            backend=backend(),
+            model=Doc,
+            action="inside",
+            actor=USER,
+            using="default",
+            origin="root",
+        )
+        expr.answers = {QUESTION: True}
+        return set(Doc._base_manager.filter(expr).values_list("pk", flat=True))
+
+    with capture(False):
+        expected = result()
+    original = Compiler._target_ids
+
+    def forget(compiler, *args):
+        compiler.answers = {}
+        return original(compiler, *args)
+
+    with capture():
+        assert result() == expected == set()
+        read.reset()
+        with patch.object(Compiler, "_target_ids", forget):
+            assert result() == {1}
+
+    def wrong_profile(compiler, *args):
+        compiler.profile = frozenset()
+        return original(compiler, *args)
+
+    with capture(False):
+        expected = set(rows())
+    with capture(), patch.object(Compiler, "_target_ids", wrong_profile):
+        assert expected == {1} and set(rows()) == set()
+
+
+@STRUCTURE
+@pytest.mark.contract("KEYS.exact-kinds")
+def test_reader_past_the_bound(linked, settings, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = True
+    monkeypatch.setattr(read, "_PROFILE_ROWS", 1)
+    with evaluator_scope():
+        with capture(False):
+            expected = sweep(USER, "optional", ids=IDS)
+        with (
+            capture() as (counts, _),
+            patch.object(read, "_profile_probes", wraps=read._profile_probes) as probes,
+        ):
+            assert sweep(USER, "optional", ids=IDS) == expected
+        assert expected[1] == {1, 4}
+        assert all(
+            pair == (DOC, "viewer") for call in probes.call_args_list for pair in call.args[2]
+        )
+        assert delegated(counts)
+
+    # Hold every shape input fixed except names in/out of the target.
+    def build(profile):
+        op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+        grants = read._Profile(frozenset((read.PROFILE_ANY, name) for name in profile))
+        return statement(op=replace(op, grants=grants))[0]
+
+    with capture() as (counts, _):
+        first = build(("viewer", "blocked"))
+        second = build(("viewer", "editor"))
+        assert first is not second
+        assert build(("viewer", "editor", "unused")) is second
+    assert counts.statements == {"builds": 2, "hits": 1, "evictions": 0}
+
+
+@STRUCTURE
+def test_delegated_reference_counts_one(linked, monkeypatch):
+    monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
+    kept, reason, _ = statement("read")
+    assert not reason and kept.row_size.selects == kept.row_size.depth == 1
+    assert kept.row_size.named == scope_binds(kept.params)
+    with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
+        assert statement("optional")[1] == "size"
+        monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+        assert statement("read")[1] == "size"
+
+
+@STRUCTURE
+@pytest.mark.parametrize("quantity", ["named", "placed", "cursors", "nesting"])
+def test_physical_bound_at_each_quantity(linked, monkeypatch, quantity):
+    monkeypatch.setattr(ctes, "counts_cte_copies", lambda _: True)
+    kept = statement("shared", allow_keep=False)[0]
+    cost = getattr(kept.row_size, quantity)
+    limits = rowscope._Keys.limits("default")
+    assert cost > 0
+    with patch.object(ctes, "_placed", side_effect=AssertionError("expanded during measurement")):
+        for extra in (0, -1):
+            monkeypatch.setattr(
+                rowscope._Keys,
+                "limits",
+                staticmethod(
+                    lambda using, extra=extra: limits._replace(**{quantity: cost + extra})
+                ),
+            )
+            if not extra:
+                assert statement("shared", allow_keep=False)[1] == ""
+            else:
+                with patch.object(
+                    rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")
+                ):
+                    assert statement("shared", allow_keep=False)[1] == "size"
+
+
+@STRUCTURE
+def test_binary_diamond_behind_one_reference(linked, monkeypatch):
+    # Real Django projections with one 64-slot leaf, then nine doublings.
+    def diamond(compiler, *args):
+        source = Folder._base_manager.all()
+        ids = compiler._ids(source.filter(pk__in=range(64)).values("pk"))
+        for _ in range(9):
+            member = source.filter(pk__in=ids).order_by().values("pk")
+            ids = compiler._ids(member.union(member, all=True))
+        return ids
+
+    monkeypatch.setattr(Compiler, "_target_ids", diamond)
+    monkeypatch.setattr(ctes, "counts_cte_copies", lambda _: False)
+    kept = statement(allow_keep=False)[0]
+    assert kept.row_size.selects == 1 and kept.row_size.named == scope_binds(kept.params)
+    monkeypatch.setattr(ctes, "counts_cte_copies", lambda _: True)
+    with (
+        patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")),
+        patch.object(ctes, "_placed", side_effect=AssertionError("expanded text")),
+    ):
+        assert statement(allow_keep=False)[1] == "size"
+        monkeypatch.setattr(type(connection.features), "max_query_params", None)
+        monkeypatch.setattr(rowscope, "_BINDS", 65535)
+    sized = statement(allow_keep=False)[0].row_size
+    assert sized.placed == sized.binds + 32768
+
+
+@STRUCTURE
+@pytest.mark.parametrize("slots", [1, 16, 256])
+def test_delegated_forms_are_counted_as_emitted(linked, slots, monkeypatch):
+    monkeypatch.setattr(ctes, "counts_cte_copies", lambda _: True)
+    kept = statement(model=FieldCollection, slots=slots)[0]
+    size = kept.row_size
+    assert size.named == scope_binds(kept.params) and size.named >= slots + 6
+    sql, params = kept._alone(*kept._bind(kept.params), second=True)
+    assert size.placed == scope_binds(params)
+    assert size.cursors >= len(ctes._FROM_ITEM.findall(sql))
+    assert size.nesting >= ctes._levels(sql, [])[0]
+    monkeypatch.setattr(rowscope, "_BINDS", size.placed - 1)
+    with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
+        assert statement(model=FieldCollection, slots=slots)[1] == "size"
+
+
+@STRUCTURE
+@pytest.mark.parametrize("copies", [False, True])
+def test_estimate_is_not_below_what_is_emitted(linked, monkeypatch, copies):
+    monkeypatch.setattr(ctes, "counts_cte_copies", lambda _: copies)
+    for action in FORMS:
+        kept = statement(action, allow_keep=False)[0]
+        size = kept.row_size
+        assert size.named >= len(kept.params), action
+        sql, params = kept._alone(*kept._bind(kept.params), second=True)
+        assert size.placed >= len(params), action
+        assert size.nesting >= ctes._levels(sql, [])[0], action
+        assert size.cursors >= len(ctes._FROM_ITEM.findall(sql)), action
+
+
+@STRUCTURE
+@pytest.mark.parametrize("flags", [True, False])
+def test_composed_size_and_shared_lookup(flags, monkeypatch):
+    # With row flags disabled, the event's comment is delegated and
+    # its manage stays lowered. Both reach the very same viewer lookup.
+    if not flags:
+        monkeypatch.setattr(rowscope, "_row_flag", lambda *args: False)
+    with security_world(SHAPES):
+        op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+        for vendor in (connection.vendor, "postgresql"):
+            with compiler_for(vendor):
+                for model in (Doc, GenericEdge):
+                    for action in ACTIONS:
+                        kept, reason, _ = statement(action, model=model, op=op, allow_keep=False)
+                        if reason:
+                            assert reason == "size" and model is GenericEdge and action == "read"
+                            continue
+                        control = statement(action, model=model, op=op, mode="", allow_keep=False)[
+                            0
+                        ]
+                        smaller((kept.sql, len(kept.params)), (control.sql, len(control.params)))
+                        sql, params = kept._alone(*kept._bind(kept.params), second=True)
+                        size = kept.row_size
+                        assert size.named >= scope_binds(kept.params)
+                        assert size.placed >= scope_binds(params)
+                        assert size.cursors >= len(ctes._FROM_ITEM.findall(sql))
+                        assert size.nesting >= ctes._levels(sql, [])[0]
+
+
+@STRUCTURE
+def test_sized_then_refused_carries_nothing(linked, monkeypatch):
+    baseline = statement("shared", mode="")[0]
+    monkeypatch.setattr(rowscope, "_BINDS", len(baseline.params) // 3)
+    with patch.object(rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")):
+        kept, reason, _ = statement("shared")
+        assert reason == "size"
+        assert (kept.body, kept.definitions, kept.params) == (
+            baseline.body,
+            baseline.definitions,
+            baseline.params,
+        )
+
+
+@STRUCTURE
+@pytest.mark.contract("KEYS.exact-kinds")
+def test_refusal_is_not_paid_twice(linked, settings, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = True
+    monkeypatch.setattr(read, "_PROFILE_ROWS", 1)
+    monkeypatch.setattr(rowscope, "_BINDS", 8)
+    with evaluator_scope():
+        query = prepared("optional")
+        with capture(False) as (_, control):
+            expected = list(query.all())
+        with capture() as (counts, sent):
+            assert list(query.all()) == expected
+            with patch.object(
+                rowscope._Keys, "__init__", side_effect=AssertionError("repeated description")
+            ):
+                assert list(query.all()) == expected
+        assert not counts.facts and counts.dispatched == {
+            (DOC, "optional", "root", "compiled:size"): 2
+        }
+        assert sent == control[-1:] * 2
+
+
+@EQUAL
+@STRUCTURE
+@pytest.mark.parametrize("action", ["owner", "all_present"])
+def test_delegated_attribute_and_existing_rows(linked, action):
+    text = (
+        LINKS.replace(
+            "relation previous:",
+            'relation named: auth/user // rebac:attribute={"field":"id"}\n    relation previous:',
+        )
+        .replace(
+            "permission edit =",
+            "permission owned = named\n    permission everyone = (authenticated + read)\n    permission edit =",
+        )
+        .replace(
+            "permission again =",
+            "permission owner = folder->owned\n    permission all_present = ptr->everyone\n    permission again =",
+        )
+    )
+    install_schema(text)
+    with evaluator_scope():
+        for actor in (USER, OTHER, USER, OTHER):
+            with capture(False):
+                expected = sweep(actor, action, ids=IDS)
+            with capture() as (counts, _):
+                assert sweep(actor, action, ids=IDS) == expected
+            assert expected[1] == ({1, 2} if action == "all_present" else {int(actor.subject_id)})
+            assert all(key[-1].startswith("lowered") for key in counts.dispatched)
+    for vendor in (connection.vendor, "postgresql"):
+        op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+        with compiler_for(vendor):
+            original = statement(action, mode="", op=op, allow_keep=False)[0]
+            kept = statement(action, op=op, allow_keep=False)[0]
+            smaller((kept.sql, len(kept.params)), (original.sql, len(original.params)))
+
+
+@STRUCTURE
+@pytest.mark.contract("KEYS.present-types")
+def test_presence_does_not_enter_the_target(linked):
+    install_schema(
+        LINKS.replace(
+            "permission combined =",
+            """
+    relation missing: tree/node // rebac:field=generic_parent
+    permission inner = ((missing->listed + generic) - viewer)
+    permission nested = parent_doc->inner
+    permission combined =""",
+        )
+        + "\ndefinition tree/node { relation listed: auth/user }"
+    )
+    with evaluator_scope():
+        with capture(False) as (_, control):
+            expected = list(rows(action="nested"))
+        with capture() as (counts, sent):
+            assert list(rows(action="nested")) == expected
+        assert not counts.facts and delegated(counts)
+        assert TreeNode._meta.db_table in control[-1][0] and TreeNode._meta.db_table in sent[-1][0]
+
+
+@STRUCTURE
+@pytest.mark.parametrize("slots", [1, 16, 256])
+def test_json_binds_inside_delegated_definition(linked, slots):
+    install_schema("""
+        definition auth/user {}
+        definition spec/flag_row {
+            relation viewer: auth/user
+            relation blocked: auth/user
+            relation flag: spec/flag_row // rebac:const={"target_id":"x","filters":{"data__mark":true}}
+            permission yes = authenticated
+            permission access = (viewer - flag->yes)
+            permission read = (access - blocked)
+        }
+        definition spec/doc {
+            relation flag: spec/flag_row // rebac:field=generic_parent
+            permission read = flag->read
+        }
+    """)
+    op = read._Operation.begin(backend(), USER, "default", use_profile=False)
+    for vendor in (connection.vendor, "postgresql"):
+        with compiler_for(vendor):
+            control = statement(slots=slots, mode="", op=op, allow_keep=False)[0]
+            kept = statement(slots=slots, op=op, allow_keep=False)[0]
+            assert kept.row_size.named == scope_binds(kept.params)
+            assert kept.row_size.named > slots + 6
+            smaller((kept.sql, len(kept.params)), (control.sql, len(control.params)))

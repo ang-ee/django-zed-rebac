@@ -289,12 +289,12 @@ class CompileProgram:
             self._named_ids[type_] = found
         return found
 
-    def reachable(self, root: Key) -> frozenset[Key]:
+    def reachable(self, root: Key, *, stop: frozenset[Key] = frozenset()) -> frozenset[Key]:
         result: set[Key] = set()
         pending = [root]
         while pending:
             key = pending.pop()
-            if key in result:
+            if key in result or key in stop:
                 continue
             result.add(key)
             pending.extend(dep.target for dep in self.dependencies.get(key, ()))

@@ -359,6 +359,8 @@ definition spec/team {
 }
 definition spec/folder {
     relation viewer: auth/user
+    relation hidden: auth/user
+    permission visible = (viewer - hidden)
 }
 definition spec/doc {
     relation viewer: auth/user
@@ -370,6 +372,7 @@ definition spec/doc {
     permission remote = (folder->viewer + linked->viewer)
     permission read = (viewer + remote)
     permission inspected = (pair + fixed->viewer)
+    permission delegated = (inspected + folder->visible)
     permission blocked = (viewer - folder->viewer)
 }
 """
@@ -719,9 +722,10 @@ def test_explicit_consistency_reaches_no_scope(past_bound, settings, options):
 
 @EXACT
 @pytest.mark.contract("KEYS.embedded-reference")
-def test_refinement_stays_out_of_compiler_built_predicates(past_bound, monkeypatch):
+@pytest.mark.parametrize("action", ["inspected", "delegated"])
+def test_refinement_stays_out_of_compiler_built_predicates(past_bound, monkeypatch, action):
     grant = outside_grant()
-    expr = prepare(USER, "inspected")
+    expr = prepare(USER, action)
     assert not expr.answers
     target, emit = read.Compiler.constant_target, rowscope._Keys.emit
     predicates, memos = {}, []
@@ -751,17 +755,21 @@ def test_refinement_stays_out_of_compiler_built_predicates(past_bound, monkeypat
         assert list(visible.all()) == list(embedded.all()) == [1]
         assert len(counts.facts) == 1
         assert counts.dispatched == {
-            (DOC, "inspected", origin, "lowered"): 1 for origin in ("root", "embedded")
+            (DOC, action, origin, "lowered"): 1 for origin in ("root", "embedded")
         }
         assert len(memos) == 2 and memos[0] == memos[1]
         (sql, _), memo = memos[0]
-        assert "rebac_relationship" in sql and {entry[0] for entry in memo} == {(FOLDER, "viewer")}
+        expected = {(FOLDER, "viewer")}
+        if action == "delegated":
+            expected.update({(FOLDER, "visible"), (FOLDER, "hidden")})
+            assert any(a["label"] == "kept:delegated" for a in events(counts)[0]["arms"])
+        assert "rebac_relationship" in sql and {entry[0] for entry in memo} == expected
         assert len(sent[1][0].encode()) <= len(reference[0][0].encode())
         assert sent[1][1] <= reference[0][1]
         grant()
         # Only the direct key condition may miss the new grant. The same
         # relation inside the live fixed-target predicate still admits row 4.
-        assert list(visible.all()) == [1, 4]
+        assert list(visible.all()) == ([1, 2, 4] if action == "delegated" else [1, 4])
         assert list(embedded.all()) == [1, 2, 4]
 
 

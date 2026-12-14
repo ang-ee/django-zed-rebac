@@ -3662,9 +3662,15 @@ selects one live union arm under the equality guards above.
   Plan supported row targets deepest first, treating each recursive
   component as a single boundary. An obstacle inside a planned target
   still matters on a second path that reaches it outside that target.
-  `applies` and `blocked` describe the lowered reach. Until the emitter
-  supports these delegations, a scope requiring one still dispatches the
-  original compiled statement with its original first reason.
+  `applies` and `blocked` describe the lowered reach. At each surviving
+  cut the compiler supplies its ordinary lower-bound id set under the
+  statement's single live gate. It uses the original visits, point
+  reference, profile, pins and fold. The lookup sees neither observed
+  parent types nor exact kinds. An inherited selection of the target
+  itself keeps its live witness. A deeper selection keeps the target's
+  projection inline when the compiler does. A generic arm shares the type
+  guard across actions and needs no surrounding target select when every
+  action already selects existing rows. These arms carry `kept:delegated`.
   `count_scopes()` includes the remaining policy codes in each compiled
   dispatch's `obstacles` field independently of that outcome.
 
@@ -3682,6 +3688,17 @@ selects one live union arm under the equality guards above.
   context, pinned choices and expanded size before template lookup. The
   limits are 24 lookups, eight levels below the scoped row and 32,766 binds
   (or the connection's lower limit), including padded candidate slots.
+  A delegated reference costs one lookup and one level. A separate
+  physical bound includes its complete definitions. Use one disposable
+  reference compiler per description, shared across pruning attempts.
+  Count actual parameters, including every repeated path of a JSON
+  transform. Include each named definition once and, on backends that
+  count copies, every in-place occurrence through the definition graph,
+  including a second binding. Apply the assembler's 8,000 cursor ceiling
+  there. Track nesting after placement. Reject an unbounded expansion or
+  an excess as `size` before registration. The existing statement cache
+  remembers the refusal under the lowered inputs and limits, including
+  for a profile with broad names. A changed observation can make it fit.
   The compiler emits a single-use lookup inline and names a repeated one.
   Compatible direct arms of a union share the same lookup as in a compiled
   scope. Inline membership projects the guarded identity once. A match

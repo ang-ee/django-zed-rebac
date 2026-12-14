@@ -553,7 +553,9 @@ class Compiler:
             return rows
         return ctes.attach(rows, tuple(self._id_sets))
 
-    def _ids(self, rows: QuerySet[Any], *, materialized: bool = False) -> QuerySet[Any]:
+    def _ids(
+        self, rows: QuerySet[Any], *, materialized: bool = False, existing_only: bool = False
+    ) -> QuerySet[Any]:
         """An uncorrelated id set, selected from the CTE that defines it.
 
         A policy reaches the same id set from many arms: a permission referred
@@ -589,6 +591,8 @@ class Compiler:
         key = signature(sql, (tuple(params), materialize))
         cte = self._id_set_names.get(key)
         if cte is None:
+            if existing_only:
+                return rows
             # Enumeration binds its values while building each separate root.
             # Keep its SQL stable without hashing the actor or clock into names.
             name_key = key if self.parametric else len(self._id_sets).to_bytes(8, "big")
@@ -854,6 +858,43 @@ class Compiler:
 
     # ---------- Nodes ----------
 
+    def _memo_key(
+        self,
+        key: Key,
+        at: At,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        depth_possible: bool,
+    ) -> tuple[Any, ...]:
+        return (
+            key,
+            at,
+            bound,
+            self._path(key, visits),
+            depth_possible,
+            self._negated > 0,
+            self._converging > 0,
+            self._wildcard_constraint,
+            self._inline_target,
+            # F(identity) compares equal across different same-type rows. Only
+            # the exact reference carrying this proof may reuse its predicate.
+            self.point is not None and at.ref is self.point.ref,
+        )
+
+    def _existing_constant(self, question: tuple[str, str, str], *, repeated: bool) -> Q | None:
+        """Share a live fixed predicate already reached inside a field target."""
+        type_, name, id_ = question
+        fixed = At(type_, Value(id_), None, False)
+        found = self._memo.get(self._memo_key((type_, name), fixed, Bound.LOWER, {}, True))
+        if found is None:
+            return None
+        if repeated or connections[self.using].vendor == "postgresql":
+            rows = self._fixed_rows(found)
+            ids = self._ids(rows, existing_only=not repeated)
+            if ids is not rows:
+                return Q(Exists(ids))
+        return found
+
     def _holds(
         self,
         key: Key,
@@ -865,19 +906,7 @@ class Compiler:
     ) -> Q:
         if key not in self.program.dependencies:
             return _FALSE
-        memo = (
-            key,
-            at,
-            bound,
-            self._path(key, visits),
-            depth_possible,
-            self._negated > 0,
-            self._converging > 0,
-            self._wildcard_constraint,
-            # F(identity) compares equal across different same-type rows. Only
-            # the exact reference carrying this proof may reuse its predicate.
-            self.point is not None and at.ref is self.point.ref,
-        )
+        memo = self._memo_key(key, at, bound, visits, depth_possible)
         found = self._memo.get(memo)
         if found is None:
             # A positive inherited witness selects the same denial-only
@@ -932,6 +961,29 @@ class Compiler:
             if node in relevant
         )
 
+    def _enter(self, key: Key, visits: Mapping[Key, int]) -> dict[Key, int] | None:
+        """Enter a key at the current identity. None means the component's depth was exceeded."""
+        count = visits.get(key, 0)
+        hops = visits.get(_HOPS, 0)
+        seen_at: Key = ("#seen", f"{key[0]}#{key[1]}")
+        updated = dict(visits)
+        if key in self.program.recursive:
+            # The bound counts the relations followed since the component was
+            # entered, whichever of its nodes they pass through.
+            first = min(self.program.components[key])
+            entered: Key = ("#entered", f"{first[0]}#{first[1]}")
+            if hops - updated.setdefault(entered, hops) > self.depth_limit:
+                return None
+        if count > len(self.program.dependencies) + self.depth_limit + 1:
+            raise SchemaError(f"Permission graph did not terminate at {key!r}")
+        updated[key] = count + 1
+        updated[seen_at] = hops
+        return updated
+
+    @staticmethod
+    def _follow(visits: Mapping[Key, int]) -> dict[Key, int]:
+        return {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
+
     def _node(
         self,
         key: Key,
@@ -971,18 +1023,9 @@ class Compiler:
                     self._converging -= converging
                 if flattened is not None:
                     return flattened
-        updated = dict(visits)
-        if recursive:
-            # The bound counts the relations followed since the component was
-            # entered, whichever of its nodes they pass through.
-            first = min(self.program.components[key])
-            entered: Key = ("#entered", f"{first[0]}#{first[1]}")
-            if hops - updated.setdefault(entered, hops) > self.depth_limit:
-                return _and(_truth(bound is Bound.UPPER and depth_possible), _not_null(at.ref))
-        if count > len(self.program.dependencies) + self.depth_limit + 1:
-            raise SchemaError(f"Permission graph did not terminate at {key!r}")
-        updated[key] = count + 1
-        updated[seen_at] = hops
+        updated = self._enter(key, visits)
+        if updated is None:
+            return _and(_truth(bound is Bound.UPPER and depth_possible), _not_null(at.ref))
         definition = self.schema.get_definition(key[0])
         if definition is None:
             return _FALSE
@@ -2172,7 +2215,7 @@ class Compiler:
             return None
         if not isinstance(relation.backing, FieldBinding):
             return None
-        visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
+        visits = self._follow(visits)
         try:
             resolved = _resolve_field_backing(definition, relation)
         except ValueError as exc:
@@ -2201,7 +2244,7 @@ class Compiler:
         if parts is not None:
             return self._union(at, parts)
         # Following a relation moves to its subjects: one hop.
-        visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
+        visits = self._follow(visits)
         if isinstance(relation, _StoredUnion):
             # Nonrecursive members cannot be reached from their targets. The
             # hop is shared, but no group's result enters a member's memo/visits.
@@ -2283,6 +2326,34 @@ class Compiler:
             return True
         return rows.filter(member)
 
+    def _target_ids(
+        self,
+        allowed_type: str,
+        name: str | None,
+        model: type[models.Model],
+        identity: str,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        depth_possible: bool,
+    ) -> QuerySet[Any] | bool | Q:
+        """The target row projection of a field arm, independent of the incoming link."""
+        subjects = self._subject_rows(
+            allowed_type, name, model, identity, bound, visits, depth_possible
+        )
+        if name is None or not isinstance(subjects, QuerySet):
+            return subjects
+        target_ids = subjects.order_by().values(identity)
+        key = (allowed_type, name)
+        inline = (
+            bound is Bound.LOWER
+            and bool(self.witnessed)
+            and (
+                key in self.witnessed
+                or self.witnessed.intersection(self.program.inherited_targets(key))
+            )
+        )
+        return target_ids if inline else self._ids(target_ids)
+
     def _field_relation(
         self,
         resolved: ResolvedFieldBacking,
@@ -2304,7 +2375,7 @@ class Compiler:
             return _FALSE
         target_path = resolved.target_values_path()
         name = target if target is not None else (allowed.relation or None)
-        subjects = self._subject_rows(
+        subjects = self._target_ids(
             allowed.type,
             name,
             resolved.target_model,
@@ -2330,17 +2401,7 @@ class Compiler:
             )
             through_rows = False
         else:
-            target_ids = subjects.order_by().values(resolved.target_id_attr)
-            key = (allowed.type, name)
-            inline = (
-                bound is Bound.LOWER
-                and bool(self.witnessed)
-                and (
-                    key in self.witnessed
-                    or self.witnessed.intersection(self.program.inherited_targets(key))
-                )
-            )
-            source_q = Q(**{f"{target_path}__in": target_ids if inline else self._ids(target_ids)})
+            source_q = Q(**{f"{target_path}__in": subjects})
         # A GenericForeignKey backing holds the rows of one content type.
         generic = resolved.generic_q(self.using, exists=not through_rows)
         source_q = Q(**resolved.filters) & generic & source_q
@@ -2837,11 +2898,16 @@ class Compiler:
             shape.at.ref, ids, materialized=shape.at.candidates and converted, converted=converted
         )
 
-    def _inline_membership(self, shape: _StoredShape | Q) -> Q:
-        """A nested lookup, including any identity bridge, with no registered sets."""
+    def _inline_membership(self, shape: _StoredShape | Q, *, reuse: bool = False) -> Q:
+        """A nested lookup, including any identity bridge, registering no new set."""
         if isinstance(shape, Q):
             return shape
         ids, converted = self._project_identity(shape.at, shape.rows, shape.last, named=False)
+        if reuse:
+            # An accepted target can already define this exact projection.
+            # Compare the full signature, including its operands, never a
+            # permission name or a predicate from another compiler.
+            ids = self._ids(ids, existing_only=True)
         ref = shape.at.ref
         if converted:
             return self._inline_match(shape.at, ids)

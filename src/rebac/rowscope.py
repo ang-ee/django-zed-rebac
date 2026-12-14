@@ -68,8 +68,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from graphlib import TopologicalSorter
+from sys import maxsize
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from django.core.exceptions import EmptyResultSet, FieldError, FullResultSet
 from django.db import connections, models
@@ -83,6 +84,7 @@ from . import walk as walking
 from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
 from .actors import is_anonymous_actor
 from .codec import _Conversion, identity_codec
+from .compile import ctes
 from .compile.predicate import (
     _BOUND,
     _FALSE,
@@ -366,9 +368,10 @@ class _Delegation:
 class _Plan:
     obstacles: tuple[_Obstacle, ...] = ()
     delegations: tuple[_Delegation, ...] = ()
-    # Until the emitter can honour a cut, dispatch still needs the first
-    # reason in the original reach. Compute it once with the policy.
-    reason: str | None = None
+
+    @property
+    def reason(self) -> str | None:
+        return self.obstacles[0].code if self.obstacles else None
 
     @property
     def codes(self) -> tuple[str, ...]:
@@ -590,10 +593,7 @@ def _policy_plan(program: CompileProgram, root: Key) -> _Plan:
             else:
                 obstacles.update(child_plan.obstacles)
                 cuts.update(child_plan.delegations)
-        codes = {o.code for o in obstacles}
-        codes.update(o.code for cut in cuts for o in cut.obstacles)
-        reason = next((code for code in _REASONS if code in codes), None)
-        plans[start] = _Plan(_ordered(obstacles), tuple(sorted(cuts)), reason)
+        plans[start] = _Plan(_ordered(obstacles), tuple(sorted(cuts)))
     return plans[root]
 
 
@@ -626,6 +626,8 @@ def _operation_reach(
 
     if key not in policy.row_reach:
         reach = policy.program.reachable(key)
+        cuts = frozenset(point.target for point in policy.row_plan(key).delegations)
+        lowered = policy.program.reachable(key, stop=cuts) if cuts else reach
         subjects: list[str] = []
         columns: set[Column] = set()
         for type_, name in sorted(reach):
@@ -638,16 +640,30 @@ def _operation_reach(
             ):
                 continue
             subjects.extend(subject.type for subject in relation.allowed_subjects)
-            for field in resolve_field_backing(definition, relation):
-                if field.generic is not None:
-                    columns.add(field.type_column)
-        policy.row_reach[key] = reach, tuple(subjects), frozenset(columns)
-    reach, routes, _ = policy.row_reach[key]
+            if (type_, name) in lowered:
+                for field in resolve_field_backing(definition, relation):
+                    if field.generic is not None:
+                        columns.add(field.type_column)
+        policy.row_reach[key] = reach, tuple(subjects), frozenset(columns), lowered
+    reach, routes, _, _ = policy.row_reach[key]
     for subject_type in routes:
         target = model_for_subject_type(subject_type)
         if target is not None and target[0]._base_manager.db != alias:
             return "alias", frozenset()
     return "", reach
+
+
+class _Size(NamedTuple):
+    selects: int = 0
+    depth: int = 0
+    binds: int = 0
+    named: int = 0
+    placed: int = 0
+    cursors: int = 0
+    nesting: int = 0
+
+    def exceeds(self, limits: _Size) -> bool:
+        return any(value > maximum for value, maximum in zip(self, limits, strict=True))
 
 
 def _preflight(
@@ -663,7 +679,7 @@ def _preflight(
     candidate_probe: bool,
     probe: bool = True,
     candidate_types_read: bool = False,
-    lookup: Callable[[tuple[Any, ...], tuple[int, int, int]], _Kept | bool | None] | None = None,
+    lookup: Callable[[tuple[Any, ...], _Size], tuple[str, _Kept | bool | None]] | None = None,
 ) -> tuple[str, _Keys | _Kept | bool | None]:
     """Recheck eligibility even on a hit. Never compile a trial fallback."""
     policy = operation.policy
@@ -689,25 +705,22 @@ def _preflight(
     )
     grants = operation.grants if origin in ("root", "candidates") else None
     known = grants.kinds if grants is not None else {}
-    _, _, columns = policy.row_reach[key]
+    _, _, columns, lowered = policy.row_reach[key]
     observations = (
         operation.present_types(columns)
         if columns and probe and origin in ("root", "candidates")
         else {}
     )
-    # A declared template cannot settle an unanswered question. A column
-    # used only in a fixed target may drop out of this tentative key below.
-    if lookup is not None and None not in observations.values():
-        # A previous permission may also have asked a pair used here only
-        # inside a fixed target. On a miss the descent below narrows this
-        # tentative key to the pairs actually used.
-        previous = tuple((pair, known[pair]) for pair in sorted(reach.intersection(known)))
-        kept = lookup(
+    # Unanswered columns can match an earlier refusal. A kept success
+    # contains only actual observations. Refine only lookups outside cuts.
+    if lookup is not None:
+        previous = tuple((pair, known[pair]) for pair in sorted(lowered.intersection(known)))
+        reason, kept = lookup(
             (projected, previous, candidate_types_read, frozenset(observations.items())),
             _Keys.limits(alias),
         )
         if kept is not None:
-            return "", kept
+            return reason, kept
 
     # Fence pk and revision, one more operand for a manual revision, two
     # per deadline and the SELECT literal of EXISTS around a nonconstant gate.
@@ -724,9 +737,11 @@ def _preflight(
     # Discover direct lookups through the actual descent, after selections.
     # An arrow source and the inside of a fixed target do not ask a question.
     compiler = reference()
+    points = policy.row_plan(key).delegations
+    sizing = _Targets(reference, points) if points else None
 
     def build(present: dict[Column, ParentTypes | None]) -> tuple[_Keys, set[Key]]:
-        plan = _Keys(compiler, key, at, present=present, typed=candidate_types_read)
+        plan = _Keys(compiler, key, at, present=present, typed=candidate_types_read, sizing=sizing)
         questions = plan.questions if grants is not None else set()
         if questions.isdisjoint(known):
             return plan, questions
@@ -744,7 +759,13 @@ def _preflight(
             )
         )
         return _Keys(
-            compiler, key, at, descriptions, present=present, typed=candidate_types_read
+            compiler,
+            key,
+            at,
+            descriptions,
+            present=present,
+            typed=candidate_types_read,
+            sizing=sizing,
         ), questions
 
     # Answers from earlier scopes are free. Charge unknown arms in full
@@ -774,6 +795,9 @@ def _preflight(
             # Regrouping a union must not force a fallback after the probe.
             if not oversized(narrowed):
                 keys = narrowed
+    if sizing is not None:
+        # No compiler, queryset or measurement text escapes preflight.
+        keys._sizing = None
     keys.inputs = (
         projected,
         tuple((pair, known.get(pair)) for pair in sorted(questions)),
@@ -781,6 +805,55 @@ def _preflight(
         frozenset(keys.applied.items()),
     )
     return "", keys
+
+
+@dataclass(slots=True)
+class _Target:
+    field: ResolvedFieldBacking
+    visits: dict[Key, int]
+
+    def ids(self, compiler: Compiler, key: Key) -> models.QuerySet[Any] | Q | bool:
+        assert self.visits and not compiler._path(key, self.visits)
+        assert not compiler._negated and not compiler._converging and not compiler._inline_target
+        assert not compiler._wildcard_constraint
+        return compiler._target_ids(
+            *key, self.field.target_model, self.field.target_id_attr, Bound.LOWER, self.visits, True
+        )
+
+
+class _Targets:
+    """One disposable reference compiler across this render's descriptions."""
+
+    def __init__(self, reference: Callable[[], Compiler], points: tuple[_Delegation, ...]) -> None:
+        self.reference = reference
+        self.cuts = {(point.key[0], point.relation, point.target) for point in points}
+        self.compiler: Compiler | None = None
+        self.targets: dict[Key, _Target] = {}
+        self.projections: dict[Key, tuple[str, int] | Q] = {}
+
+    def describe(self, key: Key, field: ResolvedFieldBacking, visits: dict[Key, int]) -> _Target:
+        if key not in self.targets:
+            if self.compiler is None:
+                self.compiler = self.reference()
+            target = _Target(field, visits)
+            projection: tuple[str, int] | Q = _FALSE
+            with ctes.isolated():
+                answer = target.ids(self.compiler, key)
+                if isinstance(answer, models.QuerySet):
+                    try:
+                        sql, params = ctes.id_sql(answer.query, self.compiler.using)
+                    except EmptyResultSet:
+                        pass
+                    else:
+                        projection = sql, len(params)
+                elif isinstance(answer, Q):
+                    assert answer is _BOUND
+                    projection = answer
+                else:
+                    projection = _truth(answer)
+            self.projections[key] = projection
+            self.targets[key] = target
+        return self.targets[key]
 
 
 class _Keys:
@@ -800,8 +873,15 @@ class _Keys:
         *,
         present: dict[Column, ParentTypes | None] | None = None,
         typed: bool = False,
+        sizing: _Targets | None = None,
     ) -> None:
         self.compiler = compiler
+        self._sizing = sizing
+        self._delegated: dict[F, tuple[Key, str]] = {}
+        self._targets: dict[Key, _Target] = {}
+        self._direct: dict[F, tuple[F, ...]] = {}
+        self._joins: dict[F, int] = {}
+        self._filter_cost: dict[F, int] = {}
         self._present = present or {}
         self._typed = typed
         self.applied: dict[Column, ParentTypes] = {}
@@ -809,7 +889,7 @@ class _Keys:
         self._descriptions = descriptions or compiler
         self.questions: set[Key] = set()
         self.inputs: tuple[Any, ...] = ()
-        self.size: tuple[int, int, int] = (0, 0, 0)
+        self.size = _Size()
         self._visits: dict[Key, int] = {}
         self._terms: dict[tuple[Key, At, str | None, bool], Q] = {}
         self._lookups: dict[F, _StoredShape | Q] = {}
@@ -833,13 +913,26 @@ class _Keys:
         self._wire_sets: set[F] = set()
         self.root = self._holds(key, at)
 
+        # A pure delegated arm already selects existing rows. A mixed
+        # disjunction still filters the target projection in the usual way.
+        if self._delegated:
+            for ref in self._paths:
+                child = self._lookups[ref]
+                if (
+                    isinstance(child, Q)
+                    and child.children
+                    and all(
+                        isinstance(part, F) and part in self._delegated for part in child.children
+                    )
+                ):
+                    self._direct[ref] = tuple(cast(list[F], child.children))
         # The same target may also be reached by a single FK. Share the
         # path's target rows in either traversal order, retaining the FK's
         # own filters and nullable-column guard. A lone FK keeps its shortcut.
         joined = {
             asked[0]: (self._lookups[ref], projection)
             for ref, (_, asked, projection) in self._paths.items()
-            if len(asked) == 1
+            if len(asked) == 1 and ref not in self._direct
         }
         self._mixed = False
         for column, (field, asked, remote) in self._columns.items():
@@ -893,10 +986,15 @@ class _Keys:
         if definition is None:
             return _FALSE
         found = member(definition, key[1])
-        # The policy check ruled out cycles. Give union selection the actual
-        # descent anyway, including the aliases above a fixed target.
+        # An arrow follows its relation without entering the relation
+        # key. A direct reference enters the key before the same hop.
+        outer = self._visits
         if target is None:
-            self._visits[key] = 1
+            entered = self.compiler._enter(key, outer)
+            assert entered is not None
+            self._visits = entered
+        if isinstance(found, Relation):
+            self._visits = self.compiler._follow(self._visits)
         if target is None and key in self.compiler.witnessed:
             result = self._witness(key, self.compiler.constant(key, inline=True))
             if not at.row and at.key is not None:
@@ -909,10 +1007,34 @@ class _Keys:
             result = _FALSE
         else:
             result = self._expression(definition, found.expression, at)
-        if target is None:
-            del self._visits[key]
+        self._visits = outer
         self._terms[memo] = result
         return result
+
+    def _child(
+        self, source: str, field: ResolvedFieldBacking, target: str, remote: At
+    ) -> tuple[Q, bool]:
+        key = (remote.resource_type, target)
+        sizing = self._sizing
+        if (
+            sizing is None
+            or key in self.compiler.witnessed
+            or (source, field.relation.name, key) not in sizing.cuts
+        ):
+            return self._holds(key, remote), False
+        asked = sizing.describe(key, field, self._visits)
+        projection = sizing.projections[key]
+        if isinstance(projection, Q):
+            return projection, False
+        self._targets[key] = asked
+        ref = F(f"_rebac_lookup_{len(self._lookups)}")
+        self._lookups[ref] = _TRUE
+        self._labels[ref] = ()
+        self._delegated[ref] = (
+            key,
+            field.target_id_attr if remote.row else field.target_values_path(),
+        )
+        return Q(ref), True
 
     def _backed(
         self,
@@ -957,7 +1079,11 @@ class _Keys:
                 else:
                     asked = (name, target)
                     _, key_field = model_identity_fields(remote_model, identity)
-                    child = self._holds(asked, At(name, F(identity), key_field, True))
+                    child, delegated = self._child(
+                        at.resource_type, field, target, At(name, F(identity), key_field, True)
+                    )
+                    if delegated:
+                        label = "kept:delegated"
                     if child is _BOUND:
                         return self.compiler._bounded(at)
                     if is_false(child):
@@ -972,7 +1098,7 @@ class _Keys:
                     source = field.queryset(using=using, target_ids=projection)
                     local_ids = source.order_by().values(field.source_id_attr)
                 try:
-                    _, params = local_ids.query.get_compiler(using=using).as_sql()
+                    source_sql, params = local_ids.query.get_compiler(using=using).as_sql()
                 except EmptyResultSet:
                     return _FALSE
                 ref = F(f"_rebac_lookup_{len(self._lookups)}")
@@ -980,6 +1106,7 @@ class _Keys:
                 self._sources[ref] = at, model
                 self._paths[ref] = field, (asked,) if asked else (), projection
                 self._local_binds[ref] = len(params)
+                self._joins[ref] = source_sql.count(" JOIN ")
                 kind = f"{definition.resource_type}#{relation.name}" + (
                     f"->{target}" if target else ""
                 )
@@ -995,12 +1122,14 @@ class _Keys:
                 column = field.target_values_path()
                 _, scalar = model_identity_fields(field.target_model, field.target_id_attr)
                 remote = At(field.allowed.type, F(column), scalar, False)
-                condition = self._holds((remote.resource_type, target), remote)
+                condition, delegated = self._child(at.resource_type, field, target, remote)
+                if delegated:
+                    label = "kept:delegated"
                 if condition is _BOUND:
                     return self.compiler._bounded(at)
                 if is_true(condition):
                     condition = Q(**{f"{column}__isnull": False})
-                else:
+                elif not delegated:
                     forward = field, (remote.resource_type, target), remote
                 if filters:
                     condition = _and(Q(**filters), condition)
@@ -1052,6 +1181,25 @@ class _Keys:
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
         if forward is not None:
             self._columns[ref] = forward
+        if filters and sizing is None:
+            # The surrounding condition may also contain markers. Resolve
+            # just the filters here, including repeated JSON path parameters.
+            try:
+                filters_sql, filter_params = (
+                    model._base_manager.using(self.compiler.using)
+                    .filter(**filters)
+                    .order_by()
+                    .values("pk")
+                    .query.get_compiler(using=self.compiler.using)
+                    .as_sql()
+                )
+            except EmptyResultSet:
+                return _FALSE
+            self._joins[ref] = filters_sql.count(" JOIN ")
+            # Replace the walk's scalar charge below with Django's actual cost.
+            self._filter_cost[ref] = len(filter_params) - sum(
+                value is not None and not key.endswith("__isnull") for key, value in filters.items()
+            )
         if sizing is not None:
             # Count the complete local predicate in isolation. A JSON key can
             # bind its path several times, an IN can consume a scalar iterable,
@@ -1121,7 +1269,11 @@ class _Keys:
                 return _FALSE
             identity = field.target_id_attr
             _, scalar = model_identity_fields(field.target_model, identity)
-            child = self._holds((name, target), At(name, F(identity), scalar, True))
+            child, delegated = self._child(
+                at.resource_type, field, target, At(name, F(identity), scalar, True)
+            )
+            if delegated:
+                label = "kept:delegated"
             if child is _BOUND:
                 return self.compiler._bounded(at)
             if is_false(child):
@@ -1145,13 +1297,20 @@ class _Keys:
             self._paths[ref] = field, ((name, target),), projection
             kind += f"->{target}"
         self._labels[ref] = ((kind, label),)
-        if label == "kept:declared" and column in self._present:
+        if not decided and column in self._present and self._present[column] is None:
             self._pending[ref] = column
         if at.row:
             self._local_rows[ref] = model
         else:
             self._sources[ref] = at, model
         return Q(ref)
+
+    def _stored_group(self, definition: Definition, group: _StoredUnion, at: At) -> Q:
+        outer = self._visits
+        self._visits = self.compiler._follow(outer)
+        result = self._stored(definition, group, at, None)
+        self._visits = outer
+        return result
 
     def _stored(
         self, definition: Definition, relation: Relation | _StoredUnion, at: At, target: str | None
@@ -1203,7 +1362,7 @@ class _Keys:
                 definition, selected, Bound.LOWER, self._visits
             )
             parts = [
-                self._stored(definition, arm, at, None)
+                self._stored_group(definition, arm, at)
                 if isinstance(arm, _StoredUnion)
                 else self._expression(definition, arm, at)
                 for arm in arms
@@ -1234,7 +1393,7 @@ class _Keys:
         grouped = {
             arm
             for child in children
-            if isinstance(child, F) and len(self._labels[child]) > 1
+            if isinstance(child, F) and child in self._groups
             for arm in self._labels[child]
         }
         pointers: dict[tuple[Any, ...], list[F]] = {}
@@ -1268,7 +1427,12 @@ class _Keys:
             else:
                 self._local_rows[merged] = self._local_rows[first]
             kind = " + ".join(self._labels[ref][0][0] for ref in refs)
-            self._labels[merged] = ((kind, self._labels[first][0][1]),)
+            labels = tuple(dict.fromkeys(arm for ref in refs for arm in self._labels[ref]))
+            self._labels[merged] = (
+                labels
+                if any(label == "kept:delegated" for _, label in labels)
+                else ((kind, self._labels[first][0][1]),)
+            )
             if first in self._pending:
                 self._pending[merged] = self._pending[first]
             for ref in refs:
@@ -1277,11 +1441,18 @@ class _Keys:
         return Q(*children, _connector=Q.OR)
 
     @staticmethod
-    def limits(using: str) -> tuple[int, int, int]:
-        return (
+    def limits(using: str) -> _Size:
+        connection = connections[using]
+        limit = min(_BINDS, connection.features.max_query_params or _BINDS)
+        copies = ctes.counts_cte_copies(connection)
+        return _Size(
             _SUBQUERIES,
             _NESTING,
-            min(_BINDS, connections[using].features.max_query_params or _BINDS),
+            limit,
+            limit,
+            limit if copies else maxsize,
+            ctes._CURSOR_CEILING if copies else maxsize,
+            maxsize,
         )
 
     def too_large(self, model: type[models.Model], binds: int) -> bool:
@@ -1289,10 +1460,12 @@ class _Keys:
         if is_false(self.root):
             return False
         connection = connections[self.compiler.using]
-        max_selects, max_depth, limit = self.limits(self.compiler.using)
+        limits = self.limits(self.compiler.using)
+        # On copy-counting vendors the fence reads the table directly.
+        fence = 1 + int(not ctes.counts_cte_copies(connection))
         if is_true(self.root):
-            self.size = (0, 0, binds)
-            return binds > limit
+            self.size = _Size(0, 0, binds, binds, binds, fence, 1)
+            return self.size.exceeds(limits)
         # A grouped lookup can hide a member needed separately under &
         # or -. Split only when that member survived union simplification.
         if self._groups:
@@ -1350,9 +1523,10 @@ class _Keys:
                     _, asked, _ = self._paths[ref]
                     if not asked:
                         continue
-                    self._target_uses[asked] += 1
-                    if self._target_uses[asked] > 1:
-                        continue
+                    if ref not in self._direct:
+                        self._target_uses[asked] += 1
+                        if self._target_uses[asked] > 1:
+                            continue
                 if isinstance(lookup, Q):
                     if ref not in self._witnesses.values():
                         bodies.append(lookup)
@@ -1369,7 +1543,9 @@ class _Keys:
         # Charge a full expanded copy at every use, including references
         # to a named source or witness. Nothing has been registered yet.
         pending: list[tuple[Any, int]] = [(self.root, 0)]
-        selects = deepest = 0
+        selects = deepest = joins = wrappers = 0
+        references: list[tuple[str, int, int]] = []
+        shared = set(self._shared.values())
         while pending:
             node, level = pending.pop()
             if isinstance(node, F):
@@ -1380,7 +1556,32 @@ class _Keys:
                     # child's last visit is always after the parent's.
                     self._uses[node] = self._uses.pop(node)
                 shape = self._lookups[node]
-                if node in self._named_witnesses:
+                joins += self._joins.get(node, 0)
+                binds += self._filter_cost.get(node, 0)
+                # An in-place name adds its own FROM to the body selected
+                # through it. Count every occurrence, including shared paths.
+                if (
+                    node in self._shared
+                    or node in shared
+                    or (
+                        self._uses[node] > 1
+                        and (
+                            node in self._sources
+                            or node in self._local_rows
+                            or isinstance(shape, _StoredShape)
+                        )
+                    )
+                ):
+                    wrappers += 1
+                if node in self._delegated:
+                    key, _ = self._delegated[node]
+                    assert self._sizing is not None
+                    projection = self._sizing.projections[key]
+                    assert not isinstance(projection, Q)
+                    references.append((*projection, level + 1))
+                    selects += 1
+                    level += 1
+                elif node in self._named_witnesses:
                     selects += 1
                     binds += 1  # EXISTS projection over the named singleton.
                     pending.append((self._named_witnesses[node].query, level + 1))
@@ -1389,6 +1590,8 @@ class _Keys:
                         selects += 1
                         level += 1
                         at, source = self._sources[node]
+                        if self._delegated and node in self._paths and not self._paths[node][1]:
+                            wrappers += 1
                         if at.key is None:
                             pending.append((identity_codec(source).to_column("subject_id"), level))
                     elif node in self._local_rows and self._uses[node] > 1:
@@ -1399,12 +1602,18 @@ class _Keys:
                         if node in self._generic_guards:
                             # Natural key and target rows are siblings, also
                             # for ALL and for an actor's exact comparison.
-                            selects += 2
-                            level += 1
+                            if node in self._direct:
+                                selects += 1
+                                deepest = max(deepest, level + 1)
+                            else:
+                                selects += 2
+                                level += 1
                         if node in self._paths:
                             field, asked, _ = self._paths[node]
                             if asked:
-                                if _joined_path(field):
+                                if self._target_uses[asked] > 1:
+                                    wrappers += 1
+                                if _joined_path(field) and node not in self._direct:
                                     selects += 1
                                     level += 1
                                 if not is_true(shape):
@@ -1422,6 +1631,14 @@ class _Keys:
                             # Convert the shared wire projection at the native boundary.
                             selects += 1
                             level += 1
+                    if self._delegated and self._uses[node] == 1:
+                        # The lookup can reuse a definition of a delegated set.
+                        # Allow a reference as well as its full body.
+                        wrappers += 1
+                    # A wire projection may join both endpoint tables.
+                    joins += sum(
+                        bool(item.join_type) for item in shape.rows.query.alias_map.values()
+                    )
                     pending.append((shape.rows.query.where, level))
                     assert shape.last is not None
                     pending.append((shape.last, level))
@@ -1429,8 +1646,13 @@ class _Keys:
                 selects += 1
                 level += 1
             elif isinstance(node, Query):
+                # A fixed check shared with a target can refer to its
+                # named projections instead of repeating their bodies.
+                if self._delegated:
+                    wrappers += 1
                 selects += 1
                 level += 1
+                joins += sum(bool(item.join_type) for item in node.alias_map.values())
                 pending.append((node.where, level))
                 pending.extend((expr, level) for expr in node.annotation_select.values())
                 pending.extend((query, level) for query in node.combined_queries)
@@ -1454,23 +1676,54 @@ class _Keys:
                 binds += 1
             elif hasattr(node, "get_source_expressions"):
                 pending.extend((part, level) for part in node.get_source_expressions())
-            if selects > max_selects or level > max_depth or binds > limit:
+            if selects > limits.selects or level > limits.depth or binds > limits.binds:
                 return True
             if level > deepest:
                 deepest = level
-        self.size = (selects, deepest, binds)
-        return binds > limit
+        # The selecting row and its fence are outside the structural
+        # budget. The lowered walk charges every copy of a named lookup.
+        cursors = 1 + fence + selects + joins + wrappers - len(references)
+        nesting = 1 + max(1, deepest)
+        named = placed = binds
+        if references:
+            assert self._sizing is not None and self._sizing.compiler is not None
+            measured = ctes.measure(self._sizing.compiler._id_sets, references, connection)
+            if measured is None:
+                return True
+            named += measured.named
+            placed += measured.binds
+            cursors += measured.cursors
+            nesting = max(nesting, measured.nesting)
+        self.size = _Size(selects, deepest, binds, named, placed, cursors, nesting + wrappers)
+        return self.size.exceeds(limits)
 
     def emit(self) -> Q:
         """Children were described first. Register only repeated, surviving lookups."""
         emitted: dict[Any, Any] = {}
+        delegated: dict[Key, models.QuerySet[Any]] = {}
+        for marker, (key, column) in self._delegated.items():
+            if marker not in self._uses:
+                continue
+            if key not in delegated:
+                answer = self._targets[key].ids(self.compiler, key)
+                assert isinstance(answer, models.QuerySet)
+                delegated[key] = answer
+            emitted[marker] = Q(**{f"{column}__in": delegated[key]})
+        if delegated:
+            for question, ref in self._witnesses.items():
+                if len(question) == 3 and ref in self._uses:
+                    shared = self.compiler._existing_constant(
+                        question, repeated=ref in self._named_witnesses
+                    )
+                    if shared is not None:
+                        emitted[ref] = shared
         targets: dict[tuple[Key, ...], models.QuerySet[Any]] = {}
         named: dict[F, models.QuerySet[Any]] = {}
         references = self._uses.copy()
         for ref, owner in self._shared.items():
             references[owner] += self._uses[ref]
         for ref in reversed(self._uses) if self._mixed else self._lookups:
-            if ref not in self._uses:
+            if ref not in self._uses or ref in emitted:
                 continue
             if ref in self._named_witnesses:
                 emitted[ref] = Q(Exists(self.compiler._ids(self._named_witnesses[ref])))
@@ -1484,7 +1737,20 @@ class _Keys:
                 ids = named.get(owner)
                 if ref in self._paths and ids is None:
                     field, asked, projection = self._paths[ref]
-                    if asked:
+                    if ref in self._direct:
+                        sets = [delegated[self._delegated[part][0]] for part in self._direct[ref]]
+                        if field.generic is not None:
+                            condition = self._generic_guards[ref] & _or(
+                                *(Q(**field.target_in_filter(item)) for item in sets)
+                            )
+                        else:
+                            (target_ids,) = sets
+                            ids = (
+                                field.queryset(using=using, target_ids=target_ids)
+                                .order_by()
+                                .values(field.source_id_attr)
+                            )
+                    elif asked:
                         if asked not in targets:
                             selected = (
                                 projection if is_true(lookup) else projection.filter(condition)
@@ -1522,12 +1788,23 @@ class _Keys:
                         )
                     if uses > 1 and owner not in named:
                         named[owner] = ids = self.compiler._ids(ids)
-                    # A path's source and projection are both non-null
-                    # primary keys here. A link or wire id still needs its guard.
+                    elif delegated and ref in self._paths and not self._paths[ref][1]:
+                        # A joined actor lookup can also occur inside a target.
+                        ids = self.compiler._ids(ids, existing_only=True)
+                    # A path starts on non-null primary keys. A positive
+                    # field hop to a delegated arm can also use the compiler's
+                    # ordinary column IN projection: a NULL link cannot select
+                    # a row. A wire conversion still needs its own guard.
+                    direct = (at.row and ref in self._paths) or (
+                        at.key is not None
+                        and self._delegated
+                        and any(
+                            isinstance(part, F) and part in self._delegated
+                            for part in lookup.children
+                        )
+                    )
                     condition = (
-                        Q(In(at.ref, ids))
-                        if at.row and ref in self._paths
-                        else self.compiler._inline_match(at, ids)
+                        Q(In(at.ref, ids)) if direct else self.compiler._inline_match(at, ids)
                     )
                 elif ref in self._local_rows and uses > 1:
                     # The predicate belongs to this physical row, even when
@@ -1563,7 +1840,7 @@ class _Keys:
             emitted[ref] = (
                 self.compiler._named_membership(lookup, inline_guard=True)
                 if uses > 1
-                else self.compiler._inline_membership(lookup)
+                else self.compiler._inline_membership(lookup, reuse=bool(delegated))
             )
         return cast(Q, self.root.replace_expressions(emitted)) if emitted else self.root
 

@@ -40,8 +40,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   counting. In keys mode `rebac.rowscope.explain()` labels its prediction
   for the requested origin. Its policy plan identifies each remaining
   obstacle and each field arrow that could use a compiler-built target set.
-  Compiled dispatches report all remaining policy codes. Scopes requiring
-  a delegated set still use the compiled statement.
+  Compiled dispatches report all remaining policy codes. Eligible field
+  arrows can use compiler-built target sets for exclusions, recursion,
+  lineage and attribute backings. The size check includes named and
+  expanded definitions before emitting a lowered statement.
 
 ## [0.50.4] - 2026-12-11
 

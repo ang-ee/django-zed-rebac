@@ -18,7 +18,7 @@ from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from itertools import accumulate, chain
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from django.apps import apps
 from django.core.exceptions import EmptyResultSet
@@ -277,7 +277,7 @@ def _in_place(
     unfolded = _unfolded(texts)
     if unfolded is None:
         return body, definitions
-    cursors, size = unfolded
+    cursors, size = unfolded.cursors, unfolded.length
     if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
         return body, definitions
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
@@ -357,44 +357,141 @@ def _single_use(
     keep = frozenset(
         item.name
         for item, count in zip(definitions, counts[:-1], strict=True)
-        if not item.template or item.independent or item.materialized is not None or count != 1
+        if not _place_once(item, count)
     )
     return _in_place(body, definitions, quote, keep=keep)
 
 
-@lru_cache(maxsize=512)
-def _unfolded(texts: tuple[_Text, ...]) -> tuple[int, int] | None:
-    """The cursors SQLite allocates for a statement, and its length written in place.
+def _place_once(item: Definition, count: int) -> bool:
+    return bool(item.template and not item.independent and item.materialized is None and count == 1)
 
-    Counted as SQLite does: every FROM item of a text, and at each one naming
-    an id set or fence, that definition's count again. The length adds up the same way. None
-    when the statement cannot be written in place.
+
+class _Expansion(NamedTuple):
+    cursors: int
+    length: int
+    binds: int
+    nesting: int
+    named: int
+
+
+_SELECT = re.compile(r"\bSELECT\b|[()]")
+
+
+def _levels(sql: str, positions: list[int]) -> tuple[int, list[int]]:
+    """SELECT nesting at each reference and the deepest SELECT in this text.
+
+    Parentheses around expressions don't count. UNION siblings share a
+    level. This measures query nesting, not a backend's expression depth.
+    """
+    depth = deepest = 0
+    selects: list[int] = []
+    levels: list[int] = []
+    for token in _SELECT.finditer(sql):
+        while len(levels) < len(positions) and positions[len(levels)] < token.start():
+            levels.append(len(selects))
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            if selects and selects[-1] == depth:
+                selects.pop()
+            depth -= 1
+        elif not selects or selects[-1] != depth:
+            selects.append(depth)
+            deepest = max(deepest, len(selects))
+    levels.extend([len(selects)] * (len(positions) - len(levels)))
+    return deepest, levels
+
+
+def measure(
+    definitions: Sequence[Definition], references: Sequence[tuple[str, int, int]], connection: Any
+) -> _Expansion | None:
+    """Place the surviving projections, without producing expanded SQL.
+
+    A second binding can require every definition in place. Count that
+    worst case on vendors that copy, even below the usual cursor budget.
+    """
+    quote = connection.ops.quote_name
+    texts: tuple[_Text, ...] = (
+        *((quote(d.name), d.sql, len(d.params)) for d in definitions),
+        *((None, sql, binds) for sql, binds, _ in references),
+    )
+    once = (
+        tuple(_place_once(d, 1) for d in definitions) if connection.vendor == "postgresql" else ()
+    )
+    return _unfolded(
+        texts, tuple(level for _, _, level in references), counts_cte_copies(connection), once
+    )
+
+
+@lru_cache(maxsize=512)
+def _unfolded(
+    texts: tuple[_Text, ...],
+    levels: tuple[int, ...] = (),
+    copies: bool = True,
+    once: tuple[bool, ...] = (),
+) -> _Expansion | None:
+    """Sum a definition graph in order. No text is copied and no value is kept.
+
+    Assembly supplies a body and possibly application CTEs (unnamed here).
+    Preflight supplies one root per surviving reference with its enclosing
+    depth. Discard definitions belonging only to discarded arms.
     """
     token, sets = _references(texts)
-    if not sets:
+    if not sets and not levels:
         return None
-    cursors: list[int] = []
-    sizes: list[int] = []
+    edges: list[list[tuple[int, int]]] = []
+    heights: list[int] = []
     for index, (_name, sql, count) in enumerate(texts):
-        referred = []
+        referred: list[int] = []
+        positions: list[int] = []
         bound = 0
-        for match in token.finditer(sql):
-            if match[0] == "%s":
-                bound += 1
-            elif match[2]:
-                referred.append(sets[match[2]])
-            elif match[4] and not match[5]:
-                # The name is used some other way: a nested WITH that defines
-                # it again, for a second binding. Its references are its own.
+        if sets:
+            for match in token.finditer(sql):
+                if match[0] == "%s":
+                    bound += 1
+                elif match[2]:
+                    referred.append(sets[match[2]])
+                    positions.append(match.start())
+                elif match[4] and not match[5]:
+                    # A nested WITH shadows a name.
+                    return None
+            if bound != count or any(other >= index for other in referred):
                 return None
-        if bound != count or any(other >= index for other in referred):
-            # Values that cannot be told apart by their placeholders; or a set
-            # that names itself, or one defined after it.
-            return None
-        cursors.append(len(_FROM_ITEM.findall(sql)) + sum(cursors[other] for other in referred))
-        sizes.append(len(sql) + sum(sizes[other] for other in referred))
-    stay = [index for index, (name, _sql, _count) in enumerate(texts) if name is None]
-    return sum(cursors[index] for index in stay), sum(sizes[index] for index in stay)
+        height, offsets = _levels(sql, positions)
+        heights.append(height)
+        edges.append(list(zip(referred, offsets, strict=True)))
+
+    uses = [int(name is None) for name, _, _ in texts]
+    for index in reversed(range(len(texts))):
+        if uses[index]:
+            for other, _ in edges[index]:
+                uses[other] += 1
+
+    cursors = length = binds = nesting = named = 0
+    placed: dict[int, _Expansion] = {}
+    for index, (name, sql, count) in enumerate(texts):
+        if not uses[index]:
+            continue
+        named += count
+        items = len(_FROM_ITEM.findall(sql))
+        size = len(sql)
+        height = heights[index]
+        for other, offset in edges[index]:
+            if other in placed:
+                child = placed[other]
+                items += child.cursors
+                size += child.length
+                count += child.binds
+                height = max(height, offset + child.nesting)
+        if name and (copies or (once and once[index] and uses[index] == 1)):
+            placed[index] = _Expansion(items, size, count, height, 0)
+        else:
+            cursors += items
+            length += size
+            binds += count
+            level = levels[index - len(sets)] if levels and name is None else 0
+            nesting = max(nesting, level + height)
+    return _Expansion(cursors, length, binds, nesting, named)
 
 
 @lru_cache(maxsize=64)
