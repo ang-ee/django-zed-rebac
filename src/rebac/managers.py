@@ -312,9 +312,11 @@ class _BypassAuditQuery(Query):
 
     def get_compiler(self, *args: Any, **kwargs: Any) -> Any:
         compiler = super().get_compiler(*args, **kwargs)
-        compiler = ctes.outer_compiler_mixin(
-            compiler, _BypassAuditCompilerMixin, root=ctes.root_call(args, kwargs)
-        )
+        root = ctes.root_call(args, kwargs)
+        compiler = ctes.outer_compiler_mixin(compiler, _BypassAuditCompilerMixin, root=root)
+        # Django passes a connection for set operands, even on a plain
+        # base-manager query carrying a previously prepared scope.
+        compiler._rebac_scope_embedded = not root
         # Query.as_sql() creates a compiler with connection= for a subquery.
         # Only a top-level render marks a compile without execution.
         compiler._rebac_audit_top_level = (

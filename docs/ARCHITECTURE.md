@@ -3538,6 +3538,30 @@ caveats are not read, so the profile is a superset of what the actor holds.
   actor with that profile. The 512-entry statement cache therefore holds fewer
   permissions when many distinct profiles are in use.
 
+In keys mode a root or candidate scope can narrow a relation name that the
+profile holds on every type. After eligibility and pinned choices, before
+sizing, one batched statement tests the missing type and relation pairs
+used for direct membership. It reuses the profile's subject condition,
+including the sets already read. A negative answer permits the ordinary
+profile omission rule. A positive answer still requires a live grant.
+An absent profile leaves every kind unknown. Embedded scopes, compiler-built
+predicates including fixed targets, and compiled fallbacks always use the
+reference profile.
+
+Pair answers live with the evaluator's profile for the same actor, policy
+and database. A refresh or library relationship write discards them. During
+uncommitted relationship writes each render asks afresh. A first grant of
+a previously absent kind committed elsewhere after a probe can be missed
+until refresh or unit end, before ordering and slicing. A single check still
+tries the point decision after a candidate miss. Explicit consistency reads
+skip that candidate attempt.
+
+Only a lowered scope keys its template by the reference keys and broad
+relation names in the permission's reach, plus the separate pair answers
+used. An absent profile stays distinct from an empty one. After the live
+eligibility checks a matching template can supply its size decision and arm
+labels without rebuilding the predicates. No template supplies a grant.
+
 `REBAC_ACTOR_PROFILES = False` compiles every statement without a profile.
 
 #### Switchable read mechanisms
@@ -3718,8 +3742,11 @@ passes the purpose explicitly through private calls, including the walk,
 batching and evaluator reuse. Projections, enumeration, joined-row admission,
 field gates, write selection, write admissions and unstated purposes prepare
 `other`. A cached candidate miss must be decided again for these gates.
-At render a subquery can only downgrade a root to embedded. A write
-compiler or an open model write on the alias forces `other`. These decisions
+At render a subquery or set operand can only downgrade a root to embedded.
+This includes an already evaluated queryset passed to a plain queryset's
+`difference()`. Django compiles that operand on the outer connection
+without setting its subquery flag. A write compiler or an open model
+write on the alias forces `other`. These decisions
 precede every template lookup, including hits.
 
 `with rebac.testing.count_scopes(using="default", unit=None) as counts`
@@ -3743,8 +3770,10 @@ caller-supplied unit, the SHA-256 digest of the statement text before binding,
 resource type, action, origin, outcome and an `arms` list. Lowered lookups
 carry their policy kind and a label of `needed`, `kept:witness` for a
 live constant target or `kept:unknown` when the profile could not decide
-their absence. No parameters
-are collected. Pending text is discarded on exit. Counting is opt-in.
+their absence. `counts.facts` counts each exact pair read by fact kind
+(`kinds`) and a SHA-256 digest of its identity. The JSON lines append one
+record per such digest with the unit, kind and count. No parameters or
+actor ids are retained. Pending text is discarded on exit. Counting is opt-in.
 
 #### A check asks the row scope first
 

@@ -5,20 +5,27 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
-from django.db import connection
+from django.apps import apps
+from django.db import connection, transaction
+from django.db.migrations.state import ProjectState
+from django.db.models import Count, Exists, OuterRef
 
 from rebac import (
+    Consistency,
     ObjectRef,
     RelationshipTuple,
+    Zookie,
     backend,
     evaluator_scope,
     rowscope,
     write_relationships,
 )
 from rebac.compile import read
+from rebac.models import active_relationship_model
 from spec.app.models import Doc
 from spec.row_keys import DOC, IDS, OTHER, USER, capture, compare, rows, sweep
 from spec.row_keys import compiled_candidates as compiled_candidates
@@ -276,3 +283,559 @@ def test_choice_forms_are_counted_as_emitted(choices, action, actor, settings, m
                 rowscope._Keys, "emit", side_effect=AssertionError("oversize emitted")
             ):
                 assert compare("size", run, key=key) == expected
+
+
+KINDS = """
+definition auth/user {}
+definition spec/team {
+    relation viewer: auth/user
+}
+definition spec/folder {
+    relation viewer: auth/user
+}
+definition spec/doc {
+    relation viewer: auth/user
+    relation linked: spec/team
+    relation folder: spec/folder // rebac:field=folder
+    relation fixed: spec/folder // rebac:const={"target_id":"2","filters":{"label":"doc-4"}}
+    permission direct = viewer
+    permission pair = (viewer + folder->viewer)
+    permission remote = (folder->viewer + linked->viewer)
+    permission read = (viewer + remote)
+    permission inspected = (pair + fixed->viewer)
+    permission blocked = (viewer - folder->viewer)
+}
+"""
+TEAM = "spec/team"
+FIRST = RelationshipTuple(ObjectRef(FOLDER, "2"), "viewer", USER)
+# Each reader passes the direct bound on a single type, regardless of sample order.
+KIND_WORLD = world(
+    KINDS,
+    [
+        edge("spec/doc:1#viewer@auth/user:1"),
+        edge("spec/doc:10#viewer@auth/user:1"),
+        edge("spec/folder:2#viewer@auth/user:2"),
+        edge("spec/folder:10#viewer@auth/user:2"),
+        edge("spec/doc:3#linked@spec/team:3"),
+    ],
+    [Row(FOLDER, "2"), *(Row(DOC, i, folder="2" if i == "2" else None) for i in IDS)],
+    projected=[
+        edge("spec/doc:2#folder@spec/folder:2"),
+        edge("spec/doc:4#fixed@spec/folder:2"),
+    ],
+)
+EXACT = pytest.mark.contract("KEYS.exact-kinds", "KEYS.equal-rows", "KEYS.structure")
+
+
+@pytest.fixture
+def past_bound(settings, compiled_candidates, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = True
+    monkeypatch.setattr(read, "_PROFILE_ROWS", 1)
+    with materialize(KIND_WORLD), evaluator_scope():
+        yield
+
+
+def events(counts):
+    return [
+        event for line in counts.json_lines().splitlines() if "arms" in (event := json.loads(line))
+    ]
+
+
+@EXACT
+@pytest.mark.spicedb
+def test_exact_kinds_past_the_bound(past_bound, oracle_channel):
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(KIND_WORLD)
+    for index, actor in enumerate((USER, OTHER, USER, OTHER)):
+        held = {i for i in IDS if oracle.check(subject(str(actor)), "read", DOC, i)}
+        ids = set(map(int, held))
+        with capture(False) as (reference, original):
+            expected = sweep(actor, "read", ids=IDS)
+        assert not reference.facts
+        with capture() as (counts, statements):
+            assert sweep(actor, "read", ids=IDS) == expected
+        assert expected == (Counter(ids), ids, len(ids), bool(ids), held, held)
+        assert counts.dispatched == {
+            (DOC, "read", "root", "lowered"): 4,
+            (DOC, "read", "candidates", "lowered"): 2,
+        }
+        if index < 2:
+            assert list(counts.facts.values()) == [1, 1]
+            assert statements[0][0].count("EXISTS") == 2
+            statements = statements[1:]
+        else:
+            assert not counts.facts
+        assert len(statements) == 6
+        for (sql, binds), (compiled, baseline) in zip(statements, original[-6:], strict=True):
+            assert len(sql.encode()) <= len(compiled.encode())
+            assert binds <= baseline
+        for event in events(counts):
+            viewers = [arm for arm in event["arms"] if arm["kind"].endswith("#viewer")]
+            kind = DOC if actor == USER else FOLDER
+            assert viewers == [{"kind": f"{kind}#viewer", "label": "needed"}]
+
+
+@EXACT
+@pytest.mark.parametrize(
+    "limit,sets,direct,through,groups,expected",
+    [
+        (4, 2, 4, 4, 2, "exact"),
+        (4, 2, 5, 4, 2, "broad"),
+        (4, 2, 4, 5, 2, "broad"),
+        (4, 2, 5, 5, 3, "unknown"),
+        (1000, 64, 1001, 1001, 64, "broad"),
+        (1000, 64, 65, 1001, 65, "unknown"),
+    ],
+)
+def test_exact_kinds_bounds(settings, monkeypatch, limit, sets, direct, through, groups, expected):
+    settings.REBAC_ACTOR_PROFILES = True
+    monkeypatch.setattr(read, "_PROFILE_ROWS", limit)
+    monkeypatch.setattr(read, "_PROFILE_SETS", sets)
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/group { relation member: auth/user }
+        definition spec/noise { relation viewer: auth/user | spec/group#member }
+        definition spec/doc {
+            relation viewer: auth/user | spec/group#member
+            permission read = viewer
+        }
+        """,
+        [
+            *(edge(f"spec/group:{i}#member@auth/user:1") for i in range(groups)),
+            *(edge(f"spec/noise:{i}#viewer@auth/user:1") for i in range(direct - groups)),
+            *(edge(f"spec/noise:{i}#viewer@spec/group:0#member") for i in range(through)),
+        ],
+        [Row(DOC, "1")],
+    )
+    with materialize(scenario), evaluator_scope():
+        with capture(False):
+            assert list(rows()) == []
+        with capture() as (counts, statements):
+            assert list(rows()) == []
+        assert counts.dispatched == {(DOC, "read", "root", "lowered"): 1}
+        assert len(counts.facts) == int(expected == "broad")
+        assert len(statements) == 1 + int(expected == "broad")
+        [event] = events(counts)
+        if expected == "unknown":
+            assert len(event["arms"]) == 2
+            assert all(arm["label"] == "kept:unknown" for arm in event["arms"])
+        else:
+            assert event["arms"] == []
+
+
+@EXACT
+def test_same_relation_on_several_types(past_bound):
+    # Three held pairs and a two-row sample guarantee a positive answer,
+    # whichever two rows the backend happens to sample.
+    write_relationships([FIRST, RelationshipTuple(ObjectRef(TEAM, "3"), "viewer", USER)])
+    with capture(False):
+        control = sweep(USER, "read", ids=IDS)
+    with capture() as (counts, sent):
+        assert sweep(USER, "read", ids=IDS) == control
+    assert control[1] == {1, 2, 3}
+    assert 1 <= len(counts.facts) <= 2
+    assert sent[0][0].count("EXISTS") == len(counts.facts)
+    for event in events(counts):
+        assert {a["kind"] for a in event["arms"] if a["kind"].endswith("#viewer")} == {
+            f"{kind}#viewer" for kind in (DOC, FOLDER, TEAM)
+        }
+        assert all(arm["label"] == "needed" for arm in event["arms"])
+
+
+@EXACT
+def test_one_kinds_probe_per_unit(past_bound):
+    prepare(USER, "read")
+    with (
+        patch.object(read, "_profile_probes", wraps=read._profile_probes) as probe,
+        capture() as (counts, _),
+    ):
+        assert list(rows(USER, "pair")) == [1]
+        assert list(rows()) == [1]
+        assert backend().held(subject=USER, resource_type=DOC, action="read", ids=IDS) == {"1"}
+    assert [call.args[2] for call in probe.call_args_list] == [
+        ((FOLDER, "viewer"),),
+        ((TEAM, "viewer"),),
+    ]
+    assert len(counts.facts) == 2
+    records = [json.loads(line) for line in counts.json_lines().splitlines() if '"fact"' in line]
+    assert {(r["fact"], r["digest"]): r["count"] for r in records} == counts.facts
+    for (kind, digest), count in counts.facts.items():
+        assert kind == "kinds" and count == 1 and len(bytes.fromhex(digest)) == 32
+    with pytest.raises(TypeError):
+        counts.facts["kinds", "extra"] = 1
+
+
+@EXACT
+@pytest.mark.parametrize("profiles", [True, False])
+def test_ineligible_or_unprofiled_asks_nothing(past_bound, settings, profiles):
+    settings.REBAC_ACTOR_PROFILES = profiles
+    with capture() as (counts, _):
+        assert list(rows(USER, "blocked")) == [1]
+        if not profiles:
+            assert list(rows()) == [1]
+    assert counts.dispatched[DOC, "blocked", "root", "compiled:exclusion"] == 1
+    assert not counts.facts
+    if not profiles:
+        assert len([a for a in events(counts)[-1]["arms"] if a["label"] == "kept:unknown"]) == 3
+
+
+def outside_grant():
+    # Migrations have no runtime hooks. Reuse the physical foreign keys on
+    # the registry layout, just as in the read consistency specification.
+    write_relationships([FIRST])
+    model = active_relationship_model()
+    stored = model.objects.get(
+        resource_type=FOLDER,
+        resource_id="2",
+        relation="viewer",
+        subject_type="auth/user",
+        subject_id="1",
+    )
+    historical = ProjectState.from_apps(apps).apps.get_model(
+        model._meta.app_label, model._meta.model_name
+    )
+    values = {
+        field.attname: getattr(stored, field.attname) for field in model._meta.concrete_fields
+    }
+    backend().delete_relationship(FIRST)
+    return lambda: historical.objects.create(**values)
+
+
+@EXACT
+@pytest.mark.contract("KEYS.embedded-reference")
+def test_embedded_keeps_the_reference_profile(past_bound):
+    def run():
+        inner = rows(USER, "remote")
+        outer = Doc._base_manager.order_by("pk").values_list("pk", flat=True)
+        witness = Exists(inner.filter(pk=OuterRef("pk")))
+        return (
+            list(outer.exclude(pk__in=inner)),
+            list(outer.filter(~witness)),
+            list(outer.annotate(total=Count("pk", filter=witness)).filter(total=0)),
+            list(outer.exclude(pk__in=inner[:1])),
+            sorted(outer.order_by().difference(inner.order_by())),
+        )
+
+    grant = outside_grant()
+    with capture() as (root, _):
+        assert list(rows()) == [1]
+    assert len(root.facts) == 2
+    for expected in ([1, 2, 3, 4], [1, 3, 4]):
+        if len(expected) == 3:
+            grant()
+        with capture(False):
+            control = run()
+        with capture() as (counts, _):
+            assert run() == control == (expected,) * 5
+        assert not counts.facts
+        assert counts.dispatched == {(DOC, "remote", "embedded", "lowered"): 6}
+        for event in events(counts):
+            assert {a["kind"] for a in event["arms"] if a["label"] == "kept:unknown"} == {
+                f"{FOLDER}#viewer",
+                f"{TEAM}#viewer",
+            }
+
+
+@EXACT
+@pytest.mark.contract("KEYS.embedded-reference", "KEYS.origin")
+@pytest.mark.parametrize("prepared", [False, True], ids=["queryset", "prepared"])
+def test_evaluated_root_is_embedded_in_difference(past_bound, prepared):
+    grant = outside_grant()
+    outer = Doc._base_manager.order_by().values_list("pk", flat=True)
+    inner = outer.filter(prepare(USER, "remote")) if prepared else rows(USER, "remote").order_by()
+    with capture() as (cold, _):
+        assert list(inner) == []
+    assert cold.dispatched == {(DOC, "remote", "root", "lowered"): 1}
+    assert len(cold.facts) == 2
+    grant()
+    # Pass the evaluated queryset itself. Even an order_by() clone would
+    # reset the decision and conceal a root reused under subtraction.
+    with capture(False):
+        control = sorted(outer.difference(inner))
+    with capture() as (counts, _):
+        assert sorted(outer.difference(inner)) == control == [1, 3, 4]
+    assert counts.dispatched == {(DOC, "remote", "embedded", "lowered"): 1}
+    assert not counts.facts
+
+
+@EXACT
+@pytest.mark.parametrize("separate", [False, True], ids=["historical", "postgres-read-committed"])
+def test_exact_kinds_race(past_bound, separate, settings):
+    settings.REBAC_CONSTANT_ARM_REACH = settings.REBAC_CHECK_ROW_SCOPE = True
+    if separate and connection.vendor != "postgresql":
+        pytest.skip("two connections under PostgreSQL READ COMMITTED")
+    grant = outside_grant()
+
+    def commit():
+        try:
+            grant()
+        finally:
+            connection.close()
+
+    with transaction.atomic():
+        with capture() as (cold, _):
+            assert list(rows()) == [1]
+        assert len(cold.facts) == 2
+        if separate:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(commit).result()
+        else:
+            grant()
+        with capture(False):
+            control = sweep(USER, "read", ids=IDS)
+        with capture() as (warm, _):
+            observed = sweep(USER, "read", ids=IDS)
+            assert control[1] == {1, 2} and control[-2:] == ({"1", "2"},) * 2
+            assert observed == (Counter([1]), {1}, 1, True, {"1"}, {"1"})
+            # A pinned fixed target makes the check try the row scope. Its
+            # candidate misses row 2, which the ordinary point decision grants.
+            assert (
+                backend()
+                .check_access(subject=USER, resource=ObjectRef(DOC, "2"), action="inspected")
+                .allowed
+            )
+            assert warm.dispatched[DOC, "inspected", "candidates", "lowered"] == 1
+        assert not warm.facts
+    with evaluator_scope(), capture():
+        assert sweep(USER, "read", ids=IDS) == control
+    write_relationships([RelationshipTuple(ObjectRef(TEAM, "9"), "viewer", OTHER)])
+    with capture():
+        assert sweep(USER, "read", ids=IDS) == control
+
+
+@EXACT
+def test_exact_kinds_freshness(past_bound):
+    unrelated = RelationshipTuple(ObjectRef(TEAM, "9"), "viewer", OTHER)
+    with capture() as (counts, _):
+        assert list(rows()) == [1]
+        write_relationships([unrelated])
+        assert list(rows()) == [1]
+        assert list(counts.facts.values()) == [2, 2]
+        with transaction.atomic():
+            backend().delete_relationship(unrelated)
+            for n in (3, 4):
+                assert list(rows()) == [1]
+                assert list(counts.facts.values()) == [n, n]
+            write_relationships([FIRST])
+            assert list(rows()) == [1, 2]
+            transaction.set_rollback(True)
+        before = Counter(counts.facts)
+        assert list(rows()) == list(rows()) == [1]
+        assert counts.facts == {pair: n + 1 for pair, n in before.items()}
+
+
+@EXACT
+@pytest.mark.parametrize(
+    "options", [{"consistency": Consistency.FULLY_CONSISTENT}, {"at_zookie": Zookie("local", "1")}]
+)
+def test_explicit_consistency_reaches_no_scope(past_bound, settings, options):
+    settings.REBAC_CHECK_ROW_SCOPE = settings.REBAC_CONSTANT_ARM_REACH = True
+    settings.REBAC_EVEN_EXCLUSION_FACTS = True
+    with capture() as (cold, _):
+        assert list(rows(USER, "inspected")) == [1]
+    assert len(cold.facts) == 1
+    with (
+        capture() as (counts, _),
+        patch.object(read, "_row_scope_yes", side_effect=AssertionError("scope attempt")),
+    ):
+        assert backend().has_access(
+            subject=USER, resource=ObjectRef(DOC, "1"), action="inspected", **options
+        )
+    assert not counts.dispatched and not counts.facts
+    with capture() as (again, _):
+        assert list(rows(USER, "inspected")) == [1]
+    assert again.facts == cold.facts
+
+
+@EXACT
+@pytest.mark.contract("KEYS.embedded-reference")
+def test_refinement_stays_out_of_compiler_built_predicates(past_bound, monkeypatch):
+    grant = outside_grant()
+    expr = prepare(USER, "inspected")
+    assert not expr.answers
+    target, emit = read.Compiler.constant_target, rowscope._Keys.emit
+    predicates, memos = {}, []
+
+    def observe(compiler, question, *, inline=False):
+        predicate = target(compiler, question, inline=inline)
+        if inline:
+            assert question == (FOLDER, "viewer", "2")
+            assert (read.PROFILE_ANY, "viewer") in compiler.profile
+            predicates[compiler] = Doc._base_manager.filter(predicate).query.sql_with_params()
+        return predicate
+
+    def record(keys):
+        result = emit(keys)
+        memos.append((predicates[keys.compiler], frozenset(keys.compiler._memo)))
+        if keys._descriptions is not keys.compiler:
+            assert not keys._descriptions._memo
+        return result
+
+    monkeypatch.setattr(read.Compiler, "constant_target", observe)
+    monkeypatch.setattr(rowscope._Keys, "emit", record)
+    visible = Doc._base_manager.filter(expr).order_by("pk").values_list("pk", flat=True)
+    embedded = Doc._base_manager.filter(pk__in=visible).order_by("pk").values_list("pk", flat=True)
+    with capture(False) as (_, reference):
+        assert list(visible.all()) == [1]
+    with capture() as (counts, sent):
+        assert list(visible.all()) == list(embedded.all()) == [1]
+        assert len(counts.facts) == 1
+        assert counts.dispatched == {
+            (DOC, "inspected", origin, "lowered"): 1 for origin in ("root", "embedded")
+        }
+        assert len(memos) == 2 and memos[0] == memos[1]
+        (sql, _), memo = memos[0]
+        assert "rebac_relationship" in sql and {entry[0] for entry in memo} == {(FOLDER, "viewer")}
+        assert len(sent[1][0].encode()) <= len(reference[0][0].encode())
+        assert sent[1][1] <= reference[0][1]
+        grant()
+        # Only the direct key condition may miss the new grant. The same
+        # relation inside the live fixed-target predicate still admits row 4.
+        assert list(visible.all()) == [1, 4]
+        assert list(embedded.all()) == [1, 2, 4]
+
+
+@EXACT
+def test_wrong_kind_is_caught(past_bound):
+    write_relationships([FIRST, RelationshipTuple(ObjectRef(TEAM, "3"), "viewer", USER)])
+    with capture(False):
+        expected = sweep(USER, "read", ids=IDS)
+    assert expected[1] == {1, 2, 3}
+    probes = read._profile_probes
+
+    def absent(using, named, questions):
+        if questions[0][0] == read.PROFILE_ANY:
+            return probes(using, named, questions)
+        return (False,) * len(questions)
+
+    with patch.object(read, "_profile_probes", absent), capture():
+        observed = sweep(USER, "read", ids=IDS)
+    assert observed != expected and observed[1] < expected[1]
+    assert observed[-1] == observed[-2] < expected[-1]
+
+
+@EXACT
+def test_wrong_class_is_caught(past_bound):
+    with capture(False):
+        expected = sweep(USER, "read", ids=IDS)
+    with patch.object(rowscope._Keys, "emit", return_value=rowscope._FALSE), capture():
+        observed = sweep(USER, "read", ids=IDS)
+    assert observed != expected and expected[1] == {1}
+    assert observed == (Counter(), set(), 0, False, set(), set())
+
+
+@pytest.fixture
+def readers(settings, compiled_candidates):
+    settings.REBAC_ACTOR_PROFILES = True
+    # The two readers differ outside direct's reach, inside pair's.
+    with (
+        materialize(
+            world(
+                KINDS,
+                [
+                    edge("spec/doc:1#viewer@auth/user:1"),
+                    edge("spec/doc:3#viewer@auth/user:2"),
+                    edge("spec/folder:2#viewer@auth/user:2"),
+                ],
+                KIND_WORLD.rows,
+            )
+        ),
+        evaluator_scope(),
+    ):
+        yield
+
+
+def reader_queries(action):
+    return [
+        Doc._base_manager.filter(prepare(actor, action)).order_by("pk").values_list("pk", flat=True)
+        for actor in (USER, OTHER)
+    ]
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
+def test_projected_key_shares_statements(readers):
+    direct, pair = reader_queries("direct"), reader_queries("pair")
+    with capture() as (counts, _):
+        assert list(direct[0]) == [1]
+        with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt on hit")):
+            assert list(direct[1]) == [3]
+    assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+    first, second = events(counts)
+    assert first["arms"] == second["arms"] == [{"kind": f"{DOC}#viewer", "label": "needed"}]
+    with capture() as (counts, _):
+        assert [list(q) for q in pair] == [[1], [2, 3]]
+    assert counts.statements == {"builds": 2, "hits": 0, "evictions": 0}
+
+
+@pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
+def test_compiled_key_is_unchanged(readers):
+    direct = reader_queries("direct")
+    with capture(False) as (counts, _):
+        for _ in range(2):
+            assert [list(q.all()) for q in direct] == [[1], [3]]
+    assert counts.statements == {"builds": 2, "hits": 2, "evictions": 0}
+
+
+@EXACT
+def test_exact_answers_are_separate_from_the_reference_key(past_bound, monkeypatch):
+    # Fix the same conservative sample on both readers. The pair answers
+    # differ, so neither reader can borrow the other's negative proof.
+    original = read._read_profile
+
+    def broad(policy, actor, using):
+        profile = original(policy, actor, using)
+        return read._Profile(frozenset({(read.PROFILE_ANY, "viewer")}), profile.named)
+
+    monkeypatch.setattr(read, "_read_profile", broad)
+    direct = reader_queries("pair")
+    with capture() as (counts, _):
+        for _ in range(2):
+            assert [list(q.all()) for q in direct] == [[1], [2]]
+    assert counts.statements == {"builds": 2, "hits": 2, "evictions": 0}
+    assert list(counts.facts.values()) == [1] * 4
+
+
+@EXACT
+def test_exact_kinds_before_grouping_and_sizing(settings, monkeypatch):
+    settings.REBAC_ACTOR_PROFILES = True
+    monkeypatch.setattr(read, "_PROFILE_ROWS", 1)
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/team {
+            relation editor: auth/user
+            relation member: auth/user
+        }
+        definition spec/doc {
+            relation viewer: auth/user
+            relation editor: auth/user
+            relation member: auth/user | auth/user:*
+            permission read = (viewer + editor + member)
+        }
+        """,
+        [
+            edge("spec/team:1#member@auth/user:1"),
+            edge("spec/team:1#editor@auth/user:1"),
+            edge("spec/doc:1#viewer@auth/user:1"),
+        ],
+        [Row(DOC, "1")],
+    )
+    with materialize(scenario), evaluator_scope():
+        expr = prepare(USER, "read")
+        selection = Doc._base_manager.filter(expr).values_list("pk", flat=True)
+        with capture(False) as (_, baseline):
+            assert list(selection.all()) == [1]
+        with capture() as (counts, actual):
+            assert list(selection.all()) == [1]
+        [event] = events(counts)
+        # The negative editor disappears before grouping. The declared
+        # wildcard still needs a live lookup even with a negative answer.
+        assert {arm["kind"] for arm in event["arms"]} == {f"{DOC}#viewer", f"{DOC}#member"}
+        assert len(actual[-1][0].encode()) <= len(baseline[0][0].encode())
+        assert actual[-1][1] <= baseline[0][1]
+        monkeypatch.setattr(rowscope, "_SUBQUERIES", 1)
+        with capture() as (refused, actual):
+            assert list(selection.all()) == [1]
+        assert not refused.facts and actual == baseline
+        assert refused.dispatched == {(DOC, "read", "root", "compiled:size"): 1}

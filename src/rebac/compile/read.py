@@ -136,6 +136,8 @@ class _Kept:
     reads: tuple[str, ...] = ()
     definitions: tuple[ctes.Definition, ...] = ()
     arms: int = 0
+    row_labels: tuple[tuple[str, str], ...] = ()
+    row_size: tuple[int, int, int] = (0, 0, 0)
 
     @property
     def sql(self) -> str:
@@ -411,6 +413,28 @@ class _Sql(Expression):
         return f"EXISTS {sql}", params
 
 
+@dataclass(frozen=True, slots=True)
+class _Profile:
+    """Refresh the reference keys, the past-bound subjects and their answers together."""
+
+    keys: frozenset[Key]
+    named: Q | None = field(default=None, compare=False)
+    kinds: dict[Key, bool] = field(default_factory=dict, compare=False)
+
+    def probe(self, operation: _Operation, questions: set[Key]) -> None:
+        missing = tuple(sorted(questions.difference(self.kinds)))
+        if not missing or self.named is None:
+            return
+        answers = _profile_probes(operation.using, self.named, missing)
+        if counts := _counting(operation.using):
+            for pair in missing:
+                counts._fact(
+                    "kinds", operation.policy.snapshot.revision, str(operation.actor), pair
+                )
+        if answers is not None:
+            self.kinds.update(zip(missing, answers, strict=True))
+
+
 @dataclass(frozen=True)
 class _Operation:
     """What one statement is compiled for: a policy and an actor."""
@@ -422,11 +446,15 @@ class _Operation:
     context: Mapping[str, Any] | None
     shape: tuple[Any, ...]
     _verdicts: dict[Key, CaveatVerdicts] = field(default_factory=dict)
-    # The stored relation keys the actor can hold, or None when undecided.
-    profile: frozenset[Key] | None = None
+    grants: _Profile | None = None
     # ``shape`` without the profile: what every actor of this shape shares.
     unprofiled: tuple[Any, ...] = ()
     constraint: bool = False
+
+    @property
+    def profile(self) -> frozenset[Key] | None:
+        """The compiler only ever sees the reference keys."""
+        return self.grants.keys if self.grants is not None else None
 
     @classmethod
     def begin(
@@ -442,7 +470,7 @@ class _Operation:
         constraint: bool = False,
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
-        profile = (
+        grants = (
             _actor_profile(backend, actor, using, fresh=fresh, policy=policy)
             if use_profile
             else None
@@ -466,8 +494,8 @@ class _Operation:
             using,
             context,
             # A statement compiled for a profile serves every actor with it.
-            (*unprofiled, profile),
-            profile=profile,
+            (*unprofiled, grants.keys if grants is not None else None),
+            grants=grants,
             unprofiled=unprofiled,
             constraint=constraint,
         )
@@ -531,6 +559,23 @@ class _Operation:
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
         return _fence(self.policy, backend=self.backend, using=self.using, parametric=parametric)
 
+    def _kept(
+        self, full: tuple[Any, ...], limits: tuple[int, int, int] | None = None
+    ) -> _Kept | bool | None:
+        with _lock:
+            kept = _statements.get(full)
+            if (
+                limits is not None
+                and isinstance(kept, _Kept)
+                and any(cost > limit for cost, limit in zip(kept.row_size, limits, strict=True))
+            ):
+                return None
+            if kept is not None:
+                _statements.move_to_end(full)
+                if counts := _counting(self.using):
+                    counts._statements["hits"] += 1
+            return kept
+
     def statement(
         self,
         key: tuple[Any, ...],
@@ -545,6 +590,7 @@ class _Operation:
         ],
         *,
         allow_keep: bool = True,
+        lowered: rowscope._Keys | None = None,
     ) -> _Kept | bool:
         """Compile SQL, kept when its only varying values are bound parameters.
 
@@ -554,16 +600,14 @@ class _Operation:
         # id, the clock and its candidate identities: that is, when it
         # carries no caveat verdict list.
         keep = allow_keep and verdicts.empty
-        full = (*self.shape, *key)
+        full = (
+            (*self.unprofiled, "lowered", lowered.inputs, *key)
+            if lowered is not None
+            else (*self.shape, *key)
+        )
+        if keep and (kept := self._kept(full)) is not None:
+            return kept
         counts = _counting(self.using)
-        if keep:
-            with _lock:
-                kept = _statements.get(full)
-                if kept is not None:
-                    _statements.move_to_end(full)
-                    if counts is not None:
-                        counts._statements["hits"] += 1
-                    return kept
         # Building a template is not part of the SQL statement currently
         # embedding it. In particular, its actor placeholders must not become
         # that outer statement's CTE definitions.
@@ -598,6 +642,8 @@ class _Operation:
                     cast(tuple[str, ...], extra[0]) if extra else (),
                     definitions=definitions,
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
+                    row_labels=lowered.arms if lowered is not None else (),
+                    row_size=lowered.size if lowered is not None else (0, 0, 0),
                 )
         if keep:
             with _lock:
@@ -657,7 +703,7 @@ def _actor_profile(
     *,
     fresh: bool = False,
     policy: _Policy | None = None,
-) -> frozenset[Key] | None:
+) -> _Profile | None:
     """The stored relation keys ``actor`` can hold, decided once per evaluator scope.
 
     A key is in the profile when a relationship row of it names the actor, a
@@ -723,7 +769,7 @@ def _profile_facts(policy: _Policy) -> tuple[tuple[str, ...], tuple[str, ...], t
     return policy.profiled[0]
 
 
-def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[Key] | None:
+def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> _Profile | None:
     """Read ``actor``'s grant profile at a cost that does not grow with its rows.
 
     One statement reads at most ``_PROFILE_ROWS + 1`` rows that name the actor
@@ -821,7 +867,7 @@ def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[K
         if not stored:
             # No relation of the policy can hold stored rows: past the bound there is
             # no name to probe, and the profile is what was read.
-            return frozenset(keys)
+            return _Profile(frozenset(keys))
         named = Q()
         if read[0] > _PROFILE_ROWS:
             named |= Q(subject_type=actor.subject_type, subject_id__in=(actor.subject_id, "*"))
@@ -837,28 +883,51 @@ def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[K
             for resource_type, ids in sorted(by_type.items()):
                 named |= Q(subject_type=resource_type, subject_id__in=sorted(set(ids)))
         if named:
-            # Any subject relation: the rows are met in index order, and the
-            # first of a name answers. Wider than the subject, never narrower.
-            probes = {
-                f"rebac_profile_{index}": Exists(rows.filter(named, relation=name).order_by())
-                for index, name in enumerate(stored)
-            }
-            answers = next(
-                iter(
-                    SchemaGeneration.objects.using(using)
-                    .filter(pk=1)
-                    .order_by()
-                    .annotate(**probes)
-                    .values_list(*probes)
-                ),
-                None,
-            )
+            answers = _profile_probes(using, named, tuple((PROFILE_ANY, name) for name in stored))
             if answers is None:
                 return None
             keys.update(
                 (PROFILE_ANY, name) for name, held in zip(stored, answers, strict=True) if held
             )
-    return frozenset(keys)
+    return _Profile(frozenset(keys), named or None)
+
+
+def _profile_probes(using: str, named: Q, questions: tuple[Key, ...]) -> tuple[bool, ...] | None:
+    """One EXISTS per name or pair, with the same past-bound subject condition.
+
+    Any subject relation: the first row answers. Wider than the subject,
+    never narrower. Even during a render these are independent statements.
+    """
+    rows = cast(Any, active_relationship_model().objects.using(using)).wire_projection()
+    root = SchemaGeneration.objects.using(using).filter(pk=1).order_by()
+    with ctes.isolated():
+        probes = {
+            f"rebac_profile_{index}": Exists(
+                rows.filter(
+                    named,
+                    relation=name,
+                    **({} if type_ == PROFILE_ANY else {"resource_type": type_}),
+                ).order_by()
+            )
+            for index, (type_, name) in enumerate(questions)
+        }
+        # All columns have the same shape. For very wide reaches let Django
+        # size a column, reserving one bind for the singleton. PostgreSQL's
+        # target list is limited to 1664 columns.
+        width = 1664
+        limit = connections[using].features.max_query_params or 65_535
+        if len(probes) * (2 * _PROFILE_SETS + 8) >= limit:
+            sample = root.annotate(probe=probes["rebac_profile_0"]).values("probe")
+            _, params = sample.query.get_compiler(using=using).as_sql()
+            width = min(width, max(1, (limit - 1) // (len(params) - 1)))
+        answers: list[bool] = []
+        for batch in batched(probes, width, strict=False):
+            selected = root.annotate(**{name: probes[name] for name in batch}).values_list(*batch)
+            row = next(iter(selected), None)
+            if row is None:
+                return None
+            answers.extend(row)
+        return tuple(answers)
 
 
 def _model_at(model: type[models.Model]) -> At:
@@ -1408,7 +1477,7 @@ def _point_result(
         and not profile_read
         and operation.profile is not None
         and _actor_profile(backend, actor, using, fresh=True, policy=operation.policy)
-        != operation.profile
+        != operation.grants
     ):
         # A check is exact: before it answers no, the profile it was compiled
         # for is read again, and a profile that moved decides it anew. The
@@ -1822,7 +1891,7 @@ def _scope_statement(
     writing: bool = False,
     generic_types: TypeChoices = (),
     candidate_ref: Col | None = None,
-) -> tuple[_Kept | bool, str, rowscope._Keys | None]:
+) -> tuple[_Kept | bool, str, tuple[tuple[str, str], ...] | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
     ``False`` when there are none.  ``every`` is set when every row qualifies
@@ -1873,9 +1942,35 @@ def _scope_statement(
             point=PointRow(at.ref, (), generic_types) if generic_types else None,
         )
 
+    answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
+    statement_key = (
+        ("scope", mode, origin, label, key, fold is not None, inherited, slots)
+        + ((answer_key,) if answer_key else ())
+        + (("even_exclusion_facts",) if even_exclusion_facts else ())
+        + (("materialized",) if materialize else ())
+        + (("restricted",) if restricted else ())
+        + ((generic_types,) if generic_types else ())
+        + (
+            (
+                (
+                    "candidate_row",
+                    candidate_ref.alias,
+                    candidate_ref.target.model._meta.label_lower,
+                    candidate_ref.target.name,
+                    tuple(sorted(carrying_aliases or ())),
+                ),
+            )
+            if candidate_ref is not None
+            else ()
+        )
+    )
+
+    def lookup(inputs: tuple[Any, ...], limits: tuple[int, int, int]) -> _Kept | bool | None:
+        return operation._kept((*operation.unprofiled, "lowered", inputs, *statement_key), limits)
+
     lowered = None
     if not reason:
-        reason, lowered = rowscope._preflight(
+        reason, plan = rowscope._preflight(
             operation,
             model,
             key,
@@ -1885,7 +1980,11 @@ def _scope_statement(
             slots=slots,
             reference=reference,
             candidate_probe=candidate_ref is not None,
+            lookup=lookup if allow_keep and verdicts.empty else None,
         )
+        if isinstance(plan, (_Kept, bool)):
+            return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
+        lowered = plan
 
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         if lowered is None:
@@ -1946,33 +2045,14 @@ def _scope_statement(
             selected = compiler._ids(selected.distinct())
         return compiler.statement(selected), False
 
-    answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
     statement = operation.statement(
-        ("scope", mode, origin, label, key, fold is not None, inherited, slots)
-        + (("lowered",) if lowered is not None else ())
-        + ((answer_key,) if answer_key else ())
-        + (("even_exclusion_facts",) if even_exclusion_facts else ())
-        + (("materialized",) if materialize else ())
-        + (("restricted",) if restricted else ())
-        + ((generic_types,) if generic_types else ())
-        + (
-            (
-                (
-                    "candidate_row",
-                    candidate_ref.alias,
-                    candidate_ref.target.model._meta.label_lower,
-                    candidate_ref.target.name,
-                    tuple(sorted(carrying_aliases or ())),
-                ),
-            )
-            if candidate_ref is not None
-            else ()
-        ),
+        statement_key,
         verdicts,
         build,
         allow_keep=allow_keep,
+        lowered=lowered,
     )
-    return statement, reason, lowered
+    return statement, reason, lowered.arms if lowered is not None else None
 
 
 def _literal_constraints(
@@ -2171,7 +2251,10 @@ class _Scope(Expression):
         mode, origin, reason = rowscope.eligibility(
             self.origin,
             writing=writing or in_model_write(connection.alias),
-            subquery=compiler.query.subquery,
+            # A plain queryset can reuse a previously executed root as a
+            # set operand. Django passes the outer connection to its compiler
+            # (ctes.root_call) without marking that Query as a subquery.
+            subquery=compiler.query.subquery or getattr(compiler, "_rebac_scope_embedded", False),
         )
         generic_types = (
             self.generic_types
@@ -2299,8 +2382,14 @@ class _Scope(Expression):
                     # Only a non-NULL operand can keep its answer under COALESCE.
                     fragment = f"COALESCE({fragment}, FALSE)"
         if counts := _counting(connection.alias):
-            outcome = "witness" if self.witness else "lowered" if lowered else f"compiled:{reason}"
-            counts._render(fragment, (*key, origin, outcome), lowered.arms if lowered else ())
+            outcome = (
+                "witness"
+                if self.witness
+                else "lowered"
+                if lowered is not None
+                else f"compiled:{reason}"
+            )
+            counts._render(fragment, (*key, origin, outcome), lowered or ())
         return fragment, params
 
 

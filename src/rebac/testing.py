@@ -121,6 +121,7 @@ class _ScopeCounts:
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
         self._statements: Counter[str] = Counter(builds=0, hits=0, evictions=0)
+        self._facts: Counter[tuple[str, str]] = Counter()
 
     @property
     def dispatched(self) -> Mapping[_Observation, int]:
@@ -137,6 +138,14 @@ class _ScopeCounts:
     @property
     def statements(self) -> Mapping[str, int]:
         return MappingProxyType(self._statements)
+
+    @property
+    def facts(self) -> Mapping[tuple[str, str], int]:
+        return MappingProxyType(self._facts)
+
+    def _fact(self, kind: str, *identity: Any) -> None:
+        digest = sha256(json.dumps((self._using, *identity)).encode()).hexdigest()
+        self._facts[kind, digest] += 1
 
     def _render(self, fragment: str, observation: _Observation, arms: _Arms = ()) -> None:
         self._pending.append((fragment, (observation, arms)))
@@ -168,7 +177,7 @@ class _ScopeCounts:
         return execute(sql, params, many, context)
 
     def json_lines(self) -> str:
-        """Dispatched scopes in statement order, without SQL, binds or actor ids."""
+        """Dispatched scopes, then fact counts, without SQL, binds or actor ids."""
         return "".join(
             json.dumps(
                 {
@@ -185,6 +194,13 @@ class _ScopeCounts:
             )
             + "\n"
             for digest, (resource_type, action, origin, outcome), arms in self._events
+        ) + "".join(
+            json.dumps(
+                {"unit": self._unit, "fact": kind, "digest": digest, "count": count},
+                sort_keys=True,
+            )
+            + "\n"
+            for (kind, digest), count in sorted(self._facts.items())
         )
 
 

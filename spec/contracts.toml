@@ -6065,7 +6065,7 @@ surfaces = ["queryset", "held", "check", "command"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P2"
-notes = "Proposed in 0030, not yet covered."
+notes = "Lowered templates project the reference profile onto the permission's reach and key the exact pairs separately. spec/test_row_keys_choices.py covers sharing, separation and repeated pair reads. Empty roots and anchors remain proposed."
 
 [KEYS.origin]
 statement = "Only root, candidates and embedded scopes may be lowered. Public scoped(), scoped_for_aggregate() and LocalBackend.queryset_filter() assert embedded. Public held(), held_many() and the first row-scope attempt of a read check use candidates. Internal callers must pass their origin explicitly. Missing origins, projections, joined-row and field gates and every write admission, including cascaded deletes outside in_model_write, stay compiled as other even through bounded helpers. Candidate omissions cannot decide these gates. A stored origin can only be downgraded. The subquery flag only downgrades a root to embedded."
@@ -6136,7 +6136,7 @@ surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered."
+notes = "spec/test_row_keys_choices.py covers profile bounds, invalidation, the first-grant race and isolation from compiler predicates. Explicit consistency bypasses the candidate scope and reads the reference profile afresh."
 
 [KEYS.present-types]
 statement = "A parent type first stored by another transaction after a unit's column probe may be missing from root and candidate reads until invalidation or unit end. This can only remove qualifying rows before ordering and slicing. An exact read retains declared types unless one isolated snapshot covers probe and use. Discard earlier observations. Owned writes affecting a probed parent or anchor type column immediately discard its observation even inside that snapshot and with evaluator scope reuse off. The consumer must exclude unobserved writes in that transaction between probe and use."
@@ -6154,7 +6154,7 @@ surfaces = ["queryset"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered."
+notes = "spec/test_row_keys_choices.py covers embedded scopes after a negative pair probe, including a previously evaluated root reused as a difference operand. Parent types remain proposed."
 
 # =====================================================================================
 # ANCHOR -- proposed generic parent anchors (proposal 0030)

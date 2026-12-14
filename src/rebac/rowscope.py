@@ -131,7 +131,7 @@ from .schema.ast import (
 from .types import SubjectRef
 
 if TYPE_CHECKING:
-    from .compile.read import _Operation
+    from .compile.read import _Kept, _Operation
 
 Key = tuple[str, str]
 type Origin = Literal["root", "candidates", "embedded", "other"]
@@ -485,8 +485,9 @@ def _preflight(
     slots: int | None,
     reference: Callable[[], Compiler],
     candidate_probe: bool,
-) -> tuple[str, _Keys | None]:
-    """Decide this render before a kept lookup. Never compile a trial fallback."""
+    lookup: Callable[[tuple[Any, ...], tuple[int, int, int]], _Kept | bool | None] | None = None,
+) -> tuple[str, _Keys | _Kept | bool | None]:
+    """Recheck eligibility even on a hit. Never compile a trial fallback."""
     policy = operation.policy
     obstacle = policy.row_reason(key)
     actor = operation.actor
@@ -501,7 +502,8 @@ def _preflight(
     if type(at.key) not in _NATIVE_INTEGER_FIELDS:
         return "backing", None
 
-    for type_, name in sorted(policy.program.reachable(key)):
+    reach = policy.program.reachable(key)
+    for type_, name in sorted(reach):
         definition = policy.schema.get_definition(type_)
         relation = member(definition, name) if definition else None
         if isinstance(relation, Relation) and isinstance(
@@ -511,7 +513,51 @@ def _preflight(
             if target is not None and target[0]._base_manager.db != alias:
                 return "alias", None
 
+    # Neither a concrete key nor a broad name outside the reach affects
+    # this statement. The current ceilings govern reuse, not its identity.
+    profile = operation.profile
+    projected = (
+        profile.intersection(reach | {(PROFILE_ANY, name) for _, name in reach})
+        if profile is not None
+        else None
+    )
+    grants = operation.grants if origin in ("root", "candidates") else None
+    known = grants.kinds if grants is not None else {}
+    if lookup is not None:
+        # A previous permission may also have asked a pair used here only
+        # inside a fixed target. On a miss the descent below narrows this
+        # tentative key to the pairs actually used.
+        previous = tuple((pair, known[pair]) for pair in sorted(reach.intersection(known)))
+        kept = lookup((projected, previous), _Keys.limits(alias))
+        if kept is not None:
+            return "", kept
+
+    # Discover direct lookups through the actual descent, after selections.
+    # In particular, an arrow source and the inside of a fixed target do
+    # not ask a question. Only size can still refuse this scope.
     keys = _Keys(reference(), key, at)
+    pairs: tuple[tuple[Key, bool | None], ...] = ()
+    if grants is not None and keys.questions:
+        grants.probe(operation, keys.questions)
+        # If the singleton disappeared, retain the reference statement.
+        # An unanswered question cannot hit a template on a later render.
+        pairs = tuple((pair, known.get(pair)) for pair in sorted(keys.questions))
+        if keys.questions <= known.keys():
+            # Only the description of a stored lookup sees this profile.
+            # A broad name still covers every unanswered key. The reference
+            # compiler builds whole predicates and owns all registered sets.
+            descriptions = reference()
+            descriptions.profile = frozenset(
+                pair
+                for pair in reach
+                if pair in grants.keys
+                or (
+                    (PROFILE_ANY, pair[1]) in grants.keys
+                    and (pair not in keys.questions or known[pair])
+                )
+            )
+            keys = _Keys(keys.compiler, key, at, descriptions)
+    keys.inputs = projected, pairs
     # Fence pk and revision, one more operand for a manual revision, two
     # per deadline and the SELECT literal of EXISTS around a nonconstant gate.
     binds = 2 + int(operation.backend._schema_is_manual) + 2 * len(policy.fence)
@@ -534,8 +580,14 @@ class _Keys:
     one. Django substitutes the children before each enclosing lookup.
     """
 
-    def __init__(self, compiler: Compiler, key: Key, at: At) -> None:
+    def __init__(
+        self, compiler: Compiler, key: Key, at: At, descriptions: Compiler | None = None
+    ) -> None:
         self.compiler = compiler
+        self._descriptions = descriptions or compiler
+        self.questions: set[Key] = set()
+        self.inputs: tuple[Any, ...] = ()
+        self.size: tuple[int, int, int] = (0, 0, 0)
         self._visits: dict[Key, int] = {}
         self._terms: dict[tuple[Key, At, str | None], Q] = {}
         self._lookups: dict[F, _StoredShape | Q] = {}
@@ -783,20 +835,22 @@ class _Keys:
     def _stored(
         self, definition: Definition, relation: Relation | _StoredUnion, at: At, target: str | None
     ) -> Q:
-        shape = self.compiler._stored_shape(
+        shape = self._descriptions._stored_shape(
             definition, relation, at, Bound.LOWER, target, self._holds
         )
         if isinstance(shape, Q):
             return shape
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
         self._lookups[ref] = shape
-        profile = self.compiler.profile
+        profile = self._descriptions.profile
         labels = []
         for arm in relation.relations if isinstance(relation, _StoredUnion) else (relation,):
             key = definition.resource_type, arm.name
             unknown = target is None and (
                 profile is None or (key not in profile and (PROFILE_ANY, arm.name) in profile)
             )
+            if unknown and profile is not None:
+                self.questions.add(key)
             kind = f"{key[0]}#{arm.name}" + (f"->{target}" if target else "")
             labels.append((kind, "kept:unknown" if unknown else "needed"))
         self._labels[ref] = tuple(labels)
@@ -822,7 +876,9 @@ class _Keys:
                 definition, expr, Bound.LOWER, self._visits
             )
             assert not tagged
-            arms = self.compiler._group_union_arms(definition, selected, Bound.LOWER, self._visits)
+            arms = self._descriptions._group_union_arms(
+                definition, selected, Bound.LOWER, self._visits
+            )
             parts = [
                 self._stored(definition, arm, at, None)
                 if isinstance(arm, _StoredUnion)
@@ -842,13 +898,22 @@ class _Keys:
         right = self._expression(definition, expr.right, at)
         return left if left is right else _and(left, right)
 
+    @staticmethod
+    def limits(using: str) -> tuple[int, int, int]:
+        return (
+            _SUBQUERIES,
+            _NESTING,
+            min(_BINDS, connections[using].features.max_query_params or _BINDS),
+        )
+
     def too_large(self, model: type[models.Model], binds: int) -> bool:
         """Count each expanded occurrence, including a fixed target's live queries."""
         if is_false(self.root):
             return False
         connection = connections[self.compiler.using]
-        limit = min(_BINDS, connection.features.max_query_params or _BINDS)
+        max_selects, max_depth, limit = self.limits(self.compiler.using)
         if is_true(self.root):
+            self.size = (0, 0, binds)
             return binds > limit
         # Below a repeated target, count a complete copy toward the limits.
         # Its children occur only once in the named definition at emission.
@@ -857,7 +922,7 @@ class _Keys:
         # singleton. Count its full body at every reference, before _ids.
         witnesses = set(self._witnesses.values()) if connection.vendor == "postgresql" else set()
         deferred: dict[F, list[int]] = {}
-        selects = 0
+        selects = deepest = 0
         while pending or deferred:
             if not pending:
                 ref, levels = deferred.popitem()
@@ -952,8 +1017,11 @@ class _Keys:
                 binds += 1
             elif hasattr(node, "get_source_expressions"):
                 pending.extend((part, level, record) for part in node.get_source_expressions())
-            if selects > _SUBQUERIES or level > _NESTING or binds > limit:
+            if selects > max_selects or level > max_depth or binds > limit:
                 return True
+            if level > deepest:
+                deepest = level
+        self.size = (selects, deepest, binds)
         return binds > limit
 
     def emit(self) -> Q:

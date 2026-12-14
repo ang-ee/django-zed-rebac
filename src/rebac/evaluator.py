@@ -44,6 +44,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from django.db import models
 
     from .backends.local import LocalBackend
+    from .compile.read import _Profile
     from .rowscope import Origin
     from .testing import _ScopeCounts
 
@@ -156,7 +157,7 @@ class PermissionEvaluator:
         )
         # The stored relation keys an actor can hold, per backend, database and
         # actor, with the relationship generation it was read at (proposal 0019).
-        self._profiles: dict[Hashable, tuple[int, frozenset[tuple[str, str]] | None]] = {}
+        self._profiles: dict[Hashable, tuple[int, _Profile | None]] = {}
         self._max_size = max_size
         self._schema_scope = SchemaScope()
 
