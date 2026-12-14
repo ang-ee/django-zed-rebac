@@ -129,12 +129,14 @@ def assert_world(scenario, channel, *, subject_sets=False):
 def test_plain_actors(shape, oracle_channel):
     @pr_budget(
         {
-            "algebra": 171,
-            "tuple_arrows": 153,
-            "field_arrows": 198,
-            "mixed": 293,
-            "subject_sets": 115,
-            "wildcards": 89,
+            "algebra": 121,
+            "tuple_arrows": 166,
+            "field_arrows": 204,
+            "generic_arrows": 202,
+            "multi_generic_arrows": 228,
+            "mixed": 351,
+            "subject_sets": 108,
+            "wildcards": 122,
         }.get(shape, 0)
     )
     @given(data=st.data())
@@ -149,12 +151,14 @@ def test_plain_actors(shape, oracle_channel):
 def test_subject_set_actors(shape, oracle_channel):
     @pr_budget(
         {
-            "mixed": 151,
-            "algebra": 106,
-            "wildcards": 104,
-            "subject_sets": 90,
-            "field_arrows": 89,
-            "tuple_arrows": 73,
+            "mixed": 319,
+            "algebra": 129,
+            "wildcards": 101,
+            "subject_sets": 136,
+            "field_arrows": 104,
+            "tuple_arrows": 85,
+            "generic_arrows": 96,
+            "multi_generic_arrows": 86,
         }.get(shape, 0)
     )
     @given(data=st.data())
