@@ -1662,10 +1662,13 @@ class RebacMixin(RebacTrackedMixin):
                 candidate._state.db = using
 
             # A deferred column must not refresh the row at the candidate's key.
-            mode = candidate._state.fetch_mode if candidate.get_deferred_fields() else None
+            # Django assigns the fetch mode on the state itself (Model.from_db);
+            # the stubs declare the descriptor without a setter.
+            state = cast(Any, candidate._state)
+            mode = state.fetch_mode if candidate.get_deferred_fields() else None
             try:
                 if mode is not None:
-                    candidate._state.fetch_mode = models.FETCH_RAISE
+                    state.fetch_mode = models.FETCH_RAISE
                 result = _check_new_model(
                     candidate,
                     subject=actor,
@@ -1676,7 +1679,7 @@ class RebacMixin(RebacTrackedMixin):
                 )
             finally:
                 if mode is not None:
-                    candidate._state.fetch_mode = mode
+                    state.fetch_mode = mode
             if len(tables) == 1 or result.result is PermissionResult.NO_PERMISSION:
                 return result
             if result.result is PermissionResult.CONDITIONAL_PERMISSION:
