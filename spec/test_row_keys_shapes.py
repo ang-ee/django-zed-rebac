@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,11 +28,15 @@ def _capture(project, layout, *partition):
     import django
 
     os.environ["DJANGO_SETTINGS_MODULE"] = (
-        "tests.settings_bench" if project in ("bench", "choices", "census") else "tests.settings"
+        "tests.settings_bench"
+        if project in ("bench", "choices", "census", "every_link")
+        else "tests.settings"
     )
     os.environ["REBAC_BENCH_STORAGE"] = layout
     os.environ.pop("REBAC_TEST_POSTGRES_URL", None)
     os.environ.pop("REBAC_BENCH_POLICY", None)
+    if project == "every_link":
+        os.environ["REBAC_BENCH_POLICY"] = project
     django.setup()
     from django.core.management import call_command
 
@@ -71,7 +76,7 @@ def _capture(project, layout, *partition):
     ):
         if project == "bench":
             results["w4"] = _benchmark(record)
-        elif project == "census":
+        elif project in ("census", "every_link"):
             return _census(*map(int, partition))
         elif project == "parent-links":
             _parent_links()
@@ -317,7 +322,7 @@ def _census(shard, total):
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
 
-    from rebac import backend, rowscope, testing
+    from rebac import backend, evaluator_scope, rowscope, testing
     from rebac.compile import ctes, read
     from rebac.resources import model_for_resource_type, stores_rows
     from tests.bench import data
@@ -325,8 +330,63 @@ def _census(shard, total):
 
     testing.install_schema(standins.POLICY)
     policy = read._policy(backend())
-    bench = data.load(settings.REBAC_BENCH_POLICY, "small")
+    every_link = settings.REBAC_BENCH_POLICY == "every_link"
+    bench = data.load(settings.REBAC_BENCH_POLICY, "tiny" if every_link else "small")
     data.build(bench)
+    # Compare the entire assembled statement once per layout, in addition
+    # to the single-scope sample. Prepare on the fixture, render on both
+    # vendors. An occurrence is a reference, not a copy of its named size.
+    multiple = []
+    if shard == 39 % total:
+        for name, reach in product(("heavy", "light", "outsider", "admin"), (False, True)):
+            actor = bench.actor(name)
+            record = dict(reader=name, reach=reach, policy=settings.REBAC_BENCH_POLICY)
+            for side, mode in (("control", False), ("current", "keys")):
+                with (
+                    override_settings(
+                        REBAC_ROW_SCOPE=mode,
+                        REBAC_CONSTANT_ARM_REACH=reach,
+                        REBAC_EVEN_EXCLUSION_FACTS=reach,
+                    ),
+                    evaluator_scope(),
+                ):
+                    if every_link:
+                        # Capture the scenario's final queryset before list() executes it.
+                        with patch.object(bench.profile, "list", create=True) as consume:
+                            bench.profile.embedded_twice(bench, actor)
+                        (query,) = consume.call_args.args
+                    else:
+                        runs = (
+                            bench.models["workflows.WorkflowRun"].objects.with_actor(actor).scoped()
+                        )
+                        steps = bench.models["workflows.StepRun"].objects.with_actor(actor).scoped()
+                        query = steps.values_list(
+                            "pk",
+                            Exists(runs.filter(pk=OuterRef("run_id"))),
+                            Exists(runs.filter(pk=OuterRef("awaited_run_id"))),
+                        )
+                    record[side] = {}
+                    for vendor in ("sqlite", "postgresql"):
+                        with compiler_for(vendor), testing.count_scopes() as observed:
+                            sql, params = query.query.clone().get_compiler(using="default").as_sql()
+                        scopes = observed.rendered_not_sent
+                        assert not observed.dispatched
+                        assert sum(scopes.values()) == (2 if every_link else 3)
+                        if mode and name == "heavy" and not every_link:
+                            assert scopes == {
+                                ("workflows/run", "read", "embedded", "compiled:recursion"): 2,
+                                ("workflows/step_run", "read", "embedded", "lowered"): 1,
+                            }
+                        record[side][vendor] = dict(
+                            sql_bytes=len(sql.encode()),
+                            binds=len(params),
+                            selects=sql.count("SELECT "),
+                            nesting=ctes._levels(sql, [])[0],
+                        )
+            multiple.append(record)
+    if every_link:
+        return [], multiple
+
     eligible = []
     for definition in policy.schema.definitions:
         model = model_for_resource_type(definition.resource_type)
@@ -423,7 +483,7 @@ def _census(shard, total):
     # states, and root, embedded and three candidate widths.
     permissions = sum(len(names) for sample in samples for names in sample.values())
     assert len(records) == permissions * 200 > 0
-    return records
+    return records, multiple
 
 
 def _benchmark(record):
@@ -1099,7 +1159,9 @@ def test_parent_statements(settings, project, tmp_path):
     assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
 
 
-@pytest.mark.contract("KEYS.structure", "KEYS.size-record", "KEYS.delegated-target")
+@pytest.mark.contract(
+    "KEYS.structure", "KEYS.size-record", "KEYS.delegated-target", "KEYS.fallback"
+)
 @pytest.mark.parametrize(
     ("layout", "shard", "stride"),
     # Nightly has a SQLite keys job per layout. The single PR job must cover
@@ -1111,22 +1173,37 @@ def test_parent_statements(settings, project, tmp_path):
 def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path):
     if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
         pytest.skip("the SQLite keys cells run both renderers")
-    output = subprocess.check_output(
-        [
-            sys.executable,
-            "-m",
-            "spec.test_row_keys_shapes",
-            "census",
-            layout,
-            str(shard),
-            str(stride),
-        ],
-        env={**os.environ, "PYTHONHASHSEED": "0"},
-        cwd=Path(__file__).resolve().parents[1],
-    )
-    (tmp_path / "sizes.json").write_bytes(output)
+    projects = ("census", "every_link") if shard == 39 % stride else ("census",)
+    records = []
+    for project in projects:
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-m",
+                "spec.test_row_keys_shapes",
+                project,
+                layout,
+                str(shard),
+                str(stride),
+            ],
+            env={**os.environ, "PYTHONHASHSEED": "0"},
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        single, multiple = json.loads(output)
+        records.extend(single)
+        if shard == 39 % stride:
+            assert len(multiple) == 8
+            (tmp_path / f"{project}-multiple.json").write_text(
+                json.dumps(multiple, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+            )
+        for row in multiple:
+            for vendor in ("sqlite", "postgresql"):
+                control, current = row["control"][vendor], row["current"][vendor]
+                assert current["binds"] <= control["binds"], row
+                assert current["sql_bytes"] <= control["sql_bytes"], row
+    (tmp_path / "sizes.json").write_text(json.dumps(records, sort_keys=True) + "\n")
     overruns = []
-    for row in json.loads(output):
+    for row in records:
         for vendor in ("sqlite", "postgresql"):
             control, current = row["control"], row["current"]
             if vendor == "postgresql":

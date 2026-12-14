@@ -3547,8 +3547,10 @@ Django's own.
 The statement-template key includes the policy, operation and permission, actor shape, database
 alias and vendor, depth limit, active relationship model and scope model, and inside an evaluator
 scope the actor's grant profile (see [Actor grant profiles](#actor-grant-profiles)).
-The current scope key also distinguishes the row-scope mode, effective origin,
-own-arm fold and positive inherited choices. It carries no fetched membership lists or per-row fact
+The scope key also distinguishes the row-scope mode, effective origin,
+own-arm fold and positive inherited choices. After checking eligibility, a
+keys-mode embedded fallback uses the compiled mode's key. A lowered scope
+keeps its own key. Neither carries fetched membership lists or per-row fact
 verdicts. The
 [reach mechanism](#constant-arms-in-reach) adds exactly
 the sorted tuple of `(target_type, target_name, fixed_id, answer)` for all
@@ -3820,8 +3822,16 @@ selects one live union arm under the equality guards above.
   `count_scopes()` includes the remaining policy codes in each compiled
   dispatch's `obstacles` field independently of that outcome.
 
-  Before asking optional fixed-target or exact-kind questions, check the
-  policy and the operation's known restrictions. Charge unanswered arms
+  Embedded reads prepare the compiler's own fixed-target choices when
+  reach is enabled, including on fallback. Dropping a choice can reopen
+  a sibling with a different reader binding and force the assembler to
+  keep a local copy of every dependent definition at each use. The selected
+  arm still rechecks its witness live. Equal bindings share the ordinary
+  statement definitions, and incompatible bindings still stay local.
+
+  At roots and for candidates, before asking optional fixed-target or
+  exact-kind questions, check the policy and the operation's known
+  restrictions. Charge unanswered arms
   at their live cost. When the outer query is still unknown, allow for
   the maximum candidate slots before spending a reach query. A refusal
   adds no probes to the ordinary compiled read, which still prepares its
@@ -6895,6 +6905,10 @@ uses under different permissions and a generic pointer to the same targets.
 These cases use a separate policy on the benchmark models so the original
 sample stays fixed. Each selected permission retains every reader, mechanism,
 row-flag state, pruning state, origin and candidate width.
+Once per layout, compare whole statements for the benchmark's repeated
+embedded read and for two related reads of the same permission alongside
+a lowered scope. Include the surrounding query and count each definition
+where the vendor writes it. Neither UTF-8 bytes nor binds may increase.
 
 Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
 a same-vendor second database, and registry with SQLite second. Both use the

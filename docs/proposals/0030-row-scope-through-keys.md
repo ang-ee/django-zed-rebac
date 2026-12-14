@@ -161,6 +161,10 @@ A fallback uses the existing compiled statement unchanged, including
 `compiler.holds(key, at, Bound.LOWER)`, its errors, depth limit, statement
 clock and bounds. The builder never anticipates, catches or translates an
 error of that path. Count the reason even on a kept-statement hit.
+An embedded read prepares the same fixed-target answers as the compiler,
+including when the policy cannot lower. On fallback use the compiled
+template key for those choices. The enclosing statement shares equal
+id-set definitions with the same bound dependencies as in compiled mode.
 
 ### Delegation
 
@@ -699,7 +703,10 @@ A direct share plus an enforced key to a stored relation needs just the
 fence and two relationship lookups. On both layouts, compare each lowered
 benchmark statement with its compiled control at the installed limits.
 Neither the number of bound parameters nor the UTF-8 byte count may grow.
-Include roots, embedded uses and every candidate width. In the acceptance workload, count
+Include roots, embedded uses and every candidate width. Compare whole
+statements embedding multiple scopes, including mixtures of lowered and
+compiled scopes, after the assembler places their definitions.
+In the acceptance workload, count
 repeated reads of a fact or identical statements with identical binds
 within one unit. Require zero repeats unless a write, a generation change
 or a freshness rule requires another read. Statement size and timings are

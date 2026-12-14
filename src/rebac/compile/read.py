@@ -2114,8 +2114,8 @@ def _scope_statement(
         )
 
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
-    statement_key = (
-        ("scope", mode, origin, label, key, fold is not None, inherited, slots)
+    scope_shape = (
+        (origin, label, key, fold is not None, inherited, slots)
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
@@ -2141,7 +2141,7 @@ def _scope_statement(
 
     def lookup(inputs: tuple[Any, ...], limits: rowscope._Size) -> tuple[str, _Kept | bool | None]:
         nonlocal refusal
-        full = (*operation.unprofiled, "lowered", inputs, *statement_key)
+        full = (*operation.unprofiled, "lowered", inputs, "scope", mode, *scope_shape)
         kept = operation._kept(full, limits)
         if kept is not None:
             return "", kept
@@ -2245,8 +2245,12 @@ def _scope_statement(
             selected = compiler._ids(selected.distinct())
         return compiler.statement(selected), False
 
+    # Only after preflight can an embedded fallback reuse the compiled
+    # template. Lowerings and size refusals keep their own inputs above.
+    # A keys root has different empty-result semantics for _BOUND.
+    template_mode = "" if mode == "keys" and origin == "embedded" and lowered is None else mode
     statement = operation.statement(
-        statement_key,
+        ("scope", template_mode, *scope_shape),
         verdicts,
         build,
         allow_keep=allow_keep,
@@ -2665,7 +2669,10 @@ def scope_expression(
     reach = current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
     keys_scope = None
     mode, effective, reason = rowscope.eligibility(origin, writing=in_model_write(using))
-    if mode == "keys":
+    # An embedding must pin the compiler's choices even if it cannot
+    # lower. Reopening a discarded arm can introduce a conflicting id-set
+    # binding and force every occurrence to repeat its entire local WITH.
+    if mode == "keys" and effective != "embedded":
         # The ordinary compiler still owns its profile and first witness
         # batch. Decide eligibility before either can influence the policy.
         if reason or policy.row_plan(key).reason:
