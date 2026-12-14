@@ -4955,6 +4955,14 @@ oracle = "documented"
 dimensions = []
 priority = "P2"
 
+[SET.schema-invalidation]
+statement = "On entry to and exit from a settings override, only settings read by stored schema loading or backing identity resolution invalidate loaded schemas. These are REBAC_TYPE_PREFIX, REBAC_USER_TYPE, REBAC_GROUP_TYPE, REBAC_RESOURCE_ID_ATTR and REBAC_USER_ID_ATTR. Other settings, including Django settings, preserve the stored snapshot and its kept statements for matching reads. Policy writes still invalidate unconditionally."
+source = "docs/ARCHITECTURE.md § Effective schema loading and generation"
+surfaces = ["check", "queryset", "testing"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "mechanisms"]
+priority = "P2"
+
 # =====================================================================================
 # INT -- integrations: DRF, Strawberry/GraphQL, Celery, MCP, plain Python, testing helpers
 # =====================================================================================

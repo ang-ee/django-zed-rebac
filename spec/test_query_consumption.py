@@ -1,5 +1,6 @@
 """A SQL consumer must not bypass a queryset's lazy actor scope."""
 
+import ast
 import asyncio
 import gc
 import time
@@ -10,6 +11,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from io import StringIO
 from itertools import combinations
+from pathlib import Path
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -34,6 +36,7 @@ from django.db.models import (
 from django.db.models.functions import Coalesce
 from django.db.models.signals import post_init
 from django.db.models.sql.constants import LOUTER
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django.utils.deprecation import RemovedInDjango2028Warning
@@ -48,6 +51,7 @@ from rebac import (
     RelationshipTuple,
     SubjectRef,
     actor_context,
+    app_settings,
     backend,
     display,
     evaluator_scope,
@@ -260,6 +264,90 @@ def revision_reads(queries):
     return sum(query["sql"].startswith(f"SELECT {column} ") for query in queries)
 
 
+@pytest.mark.contract("SET.schema-invalidation")
+def test_schema_invalidation_covers_loader_and_backing_settings(stored_query_world):
+    # Include conditional reads even when this fixture doesn't use that backing.
+    # In mixed modules, exclude decision caching and SQL conversion switches.
+    root = Path(__file__).resolve().parents[1] / "src" / "rebac"
+    owners = {
+        "backends/local.py": {
+            "schema",
+            "_schema_snapshot",
+            "_load_schema_snapshot",
+            "_read_schema_revision",
+            "_load_schema_from_db",
+            "_enforced_schema_errors",
+        },
+        "models/generation.py": {"revision"},
+        "codec.py": {"identity_codec"},
+        "schema/stored.py": set(),
+        "schema/cache.py": set(),
+        "schema/ast.py": set(),
+        "schema/parser.py": set(),
+        "composition.py": set(),
+        "field_backing.py": set(),
+        "resources.py": set(),
+        "_id.py": set(),
+    }
+    reads = set()
+    for path, functions in owners.items():
+        tree = ast.parse((root / path).read_text())
+        nodes = [tree]
+        if functions:
+            nodes = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name in functions
+            ]
+            assert {node.name for node in nodes} == functions, path
+        for owner in nodes:
+            for node in ast.walk(owner):
+                if isinstance(node, ast.Attribute) and node.attr.startswith("REBAC_"):
+                    reads.add(node.attr)
+                # Also catch literal names passed to getattr or app_settings.problem.
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if node.value.startswith("REBAC_") and node.value.isidentifier():
+                        reads.add(node.value)
+
+    # Exercise the actual receiver on both signals. Overriding with the
+    # current value keeps every identity valid, including the type prefix.
+    assert reads
+    with evaluator_scope():
+        for name in sorted(reads):
+            before = backend().schema()
+            with override_settings(**{name: getattr(app_settings, name)}):
+                during = backend().schema()
+                assert during is not before, name
+            assert backend().schema() is not during, name
+
+
+@pytest.mark.contract("SET.schema-invalidation")
+def test_unrelated_settings_keep_the_pinned_policy(
+    stored_query_world, settings, django_assert_num_queries
+):
+    with evaluator_scope():
+        schema = backend().schema()
+        with override_settings(
+            DEBUG=not settings.DEBUG,
+            REBAC_FIELD_READ_MODE="redact",
+            REBAC_TRUSTED_IDS=True,
+            REBAC_ANONYMOUS_TYPE="spec/guest",
+        ):
+            with django_assert_num_queries(0):
+                assert backend().schema() is schema
+        with django_assert_num_queries(0):
+            assert backend().schema() is schema
+
+
+@pytest.mark.contract("SET.schema-invalidation", "CONS.scope-policy-snapshot")
+def test_policy_write_still_invalidates_the_pinned_policy(stored_query_world):
+    definition = SchemaDefinition.objects.get(resource_type="spec/doc")
+    with evaluator_scope():
+        assert backend().schema().get_permission("spec/doc", "preview") is None
+        SchemaPermission.objects.create(definition=definition, name="preview", expression="reader")
+        assert backend().schema().get_permission("spec/doc", "preview") is not None
+
+
 COMPILE_SHAPES = ("plain", "in", "exists", "subquery", "cte", "set")
 
 
@@ -317,11 +405,12 @@ class CompileDuringRender(Value):
         return super().as_sql(compiler, connection)
 
 
-@pytest.mark.contract("CONS.scope-policy-snapshot", "SURF.embedded-same-rows")
+@pytest.mark.contract(
+    "CONS.scope-policy-snapshot", "SET.schema-invalidation", "SURF.embedded-same-rows"
+)
 @pytest.mark.parametrize("scope", ["none", "request", "transaction"])
 def test_evaluation_includes_nested_compilation(stored_query_world, settings, scope):
     settings.REBAC_FIELD_READ_MODE = "redact"
-    backend().schema()  # setting_changed invalidates the fixture's warm policy.
     _oracle, expected = stored_query_world
     context = evaluator_scope() if scope != "none" else nullcontext()
     atomic = transaction.atomic() if scope == "transaction" else nullcontext()

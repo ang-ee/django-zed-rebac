@@ -1382,6 +1382,15 @@ Only the latest revision per alias remains shared; in-flight operations may
 retain their pinned tree. A racing load is retried before publication, and
 override deadlines expire the composed snapshot.
 
+On both entry to and exit from `override_settings`, the `setting_changed`
+receiver invalidates loaded schemas only for settings used to load the
+stored policy or resolve backing identities. Today these are the wire type
+settings (`REBAC_TYPE_PREFIX`, `REBAC_USER_TYPE`, `REBAC_GROUP_TYPE`) and the
+identity attributes (`REBAC_RESOURCE_ID_ATTR`, `REBAC_USER_ID_ATTR`). Other
+REBAC settings and Django settings preserve the loaded tree and kept
+statements. A read can reuse a statement when its compiler key still matches.
+Policy writes invalidate loaded schemas independently of this receiver.
+
 Schema reads use the alias selected by the `SchemaDefinition` router; component
 and override reads stay on that alias. No schema queries run at startup.
 An operation pin is checked before querying the revision. Outside an evaluator,
@@ -6226,8 +6235,9 @@ and the hits on statements used in an earlier reading (`prior_hits`).
 Totals are available per cell and for the whole sweep. For the interleaved
 pass only reuse across steps of that pass qualifies. Hits within a single
 step cannot establish coverage. Without cross-step hits, `interleaved` says
-`not exercised` and the sweep fails. In particular, changing settings can
-invalidate a stored schema's compiled policy even with no explicit reset.
+`not exercised` and the sweep fails. Switching read mechanisms preserves a
+stored policy across steps. Changing a backing identity setting invalidates
+that policy even with no explicit reset.
 
 An empty manifest, a missing or duplicate visit, any exception (including
 matching exceptions) or any change from the cold control also fails the sweep.

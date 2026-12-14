@@ -97,15 +97,32 @@ def fixture(request, settings, tmp_path, monkeypatch):
         reset_backend()
 
 
+@pytest.mark.contract("SET.schema-invalidation")
 @pytest.mark.parametrize("fixture", ["stored"], indirect=True)
-def test_synced_schema_reports_settings_invalidation(fixture):
+def test_synced_schema_reuses_statements_across_mechanism_switches(fixture):
     report = sweep([Doc], [A, B], actions={Doc: ["read"]}, control=CONTROL, candidate=CANDIDATE)
     assert report["policy_revision"] == report["policy_revision_end"]
     assert report["policy_revision"]
     for cell in report["cells"]:
         assert cell["equal"] and cell["control"]["warm"]["prior_hits"] > 0
-    # setting_changed currently invalidates stored policies. Recompiling
-    # after each switch still produces matching answers, but proves no reuse.
+    assert report["interleaved_totals"]["prior_hits"] > 0
+    assert report["interleaved"] == "exercised" and report["equal"], report["issues"]
+
+
+@pytest.mark.contract("SET.schema-invalidation")
+@pytest.mark.parametrize("fixture", ["stored"], indirect=True)
+def test_synced_schema_invalidates_on_identity_switch(fixture):
+    # On Doc, id and pk name the same column. Answers can agree even when
+    # every switch correctly retires the previous policy's statements.
+    report = sweep(
+        [Doc],
+        [A, B],
+        actions={Doc: ["read"]},
+        control={},
+        candidate={"REBAC_RESOURCE_ID_ATTR": "id"},
+    )
+    assert report["policy_revision"] == report["policy_revision_end"]
+    assert all(cell["equal"] for cell in report["cells"])
     assert report["interleaved_totals"]["compiles"] > 0
     assert report["interleaved_totals"]["hits"] > 0
     assert report["interleaved_totals"]["prior_hits"] == 0

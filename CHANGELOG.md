@@ -16,6 +16,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   relationship generation. Use only on a fixed test or benchmark fixture.
   The sweep resets kept statements and hashes exception messages.
 
+### Fixed
+
+- Stored schemas and their kept statements now survive switches between
+  read mechanisms and changes to unrelated Django settings. Only settings
+  used by schema loading or backing identity resolution invalidate loaded
+  schemas on entering or leaving an override ([#138](https://github.com/ang-ee/django-zed-rebac/issues/138)).
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance
