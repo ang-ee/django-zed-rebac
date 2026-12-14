@@ -16,6 +16,8 @@ from django.db import connection, connections
 from django.db.models import Exists, F, OuterRef, Q, Value
 from django.test import override_settings
 
+from spec import settings as spec_settings
+
 pytestmark = pytest.mark.contract("KEYS.equal-rows")
 
 
@@ -273,7 +275,7 @@ def _delegated_sizes(actor):
 
 
 def _census(shard, total):
-    """Pair every eligible small-benchmark read at the installed limits."""
+    """Render the selected small-benchmark reads at the installed limits."""
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
 
@@ -302,12 +304,11 @@ def _census(shard, total):
     for model, action in eligible[shard::total]:
         actions.setdefault(model, []).append(action)
 
-    # Execute SQLite. Compile the same prepared choices with PostgreSQL's
-    # placement rules, keeping all data-dependent probes on the fixture.
+    # Both compilers see the same choices. Only the fixture supplies the
+    # candidate identities and data-dependent probes needed for pruning.
     sqlite = connections["default"]
     with compiler_for("postgresql"):
         postgres = connections["default"]
-    measure = testing._size_read
 
     def native(call):
         def probe(*args, **kwargs):
@@ -317,28 +318,28 @@ def _census(shard, total):
         return probe
 
     def pair(alias, build):
-        def prepare():
-            nonlocal query
-            query = build()
-            return query
-
-        query = None
-        report, answer = measure(alias, prepare)
-        assert "error" not in report and query is not None, report
-        with (
-            patch.object(connections._connections, "default", postgres),
-            testing.count_scopes() as observed,
-        ):
-            try:
-                sql, params = query.query.clone().get_compiler(using=alias).as_sql()
-            except EmptyResultSet:
-                report["postgresql"] = dict(outcome="empty", sql_bytes=0, binds=0)
-            else:
-                _, (obs, _, _, size) = observed._pending[-1]
-                report["postgresql"] = dict(
-                    outcome=obs[-1], sql_bytes=len(sql.encode()), binds=len(params), size=size
-                )
-        return report, answer
+        query = build()
+        reports = {}
+        for db in (sqlite, postgres):
+            with (
+                patch.object(connections._connections, alias, db),
+                testing.count_scopes(using=alias) as observed,
+            ):
+                try:
+                    sql, params = query.query.clone().get_compiler(using=alias).as_sql()
+                except EmptyResultSet:
+                    report = dict(outcome="empty", sql_bytes=0, binds=0)
+                else:
+                    (scope,) = observed.rendered_not_sent
+                    report = dict(outcome=scope[-1], sql_bytes=len(sql.encode()), binds=len(params))
+                if observed.dispatched:
+                    report["error"] = "UnexpectedDispatch"
+                assert "error" not in report and query is not None, report
+                reports[db.vendor] = report
+        reports["sqlite"]["postgresql"] = reports["postgresql"]
+        # scope_sizes compares the second return values. Pair the projections
+        # here without fetching any rows from either side.
+        return reports["sqlite"], (query.model, tuple(query.query.selected))
 
     records = []
     with (
@@ -356,14 +357,9 @@ def _census(shard, total):
                     actions, map(bench.actor, names), actions=actions
                 ):
                     assert record["equal"] and not record["issues"], record
+                    record["same_projection"] = record.pop("equal")
                     record.pop("candidate")  # Identical to current without lifting limits.
                     record["reader"] = names[record["reader"]] if profiles else "unprofiled"
-                    for side in ("control", "current"):
-                        native_read = record[side]
-                        for form in (native_read, native_read["postgresql"]):
-                            size = form.pop("size", None)
-                            if size:
-                                form["placed"] = size["placed"]
                     records.append(record)
     # Five readers, two row-flag states, two mechanisms, two pruning
     # states, and root, embedded and three candidate widths.
@@ -968,9 +964,15 @@ def test_parent_statements(settings, project, tmp_path):
 
 
 @pytest.mark.contract("KEYS.structure", "KEYS.size-record")
-@pytest.mark.parametrize("shard", range(16))
-def test_lowered_benchmark_sizes(settings, shard, tmp_path):
-    # Each SQLite keys job covers its own layout and both SQL compilers.
+@pytest.mark.parametrize(
+    ("layout", "shard", "stride"),
+    # Nightly has a SQLite keys job per layout. The single PR job must cover
+    # both. Offset 39 includes a flag-sensitive permission and W1 overruns.
+    [(spec_settings.SPEC_LAYOUT, shard, 16) for shard in range(16)]
+    if spec_settings.SPEC_PROFILE == "nightly"
+    else [(layout, 39, 64) for layout in ("denormalized", "registry")],
+)
+def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path):
     if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
         pytest.skip("the SQLite keys cells run both renderers")
     output = subprocess.check_output(
@@ -979,9 +981,9 @@ def test_lowered_benchmark_sizes(settings, shard, tmp_path):
             "-m",
             "spec.test_row_keys_shapes",
             "census",
-            settings.SPEC_LAYOUT,
+            layout,
             str(shard),
-            "16",
+            str(stride),
         ],
         env={**os.environ, "PYTHONHASHSEED": "0"},
         cwd=Path(__file__).resolve().parents[1],

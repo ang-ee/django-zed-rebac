@@ -6586,6 +6586,14 @@ run nightly with `REBAC_SPEC_MECHANISMS=keys-reach`, which additionally enables
 `REBAC_CHECK_ROW_SCOPE`. Keep a compiled control with `REBAC_ROW_SCOPE = False`
 for comparison.
 
+The SQLite `keys` benchmark census renders each control and candidate with
+both the SQLite and PostgreSQL compilers. It compares bind counts and UTF-8
+bytes without executing the measured statements. Nightly covers every eligible
+permission in each layout's job. Dev and PR take every 64th eligible permission
+starting at zero-based index 39 and run both layouts in the same job. Each
+selected permission retains every reader, mechanism, row-flag state, pruning
+state, origin and candidate width.
+
 Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
 a same-vendor second database, and registry with SQLite second. Both use the
 default mechanisms and a request scope. The PR configurations stay unchanged.
