@@ -52,7 +52,13 @@ from rebac.composition import TaggedComposition, compose_tagged, split_stale_ove
 from rebac.conf import app_settings
 from rebac.errors import PermissionDepthExceeded, SchemaError
 from rebac.evaluator import _backend_cache_key, _counting, _ctx_key, current_evaluator
-from rebac.field_backing import resolve_attribute_backing, resolve_field_backing
+from rebac.field_backing import (
+    ResolvedAttributeBacking,
+    ResolvedConstBacking,
+    ResolvedFieldBacking,
+    resolve_attribute_backing,
+    resolve_field_backing,
+)
 from rebac.models import SchemaDefinition, active_relationship_model
 from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
@@ -85,6 +91,7 @@ from .predicate import (
     _BOUND,
     PROFILE_ANY,
     ActorOperands,
+    ActorShape,
     PointRow,
     TypeChoices,
     _and,
@@ -258,6 +265,15 @@ class _Policy:
     constant_arms: dict[tuple[Any, ...], dict[Key, tuple[Any, ...]]] = field(default_factory=dict)
     # The ordinary TRUE proof for a union, under the same policy/actor shape.
     true_unions: dict[tuple[Any, ...], dict[int, bool]] = field(default_factory=dict)
+    # The path markers a predicate can see and which sets are stored-only.
+    # Neither depends on the path actually taken or on an actor's grants.
+    relevant: dict[Key, frozenset[Key]] = field(default_factory=dict)
+    decidable_sets: dict[Key, bool] = field(default_factory=dict)
+    # Resolved declarations only. Filters and generic target checks still
+    # run on the statement's own rows and connection.
+    fields: dict[Key, tuple[ResolvedFieldBacking, ...]] = field(default_factory=dict)
+    constants: dict[Key, ResolvedConstBacking] = field(default_factory=dict)
+    attributes: dict[Key, ResolvedAttributeBacking] = field(default_factory=dict)
     # The program of the effective schema, untagged, that ``lookup_subjects`` walks
     # (``_subjects_program``), built once.
     subjects: list[CompileProgram] = field(default_factory=list)
@@ -267,9 +283,17 @@ class _Policy:
     )
     # Only structure, for the lifetime of this policy. Never reader choices.
     row_plans: dict[Key, rowscope._Plan] = field(default_factory=dict)
-    # Reach, subjects to route and generic columns. The routes themselves are live.
+    # Original and lowered reach, routes, generic columns and the profile
+    # keys that can affect the statement. The routes themselves are live.
     row_reach: dict[
-        Key, tuple[frozenset[Key], tuple[str, ...], frozenset[rowscope.Column], frozenset[Key]]
+        Key,
+        tuple[
+            frozenset[Key],
+            tuple[str, ...],
+            frozenset[rowscope.Column],
+            frozenset[Key],
+            frozenset[Key],
+        ],
     ] = field(default_factory=dict)
     # All declared targets of a column, including other permissions. No data.
     parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = field(default_factory=dict)
@@ -390,7 +414,12 @@ class _StatementNow(Expression):
 
 
 def _fence(
-    policy: _Policy, *, backend: LocalBackend, using: str, parametric: bool
+    policy: _Policy,
+    *,
+    backend: LocalBackend,
+    using: str,
+    parametric: bool,
+    tables: set[str] | None = None,
 ) -> models.QuerySet[Any]:
     """Close a prepared predicate when its policy revision or deadline changes."""
 
@@ -420,7 +449,11 @@ def _fence(
     # body stays Django's and is compiled by the statement collector, so a
     # non-parametric deadline still samples the executing statement's clock.
     key = ctes.signature("", (using, backend._schema_is_manual, snapshot.revision, policy.fence))
-    fence = CTE(rows, name=safe_name("rebac_fence_" + key.hex()[:16], table_names()))
+    if tables is None:
+        tables = table_names()
+    elif not tables:
+        tables.update(table_names())
+    fence = CTE(rows, name=safe_name("rebac_fence_" + key.hex()[:16], tables))
     return ctes.attach(fence.queryset().using(using), (), fence=(fence, key))
 
 
@@ -473,7 +506,10 @@ class _Operation:
     using: str
     context: Mapping[str, Any] | None
     shape: tuple[Any, ...]
+    actor_shape: ActorShape
     _verdicts: dict[Key, CaveatVerdicts] = field(default_factory=dict)
+    # Table names for collision checks, shared by sizing, emission and the fence.
+    tables: set[str] = field(default_factory=set)
     grants: _Profile | None = None
     # ``shape`` without the profile: what every actor of this shape shares.
     unprofiled: tuple[Any, ...] = ()
@@ -545,12 +581,13 @@ class _Operation:
             if use_profile
             else None
         )
+        subject = actor_shape(policy.program, actor, using)
         unprofiled = (
             policy.key,
             # A statement's fence carries the policy's deadlines: a policy
             # selected on the other side of one compiles its own statement.
             policy.fence,
-            actor_shape(policy.program, actor, using),
+            subject,
             using,
             connections[using].vendor,
             app_settings.REBAC_DEPTH_LIMIT,
@@ -565,6 +602,7 @@ class _Operation:
             context,
             # A statement compiled for a profile serves every actor with it.
             (*unprofiled, grants.keys if grants is not None else None),
+            subject,
             grants=grants,
             unprofiled=unprofiled,
             constraint=constraint,
@@ -611,6 +649,7 @@ class _Operation:
             tagged=self.policy.tagged,
             verdicts=verdicts,
             program=self.policy.program,
+            operation=self,
             parametric=parametric,
             point=point,
             fold=fold,
@@ -627,7 +666,13 @@ class _Operation:
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
-        return _fence(self.policy, backend=self.backend, using=self.using, parametric=parametric)
+        return _fence(
+            self.policy,
+            backend=self.backend,
+            using=self.using,
+            parametric=parametric,
+            tables=self.tables,
+        )
 
     def _kept(
         self,
@@ -1547,7 +1592,7 @@ def _points(
 def _recursive(operation: _Operation, key: Key) -> bool:
     """Whether a recursion in reach of ``key`` leaves a depth to probe."""
     program = operation.policy.program
-    return bool(program.reachable(key) & program.recursive)
+    return bool(program.recursive and not program.recursive.isdisjoint(program.reachable(key)))
 
 
 def _point_result(
@@ -2654,7 +2699,12 @@ def scope_expression(
     even_exclusion_facts = app_settings.REBAC_EVEN_EXCLUSION_FACTS
     targets: tuple[Key, ...] = ()
     if current_evaluator() is not None and operation.context is None:
-        memo = (operation.shape, key)
+        # Discovery uses the ordinary, unprofiled constant-arm proof. Only
+        # share it when the schema itself rules out caveats.
+        caveated = policy.caveated.get(key)
+        if caveated is None:
+            caveated = policy.caveated[key] = caveated_relations(policy.schema, key)
+        memo = (operation.shape if caveated else operation.unprofiled, key)
         cached = operation.policy.inherited.get(memo)
         if cached is None:
             compiler = operation.compiler(operation.verdicts(key))

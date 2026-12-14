@@ -20,10 +20,10 @@ Three rules shape every statement:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
@@ -75,6 +75,9 @@ from ..types import SubjectRef
 from . import ctes
 from .ctes import ActorNative, Marker, id_name, safe_name, signature, statement_now, table_names
 from .program import CompileProgram, Key
+
+if TYPE_CHECKING:
+    from .read import _Operation
 
 # Markers kept beside the visit counts of a path through the policy.
 _HOPS: Key = ("#hops", "")
@@ -375,6 +378,8 @@ class ActorShape:
     named_id: str | None
     authenticated: bool
     anonymous: bool
+    # The model used to establish canonicality, not another statement key.
+    identity: tuple[Any, str] | None = field(compare=False, repr=False)
 
 
 def actor_shape(program: CompileProgram, actor: SubjectRef, using: str) -> ActorShape:
@@ -395,6 +400,7 @@ def actor_shape(program: CompileProgram, actor: SubjectRef, using: str) -> Actor
         actor.subject_id if actor.subject_id in program.named_ids(actor.subject_type) else None,
         not anonymous and actor.subject_id != "",
         anonymous,
+        target,
     )
 
 
@@ -446,6 +452,7 @@ class Compiler:
         now: Expression | None = None,
         depth_limit: int | None = None,
         program: CompileProgram | None = None,
+        operation: _Operation | None = None,
         parametric: bool = False,
         point: PointRow | None = None,
         fold: Key | None = None,
@@ -496,7 +503,13 @@ class Compiler:
         # The stored relation keys the actor can hold, or None when undecided
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
-        self._decidable_sets: dict[Key, bool] = {}
+        self._operation = operation
+        policy = operation.policy if operation is not None else None
+        self._decidable_sets: dict[Key, bool] = policy.decidable_sets if policy else {}
+        self._relevant: dict[Key, frozenset[Key]] = policy.relevant if policy else {}
+        self._fields: dict[Key, tuple[ResolvedFieldBacking, ...]] = policy.fields if policy else {}
+        self._constants: dict[Key, ResolvedConstBacking] = policy.constants if policy else {}
+        self._attributes: dict[Key, ResolvedAttributeBacking] = policy.attributes if policy else {}
         self._set_components: dict[tuple[Any, ...], QuerySet[Any]] = {}
         self.even_exclusion_facts = even_exclusion_facts
         # Legacy fact placement; De Morgan and diagnostics also increment it,
@@ -508,15 +521,17 @@ class Compiler:
         self._converging = 0
         # This compiler without the profile, built when first asked (``_left_out``).
         self._unprofiled: Compiler | None = None
-        self.shape = actor_shape(self.program, actor, using)
+        self.shape = operation.actor_shape if operation else actor_shape(self.program, actor, using)
         self.actor_identity = actor_identity
         if actor_identity is not None:
             # Named ids have separate concrete branches outside this compiler.
             self.shape = replace(self.shape, canonical=True, authenticated=True, named_id=None)
         self._memo: dict[tuple[Any, ...], Q] = {}
-        self._relevant: dict[Key, frozenset[Key]] = {}
-        self._own_identity = model_for_subject_type(actor.subject_type)
-        self._cte_tables: set[str] | None = None
+        # Querysets refer to this compiler's id sets. In particular a sizing
+        # compiler and the one emitting the statement have separate memos.
+        self._subjects: dict[tuple[Any, ...], QuerySet[Any]] = {}
+        self._targets: dict[tuple[int, bool, bool], QuerySet[Any]] = {}
+        self._cte_tables: set[str] = operation.tables if operation else set()
         # The statement's id sets, in definition order, and by SQL and parameters.
         self._id_sets: list[ctes.Definition] = []
         self._inline_target = False
@@ -532,8 +547,8 @@ class Compiler:
 
     def _cte_name(self, name: str) -> str:
         """A CTE name that no model table of the project already uses."""
-        if self._cte_tables is None:
-            self._cte_tables = table_names()
+        if not self._cte_tables:
+            self._cte_tables.update(table_names())
         return safe_name(name, self._cte_tables)
 
     def _cte_queryset(self, cte: CTE) -> QuerySet[Any]:
@@ -662,7 +677,7 @@ class Compiler:
         return self.actor.subject_id
 
     def _canonical(self, model: type[models.Model], attr: str) -> bool:
-        if self._own_identity is not None and self._own_identity == (model, attr):
+        if self.shape.identity == (model, attr):
             return self.shape.canonical
         if self.actor_identity is not None:
             return False
@@ -701,7 +716,10 @@ class Compiler:
         return self._holds(key, at, bound, {}, depth_possible=True)
 
     def has_recursion(self, key: Key) -> bool:
-        return bool(self.program.reachable(key) & self.program.recursive)
+        return bool(
+            self.program.recursive
+            and not self.program.recursive.isdisjoint(self.program.reachable(key))
+        )
 
     def constant_arms(self, key: Key) -> tuple[PermExpr, ...]:
         """The disjuncts of ``key`` that hold on every object of its type or on none.
@@ -778,6 +796,7 @@ class Compiler:
             now=self.now,
             depth_limit=self.depth_limit,
             program=self.program,
+            operation=self._operation,
             parametric=self.parametric,
         )
         at = At(key[0], Value("", output_field=models.TextField()), None, False)
@@ -1299,9 +1318,11 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == recursive_arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved_arms = resolve_field_backing(definition, relation)
+        declaration = definition.resource_type, relation.name
+        resolved_arms = self._fields.get(declaration) or resolve_field_backing(definition, relation)
         if len(resolved_arms) != 1:
             return None
+        self._fields[declaration] = resolved_arms
         (resolved,) = resolved_arms
         if (
             resolved.source_model is not model
@@ -1417,9 +1438,11 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved_arms = resolve_field_backing(definition, relation)
+        declaration = definition.resource_type, relation.name
+        resolved_arms = self._fields.get(declaration) or resolve_field_backing(definition, relation)
         if len(resolved_arms) != 1:
             return None
+        self._fields[declaration] = resolved_arms
         (resolved,) = resolved_arms
         if (
             resolved.generic is not None
@@ -1914,9 +1937,13 @@ class Compiler:
                 relation = next((r for r in definition.relations if r.name == candidate.via), None)
                 if relation is None or not _fixed(relation):
                     continue
-                resolved = resolve_const_backing(definition, relation)
+                declaration = definition.resource_type, relation.name
+                resolved = self._constants.get(declaration) or resolve_const_backing(
+                    definition, relation
+                )
                 if resolved is None or relation.allowed_subjects[0].with_caveat:
                     continue
+                self._constants[declaration] = resolved
                 target_key = (resolved.target_resource_type, candidate.target)
                 if (
                     self.answers.get((*target_key, resolved.target_id)) is not True
@@ -1959,6 +1986,7 @@ class Compiler:
                         now=self.now,
                         depth_limit=self.depth_limit,
                         program=self.program,
+                        operation=self._operation,
                         parametric=self.parametric,
                     )
                     empty = At(type_, Value("", output_field=models.TextField()), None, False)
@@ -2214,13 +2242,16 @@ class Compiler:
         if not isinstance(relation.backing, FieldBinding):
             return None
         visits = self._follow(visits)
-        try:
-            resolved = _resolve_field_backing(definition, relation)
-        except ValueError as exc:
-            raise SchemaError(
-                f"Field backing {definition.resource_type}#{relation.name} does not resolve "
-                f"against the models (rebac.E009): {exc}"
-            ) from exc
+        key = definition.resource_type, relation.name
+        resolved = self._fields.get(key)
+        if resolved is None:
+            try:
+                resolved = self._fields[key] = _resolve_field_backing(definition, relation)
+            except ValueError as exc:
+                raise SchemaError(
+                    f"Field backing {definition.resource_type}#{relation.name} does not resolve "
+                    f"against the models (rebac.E009): {exc}"
+                ) from exc
         return [
             self._field_relation(arm, at, bound, visits, target, depth_possible) for arm in resolved
         ]
@@ -2249,26 +2280,30 @@ class Compiler:
             return self._stored_relation(
                 definition, relation, at, bound, visits, target, depth_possible
             )
+        key = definition.resource_type, relation.name
         if isinstance(relation.backing, ConstBinding):
-            resolved_const = resolve_const_backing(definition, relation)
+            resolved_const = self._constants.get(key) or resolve_const_backing(definition, relation)
             if resolved_const is None:
                 raise SchemaError(
                     f"Constant backing {definition.resource_type}#{relation.name} does not resolve "
                     "against the models (rebac.E009)."
                 )
+            self._constants[key] = resolved_const
             return self._const_relation(resolved_const, at, bound, visits, target, depth_possible)
         if isinstance(relation.backing, AttributeBinding):
-            resolved_attr = resolve_attribute_backing(definition, relation)
+            resolved_attr = self._attributes.get(key) or resolve_attribute_backing(
+                definition, relation
+            )
             if resolved_attr is None:
                 raise SchemaError(
                     f"Attribute backing {definition.resource_type}#{relation.name} does not resolve "
                     "against the models (rebac.E009)."
                 )
+            self._attributes[key] = resolved_attr
             return self._attribute_relation(
                 resolved_attr, relation, at, bound, visits, target, depth_possible
             )
         if isinstance(relation.backing, LineageBinding):
-            key = (definition.resource_type, relation.name)
             if key not in self.program._lineages:
                 self.program._lineages[key] = resolve_lineage_backing(definition, relation)
             resolved_lineage = self.program._lineages[key]
@@ -2302,12 +2337,17 @@ class Compiler:
         ``_BOUND`` when no row does and only folded constant arms say so: the
         relation through them is then a bound of its own type (``_bounded``).
         """
-        rows = model._base_manager.using(self.using)
-        own = self.shape.type == allowed_type and self._canonical(model, identity)
         if name is None:
-            if not own or self.shape.relation:
+            if self.shape.type != allowed_type or self.shape.relation:
                 return False
-            return rows.filter(**{identity: self._native(model, identity)})
+            direct = (model, identity)
+            if direct not in self._subjects:
+                if not self._canonical(model, identity):
+                    return False
+                self._subjects[direct] = model._base_manager.using(self.using).filter(
+                    **{identity: self._native(model, identity)}
+                )
+            return self._subjects[direct]
         _, field = model_identity_fields(model, identity)
         member = self._holds(
             (allowed_type, name),
@@ -2322,7 +2362,13 @@ class Compiler:
             return _BOUND
         if member is _TRUE:
             return True
-        return rows.filter(member)
+        # _holds retains the predicate for its exact path, bound, point and
+        # compiler state in _memo. Reuse only that very predicate, never a
+        # structurally equal Q that might carry different operands.
+        memo = (model, identity, id(member))
+        if memo not in self._subjects:
+            self._subjects[memo] = model._base_manager.using(self.using).filter(member)
+        return self._subjects[memo]
 
     def _target_ids(
         self,
@@ -2340,17 +2386,22 @@ class Compiler:
         )
         if name is None or not isinstance(subjects, QuerySet):
             return subjects
-        target_ids = subjects.order_by().values(identity)
         key = (allowed_type, name)
         inline = (
             bound is Bound.LOWER
             and bool(self.witnessed)
             and (
                 key in self.witnessed
-                or self.witnessed.intersection(self.program.inherited_targets(key))
+                or not self.witnessed.isdisjoint(self.program.inherited_targets(key))
             )
         )
-        return target_ids if inline else self._ids(target_ids)
+        # _subjects owns the queryset for this compiler's lifetime. A live
+        # witness, an expanded target and a named id set project differently.
+        memo = (id(subjects), inline, self._inline_target)
+        if memo not in self._targets:
+            target_ids = subjects.order_by().values(identity)
+            self._targets[memo] = target_ids if inline else self._ids(target_ids)
+        return self._targets[memo]
 
     def _field_relation(
         self,
@@ -2600,6 +2651,7 @@ class Compiler:
                 now=self.now,
                 depth_limit=self.depth_limit,
                 program=self.program,
+                operation=self._operation,
                 parametric=self.parametric,
                 constraint=self._wildcard_constraint,
             )

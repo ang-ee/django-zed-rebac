@@ -6,6 +6,8 @@ import builtins
 from collections.abc import Callable
 from typing import Any, cast
 
+from django.apps import apps
+
 from ._id import resource_id_attr, subject_id_attr, type_with_prefix
 from .conf import app_settings
 from .errors import PermissionDepthExceeded
@@ -48,14 +50,24 @@ def model_resource_type(model_or_instance: Any) -> str | None:
     return type_with_prefix(str(rebac_type))
 
 
-def model_for_resource_type(resource_type: str) -> Any | None:
-    """Return the Django model declaring ``resource_type``, if one exists."""
-    from django.apps import apps
+# Django replaces the cached model list on apps.clear_cache(). Keep the list
+# itself for the identity check and publish only a complete index.
+_resource_models: tuple[list[type[Any]], str | None, dict[str, type[Any]]] | None = None
 
-    for model in apps.get_models():
-        if model_resource_type(model) == resource_type:
-            return model
-    return None
+
+def model_for_resource_type(resource_type: str) -> Any | None:
+    """Return the first Django model declaring the wire type, if one exists."""
+    global _resource_models
+    models = apps.get_models()
+    prefix = app_settings.REBAC_TYPE_PREFIX
+    current = _resource_models
+    if current is None or current[0] is not models or current[1] != prefix:
+        index: dict[str, type[Any]] = {}
+        for model in models:
+            if (wire_type := model_resource_type(model)) is not None:
+                index.setdefault(wire_type, model)
+        current = _resource_models = models, prefix, index
+    return current[2].get(resource_type)
 
 
 def stores_rows(model: Any) -> bool:

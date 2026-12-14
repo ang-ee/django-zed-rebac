@@ -594,6 +594,65 @@ def test_kept_hit_and_origin_partition():
         counts.dispatched[scope("root")] = 0
 
 
+@pytest.mark.contract("COST.distinct-id-sets", "SEM.field-forward")
+def test_two_paths_share_a_projection_only_inside_their_compiler(settings, monkeypatch):
+    from rebac.compile import predicate
+    from rebac.testing import install_schema
+
+    settings.REBAC_ACTOR_PROFILES = True
+    settings.REBAC_ROW_SCOPE = False
+    install_schema("""
+        definition auth/user {}
+        definition spec/folder {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        definition spec/doc {
+            relation viewer: auth/user
+            relation editor: auth/user
+            relation parent: spec/doc // rebac:field=parent
+            relation folder: spec/folder // rebac:field=folder
+            permission via = folder->read
+            permission read = ((via + parent->via) + editor)
+        }
+    """)
+    # Both profiles reach the same folder permission, once directly and
+    # once via the parent. Only ACTOR holds a grant of this additional kind.
+    with system_context(reason="a document that inherits from its parent"):
+        Doc.objects.create(pk=4, parent_id=2)
+    write_relationships(
+        [
+            RelationshipTuple(ObjectRef(FOLDER, "1"), "viewer", ACTOR),
+            RelationshipTuple(ObjectRef(DOC, "3"), "editor", ACTOR),
+        ]
+    )
+    resolved = []
+    projections = []
+    resolve = predicate._resolve_field_backing
+    project = predicate.Compiler._target_ids
+
+    def backing(definition, relation):
+        resolved.append(relation.name)
+        return resolve(definition, relation)
+
+    def target(compiler, kind, action, *args):
+        result = project(compiler, kind, action, *args)
+        if kind == FOLDER:
+            projections.append(result)
+        return result
+
+    monkeypatch.setattr(predicate, "_resolve_field_backing", backing)
+    monkeypatch.setattr(predicate.Compiler, "_target_ids", target)
+    for actor, expected in ((ACTOR, [1, 3]), (READER, [2, 4])):
+        with evaluator_scope(), count_scopes() as counts:
+            docs = Doc.objects.with_actor(actor).order_by("pk")
+            assert list(docs.values_list("pk", flat=True)) == expected
+        assert counts.statements["builds"]
+        assert sorted(resolved) == ["folder", "parent"]
+    first, again, second, repeated = projections
+    assert first is again and second is repeated and first is not second
+
+
 def test_point_and_scoped_witness(settings):
     settings.REBAC_CHECK_ROW_SCOPE = True
 

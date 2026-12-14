@@ -642,12 +642,16 @@ def _operation_reach(
             ):
                 continue
             subjects.extend(subject.type for subject in relation.allowed_subjects)
-            if (type_, name) in lowered:
-                for field in resolve_field_backing(definition, relation):
+            if (type_, name) in lowered and isinstance(relation.backing, FieldBinding):
+                fields = resolve_field_backing(definition, relation)
+                if fields:
+                    policy.fields[type_, name] = fields
+                for field in fields:
                     if field.generic is not None:
                         columns.add(field.type_column)
-        policy.row_reach[key] = reach, tuple(subjects), frozenset(columns), lowered
-    reach, routes, _, _ = policy.row_reach[key]
+        profile_keys = reach | {(PROFILE_ANY, name) for _, name in reach}
+        policy.row_reach[key] = reach, tuple(subjects), frozenset(columns), lowered, profile_keys
+    reach, routes, _, _, _ = policy.row_reach[key]
     for subject_type in routes:
         target = model_for_subject_type(subject_type)
         if target is not None and target[0]._base_manager.db != alias:
@@ -734,14 +738,10 @@ def _preflight(
     # Neither a concrete key nor a broad name outside the reach affects
     # this statement. The current ceilings govern reuse, not its identity.
     profile = operation.profile
-    projected = (
-        profile.intersection(reach | {(PROFILE_ANY, name) for _, name in reach})
-        if profile is not None
-        else None
-    )
+    _, _, columns, lowered, profile_keys = policy.row_reach[key]
+    projected = profile.intersection(profile_keys) if profile is not None else None
     grants = operation.grants if origin in ("root", "candidates") else None
     known = grants.kinds if grants is not None else {}
-    _, _, columns, lowered = policy.row_reach[key]
     observations = (
         operation.present_types(columns)
         if columns and probe and origin in ("root", "candidates")
@@ -1088,8 +1088,12 @@ class _Keys:
                 assert definition is not None
                 relation = member(definition, arrow.via)
                 assert isinstance(relation, Relation)
-                fixed = resolve_const_backing(definition, relation)
+                key = definition.resource_type, relation.name
+                fixed = self.compiler._constants.get(key) or resolve_const_backing(
+                    definition, relation
+                )
                 assert fixed is not None and not fixed.filters
+                self.compiler._constants[key] = fixed
                 question = (fixed.target_resource_type, arrow.target, fixed.target_id)
         if question not in self._witnesses:
             ref = self._witnesses[question] = F(f"_rebac_lookup_{len(self._lookups)}")
@@ -1181,8 +1185,9 @@ class _Keys:
         label = "needed"
         sizing = None
         forward = None
+        key = definition.resource_type, relation.name
         if isinstance(relation.backing, FieldBinding):
-            fields = resolve_field_backing(definition, relation)
+            fields = self.compiler._fields.get(key) or resolve_field_backing(definition, relation)
             if fields[0].generic is not None:
                 return _or(*(self._generic(field, at, target) for field in fields))
             (field,) = fields
@@ -1275,8 +1280,9 @@ class _Keys:
                     condition = _and(Q(**filters), condition)
         else:
             assert isinstance(relation.backing, ConstBinding)
-            fixed = resolve_const_backing(definition, relation)
+            fixed = self.compiler._constants.get(key) or resolve_const_backing(definition, relation)
             assert fixed is not None
+            self.compiler._constants[key] = fixed
             model, filters = fixed.source_model, fixed.filters
             if target is None:
                 condition = self.compiler._const_relation(
