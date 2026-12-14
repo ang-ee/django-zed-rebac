@@ -225,6 +225,11 @@ def test_generic_type_lookup_on_the_statements_alias():
             types.clear_cache()
         stored = types.get_for_model(Folder)
         assert stored.pk != default.pk
+        # The default alias's folder id must name another type on this alias,
+        # whatever earlier tests left in its content type table.
+        types.get_or_create(
+            pk=default.pk, defaults={"app_label": "spec_app", "model": f"unrelated_{default.pk}"}
+        )
         with system_context(reason="separately numbered content types"):
             Folder.objects.create(pk=1)
             Doc.objects.create(pk=1, content_type_id=stored.pk, object_id=1)
