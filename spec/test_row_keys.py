@@ -1366,21 +1366,33 @@ def test_pinned_reach_answer_without_an_inherited_selection(settings):
         assert counts.no_scope == {(*READ, "root", "empty"): 1}
 
 
-def wide(n):
+def wide(n, form="grouped"):
     # Each alias retains its own lookup. Direct peers of the same shape
     # would now share a single subselect regardless of the width.
     relations = [f"reader_{i}" for i in range(n)]
-    # Intersect two unions so neither SQLite's compound SELECT limit on
-    # the control nor its expression depth on a flat OR decides this test.
+    # Keep the grouped structural boundary independent of SQLite's two
+    # expression limits. Aliases of unions flatten again in the keys form.
     aliases = [f"use_{name}" for name in relations]
+    first, second = aliases[::2], aliases[1::2]
+    if form == "mixed":
+        first, second = aliases[:-2], aliases[-2:]
+    join = " & " if form == "and" else " + "
+    read = "(first + second)" if form == "aliases" else "(first & second)"
+    first_group = join.join(first)
+    # Keep repr(schema) within Python's recursion limit. Parentheses within
+    # one union introduce no alias. Both builders flatten all its operands.
+    if form == "or":
+        read = f"(({first_group}) + ({join.join(second)}))"
+    if form == "mixed":
+        first_group = f"(({join.join(first[::2])}) + ({join.join(first[1::2])}))"
     return policy(
         "\n".join(
             [
                 *(f"relation {name}: auth/user" for name in relations),
                 *(f"permission use_{name} = {name}" for name in relations),
-                "permission first = " + " + ".join(aliases[::2]),
-                "permission second = " + " + ".join(aliases[1::2]),
-                "permission read = (first & second)",
+                "permission first = " + first_group,
+                "permission second = " + join.join(second),
+                "permission read = " + read,
             ]
         )
     )
@@ -1428,6 +1440,18 @@ def test_correlated_limits_are_independent():
 def test_mysql_keys_limits():
     limits = rowscope._KEY_LIMITS["mysql"]
     assert (limits.selects, limits.depth) == (24, 8)
+
+
+@pytest.mark.contract("KEYS.fallback", "KEYS.size-record")
+def test_unmeasured_keys_limits(monkeypatch):
+    from sys import maxsize
+
+    from django.db import connections
+
+    monkeypatch.setattr(connections["default"], "vendor", "unmeasured")
+    limits = rowscope._Keys.limits("default")
+    assert (limits.selects, limits.depth) == (24, 8)
+    assert limits.height == limits.compound_terms == maxsize
 
 
 @pytest.mark.contract("KEYS.fallback", "KEYS.structure")

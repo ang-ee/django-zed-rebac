@@ -24,6 +24,10 @@ from django.apps import apps
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
 from django.db.models import QuerySet
+from django.db.models.expressions import Col, ExpressionList
+from django.db.models.fields.json import HasKeyLookup, KeyTransform
+from django.db.models.functions.text import ConcatPair
+from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.sql.compiler import (
     SQLCompiler,
     SQLDeleteCompiler,
@@ -32,15 +36,18 @@ from django.db.models.sql.compiler import (
 )
 from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 from django_cte import CTE, with_cte
 
 # All django-cte private integration lives in this module. See the named
 # adapter debt and its pinned compatibility tests in ARCHITECTURE.md.
 from django_cte.jitmixin import JITMixin, jit_mixin, jit_mixin_type
 from django_cte.join import QJoin
+from django_cte.meta import CTEColumn, CTEColumnRef
 from django_cte.query import CTECompiler, _ignore_with_col_aliases
 
 from .. import clock as application_clock
+from ..codec import _Conversion
 from ..errors import SchemaError
 
 type SQL = tuple[str, tuple[Any, ...]]
@@ -369,6 +376,12 @@ def _place_once(item: Definition, count: int) -> bool:
     return bool(item.template and not item.independent and item.materialized is None and count == 1)
 
 
+# An expression's parsed height, the deepest resolution below it and the
+# widest single compound. A SELECT supplies its complete resolution cost
+# in the second slot, ready for the IN or EXISTS containing it.
+type _Height = tuple[int, int, int]
+
+
 class _Expansion(NamedTuple):
     cursors: int
     length: int
@@ -376,6 +389,114 @@ class _Expansion(NamedTuple):
     nesting: int
     named: int
     selects: int = 0
+
+    @staticmethod
+    def expression_height(
+        node: Any, connection: Any, definitions: Mapping[str, _Height]
+    ) -> _Height:
+        """SQLite exprSetHeight and sqlite3ResolveExprNames on Django's tree.
+
+        The parser includes a SELECT's tallest expression in its parent.
+        The resolver then *adds* the enclosing expression's entire height
+        while visiting that SELECT. A FROM item, named or written in place,
+        is resolved before the local WHERE, at the incoming height.
+        """
+
+        def height(expr: Any) -> _Height:
+            if isinstance(expr, tuple):
+                # A child already measured by the keys description.
+                return cast(_Height, expr)
+            if isinstance(expr, QuerySet):
+                expr = expr.query
+            if isinstance(expr, Query):
+                width = len(expr.combined_queries)
+                peak = 0
+                for cte in getattr(expr, "_with_ctes", ()):
+                    # Local recursive helpers keep their own binding. The
+                    # recursive reference is a table, not another expansion.
+                    _, below, terms = height(cte.query)
+                    peak, width = max(peak, below), max(width, terms)
+                if expr.combined_queries:
+                    tallest = 0
+                    for branch in expr.combined_queries:
+                        h, below, terms = height(branch)
+                        tallest, peak, width = max(tallest, h), max(peak, below), max(width, terms)
+                    return tallest, peak, width
+                parsed, nested, terms = height(expr.where)
+                width = max(width, terms)
+                resolved = parsed
+                for alias, table in expr.alias_map.items():
+                    if not expr.alias_refcount[alias]:
+                        continue
+                    if table.table_name in definitions:
+                        _, below, terms = definitions[table.table_name]
+                        peak, width = max(peak, below), max(width, terms)
+                    if table.join_type:
+                        # SQLite moves each ON to the end of WHERE before
+                        # name resolution, after parsing the enclosing IN.
+                        on, below, terms = height(getattr(table, "on_clause", (3, 0, 0)))
+                        resolved = max(resolved, on) + bool(resolved)
+                        nested, width = max(nested, below), max(width, terms)
+                peak = max(peak, resolved + nested)
+                # A qualified column and LIMIT with a literal both have
+                # height two. Each projection resolves independently.
+                tallest = max(2, parsed)
+                for field in (*expr.select, *expr.annotation_select.values()):
+                    h, below, terms = height(field)
+                    tallest, peak, width = max(tallest, h), max(peak, h + below), max(width, terms)
+                return tallest, max(tallest, peak), width
+            if isinstance(expr, (WhereNode, models.Q)):
+                # WhereNode joins children in order. Both connectors parse
+                # left-associatively, even with no inner parentheses.
+                h = nested = width = 0
+                for child in expr.children:
+                    operand, below, terms = height(child)
+                    h = max(h, operand) + bool(h)
+                    nested, width = max(nested, below), max(width, terms)
+                return h + expr.negated, nested, width
+            if isinstance(expr, _Conversion):
+                return height(expr._expression(expr.get_source_expressions()[0], connection))
+            if isinstance(expr, (Col, models.F, CTEColumn, CTEColumnRef)):
+                return 2, 0, 0  # table.column is a DOT over two leaves.
+            if not hasattr(expr, "get_source_expressions"):
+                return 1, 0, 0
+            h = nested = width = 0
+            for part in expr.get_source_expressions():
+                operand, below, terms = height(part)
+                if (
+                    isinstance(part, Query)
+                    and isinstance(expr, Lookup)
+                    and not isinstance(expr, In)
+                ):
+                    operand += 1  # Scalar subquery in a comparison.
+                h, nested, width = max(h, operand), max(nested, below), max(width, terms)
+            # WHEN and expression lists contribute operands, not operators.
+            extra = int(
+                not isinstance(expr, (models.When, models.ExpressionWrapper, ExpressionList))
+            )
+            if (
+                isinstance(expr, Exact)
+                and expr.rhs is True
+                and isinstance(expr.lhs, (models.Exists, Lookup, WhereNode))
+            ):
+                extra = 0
+            elif isinstance(expr, KeyTransform):
+                # CASE over JSON_TYPE ... IN, JSON_TYPE and JSON_EXTRACT.
+                extra = 3
+            elif isinstance(expr, ConcatPair):
+                # Django coalesces both operands of SQLite concatenation.
+                extra = 2
+            elif (
+                isinstance(expr, In)
+                and isinstance(expr.lhs, Col)
+                and isinstance(expr.lhs.output_field, models.JSONField)
+            ):
+                extra = 4
+            elif isinstance(expr, HasKeyLookup):
+                extra = 2 + (len(expr.rhs) - 1 if isinstance(expr.rhs, (list, tuple)) else 0)
+            return h + extra, nested, width
+
+        return height(node)
 
 
 def _frame(match: re.Match[str]) -> tuple[str, str]:

@@ -182,7 +182,7 @@ class _ScopeCounts:
 
             size = ctes.figures((fragment, ()), (), connections[self._using])
             size["description"] = (
-                rowscope._Size().description() if outcome.startswith("lowered") else None
+                rowscope._Size(height=3).description() if outcome.startswith("lowered") else None
             )
         self._pending.append((fragment, (observation, arms, obstacles, size)))
         self._rendered[observation] += 1
@@ -480,7 +480,7 @@ def _size_batch(
     control: list[Counter[Any] | None] = []
 
     def unlimited(using: str) -> rowscope._Size:
-        return rowscope._Size(maxsize, maxsize, maxsize, maxsize, maxsize, maxsize, maxsize)
+        return rowscope._Size(*(maxsize for _ in rowscope._Size._fields))
 
     sides = ("control", "current", "candidate") if lift_limits else ("control", "current")
     for side in sides:

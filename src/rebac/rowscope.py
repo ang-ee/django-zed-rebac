@@ -62,6 +62,7 @@ on any row, so they are built once and kept (``_built``).
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -661,6 +662,8 @@ class _Size(NamedTuple):
     placed: int = 0
     cursors: int = 0
     nesting: int = 0
+    height: int = 0
+    compound_terms: int = 0
 
     def description(
         self, *, distinct: int = 0, delegated_definitions: int = 0, delegated_references: int = 0
@@ -688,11 +691,12 @@ class _Size(NamedTuple):
 
 
 # Structural limits for both layouts. _Keys.limits applies the connection's
-# parameter ceiling and the assembler's placement rules to this row.
+# ceilings and the assembler's placement rules to this row.
+_UNMEASURED = _Size(selects=24, depth=8, binds=_BINDS)
 _KEY_LIMITS = {
     "postgresql": _Size(selects=512, depth=16, binds=_BINDS),
     "sqlite": _Size(selects=512, depth=16, binds=_BINDS),
-    "mysql": _Size(selects=24, depth=8, binds=_BINDS),
+    "mysql": _UNMEASURED,
 }
 
 
@@ -764,7 +768,9 @@ def _preflight(
 
     def oversized(plan: _Keys) -> bool:
         extra = 0 if is_true(plan.root) else 1 + (slots or 0) + int(candidate_probe)
-        return plan.too_large(model, binds + extra, limits, complete=refused is not None)
+        return plan.too_large(
+            model, binds + extra, limits, slots=slots, complete=refused is not None
+        )
 
     def size_refusal(plan: _Keys) -> tuple[str, None]:
         if refused is not None:
@@ -867,14 +873,14 @@ class _Targets:
         self.cuts = {(point.key[0], point.relation, point.target) for point in points}
         self.compiler: Compiler | None = None
         self.targets: dict[Key, _Target] = {}
-        self.projections: dict[Key, tuple[str, int] | Q] = {}
+        self.projections: dict[Key, tuple[str, int, Query] | Q] = {}
 
     def describe(self, key: Key, field: ResolvedFieldBacking, visits: dict[Key, int]) -> _Target:
         if key not in self.targets:
             if self.compiler is None:
                 self.compiler = self.reference()
             target = _Target(field, visits)
-            projection: tuple[str, int] | Q = _FALSE
+            projection: tuple[str, int, Query] | Q = _FALSE
             with ctes.isolated():
                 answer = target.ids(self.compiler, key)
                 if isinstance(answer, models.QuerySet):
@@ -883,7 +889,7 @@ class _Targets:
                     except EmptyResultSet:
                         pass
                     else:
-                        projection = sql, len(params)
+                        projection = sql, len(params), answer.query
                 elif isinstance(answer, Q):
                     assert answer is _BOUND
                     projection = answer
@@ -1573,8 +1579,15 @@ class _Keys:
     @staticmethod
     def limits(using: str) -> _Size:
         connection = connections[using]
-        structural = _KEY_LIMITS[connection.vendor]
+        structural = _KEY_LIMITS.get(connection.vendor, _UNMEASURED)
         limit = min(structural.binds, connection.features.max_query_params or structural.binds)
+        height = compound_terms = maxsize
+        if connection.vendor == "sqlite":
+            connection.ensure_connection()
+            raw = connection.connection
+            height = raw.getlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH)
+            # SQLite's compound checker only enforces a positive limit.
+            compound_terms = raw.getlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT) or maxsize
         copies = ctes.counts_cte_copies(connection)
         return structural._replace(
             binds=limit,
@@ -1582,6 +1595,8 @@ class _Keys:
             placed=limit if copies else maxsize,
             cursors=ctes._CURSOR_CEILING if copies else maxsize,
             nesting=maxsize,
+            height=height,
+            compound_terms=compound_terms,
         )
 
     def description(self) -> dict[str, Any]:
@@ -1592,8 +1607,188 @@ class _Keys:
             delegated_references=sum(self._uses[ref] for ref in self._delegated),
         )
 
+    def _expression_height(
+        self, model: type[models.Model], *, slots: int | None, fence: int
+    ) -> tuple[int, int]:
+        """Bound the fenced membership, before registering any of its lookups."""
+        connection = connections[self.compiler.using]
+        definitions: dict[str, ctes._Height] = {}
+        operands: dict[F, WhereNode] = {}
+
+        def height(expr: Any) -> ctes._Height:
+            return ctes._Expansion.expression_height(expr, connection, definitions)
+
+        def condition(q: Q, source: type[models.Model] | None = None) -> WhereNode:
+            # Substitute measured operands, letting WhereNode.add squash
+            # equal connectors exactly as Query._add_q does at resolution.
+            result = WhereNode(connector=q.connector, negated=q.negated)
+            for part in q.children:
+                if isinstance(part, F):
+                    child: Any = operands[part]
+                elif isinstance(part, Q):
+                    child = condition(part, source)
+                elif isinstance(part, tuple):
+                    name, value = part
+                    if isinstance(value, models.QuerySet):
+                        h, peak, terms = height(value.query)
+                        child = (h + 1, peak, terms)
+                    elif source is not None and "__" in name:
+                        # Resolve transforms (notably JSON paths) on the
+                        # declaring model. Stored tuple fields are scalar.
+                        child = Query(source).build_filter(part)[0]
+                    else:
+                        child = (3, 0, 0)  # qualified column and comparison
+                else:
+                    child = part
+                result.add(child, q.connector)
+            return result
+
+        def membership(
+            where: WhereNode,
+            *,
+            projection: int = 2,
+            joins: int = 0,
+            named: bool = False,
+            lhs: int = 2,
+            guarded: bool = False,
+        ) -> ctes._Height:
+            # A named set is reached through FROM in both placements. Its
+            # body still resolves, but only the reference enters the IN.
+            parsed, below, terms = height(where)
+            resolved = max(parsed, 3) + joins if joins else parsed
+            peak = max(projection, resolved + below)
+            selected = 2 if named else max(projection, parsed)
+            # _inline_match wraps the membership in CASE and IS NOT NULL.
+            return max(lhs, selected) + 1 + 2 * guarded, peak, terms
+
+        # The disposable compiler retains the Django trees in definition
+        # order. Only costs reached from a surviving projection contribute.
+        if self._sizing is not None and self._sizing.compiler is not None:
+            for cte in self._sizing.compiler._id_set_names.values():
+                definitions[cte.name] = height(cte.query)
+            # As in emit(), delegated operands are ready before their
+            # consumers, including a path moved ahead of its original arm.
+            for ref, (key, _) in self._delegated.items():
+                if ref in self._uses:
+                    projection = self._sizing.projections[key]
+                    assert not isinstance(projection, Q)
+                    h, peak, terms = height(projection[2])
+                    operands[ref] = WhereNode([(h + 1, peak, terms)])
+        targets: dict[tuple[Key, ...], ctes._Height] = {}
+        shared = set(self._shared.values())
+        for ref in reversed(self._uses) if self._mixed else self._lookups:
+            if ref not in self._uses or ref in operands:
+                continue
+            shape = self._lookups[ref]
+            owner = self._shared.get(ref, ref)
+            named = self._uses[ref] > 1 or ref in self._shared or ref in shared
+            if ref in self._named_witnesses:
+                _, peak, terms = height(self._named_witnesses[ref].query)
+                # EXISTS, or a scalar SELECT tested for presence.
+                operands[ref] = WhereNode([(3 + bool(self._columns), peak, terms)])
+            elif isinstance(shape, _StoredShape):
+                assert shape.last is not None
+                query = shape.rows.query
+                where = WhereNode(list(query.where.children))
+                where.add(condition(shape.last), Q.AND)
+                joins = sum(bool(table.join_type) for table in query.alias_map.values())
+                native = shape.at.key is not None
+                column = 2
+                if native:
+                    target = model_for_resource_type(shape.at.resource_type) or model
+                    column = height(identity_codec(target).to_column("resource_id"))[0]
+                    if owner in self._wire_sets:
+                        # The wire body is named. A single native consumer
+                        # still projects its conversion inline above it.
+                        named = self._uses[ref] > 1
+                # A wire lookup rejects NULL on each side of IN. A shared
+                # native projection instead uses positive membership alone.
+                wire = not native and (not named or owner in self._wire_sets)
+                if wire:
+                    where.add((3, 0, 0), Q.AND)
+                lookup = membership(
+                    where,
+                    projection=column,
+                    joins=joins,
+                    named=named and not wire,
+                    guarded=native and not named,
+                )
+                operands[ref] = WhereNode([(3, 0, 0), lookup] if wire else [lookup])
+            else:
+                source = (
+                    self._sources[ref][1]
+                    if ref in self._sources
+                    else self._local_rows.get(ref, model)
+                )
+                convert = ref in self._sources and self._sources[ref][0].key is None
+                lhs = height(identity_codec(source).to_column("subject_id"))[0] if convert else 2
+                if ref in self._paths:
+                    field, asked, target_rows = self._paths[ref]
+                    if not asked:
+                        h, peak, terms = height(target_rows.query)
+                        operands[ref] = WhereNode([(max(lhs, h) + 1 + 2 * convert, peak, terms)])
+                        continue
+                    if ref in self._direct:
+                        where = condition(shape, field.target_model)
+                    else:
+                        # The second path reads the first target. Its own
+                        # discarded child markers need never have survived.
+                        if asked not in targets:
+                            targets[asked] = membership(
+                                condition(shape, field.target_model),
+                                named=self._target_uses[asked] > 1,
+                            )
+                        where = WhereNode([targets[asked]])
+                    if field.generic is not None:
+                        local = condition(self._generic_guards[ref], source)
+                        local.add(where, Q.AND)
+                        where = local
+                    elif _joined_path(field):
+                        local = condition(Q(**field.filters), source)
+                        local.add(where, Q.AND)
+                        where = local
+                    else:
+                        operands[ref] = where
+                        continue
+                else:
+                    where = condition(shape, source)
+                if ref in self._sources or (ref in self._local_rows and named):
+                    where = WhereNode(
+                        [
+                            membership(
+                                where,
+                                joins=self._joins.get(ref, 0),
+                                named=named,
+                                lhs=lhs,
+                                guarded=convert,
+                            )
+                        ]
+                    )
+                operands[ref] = where
+
+        # pk AND revision, then one comparison per deadline. The fence
+        # projects a literal with LIMIT 1 (height two) when selected by name.
+        gate = 4 + len(self.compiler.fence)
+        selected = gate if fence == 1 else 2
+        if is_true(self.root):
+            return selected + 2 + gate, 0
+        root = WhereNode()
+        if slots is not None:
+            root.add((3, 0, 0), Q.AND)
+        root.add((selected + 1, gate, 0), Q.AND)
+        root.add(condition(self.root, model), Q.AND)
+        h, peak, terms = membership(root)
+        # Django tests the scope against True, or wraps it in candidate CASE.
+        return h + 1 + peak, terms
+
     def too_large(
-        self, model: type[models.Model], binds: int, limits: _Size, *, complete: bool = False
+        self,
+        model: type[models.Model],
+        binds: int,
+        limits: _Size,
+        *,
+        slots: int | None,
+        complete: bool = False,
     ) -> bool:
         """Count each expanded occurrence, including a fixed target's live queries."""
         if is_false(self.root):
@@ -1602,7 +1797,8 @@ class _Keys:
         # On copy-counting vendors the fence reads the table directly.
         fence = 1 + int(not ctes.counts_cte_copies(connection))
         if is_true(self.root):
-            self.size = _Size(0, 0, binds, binds, binds, fence, 1)
+            height, terms = self._expression_height(model, slots=slots, fence=fence)
+            self.size = _Size(0, 0, binds, binds, binds, fence, 1, height, terms)
             return self.size.exceeds(limits)
         # A grouped lookup can hide a member needed separately under &
         # or -. Split only when that member survived union simplification.
@@ -1716,7 +1912,7 @@ class _Keys:
                     assert self._sizing is not None
                     projection = self._sizing.projections[key]
                     assert not isinstance(projection, Q)
-                    references.append((*projection, level + 1))
+                    references.append((projection[0], projection[1], level + 1))
                     selects += 1
                     level += 1
                 elif node in self._named_witnesses:
@@ -1827,19 +2023,30 @@ class _Keys:
         cursors = 1 + fence + selects + joins + wrappers - len(references)
         nesting = 1 + max(1, deepest)
         named = placed = binds
+        height, terms = self._expression_height(model, slots=slots, fence=fence)
         if references:
             assert self._sizing is not None and self._sizing.compiler is not None
             measured = ctes.measure(self._sizing.compiler._id_sets, references, connection)
             if measured is None:
                 self.size = _Size(
-                    selects, deepest, binds, named, placed, cursors, nesting + wrappers
+                    selects,
+                    deepest,
+                    binds,
+                    named,
+                    placed,
+                    cursors,
+                    nesting + wrappers,
+                    height,
+                    terms,
                 )
                 return True
             named += measured.named
             placed += measured.binds
             cursors += measured.cursors
             nesting = max(nesting, measured.nesting)
-        self.size = _Size(selects, deepest, binds, named, placed, cursors, nesting + wrappers)
+        self.size = _Size(
+            selects, deepest, binds, named, placed, cursors, nesting + wrappers, height, terms
+        )
         return self.size.exceeds(limits)
 
     def emit(self) -> Q:

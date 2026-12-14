@@ -144,11 +144,13 @@ We will review them when we measure the anchored form.
 |---|---|---|
 | Structural sub-selects on PostgreSQL and SQLite, including repeated inline copies | 512 | With profiles and present types inside an evaluator scope, the largest lowered form was a file read with 342 structural sub-selects. Unpruned forms above 512 were structurally larger than their compiled fallback. |
 | Structural levels below the scoped row on PostgreSQL and SQLite | 16 | The composed policy reached 8 levels. In the adversarial arrow chains, SQLite first refused a lowered chain at 21 levels. |
-| Structural sub-selects and levels on MySQL | 24 sub-selects, 8 levels | MySQL was not measured. It keeps the earlier limits. |
+| Structural sub-selects and levels on unmeasured vendors | 24 sub-selects, 8 levels | Includes MySQL and any vendor without a measured row. |
 | Binds in the description and with definitions named | 32,766 | Use the connection's `features.max_query_params` if lower. Include padded slots and each copy of a JSON path. Charge each named definition once. |
 | Binds written in place on backends counting CTE copies | Same bind limit | Include every occurrence through the complete definition graph. |
 | Cursors written in place on those backends | 8,000 | The assembler's existing ceiling on FROM and JOIN items. |
-| Nesting after placement | Record only | A proxy for expression depth. Actual backend preparation is measured separately. |
+| Nesting after placement | Record only | Counts nested SELECTs independently of expression height. |
+| Expression height | SQLite connection's `SQLITE_LIMIT_EXPR_DEPTH` | Bound the peak during parsing and resolution, including left-associated connectors, nested predicates and the definitions behind references. Record only on other vendors. |
+| Terms in one compound SELECT | SQLite connection's `SQLITE_LIMIT_COMPOUND_SELECT` | A delegated union can exceed this limit behind a single reference. Record only on other vendors. |
 
 The enclosing query still faces the database's limits. The compiler also
 limits SQLite expansion to 8,000 cursors and 2,000,000 characters. See

@@ -2941,8 +2941,8 @@ existing assembly. The statement stays as it is written, for the database to
 refuse, past 8,000 cursors or 2,000,000
 characters in place: each copy of a set repeats its cursors and its text, and
 SQLite takes seconds and half a gigabyte to prepare 12,000 cursors written this
-way. A recursive helper keeps its name in either form. Compiling opens no
-connection, so a connection that lowers the limit is not followed. See
+way. A recursive helper keeps its name in either form. The assembler uses
+the same cursor budget even if the connection lowers the limit. See
 [Known limits](#known-limits).
 
 **Named debt: django-cte statement adapter.** `rebac.compile.ctes` is the only
@@ -3693,8 +3693,9 @@ selects one live union arm under the equality guards above.
   The render also checks the database, actor,
   context, pinned choices and expanded size before template lookup. In both
   relationship layouts, `"keys"` permits up to 512 structural sub-selects
-  and 16 levels below the scoped row on PostgreSQL and SQLite. MySQL keeps
-  24 sub-selects and 8 levels. Count each inline copy. The bind limit is
+  and 16 levels below the scoped row on PostgreSQL and SQLite. Unmeasured
+  vendors, including MySQL, keep 24 sub-selects and 8 levels. Count each
+  inline copy. The bind limit is
   32,766 or the connection's lower limit, including padded candidate slots.
   A delegated reference costs one lookup and one level. A separate
   physical bound includes its complete definitions. Use one disposable
@@ -3704,6 +3705,19 @@ selects one live union arm under the equality guards above.
   count copies, every in-place occurrence through the definition graph,
   including a second binding. Apply the assembler's 8,000 cursor ceiling
   there. Record nesting after placement without imposing a limit on it.
+  Record the scope's SQLite expression height and the largest number of
+  terms in any one compound SELECT on every vendor. On SQLite check both
+  against the current Django connection's `SQLITE_LIMIT_EXPR_DEPTH` and
+  `SQLITE_LIMIT_COMPOUND_SELECT`, including on template reuse.
+  A leaf has height one. Each operator adds one to its tallest operand.
+  Fold AND and OR from the left in Django's order. IN and EXISTS include
+  the highest expression of their SELECT. During name resolution SQLite
+  adds the height of each enclosing expression again. Bound the largest
+  such sum, including the fence and scope membership. A definition reached
+  through FROM is resolved at that level in either placement. Compound
+  branches contribute their maximum height and are counted together only
+  within their own compound. The caller's filters and any further enclosing
+  queries still face the database's limits independently.
   Reject an unbounded expansion or an excess as `size` before
   registration. The existing statement cache
   remembers the refusal under the lowered inputs and limits, including
@@ -6447,6 +6461,7 @@ times, planning memory where available and node types come from a separate
 execution of the same queryset through Django's explain API.
 
 The scope record counts expanded selects, distinct lookups, levels, binds,
+expression height (`height`), maximum compound SELECT width (`compound_terms`),
 delegated definitions and references on the description, including on a
 size refusal. `refused_by` names the first quantity over its limit.
 A compiled statement without a lowered description has no structural counts.

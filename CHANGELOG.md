@@ -37,8 +37,11 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   Unsupported reads keep the compiled statement and report the reason.
   Refused scopes skip speculative reach and exact-kind queries.
   On both relationship layouts, `"keys"` now allows 512 structural
-  sub-selects and 16 levels on PostgreSQL and SQLite. MySQL keeps
-  24 sub-selects and 8 levels. Bind and cursor limits are unchanged.
+  sub-selects and 16 levels on PostgreSQL and SQLite. Unmeasured vendors,
+  including MySQL, keep 24 sub-selects and 8 levels. On SQLite a scope
+  exceeding the connection's expression depth or compound SELECT limit
+  keeps the compiled statement and reports `size`. The size record includes
+  both counts on all vendors. Bind and cursor limits are unchanged.
   The default and existing correlated modes are unchanged.
 - `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused
   renders and paths that bypass scope rendering. It reports statement builds,
