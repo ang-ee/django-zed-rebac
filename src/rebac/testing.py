@@ -177,30 +177,51 @@ class _ScopeCounts:
         return execute(sql, params, many, context)
 
     def json_lines(self) -> str:
-        """Dispatched scopes, then fact counts, without SQL, binds or actor ids."""
-        return "".join(
-            json.dumps(
-                {
-                    "unit": self._unit,
-                    "statement": digest,
-                    "resource_type": resource_type,
-                    "action": action,
-                    "origin": origin,
-                    "outcome": outcome,
-                    "arms": [{"kind": kind, "label": label} for kind, label in arms],
-                },
-                sort_keys=True,
-                ensure_ascii=False,
+        """Dispatched scopes, empty roots and facts, without SQL, binds or actor ids."""
+        return (
+            "".join(
+                json.dumps(
+                    {
+                        "unit": self._unit,
+                        "statement": digest,
+                        "resource_type": resource_type,
+                        "action": action,
+                        "origin": origin,
+                        "outcome": outcome,
+                        "arms": [{"kind": kind, "label": label} for kind, label in arms],
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                + "\n"
+                for digest, (resource_type, action, origin, outcome), arms in self._events
             )
-            + "\n"
-            for digest, (resource_type, action, origin, outcome), arms in self._events
-        ) + "".join(
-            json.dumps(
-                {"unit": self._unit, "fact": kind, "digest": digest, "count": count},
-                sort_keys=True,
+            + "".join(
+                json.dumps(
+                    {
+                        "unit": self._unit,
+                        "resource_type": resource_type,
+                        "action": action,
+                        "origin": origin,
+                        "outcome": outcome,
+                        "count": count,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+                for (resource_type, action, origin, outcome), count in sorted(
+                    self._no_scope.items()
+                )
+                if outcome == "empty"
             )
-            + "\n"
-            for (kind, digest), count in sorted(self._facts.items())
+            + "".join(
+                json.dumps(
+                    {"unit": self._unit, "fact": kind, "digest": digest, "count": count},
+                    sort_keys=True,
+                )
+                + "\n"
+                for (kind, digest), count in sorted(self._facts.items())
+            )
         )
 
 

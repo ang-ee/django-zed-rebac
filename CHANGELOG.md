@@ -21,6 +21,9 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   stored kinds once per evaluator profile. A first grant committed elsewhere
   after a negative probe can be missed until refresh or scope exit.
   Readers with the same relevant profile and choices share a lowered template.
+  Positive unions reuse conditions reached through aliases. Shared lookups
+  have one definition. A root proved empty, including by the fallback,
+  lets Django return the terminal's empty value without a data query.
   Unsupported reads keep the compiled statement and report the reason.
   The default and existing correlated modes are unchanged.
 - `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused

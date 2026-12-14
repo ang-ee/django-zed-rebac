@@ -6065,7 +6065,7 @@ surfaces = ["queryset", "held", "check", "command"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P2"
-notes = "Lowered templates project the reference profile onto the permission's reach and key the exact pairs separately. spec/test_row_keys_choices.py covers sharing, separation and repeated pair reads. Empty roots and anchors remain proposed."
+notes = "spec/test_row_keys_choices.py covers projected template keys, repeated pair reads, empty roots and shared conditions. At one row, collapse repeats reached through positive unions and aliases. Preserve intersection and subtraction boundaries. At distinct uses, name the shared lookup once, including a path's source select. Reuse a size refusal only at unchanged limits when the full compiled key determines the decision without exact pairs. Anchors remain proposed."
 
 [KEYS.origin]
 statement = "Only root, candidates and embedded scopes may be lowered. Public scoped(), scoped_for_aggregate() and LocalBackend.queryset_filter() assert embedded. Public held(), held_many() and the first row-scope attempt of a read check use candidates. Internal callers must pass their origin explicitly. Missing origins, projections, joined-row and field gates and every write admission, including cascaded deletes outside in_model_write, stay compiled as other even through bounded helpers. Candidate omissions cannot decide these gates. A stored origin can only be downgraded. The subquery flag only downgrades a root to embedded."
@@ -6127,7 +6127,7 @@ surfaces = ["queryset", "held"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
 priority = "P2"
-notes = "Proposed in 0030, not yet covered."
+notes = "In keys mode an effective root proved false, including by the fallback, raises EmptyResultSet. Count it as empty in no_scope. Django supplies each terminal's empty result and still executes aggregates with no known empty value. Candidates, embedded scopes and writes retain local false. Covered in spec/test_row_keys_choices.py."
 
 [KEYS.exact-kinds]
 statement = "Past the profile bound, a negative exact-kind probe can omit a first grant of that kind committed by another transaction after the probe. Only roots and candidates may use the refinement. Until refresh or scope exit they can lose qualifying rows but cannot gain any before ordering and slicing. Profile refresh and library relationship writes invalidate the result. Probe anew at each compile during uncommitted relationship writes and on calls requiring explicit consistency or a Zookie."

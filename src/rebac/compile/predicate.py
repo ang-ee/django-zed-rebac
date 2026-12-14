@@ -2822,10 +2822,17 @@ class Compiler:
             return Q(Exists(selected.filter(last) if last is not None else selected))
         return _StoredShape(at, selected, last)
 
-    def _named_membership(self, shape: _StoredShape | Q) -> Q:
+    def _named_membership(self, shape: _StoredShape | Q, *, inline_guard: bool = False) -> Q:
         if isinstance(shape, Q):
             return shape
         ids, converted = self._tuple_identity_rows(shape.at, shape.rows, shape.last)
+        if inline_guard and converted:
+            # A repeated keys lookup can use the same two-valued CASE as
+            # a single use. Django repeats the projection name twice per
+            # reference, so give the named conversion a short column.
+            if ids.query.selected and "_rebac_native_id" in ids.query.selected:
+                ids = ids.values(_key=F("_rebac_native_id"))
+            return self._inline_match(shape.at, self._ids(ids, materialized=shape.at.candidates))
         return self._in(
             shape.at.ref, ids, materialized=shape.at.candidates and converted, converted=converted
         )

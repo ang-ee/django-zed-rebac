@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -12,7 +13,7 @@ import pytest
 from django.apps import apps
 from django.db import connection, transaction
 from django.db.migrations.state import ProjectState
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef, Q, Sum
 
 from rebac import (
     Consistency,
@@ -253,8 +254,7 @@ def test_choice_forms_are_counted_as_emitted(choices, action, actor, settings, m
     registry = settings.SPEC_LAYOUT == "registry"
     if action == "shared":
         # Charge both branches, including a full copy of each named lookup.
-        if actor == OTHER or postgres:
-            assert sql.count("rebac_ids_") >= 3
+        assert sql.count("rebac_ids_") >= 3
         single = prepare(actor, "single")
         with capture() as (_, one):
             list(Doc._base_manager.filter(single))
@@ -262,10 +262,10 @@ def test_choice_forms_are_counted_as_emitted(choices, action, actor, settings, m
         if actor == OTHER:
             selects, depth = 4 + 2 * int(postgres), 2
         else:
-            # PostgreSQL references the witness through a named singleton.
-            binds += 2 * int(postgres)
-            selects = 2 * (2 + int(postgres) + int(registry) * (4 if postgres else 1))
-            depth = 2 + int(postgres) + int(registry)
+            # Each reference to the named singleton adds an EXISTS projection.
+            binds += 2
+            selects = 2 * (3 + int(registry) * (4 if postgres else 1))
+            depth = 3 + int(registry)
     else:
         # Registry points select the resource identity. PostgreSQL also
         # projects the three subject comparisons through scalar probes.
@@ -413,15 +413,16 @@ def test_exact_kinds_bounds(settings, monkeypatch, limit, sets, direct, through,
             assert list(rows()) == []
         with capture() as (counts, statements):
             assert list(rows()) == []
-        assert counts.dispatched == {(DOC, "read", "root", "lowered"): 1}
         assert len(counts.facts) == int(expected == "broad")
-        assert len(statements) == 1 + int(expected == "broad")
-        [event] = events(counts)
+        assert len(statements) == int(expected != "exact")
         if expected == "unknown":
+            assert counts.dispatched == {(DOC, "read", "root", "lowered"): 1}
+            [event] = events(counts)
             assert len(event["arms"]) == 2
             assert all(arm["label"] == "kept:unknown" for arm in event["arms"])
         else:
-            assert event["arms"] == []
+            assert not counts.dispatched
+            assert counts.no_scope == {(DOC, "read", "root", "empty"): 1}
 
 
 @EXACT
@@ -546,7 +547,8 @@ def test_evaluated_root_is_embedded_in_difference(past_bound, prepared):
     inner = outer.filter(prepare(USER, "remote")) if prepared else rows(USER, "remote").order_by()
     with capture() as (cold, _):
         assert list(inner) == []
-    assert cold.dispatched == {(DOC, "remote", "root", "lowered"): 1}
+    assert not cold.dispatched
+    assert cold.no_scope == {(DOC, "remote", "root", "empty"): 1}
     assert len(cold.facts) == 2
     grant()
     # Pass the evaluated queryset itself. Even an order_by() clone would
@@ -839,3 +841,353 @@ def test_exact_kinds_before_grouping_and_sizing(settings, monkeypatch):
             assert list(selection.all()) == [1]
         assert not refused.facts and actual == baseline
         assert refused.dispatched == {(DOC, "read", "root", "compiled:size"): 1}
+
+
+EMPTY = pytest.mark.contract("KEYS.false-root", "KEYS.equal-rows")
+EMPTY_WORLD = world(
+    """
+    definition auth/user {}
+    definition spec/role {
+        relation member: auth/user
+    }
+    definition spec/doc {
+        relation viewer: auth/user
+        relation admin: spec/role // rebac:const=admin
+        permission read = nil
+        permission absent = viewer
+        permission denied = (viewer & admin->member)
+        permission fallback = (nil - viewer)
+    }
+    """,
+    [edge("spec/doc:1#viewer@auth/user:1")],
+    [Row(DOC, "1"), Row(DOC, "2")],
+    projected=[edge(f"spec/doc:{i}#admin@spec/role:admin") for i in ("1", "2")],
+)
+
+
+@EMPTY
+@pytest.mark.spicedb
+@pytest.mark.parametrize("action", ["read", "absent", "denied"])
+def test_false_root_sends_nothing(action, settings, oracle_channel):
+    settings.REBAC_ACTOR_PROFILES = action == "absent"
+    settings.REBAC_CONSTANT_ARM_REACH = action == "denied"
+    actor = OTHER if action == "absent" else USER
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(EMPTY_WORLD)
+    assert not any(oracle.check(subject(str(actor)), action, DOC, i) for i in ("1", "2"))
+    terminals = [
+        list,
+        lambda q: list(q.iterator()),
+        lambda q: q.count(),
+        lambda q: q.exists(),
+        lambda q: q.aggregate(n=Count("pk")),
+        lambda q: q.aggregate(n=Sum("pk")),
+    ]
+    with materialize(EMPTY_WORLD), evaluator_scope():
+        # Pay for the profile or reach answer before measuring the data read.
+        expr = prepare(actor, action)
+        if action == "denied":
+            assert expr.answers == {QUESTION: False}
+        for terminal, empty in zip(
+            terminals, [[], [], 0, False, {"n": 0}, {"n": None}], strict=True
+        ):
+            with capture(False) as (_, reference):
+                expected = terminal(rows(actor, action))
+            assert len(reference) == 1
+            for _ in range(2):
+                with capture() as (counts, sent):
+                    assert terminal(rows(actor, action)) == expected == empty
+                assert not sent
+                assert not counts.dispatched and not counts.rendered_not_sent
+                assert counts.no_scope == {(DOC, action, "root", "empty"): 1}
+                assert json.loads(counts.json_lines()) == {
+                    "unit": None,
+                    "resource_type": DOC,
+                    "action": action,
+                    "origin": "root",
+                    "outcome": "empty",
+                    "count": 1,
+                }
+
+
+@EMPTY
+def test_false_scope_elsewhere_stays_local():
+    def run():
+        scope = backend().queryset_filter(model=Doc, subject=USER, action="read", using="default")
+        outer = Doc._base_manager.order_by().values_list("pk", flat=True)
+        inner = rows().order_by()
+        return (
+            list(outer.filter(Q(pk=1) | scope)),
+            sorted(outer.exclude(scope)),
+            sorted(
+                outer.annotate(ok=Exists(inner.filter(pk=OuterRef("pk")))).values_list(
+                    "ok", flat=True
+                )
+            ),
+            outer.aggregate(total=Count("pk", filter=Exists(inner.filter(pk=OuterRef("pk"))))),
+            sorted(outer.union(inner)),
+            sorted(outer.difference(inner)),
+            backend().held(subject=USER, resource_type=DOC, action="read", ids=("1", "2")),
+        )
+
+    with materialize(EMPTY_WORLD), evaluator_scope():
+        with capture(False):
+            control = run()
+        with capture() as (counts, sent):
+            assert (
+                run()
+                == control
+                == ([1], [1, 2], [False, False], {"total": 0}, [1, 2], [1, 2], set())
+            )
+        assert len(sent) == 7 and all("(1 = 0)" in sql for sql, _ in sent)
+        assert not counts.no_scope
+        assert counts.dispatched == {
+            (DOC, "read", "embedded", "lowered"): 6,
+            (DOC, "read", "candidates", "lowered"): 1,
+        }
+
+
+@EMPTY
+def test_aggregate_without_a_known_empty_value():
+    class DatabaseSum(Sum):
+        empty_result_set_value = NotImplemented
+
+    with materialize(EMPTY_WORLD):
+        with capture(False):
+            expected = rows().aggregate(total=DatabaseSum("pk"))
+        with capture() as (_, sent):
+            assert rows().aggregate(total=DatabaseSum("pk")) == expected == {"total": None}
+        assert len(sent) == 1
+
+
+@EMPTY
+@pytest.mark.contract("KEYS.fallback")
+def test_false_fallback_root_sends_nothing():
+    with materialize(EMPTY_WORLD), evaluator_scope():
+        with capture(False) as (_, reference):
+            assert list(rows(action="fallback")) == []
+        assert "(1 = 0)" in reference[-1][0]
+        with capture() as (counts, sent):
+            assert rowscope.explain(Doc, USER, "fallback")["blocked"] == ["exclusion"]
+            for _ in range(2):
+                assert list(rows(action="fallback")) == []
+        assert not sent and not counts.dispatched
+        assert counts.no_scope == {(DOC, "fallback", "root", "empty"): 2}
+        assert json.loads(counts.json_lines())["count"] == 2
+
+
+@EMPTY
+@pytest.mark.parametrize("method", ["update", "delete"])
+def test_false_scope_in_a_write_is_unchanged(method):
+    def run():
+        query = Doc.objects.with_actor(USER).scoped()
+        return query.update(label="unchanged") if method == "update" else query.delete()[0]
+
+    with materialize(EMPTY_WORLD):
+        with capture(False) as (_, reference):
+            assert run() == 0
+        with capture() as (counts, sent):
+            assert run() == 0
+        assert sent == reference and any("(1 = 0)" in sql for sql, _ in sent)
+        assert counts.dispatched == {(DOC, "read", "other", "compiled:origin"): 1}
+
+
+STRUCTURE = pytest.mark.contract("KEYS.structure", "KEYS.equal-rows")
+SHARED = world(
+    """
+    definition auth/user {}
+    definition spec/folder {
+        relation viewer: auth/user
+        relation documents: spec/doc // rebac:field=doc
+        permission visible = documents->viewer
+    }
+    definition spec/doc {
+        relation viewer: auth/user
+        relation editor: auth/user
+        relation manager: auth/user
+        relation folder: spec/folder // rebac:field=folder
+        relation linked: spec/folder
+        relation flag: spec/doc // rebac:const={"target_id":"1","filters":{"label":"doc-1"}}
+        permission active = authenticated
+        permission write = (editor + manager)
+        permission comment = (viewer + write)
+        permission edit = editor
+        permission read = (viewer + comment + write + edit)
+        permission guarded = ((viewer & editor) + (viewer & manager))
+        permission separate = (write & editor)
+        permission flagged = ((viewer - flag->active) + (viewer & manager))
+        permission flags = ((viewer - flag->active) + (manager - flag->active))
+        permission paths = (folder->visible + linked->visible)
+        permission mixed = (folder->viewer + linked->viewer)
+    }
+    """,
+    [
+        edge("spec/doc:1#viewer@auth/user:1"),
+        edge("spec/doc:2#viewer@auth/user:1"),
+        edge("spec/doc:1#editor@auth/user:1"),
+        edge("spec/doc:3#manager@auth/user:1"),
+        edge("spec/doc:3#viewer@auth/user:2"),
+        edge("spec/doc:3#manager@auth/user:2"),
+        edge("spec/doc:2#editor@auth/user:2"),
+        edge("spec/doc:4#linked@spec/folder:1"),
+        edge("spec/doc:1#linked@spec/folder:2"),
+        edge("spec/folder:1#viewer@auth/user:1"),
+        edge("spec/folder:2#viewer@auth/user:2"),
+    ],
+    [
+        Row(FOLDER, "1"),
+        Row(FOLDER, "2"),
+        Row(DOC, "1", folder="1"),
+        Row(DOC, "2"),
+        Row(DOC, "3", folder="2"),
+        Row(DOC, "4"),
+    ],
+    projected=[
+        edge("spec/doc:1#flag@spec/doc:1"),
+        edge("spec/doc:1#folder@spec/folder:1"),
+        edge("spec/doc:3#folder@spec/folder:2"),
+        edge("spec/folder:1#documents@spec/doc:1"),
+        edge("spec/folder:2#documents@spec/doc:3"),
+    ],
+)
+
+
+@STRUCTURE
+@pytest.mark.spicedb
+@pytest.mark.parametrize(
+    "action", ["read", "guarded", "separate", "flagged", "flags", "paths", "mixed"]
+)
+def test_shared_conditions_cold_and_warm(action, settings, oracle_channel):
+    settings.REBAC_ACTOR_PROFILES = False
+    oracle = SpiceDB(oracle_channel)
+    # Both readers are plain users. Project the built-in on the fixed row.
+    oracle.materialize(
+        world(
+            SHARED.zed.removeprefix("use typechecking\n").replace(
+                "permission active = authenticated", "relation active: auth/user:*"
+            ),
+            SHARED.facts,
+            projected=[*SHARED.projected_facts, edge("spec/doc:1#active@auth/user:*")],
+        )
+    )
+    with materialize(SHARED), evaluator_scope():
+        for actor in (USER, OTHER, USER, OTHER):
+            held = {i for i in IDS if oracle.check(subject(str(actor)), action, DOC, i)}
+            ids = set(map(int, held))
+            with capture(False) as (_, reference):
+                control = sweep(actor, action, ids=IDS)
+            with capture() as (counts, sent):
+                assert sweep(actor, action, ids=IDS) == control
+            assert control == (Counter(ids), ids, len(ids), bool(ids), held, held)
+            assert counts.dispatched == {
+                (DOC, action, "root", "lowered"): 4,
+                (DOC, action, "candidates", "lowered"): 2,
+            }
+            for (sql, binds), (original, baseline) in zip(sent, reference, strict=True):
+                assert len(sql.encode()) <= len(original.encode())
+                assert binds <= baseline
+
+
+@STRUCTURE
+def test_alias_chain_writes_each_condition_once(monkeypatch):
+    # The grouped editor + manager also has a direct alias of editor.
+    monkeypatch.setattr(rowscope, "_SUBQUERIES", 2)
+    with materialize(SHARED), capture() as (counts, sent):
+        assert list(rows()) == [1, 2, 3]
+    assert counts.dispatched == {(DOC, "read", "root", "lowered"): 1}
+    [(sql, _)] = sent
+    assert len(re.findall(r'\bFROM ["`]rebac_relationship(?:registry)?["`]', sql)) == 2
+    assert "rebac_ids_" not in sql
+    [event] = events(counts)
+    assert sorted(a["kind"] for a in event["arms"]) == [
+        f"{DOC}#editor",
+        f"{DOC}#manager",
+        f"{DOC}#viewer",
+    ]
+
+
+@STRUCTURE
+@pytest.mark.contract("KEYS.fallback")
+def test_kept_size_refusal_skips_expansion(choices, monkeypatch):
+    # Sharing a fixed witness adds a SELECT at each reference in the
+    # expanded budget. A hit must not reconstruct that expansion.
+    selection = Doc._base_manager.filter(prepare(USER, "shared")).values_list("pk", flat=True)
+    with capture(False) as (_, reference):
+        expected = sorted(selection.all())
+    with monkeypatch.context() as limit:
+        limit.setattr(rowscope, "_SUBQUERIES", 2)
+        with capture() as (counts, sent):
+            assert sorted(selection.all()) == expected
+            with patch.object(rowscope._Keys, "__init__", side_effect=AssertionError("rebuilt")):
+                assert sorted(selection.all()) == expected
+        assert counts.dispatched == {(DOC, "shared", "root", "compiled:size"): 2}
+        assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+        assert sent == reference * 2
+    with capture() as (counts, _):
+        assert sorted(selection.all()) == expected
+    assert counts.dispatched == {(DOC, "shared", "root", "lowered"): 1}
+
+
+@EXACT
+def test_kept_size_refusal_cannot_skip_exact_pairs(past_bound, monkeypatch):
+    original = read._read_profile
+
+    def broad(policy, actor, using):
+        profile = original(policy, actor, using)
+        return read._Profile(frozenset({(read.PROFILE_ANY, "viewer")}), profile.named)
+
+    monkeypatch.setattr(read, "_read_profile", broad)
+    monkeypatch.setattr(rowscope, "_SUBQUERIES", 0)
+    pair = reader_queries("pair")
+    with capture(False):
+        assert [list(q.all()) for q in pair] == [[1], [2]]
+    with capture() as (counts, _):
+        assert [list(q.all()) for q in pair] == [[1], [2]]
+    assert list(counts.facts.values()) == [1] * 4
+    assert counts.statements == {"builds": 1, "hits": 1, "evictions": 0}
+    assert counts.dispatched == {(DOC, "pair", "root", "compiled:size"): 2}
+
+
+@STRUCTURE
+@pytest.mark.parametrize("action", ["paths", "mixed"])
+def test_condition_at_two_places_is_named_once(action):
+    # A native FK and a tuple's wire id both ask for the same grant or path.
+    with materialize(SHARED), capture() as (counts, sent):
+        assert list(rows(action=action)) == [1, 4]
+    assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+    [(sql, _)] = sent
+    assert sql.count("rebac_ids_") >= 3
+    table = connection.ops.quote_name(Doc._meta.db_table)
+    assert sql.count(f"JOIN {table}") == int(action == "paths")
+    assert len(re.findall(r'\bFROM ["`]rebac_relationship(?:registry)?["`]', sql)) == 2
+    [event] = events(counts)
+    target = "visible" if action == "paths" else "viewer"
+    child = (
+        [f"{FOLDER}#documents->viewer", f"{DOC}#viewer"]
+        if action == "paths"
+        else [f"{FOLDER}#viewer"]
+    )
+    assert Counter(a["kind"] for a in event["arms"]) == Counter(
+        [
+            f"{DOC}#folder->{target}",
+            f"{DOC}#linked->{target}",
+            *child,
+        ]
+    )
+
+
+@STRUCTURE
+@pytest.mark.parametrize(
+    "action,expected", [("guarded", [1]), ("flagged", [2]), ("separate", [1]), ("flags", [2, 3])]
+)
+def test_intersection_operand_is_not_absorbed(action, expected):
+    with materialize(SHARED), capture() as (counts, sent):
+        assert list(rows(action=action)) == expected
+    assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+    [(sql, _)] = sent
+    assert sql.count("rebac_ids_") >= 3
+    if action == "flags":
+        assert sql.count("COALESCE") == 1
+    assert len(re.findall(r'\bFROM ["`]rebac_relationship(?:registry)?["`]', sql)) == (
+        3 if action == "guarded" else 2
+    )

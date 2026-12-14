@@ -589,11 +589,13 @@ class _Keys:
         self.inputs: tuple[Any, ...] = ()
         self.size: tuple[int, int, int] = (0, 0, 0)
         self._visits: dict[Key, int] = {}
-        self._terms: dict[tuple[Key, At, str | None], Q] = {}
+        self._terms: dict[tuple[Key, At, str | None, bool], Q] = {}
         self._lookups: dict[F, _StoredShape | Q] = {}
+        self._groups: dict[F, _StoredUnion] = {}
         self._witnesses: dict[Key | tuple[str, str, str], F] = {}
         self._named_witnesses: dict[F, models.QuerySet[Any]] = {}
         self._sources: dict[F, tuple[At, type[models.Model]]] = {}
+        self._local_rows: dict[F, type[models.Model]] = {}
         self._local_binds: dict[F, int] = {}
         # Actor arms keep their source ids. Arrow arms keep the target's
         # projection to constrain once its child predicates have been emitted.
@@ -602,6 +604,8 @@ class _Keys:
         self._target_uses: Counter[Key] = Counter()
         self._labels: dict[F, tuple[tuple[str, str], ...]] = {}
         self._uses: Counter[F] = Counter()
+        self._shared: dict[F, F] = {}
+        self._wire_sets: set[F] = set()
         self.root = self._holds(key, at)
 
         # The same target may also be reached by a single FK. Share the
@@ -628,7 +632,9 @@ class _Keys:
 
     @property
     def arms(self) -> tuple[tuple[str, str], ...]:
-        return tuple(arm for ref in self._uses for arm in self._labels[ref])
+        return tuple(
+            arm for ref in self._uses if ref not in self._shared for arm in self._labels[ref]
+        )
 
     def _witness(self, question: Key | tuple[str, str, str], predicate: Q) -> Q:
         """Only the live recheck is independent of the incoming link."""
@@ -642,8 +648,8 @@ class _Keys:
             )
         return Q(self._witnesses[question])
 
-    def _holds(self, key: Key, at: At, target: str | None = None) -> Q:
-        memo = (key, at, target)
+    def _holds(self, key: Key, at: At, target: str | None = None, *, exclude: bool = False) -> Q:
+        memo = (key, at, target, exclude)
         if memo in self._terms:
             return self._terms[memo]
         definition = self.compiler.schema.get_definition(key[0])
@@ -659,7 +665,7 @@ class _Keys:
             if not at.row and at.key is not None:
                 result = _and(_not_null(at.ref), result)
         elif isinstance(found, Relation) and found.backing is not None:
-            result = self._backed(definition, found, at, target)
+            result = self._backed(definition, found, at, target, exclude=exclude)
         elif isinstance(found, Relation):
             result = self._stored(definition, found, at, target)
         elif found is None or target is not None:
@@ -776,7 +782,7 @@ class _Keys:
                         return absent
                 question = (fixed.target_resource_type, target, fixed.target_id)
                 condition = self.compiler.constant_target(question, inline=True)
-                if not exclude and self.compiler.answers.get(question):
+                if not exclude:
                     condition = self._witness(question, condition)
                 if exclude:
                     # Preflight proved the target depends only on actor shape.
@@ -830,6 +836,12 @@ class _Keys:
                 Query(model).build_where(Q(**filters))
             except FieldError:
                 self._sources[ref] = at, model
+        if (
+            at.row
+            and ref not in self._sources
+            and (filters or (isinstance(relation.backing, FieldBinding) and forward is None))
+        ):
+            self._local_rows[ref] = model
         return Q(ref)
 
     def _stored(
@@ -842,6 +854,8 @@ class _Keys:
             return shape
         ref = F(f"_rebac_lookup_{len(self._lookups)}")
         self._lookups[ref] = shape
+        if isinstance(relation, _StoredUnion):
+            self._groups[ref] = relation
         profile = self._descriptions.profile
         labels = []
         for arm in relation.relations if isinstance(relation, _StoredUnion) else (relation,):
@@ -885,15 +899,41 @@ class _Keys:
                 else self._expression(definition, arm, at)
                 for arm in arms
             ]
-            return _or(*{id(part): part for part in parts}.values())
+            result = _or(*{id(part): part for part in parts}.values())
+            if result.connector != Q.OR:
+                return result
+            # Q flattens positive disjunctions, including a referenced
+            # permission's union. Its immediate children are markers or
+            # whole conjunctions. Never reach inside a guard or subtraction.
+            children = dict.fromkeys(result.children)
+            # A direct alias can also name one member of a grouped lookup.
+            grouped = {
+                arm
+                for child in children
+                if isinstance(child, F) and len(self._labels[child]) > 1
+                for arm in self._labels[child]
+            }
+            return Q(
+                *(
+                    child
+                    for child in children
+                    if not (
+                        isinstance(child, F)
+                        and len(self._labels[child]) == 1
+                        and self._labels[child][0] in grouped
+                    )
+                ),
+                _connector=Q.OR,
+            )
         left = self._expression(definition, expr.left, at)
         if expr.op == "-":
             if is_false(left):
                 return left
             assert isinstance(expr.right, PermArrow)
-            flag = member(definition, expr.right.via)
-            assert isinstance(flag, Relation) and isinstance(flag.backing, ConstBinding)
-            return _and(left, self._backed(definition, flag, at, expr.right.target, exclude=True))
+            flag = self._holds(
+                (at.resource_type, expr.right.via), at, expr.right.target, exclude=True
+            )
+            return _and(left, flag)
         assert expr.op == "&"
         right = self._expression(definition, expr.right, at)
         return left if left is right else _and(left, right)
@@ -915,50 +955,107 @@ class _Keys:
         if is_true(self.root):
             self.size = (0, 0, binds)
             return binds > limit
-        # Below a repeated target, count a complete copy toward the limits.
-        # Its children occur only once in the named definition at emission.
-        pending: list[tuple[Any, int, bool]] = [(self.root, 0, True)]
-        # Only repeated PostgreSQL rechecks need the compiler's named
-        # singleton. Count its full body at every reference, before _ids.
-        witnesses = set(self._witnesses.values()) if connection.vendor == "postgresql" else set()
-        deferred: dict[F, list[int]] = {}
-        selects = deepest = 0
-        while pending or deferred:
-            if not pending:
-                ref, levels = deferred.popitem()
+        # A grouped lookup can hide a member needed separately under &
+        # or -. Split only when that member survived union simplification.
+        if self._groups:
+            singles = {
+                self._labels[child][0]
+                for part in (self.root, *self._lookups.values())
+                for clause in (part if isinstance(part, Q) else part.last,)
+                if clause is not None
+                for child in clause.flatten()
+                if isinstance(child, F) and child in self._labels and len(self._labels[child]) == 1
+            }
+            for ref, group in self._groups.items():
+                if singles.isdisjoint(self._labels[ref]):
+                    continue
+                grouped = self._lookups[ref]
+                assert isinstance(grouped, _StoredShape)
+                at = grouped.at
+                self._lookups[ref] = _or(
+                    *(
+                        self._holds((at.resource_type, relation.name), at)
+                        for relation in group.relations
+                    )
+                )
+                self._labels[ref] = ()
+                self._mixed = True
+
+        # Count references to surviving definitions first. The source of a
+        # path is independent of the incoming column or wire reference. A
+        # named parent contains its children once, however often it is used.
+        bodies = [self.root]
+        projections: dict[tuple[tuple[str, str], ...], F] = {}
+        while bodies:
+            for ref in bodies.pop().flatten():
+                if not isinstance(ref, F) or ref not in self._lookups:
+                    continue
+                lookup = self._lookups[ref]
+                self._uses[ref] += 1
+                if isinstance(lookup, _StoredShape) or (ref in self._sources and self._labels[ref]):
+                    owner = projections.setdefault(self._labels[ref], ref)
+                    if owner != ref:
+                        if isinstance(lookup, _StoredShape):
+                            first = self._lookups[owner]
+                            assert isinstance(first, _StoredShape)
+                            if first.at.key is not lookup.at.key:
+                                self._wire_sets.add(owner)
+                        self._shared[ref] = owner
+                        continue
+                if self._uses[ref] > 1 and (
+                    isinstance(lookup, _StoredShape)
+                    or ref in self._sources
+                    or ref in self._local_rows
+                ):
+                    continue
+                if ref in self._paths:
+                    _, asked, _ = self._paths[ref]
+                    if asked is None:
+                        continue
+                    self._target_uses[asked] += 1
+                    if self._target_uses[asked] > 1:
+                        continue
+                if isinstance(lookup, Q):
+                    if ref not in self._witnesses.values():
+                        bodies.append(lookup)
+                else:
+                    assert lookup.last is not None
+                    bodies.append(lookup.last)
+
+        for ref in self._witnesses.values():
+            if self._uses[ref] > 1:
                 predicate = self._lookups[ref]
                 assert isinstance(predicate, Q)
-                if self._uses[ref] > 1:
-                    singleton = self._named_witnesses[ref] = self.compiler._fixed_rows(predicate)
-                    selects += len(levels)
-                    binds += len(levels)  # EXISTS projection over the named singleton.
-                    pending.extend((singleton.query, depth + 1, False) for depth in levels)
-                else:
-                    pending.extend((predicate, depth, False) for depth in levels)
-            node, level, record = pending.pop()
+                self._named_witnesses[ref] = self.compiler._fixed_rows(predicate)
+
+        # Charge a full expanded copy at every use, including references
+        # to a named source or witness. Nothing has been registered yet.
+        pending: list[tuple[Any, int]] = [(self.root, 0)]
+        selects = deepest = 0
+        while pending:
+            node, level = pending.pop()
             if isinstance(node, F):
                 if node not in self._lookups:
                     continue
                 if self._mixed:
-                    # After sharing across an FK and a path, the child's
-                    # marker can be newer than its parent. Its last visit is
-                    # always after the parent's, including expanded copies.
-                    self._uses[node] = self._uses.pop(node, 0) + int(record)
-                elif record:
-                    self._uses[node] += 1
-                if node in witnesses:
-                    deferred.setdefault(node, []).append(level)
-                    continue
+                    # A shared FK target can be newer than its parent. The
+                    # child's last visit is always after the parent's.
+                    self._uses[node] = self._uses.pop(node)
                 shape = self._lookups[node]
-                if isinstance(shape, Q):
+                if node in self._named_witnesses:
+                    selects += 1
+                    binds += 1  # EXISTS projection over the named singleton.
+                    pending.append((self._named_witnesses[node].query, level + 1))
+                elif isinstance(shape, Q):
                     if node in self._sources:
                         selects += 1
                         level += 1
                         at, source = self._sources[node]
                         if at.key is None:
-                            pending.append(
-                                (identity_codec(source).to_column("subject_id"), level, record)
-                            )
+                            pending.append((identity_codec(source).to_column("subject_id"), level))
+                    elif node in self._local_rows and self._uses[node] > 1:
+                        selects += 1
+                        level += 1
                     if node in self._local_binds:
                         binds += self._local_binds[node]
                         if node in self._paths:
@@ -967,38 +1064,35 @@ class _Keys:
                                 if _joined_path(field):
                                     selects += 1
                                     level += 1
-                                    record = record and self._uses[node] == 1
-                                if record:
-                                    self._target_uses[asked] += 1
                                 if not is_true(shape):
-                                    pending.append(
-                                        (shape, level, record and self._target_uses[asked] == 1)
-                                    )
+                                    pending.append((shape, level))
                     else:
-                        pending.append((shape, level, record))
+                        pending.append((shape, level))
                 else:
                     selects += 1
                     level += 1
-                    pending.append((shape.rows.query.where, level, record))
-                    assert shape.last is not None
-                    pending.append((shape.last, level, record))
                     if shape.at.key is not None:
                         # A key path can end in a different integer domain.
                         target = model_for_resource_type(shape.at.resource_type) or model
-                        pending.append(
-                            (identity_codec(target).to_column("resource_id"), level, record)
-                        )
+                        pending.append((identity_codec(target).to_column("resource_id"), level))
+                        if self._shared.get(node, node) in self._wire_sets:
+                            # Convert the shared wire projection at the native boundary.
+                            selects += 1
+                            level += 1
+                    pending.append((shape.rows.query.where, level))
+                    assert shape.last is not None
+                    pending.append((shape.last, level))
             elif isinstance(node, _PlannerBound):
                 selects += 1
                 level += 1
             elif isinstance(node, Query):
                 selects += 1
                 level += 1
-                pending.append((node.where, level, record))
-                pending.extend((expr, level, record) for expr in node.annotation_select.values())
-                pending.extend((query, level, record) for query in node.combined_queries)
+                pending.append((node.where, level))
+                pending.extend((expr, level) for expr in node.annotation_select.values())
+                pending.extend((query, level) for query in node.combined_queries)
             elif isinstance(node, (Q, WhereNode)):
-                pending.extend((child, level, record) for child in node.children)
+                pending.extend((child, level) for child in node.children)
             elif isinstance(node, tuple):
                 name, value = node
                 if not name.endswith("__isnull") and value is not None:
@@ -1006,17 +1100,17 @@ class _Keys:
             elif isinstance(node, _Conversion):
                 # Inspect the codec's own guard, including repeated operands.
                 original = node.get_source_expressions()[0]
-                pending.append((node._expression(original, connection), level, record))
+                pending.append((node._expression(original, connection), level))
             elif isinstance(node, Lookup):
-                pending.append((node.lhs, level, record))
+                pending.append((node.lhs, level))
                 if not node.rhs_is_direct_value():
-                    pending.append((node.rhs, level, record))
+                    pending.append((node.rhs, level))
                 elif not isinstance(node, IsNull):
                     binds += len(node.rhs) if isinstance(node, In) else 1
             elif isinstance(node, _Param) or (isinstance(node, Value) and node.value is not None):
                 binds += 1
             elif hasattr(node, "get_source_expressions"):
-                pending.extend((part, level, record) for part in node.get_source_expressions())
+                pending.extend((part, level) for part in node.get_source_expressions())
             if selects > max_selects or level > max_depth or binds > limit:
                 return True
             if level > deepest:
@@ -1028,14 +1122,10 @@ class _Keys:
         """Children were described first. Register only repeated, surviving lookups."""
         emitted: dict[Any, Any] = {}
         targets: dict[Key, models.QuerySet[Any]] = {}
-        # Distinct FK columns can ask for the same native id set.
-        projected: Counter[tuple[tuple[tuple[str, str], ...], models.Field[Any, Any] | None]] = (
-            Counter()
-        )
-        for ref, uses in self._uses.items():
-            shape = self._lookups[ref]
-            if isinstance(shape, _StoredShape):
-                projected[self._labels[ref], shape.at.key] += uses
+        named: dict[F, models.QuerySet[Any]] = {}
+        references = self._uses.copy()
+        for ref, owner in self._shared.items():
+            references[owner] += self._uses[ref]
         for ref in reversed(self._uses) if self._mixed else self._lookups:
             if ref not in self._uses:
                 continue
@@ -1043,12 +1133,16 @@ class _Keys:
                 emitted[ref] = Q(Exists(self.compiler._ids(self._named_witnesses[ref])))
                 continue
             lookup = self._lookups[ref]
+            owner = self._shared.get(ref, ref)
+            uses = references[owner]
             if isinstance(lookup, Q):
                 condition = cast(Q, lookup.replace_expressions(emitted)) if emitted else lookup
                 if ref in self._sources:
                     at, model = self._sources[ref]
                     using = self.compiler.using
-                    if ref in self._paths:
+                    if owner in named:
+                        ids = named[owner]
+                    elif ref in self._paths:
                         field, asked, ids = self._paths[ref]
                         if asked is not None:
                             if asked not in targets:
@@ -1073,8 +1167,8 @@ class _Keys:
                             .order_by()
                             .values(resource_id_attr(model))
                         )
-                    if self._uses[ref] > 1:
-                        ids = self.compiler._ids(ids)
+                    if uses > 1 and owner not in named:
+                        named[owner] = ids = self.compiler._ids(ids)
                     # A path's source and projection are both non-null
                     # primary keys here. A link or wire id still needs its guard.
                     condition = (
@@ -1082,17 +1176,42 @@ class _Keys:
                         if at.row and ref in self._paths
                         else self.compiler._inline_match(at, ids)
                     )
+                elif ref in self._local_rows and uses > 1:
+                    # The predicate belongs to this physical row, even when
+                    # several rows share a resource identity.
+                    ids = (
+                        self._local_rows[ref]
+                        ._base_manager.using(self.compiler.using)
+                        .filter(condition)
+                        .order_by()
+                        .values("pk")
+                    )
+                    condition = Q(In(F("pk"), self.compiler._ids(ids)))
                 emitted[ref] = condition
                 continue
             assert lookup.last is not None
             if emitted:
                 lookup = replace(lookup, last=cast(Q, lookup.last.replace_expressions(emitted)))
-            emit = (
-                self.compiler._named_membership
-                if projected[self._labels[ref], lookup.at.key] > 1
-                else self.compiler._inline_membership
+            if owner in self._wire_sets:
+                # Keep one wire lookup for every incoming domain. Only
+                # native consumers need the compiler's guarded conversion.
+                if owner not in named:
+                    wire, _ = self.compiler._tuple_identity_rows(
+                        replace(lookup.at, key=None), lookup.rows, lookup.last
+                    )
+                    named[owner] = self.compiler._ids(wire)
+                if lookup.at.key is None:
+                    emitted[ref] = self.compiler._membership(
+                        lookup.at.ref, named[owner], materialized=False, converted=False
+                    )
+                    continue
+                lookup = replace(lookup, rows=named[owner], last=None)
+                uses = self._uses[ref]
+            emitted[ref] = (
+                self.compiler._named_membership(lookup, inline_guard=True)
+                if uses > 1
+                else self.compiler._inline_membership(lookup)
             )
-            emitted[ref] = emit(lookup)
         return cast(Q, self.root.replace_expressions(emitted)) if emitted else self.root
 
 

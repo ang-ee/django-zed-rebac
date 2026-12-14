@@ -525,7 +525,7 @@ if __name__ == "__main__":
 
 # ec0bd128, before factoring predicate.py. Each value pairs the dispatch count
 # with the digest of (SQL digest, parameter digest) pairs in dispatch order.
-# L2c lowers three changeset reads to the same local false as the compiler.
+# L3 skips the three empty keys roots in changes (heavy, light, outsider).
 # Other benchmark scopes still hit an obstacle or a positive own witness.
 _PARENT = {
     "plans": {
@@ -571,14 +571,14 @@ _PARENT = {
             "False": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
             "True": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
             "always": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
-            "keys": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
+            "keys": [227, "6ee97397d0916c32ccf8e458a253596feae54a6474e1222dbbcdb1d4c1fab680"],
             "named": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
         },
         "registry": {
             "False": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
             "True": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
             "always": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
-            "keys": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
+            "keys": [227, "5cdd0198e2ec9c091783c530ad4d48d8aab5d5448edf09f298613023fa79af7f"],
             "named": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
         },
     },

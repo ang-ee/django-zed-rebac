@@ -77,6 +77,7 @@ from .conditions import CaveatVerdicts, caveated_relations
 from .ctes import Marker, safe_name, table_names
 from .evaluate import named_subjects, residual
 from .predicate import (
+    _BOUND,
     PROFILE_ANY,
     ActorOperands,
     PointRow,
@@ -138,6 +139,7 @@ class _Kept:
     arms: int = 0
     row_labels: tuple[tuple[str, str], ...] = ()
     row_size: tuple[int, int, int] = (0, 0, 0)
+    refused_at: tuple[int, int, int] | None = None
 
     @property
     def sql(self) -> str:
@@ -560,10 +562,18 @@ class _Operation:
         return _fence(self.policy, backend=self.backend, using=self.using, parametric=parametric)
 
     def _kept(
-        self, full: tuple[Any, ...], limits: tuple[int, int, int] | None = None
+        self,
+        full: tuple[Any, ...],
+        limits: tuple[int, int, int] | None = None,
+        *,
+        refused_at: tuple[int, int, int] | None = None,
     ) -> _Kept | bool | None:
         with _lock:
             kept = _statements.get(full)
+            if refused_at is not None and (
+                not isinstance(kept, _Kept) or kept.refused_at != refused_at
+            ):
+                return None
             if (
                 limits is not None
                 and isinstance(kept, _Kept)
@@ -591,6 +601,7 @@ class _Operation:
         *,
         allow_keep: bool = True,
         lowered: rowscope._Keys | None = None,
+        refused_at: tuple[int, int, int] | None = None,
     ) -> _Kept | bool:
         """Compile SQL, kept when its only varying values are bound parameters.
 
@@ -644,6 +655,7 @@ class _Operation:
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
                     row_labels=lowered.arms if lowered is not None else (),
                     row_size=lowered.size if lowered is not None else (0, 0, 0),
+                    refused_at=refused_at,
                 )
         if keep:
             with _lock:
@@ -1966,7 +1978,12 @@ def _scope_statement(
     )
 
     def lookup(inputs: tuple[Any, ...], limits: tuple[int, int, int]) -> _Kept | bool | None:
-        return operation._kept((*operation.unprofiled, "lowered", inputs, *statement_key), limits)
+        kept = operation._kept((*operation.unprofiled, "lowered", inputs, *statement_key), limits)
+        if kept is not None:
+            return kept
+        # Eligibility has already been checked. Only a previous size
+        # refusal at these same limits can serve as a compiled hit here.
+        return operation._kept((*operation.shape, *statement_key), refused_at=limits)
 
     lowered = None
     if not reason:
@@ -1983,6 +2000,8 @@ def _scope_statement(
             lookup=lookup if allow_keep and verdicts.empty else None,
         )
         if isinstance(plan, (_Kept, bool)):
+            if isinstance(plan, _Kept) and plan.refused_at is not None:
+                return plan, "size", None
             return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
         lowered = plan
 
@@ -1993,7 +2012,9 @@ def _scope_statement(
         else:
             compiler = lowered.compiler
             predicate = lowered.emit()
-        if is_false(predicate):
+        # A PostgreSQL planning bound alone is also a proof of absence.
+        # Keep it in every statement that can still return rows.
+        if is_false(predicate) or (predicate is _BOUND and mode == "keys" and origin == "root"):
             return False
         gate = operation.gate()
         if is_true(predicate):
@@ -2045,12 +2066,18 @@ def _scope_statement(
             selected = compiler._ids(selected.distinct())
         return compiler.statement(selected), False
 
+    # The existing compiled key includes the full reference profile and
+    # no exact answers. A broad name could change size after a new probe.
+    refused_at = None
+    if reason == "size" and not any(kind == PROFILE_ANY for kind, _ in operation.profile or ()):
+        refused_at = rowscope._Keys.limits(alias)
     statement = operation.statement(
         statement_key,
         verdicts,
         build,
         allow_keep=allow_keep,
         lowered=lowered,
+        refused_at=refused_at,
     )
     return statement, reason, lowered.arms if lowered is not None else None
 
@@ -2352,6 +2379,10 @@ class _Scope(Expression):
         params: tuple[Any, ...]
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
+            if mode == "keys" and origin == "root":
+                if counts := _counting(connection.alias):
+                    counts._no_scope[*key, origin, "empty"] += 1
+                raise EmptyResultSet
             fragment, params = "(1 = 0)", ()
         else:
             sql, params = compiled.render(

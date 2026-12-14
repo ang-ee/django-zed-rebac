@@ -3600,8 +3600,20 @@ selects one live union arm under the equality guards above.
   [limits below](#known-limits). Embedded uses keep the reference profile
   and require exact parent choices because the caller may negate the scope.
   A nested ALL retains the selected arm's live witness and all guards.
-  A proved-empty root sends nothing. Elsewhere false stays local. Only
-  dispatched scopes count as executions.
+  In keys mode an effective root proved false by either builder raises
+  Django's `EmptyResultSet`. Fetches, counts, existence tests and aggregates
+  with a known empty value send no data statement. Django still executes an
+  aggregate whose empty value it cannot determine. Candidates, embedded
+  operands and writes keep a local false condition.
+- **Shared conditions.** On one row, a lowered positive union includes each
+  condition once through same-type aliases. An intersection or a row-flag
+  subtraction keeps its own operands. Distinct uses of a shared lookup
+  reference one named id set, including a path's source rows. The size
+  limits still charge a full copy at each reference. A compiled template
+  can retain the limits at which the expanded scope was refused when
+  the original profile has no broad relation names. On a hit, eligibility
+  and the current limits are checked again. A profile that can require
+  exact pairs always goes through the ordinary refinement decision.
 - **Generic keys (proposed).** Each lookup requires its target row on the
   statement's alias, even under ALL. For an indirect anchored end arm that
   target is the end alone. Without matching live readiness a fresh read
@@ -3759,7 +3771,8 @@ reports `witness`. Other scopes report `compiled:origin` for `other`,
 `compiled:mode` outside keys mode, and `lowered` or `compiled:<reason>` in
 keys mode. Structural delivery, correlated row conditions, a point
 witness, a bounded walk, an evaluator hit and a point decision are counted
-at their respective sites in `no_scope`. Subject lookup uses point decisions.
+at their respective sites in `no_scope`. A root that raises `EmptyResultSet`
+counts there as `empty`. Subject lookup uses point decisions.
 
 `counts.statements` separately counts template `builds`, `hits` and
 `evictions` across operations. While counting, `PermissionEvaluator.stats()`
@@ -3770,7 +3783,8 @@ caller-supplied unit, the SHA-256 digest of the statement text before binding,
 resource type, action, origin, outcome and an `arms` list. Lowered lookups
 carry their policy kind and a label of `needed`, `kept:witness` for a
 live constant target or `kept:unknown` when the profile could not decide
-their absence. `counts.facts` counts each exact pair read by fact kind
+their absence. Empty roots have separate counts by unit, type, action and
+origin without a statement digest. `counts.facts` counts each exact pair read by fact kind
 (`kinds`) and a SHA-256 digest of its identity. The JSON lines append one
 record per such digest with the unit, kind and count. No parameters or
 actor ids are retained. Pending text is discarded on exit. Counting is opt-in.

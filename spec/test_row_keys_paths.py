@@ -17,6 +17,7 @@ from rebac import (
     ObjectRef,
     RelationshipTuple,
     SubjectRef,
+    app_settings,
     backend,
     evaluator_scope,
     rowscope,
@@ -283,6 +284,10 @@ def test_actor_operand_is_bound_and_canonical(paths, settings):
                 result = sweep(actor, "read", model=FieldCollection)
             assert result == control
             assert result[0] == Counter(expected)
+            if not expected:
+                assert counts.no_scope[GROUP, "read", "root", "empty"] == 4
+                assert counts.dispatched == {(GROUP, "read", "candidates", "lowered"): 2}
+                continue
             assert counts.dispatched == {
                 (GROUP, "read", "root", "lowered"): 4,
                 (GROUP, "read", "candidates", "lowered"): 2,
@@ -525,6 +530,10 @@ def test_path_second_database():
                         assert sweep(actor, action, model=model) == control
                     if model is FieldCollection:
                         assert control[1] == ({1} if actor == USER else set())
+                    if actor == OTHER and app_settings.REBAC_ACTOR_PROFILES:
+                        assert counts.no_scope[*key, "root", "empty"] == 4
+                        assert counts.dispatched == {(*key, "candidates", "lowered"): 2}
+                        continue
                     assert counts.dispatched == {
                         (*key, "root", "lowered"): 4,
                         (*key, "candidates", "lowered"): 2,

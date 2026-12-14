@@ -19,6 +19,7 @@ from rebac import (
     RelationshipTuple,
     SchemaError,
     SubjectRef,
+    app_settings,
     backend,
     evaluator_scope,
     rowscope,
@@ -252,6 +253,14 @@ def test_stored_cold_and_warm(oracle_channel):
                     == control
                     == (Counter(ids), ids, len(ids), bool(ids), expected, expected)
                 ), (actor, action)
+                if action == "empty" or (
+                    app_settings.REBAC_ACTOR_PROFILES
+                    and actor == OTHER
+                    and action in {"grouped", "via_role", "via_arrow", "both", "shared"}
+                ):
+                    assert counts.no_scope[DOC, action, "root", "empty"] == 4
+                    assert counts.dispatched == {(DOC, action, "candidates", "lowered"): 2}
+                    continue
                 assert counts.dispatched == {
                     (DOC, action, "root", "lowered"): 4,
                     (DOC, action, "candidates", "lowered"): 2,
@@ -289,6 +298,16 @@ def test_key_paths_and_constants_cold_and_warm(oracle_channel):
                     actor,
                     action,
                 )
+                if actor == OTHER and (
+                    action in {"fixed_actor", "filtered_actor"}
+                    or (
+                        app_settings.REBAC_ACTOR_PROFILES
+                        and action in {"fixed", "nested", "filtered_fixed"}
+                    )
+                ):
+                    assert counts.no_scope == {(DOC, action, "root", "empty"): 4}
+                    assert counts.dispatched == {(DOC, action, "candidates", "lowered"): 2}
+                    continue
                 assert counts.dispatched == {
                     (DOC, action, "root", "lowered"): 4,
                     (DOC, action, "candidates", "lowered"): 2,
@@ -332,6 +351,10 @@ def test_owner_column_uses_canonical_bound_actor(oracle_channel):
                 result = sweep(actor, "read", model=WriteTask, ids=IDS[:3])
             ids = set(map(int, held))
             assert result == control == (Counter(ids), ids, len(ids), bool(ids), held, held)
+            if actor == noncanonical:
+                assert counts.no_scope == {("writes/task", "read", "root", "empty"): 4}
+                assert counts.dispatched == {("writes/task", "read", "candidates", "lowered"): 2}
+                continue
             assert counts.dispatched == {
                 ("writes/task", "read", "root", "lowered"): 4,
                 ("writes/task", "read", "candidates", "lowered"): 2,
@@ -361,6 +384,11 @@ def test_key_and_constant_size(action, actor, expected):
             assert list(rows(actor, action)) == expected
         with capture() as (counts, lowered):
             assert list(rows(actor, action)) == expected
+    if action == "fixed_actor":
+        assert counts.no_scope == {(DOC, action, "root", "empty"): 1}
+        assert not lowered and not counts.dispatched
+        assert len(compiled) == 1
+        return
     assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
     [(original, original_binds)] = compiled
     [(sql, binds)] = lowered
@@ -381,8 +409,6 @@ def test_key_and_constant_size(action, actor, expected):
     if action in ("fixed", "nested", "filtered_fixed"):
         assert [arm["label"] for arm in arms].count("kept:witness") == 1
         assert "rebac_relationship" in sql
-    if action == "fixed_actor":
-        assert not arms and "rebac_relationship" not in sql
 
 
 @pytest.mark.contract("KEYS.grants-in-statement", "KEYS.equal-rows")
@@ -513,7 +539,13 @@ def test_revoke_each_live_edge(action, revoked, lost):
         )
         with count_scopes() as counts:
             assert lost not in prepared
-        assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+        if revoked == 8 or not app_settings.REBAC_ACTOR_PROFILES:
+            # A stored link is read live. The profile only rules out the
+            # terminal viewer, which this reader still holds.
+            assert counts.dispatched == {(DOC, action, "root", "lowered"): 1}
+        else:
+            assert not counts.dispatched
+            assert counts.no_scope == {(DOC, action, "root", "empty"): 1}
 
 
 @pytest.mark.contract("KEYS.grants-in-statement", "KEYS.embedded-reference")
@@ -772,6 +804,12 @@ def test_non_flag_subtraction_stays_compiled(target):
         permission read = (authenticated - {target})
     """)
     with materialize(world(text, [edge("spec/doc:99#member@auth/user:1")], [Row(DOC, "1")])):
+        if target == "another->row_flag":
+            with capture() as (counts, sent):
+                assert list(rows()) == []
+            assert not sent and counts.no_scope == {(*READ, "root", "empty"): 1}
+            assert compare("exclusion", lambda: list(rows().scoped()), origin="embedded") == []
+            return
         assert compare("exclusion") == []
 
 
@@ -959,7 +997,13 @@ POLICIES = {
 def test_original_reach_even_without_rows(case):
     reason, text = POLICIES[case]
     with security_world(text):
-        compare(reason)
+        if case == "aliases":
+            with capture() as (counts, sent):
+                assert list(rows()) == []
+            assert not sent and counts.no_scope == {(*READ, "root", "empty"): 1}
+            compare(reason, lambda: list(rows().scoped()), origin="embedded")
+        else:
+            compare(reason)
         with override_settings(REBAC_ROW_SCOPE="keys"):
             assert rowscope.explain(Doc, USER, "read")["blocked"] == [reason]
 
@@ -989,6 +1033,12 @@ def test_wildcard_set_shape():
 )
 def test_subject_shape(actor):
     with security_world(policy(VIA, GROUP)):
+        if actor == anonymous_actor():
+            with capture() as (counts, sent):
+                assert list(rows(actor)) == []
+            assert not sent and counts.no_scope == {(*READ, "root", "empty"): 1}
+            compare("subject-shape", lambda: list(rows(actor).scoped()), origin="embedded")
+            return
         compare("subject-shape", lambda: list(rows(actor)))
 
 
@@ -1201,7 +1251,7 @@ def test_inherited_selection_rechecks_witness_without_reopening_sibling(settings
             assert list(rows()) == [1]
 
 
-@pytest.mark.contract("KEYS.pinned-choices")
+@pytest.mark.contract("KEYS.pinned-choices", "KEYS.false-root")
 def test_pinned_reach_answer_without_an_inherited_selection(settings):
     settings.REBAC_CONSTANT_ARM_REACH = True
     settings.REBAC_ACTOR_PROFILES = False
@@ -1220,9 +1270,10 @@ def test_pinned_reach_answer_without_an_inherited_selection(settings):
         assert not expr.inherited and expr.answers == {("spec/role", "member", "admin"): False}
         with capture(False):
             assert list(Doc._base_manager.filter(expr)) == []
-        with capture() as (counts, _):
+        with capture() as (counts, sent):
             assert list(Doc._base_manager.filter(expr)) == []
-        assert counts.dispatched == {(*READ, "root", "lowered"): 1}
+        assert not sent and not counts.dispatched
+        assert counts.no_scope == {(*READ, "root", "empty"): 1}
 
 
 def wide(n):
