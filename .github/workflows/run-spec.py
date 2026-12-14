@@ -22,7 +22,11 @@ VENDOR_SHARDS = {"sqlite": 4, "postgresql": 4, "mysql": 4}
 
 
 def shard_count(name, profile):
-    if profile == "nightly" and name in ("postgres-registry", "postgres-registry-keys"):
+    if profile == "nightly" and name in (
+        "postgres-registry",
+        "postgres-registry-keys",
+        "postgres-registry-keys-reach",
+    ):
         return 12
     return SHARDS.get(name, VENDOR_SHARDS[CONFIGURATIONS[name][0]])
 
@@ -99,6 +103,16 @@ for name, control, layout in (
 ):
     vendor, binding, _, _, scope, second, python, selection = CONFIGURATIONS[control]
     CONFIGURATIONS[name] = (vendor, binding, layout, "keys", scope, second, python, selection)
+    CONFIGURATIONS[f"{name}-reach"] = (
+        vendor,
+        binding,
+        layout,
+        "keys-reach",
+        scope,
+        second,
+        python,
+        selection,
+    )
 
 MECHANISMS = (
     "off",

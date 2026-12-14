@@ -567,8 +567,9 @@ class Compiler:
         """
         if self._inline_target:
             # The keys builder needs the expanded fixed question before
-            # SQL generation. Keep its children as ordinary Django queries.
-            return rows.order_by()
+            # SQL generation. A reused EXISTS body already has no ordering
+            # and Django has sliced it to one row.
+            return rows if rows.query.is_sliced else rows.order_by()
         body = rows.query.clone()
         # An id set has no order; Django 6.1 applies a model's default
         # ordering to a combined query, which an id projection cannot sort by.
@@ -796,7 +797,7 @@ class Compiler:
             )
         )
 
-    def constant(self, key: Key, arm: PermExpr | None = None) -> Q:
+    def constant(self, key: Key, arm: PermExpr | None = None, *, inline: bool = False) -> Q:
         """Whether one of ``key``'s constant arms, or ``arm`` alone, holds: a predicate of no object.
 
         False when ``key`` has none to witness (``constant_arms``).
@@ -806,12 +807,17 @@ class Compiler:
             return _FALSE
         # The arms read no object; the empty id stands for one.
         at = At(key[0], Value("", output_field=models.TextField()), None, False)
-        return _or(
-            *(
-                self._expression(definition, each, at, Bound.LOWER, {}, depth_possible=True)
-                for each in (self.constant_arms(key) if arm is None else (arm,))
+        previous = self._inline_target
+        self._inline_target = previous or inline
+        try:
+            return _or(
+                *(
+                    self._expression(definition, each, at, Bound.LOWER, {}, depth_possible=True)
+                    for each in (self.constant_arms(key) if arm is None else (arm,))
+                )
             )
-        )
+        finally:
+            self._inline_target = previous
 
     def constant_target(self, question: tuple[str, str, str], *, inline: bool = False) -> Q:
         """A fixed target's lower bound, independent of any source row or arm tag.
@@ -1750,123 +1756,7 @@ class Compiler:
             tag = self.tagged.sites.get(id(expr)) if self.tagged is not None else None
             live = _before(self.now, tag.deadline) if tag is not None and tag.deadline else None
             if expr.op == "+":
-                arms = self._union_arms(expr)
-                tagged = len(arms) == 1
-                if tagged:
-                    # A tagged union: its own tag applies below, its operands here.
-                    arms = [expr.left, expr.right]
-                if (
-                    bound is Bound.LOWER
-                    and not self._converging
-                    and (self._negated == 0 or self.even_exclusion_facts)
-                    and True in self.answers.values()
-                ):
-                    # Disjuncts as in _find_constant_arms, restricted to untagged
-                    # nonrecursive aliases; never across & or - boundaries.
-                    # Keep the alias visits for the target-path proof, since
-                    # the ordinary arm would have entered those nodes first.
-                    pending = [(arm, dict(visits)) for arm in arms]
-                    seen: set[str] = set()
-                    selected: PermArrow | None = None
-                    while pending:
-                        candidate, path = pending.pop(0)
-                        if id(candidate) in self._folded:
-                            continue
-                        if isinstance(candidate, PermRef):
-                            key = (type_, candidate.name)
-                            if (
-                                candidate.name not in seen
-                                and not (
-                                    self.tagged is not None and id(candidate) in self.tagged.arms
-                                )
-                                and not (
-                                    path.get(key, 0)
-                                    and (
-                                        key in self.program.alias_cycles
-                                        or path.get(("#seen", f"{type_}#{candidate.name}"))
-                                        == path.get(_HOPS, 0)
-                                    )
-                                )
-                                # Keep recursive aliases at the ordinary bounded
-                                # compiler; reach selection does not open them.
-                                and key not in self.program.recursive
-                                and (named := self.schema.get_permission(*key)) is not None
-                            ):
-                                seen.add(candidate.name)
-                                pending.extend(
-                                    (arm, {**path, key: path.get(key, 0) + 1})
-                                    for arm in self._union_arms(named.expression)
-                                )
-                            continue
-                        if not isinstance(candidate, PermArrow):
-                            continue
-                        relation = next(
-                            (r for r in definition.relations if r.name == candidate.via), None
-                        )
-                        if relation is None or not _fixed(relation):
-                            continue
-                        resolved = resolve_const_backing(definition, relation)
-                        if resolved is None or relation.allowed_subjects[0].with_caveat:
-                            continue
-                        target_key = (resolved.target_resource_type, candidate.target)
-                        if (
-                            self.answers.get((*target_key, resolved.target_id)) is not True
-                            or self._path(target_key, path)
-                            or (
-                                self.witnessed
-                                and self.witnessed.intersection(
-                                    self.program.reachable(target_key) | {target_key}
-                                )
-                            )
-                        ):
-                            # A stale inherited choice can make this target's
-                            # recheck narrower than its fresh ordinary probe.
-                            continue
-                        source = (
-                            self.tagged.arms.get(id(candidate)) if self.tagged is not None else None
-                        )
-                        if (
-                            source is not None
-                            and source.deadline is not None
-                            and not any(
-                                ahead and deadline <= source.deadline
-                                for deadline, ahead in self.fence
-                            )
-                        ):
-                            # Proposal 0026, G5: a true target cannot drop a live
-                            # sibling beside an expired source override.
-                            continue
-                        selected = candidate
-                        break
-                    if selected is not None:
-                        outright = self._true_unions.get(id(expr))
-                        if outright is None:
-                            # As in _find_constant_arms, ask an ordinary compiler
-                            # at an empty identity. Its exploratory id sets must
-                            # never become definitions of this statement.
-                            ordinary = Compiler(
-                                self.schema,
-                                self.actor,
-                                self.using,
-                                tagged=self.tagged,
-                                verdicts=self.verdicts,
-                                now=self.now,
-                                depth_limit=self.depth_limit,
-                                program=self.program,
-                                parametric=self.parametric,
-                            )
-                            empty = At(
-                                type_, Value("", output_field=models.TextField()), None, False
-                            )
-                            outright = self._true_unions[id(expr)] = is_true(
-                                ordinary._expression(
-                                    definition, expr, empty, Bound.LOWER, {}, depth_possible=True
-                                )
-                            )
-                        if not outright:
-                            # Compile the actual arm, retaining its source tag,
-                            # target membership and this expression's outer tag.
-                            arms = [selected]
+                arms, tagged = self._selected_union_arms(definition, expr, bound, visits)
                 result = self._union(
                     at,
                     self._arms(
@@ -1922,6 +1812,125 @@ class Compiler:
         if arm is not None and arm.deadline:
             return _and(result, _before(self.now, arm.deadline))
         return result
+
+    def _selected_union_arms(
+        self,
+        definition: Definition,
+        expr: PermBinOp,
+        bound: Bound,
+        visits: Mapping[Key, int],
+    ) -> tuple[Sequence[PermExpr], bool]:
+        """Apply a pinned selection before grouping. A tagged union keeps its boundary."""
+        type_ = definition.resource_type
+        arms = self._union_arms(expr)
+        tagged = len(arms) == 1
+        if tagged:
+            # A tagged union: its own tag applies below, its operands here.
+            arms = [expr.left, expr.right]
+        if (
+            bound is Bound.LOWER
+            and not self._converging
+            and (self._negated == 0 or self.even_exclusion_facts)
+            and True in self.answers.values()
+        ):
+            # Disjuncts as in _find_constant_arms, restricted to untagged
+            # nonrecursive aliases; never across & or - boundaries.
+            # Keep the alias visits for the target-path proof, since
+            # the ordinary arm would have entered those nodes first.
+            pending = [(arm, dict(visits)) for arm in arms]
+            seen: set[str] = set()
+            selected: PermArrow | None = None
+            while pending:
+                candidate, path = pending.pop(0)
+                if id(candidate) in self._folded:
+                    continue
+                if isinstance(candidate, PermRef):
+                    key = (type_, candidate.name)
+                    if (
+                        candidate.name not in seen
+                        and not (self.tagged is not None and id(candidate) in self.tagged.arms)
+                        and not (
+                            path.get(key, 0)
+                            and (
+                                key in self.program.alias_cycles
+                                or path.get(("#seen", f"{type_}#{candidate.name}"))
+                                == path.get(_HOPS, 0)
+                            )
+                        )
+                        # Keep recursive aliases at the ordinary bounded
+                        # compiler; reach selection does not open them.
+                        and key not in self.program.recursive
+                        and (named := self.schema.get_permission(*key)) is not None
+                    ):
+                        seen.add(candidate.name)
+                        pending.extend(
+                            (arm, {**path, key: path.get(key, 0) + 1})
+                            for arm in self._union_arms(named.expression)
+                        )
+                    continue
+                if not isinstance(candidate, PermArrow):
+                    continue
+                relation = next((r for r in definition.relations if r.name == candidate.via), None)
+                if relation is None or not _fixed(relation):
+                    continue
+                resolved = resolve_const_backing(definition, relation)
+                if resolved is None or relation.allowed_subjects[0].with_caveat:
+                    continue
+                target_key = (resolved.target_resource_type, candidate.target)
+                if (
+                    self.answers.get((*target_key, resolved.target_id)) is not True
+                    or self._path(target_key, path)
+                    or (
+                        self.witnessed
+                        and self.witnessed.intersection(
+                            self.program.reachable(target_key) | {target_key}
+                        )
+                    )
+                ):
+                    # A stale inherited choice can make this target's
+                    # recheck narrower than its fresh ordinary probe.
+                    continue
+                source = self.tagged.arms.get(id(candidate)) if self.tagged is not None else None
+                if (
+                    source is not None
+                    and source.deadline is not None
+                    and not any(
+                        ahead and deadline <= source.deadline for deadline, ahead in self.fence
+                    )
+                ):
+                    # Proposal 0026, G5: a true target cannot drop a live
+                    # sibling beside an expired source override.
+                    continue
+                selected = candidate
+                break
+            if selected is not None:
+                outright = self._true_unions.get(id(expr))
+                if outright is None:
+                    # As in _find_constant_arms, ask an ordinary compiler
+                    # at an empty identity. Its exploratory id sets must
+                    # never become definitions of this statement.
+                    ordinary = Compiler(
+                        self.schema,
+                        self.actor,
+                        self.using,
+                        tagged=self.tagged,
+                        verdicts=self.verdicts,
+                        now=self.now,
+                        depth_limit=self.depth_limit,
+                        program=self.program,
+                        parametric=self.parametric,
+                    )
+                    empty = At(type_, Value("", output_field=models.TextField()), None, False)
+                    outright = self._true_unions[id(expr)] = is_true(
+                        ordinary._expression(
+                            definition, expr, empty, Bound.LOWER, {}, depth_possible=True
+                        )
+                    )
+                if not outright:
+                    # Compile the actual arm, retaining its source tag,
+                    # target membership and this expression's outer tag.
+                    arms = [selected]
+        return arms, tagged
 
     def _group_union_arms(
         self,
@@ -2395,6 +2404,44 @@ class Compiler:
             at, rows.filter(**{f"{identity}__in": self._ids(members)}), model, identity
         )
 
+    def _fixed_rows(self, target_q: Q) -> QuerySet[Any]:
+        # A fixed target is a Boolean question of no outer row. Reuse
+        # an EXISTS body's own constant projection where possible;
+        # a compound predicate uses the already-required policy singleton.
+        # schema.sources imports this package during app loading; a
+        # top-level model import would precede Django's ready registry.
+        from ..models.generation import SchemaGeneration
+
+        child = target_q.children[0] if len(target_q.children) == 1 else None
+        singleton: QuerySet[Any]
+        if not target_q.negated and isinstance(child, Exists):
+            singleton = QuerySet(model=child.query.model, query=child.query, using=self.using)
+        else:
+            singleton = (
+                SchemaGeneration.objects.using(self.using)
+                .filter(pk=1)
+                .filter(target_q)
+                .values("pk")
+            )
+        return singleton
+
+    def _pinned_absence(
+        self, resolved: ResolvedConstBacking, at: At, bound: Bound, target: str | None
+    ) -> Q | None:
+        if (
+            target is not None
+            and bound is Bound.LOWER
+            and not self._converging
+            and (self._negated == 0 or self.even_exclusion_facts)
+            and self.answers.get((resolved.target_resource_type, target, resolved.target_id))
+            is False
+        ):
+            # This whole arrow is absent, including a filtered occurrence.
+            # Preserve the id set's planning size without exploring the target
+            # or requiring an actor profile; one-object predicates size no set.
+            return self._bounded(at) if connections[self.using].vendor == "postgresql" else _FALSE
+        return None
+
     def _const_relation(
         self,
         resolved: ResolvedConstBacking,
@@ -2407,17 +2454,9 @@ class Compiler:
         allowed = resolved.relation.allowed_subjects[0]
         if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
             return _FALSE
-        if (
-            target is not None
-            and bound is Bound.LOWER
-            and not self._converging
-            and (self._negated == 0 or self.even_exclusion_facts)
-            and self.answers.get((allowed.type, target, resolved.target_id)) is False
-        ):
-            # This whole arrow is absent, including a filtered occurrence.
-            # Preserve the id set's planning size without exploring the target
-            # or requiring an actor profile; one-object predicates size no set.
-            return self._bounded(at) if connections[self.using].vendor == "postgresql" else _FALSE
+        absent = self._pinned_absence(resolved, at, bound, target)
+        if absent is not None:
+            return absent
         if target is not None or allowed.relation:
             name = target if target is not None else allowed.relation
             target_key = (allowed.type, name)
@@ -2430,27 +2469,7 @@ class Compiler:
                 and target_key not in self.program.alias_cycles
                 and all(target_q is not q for q in (_TRUE, _FALSE, _BOUND))
             ):
-                # A fixed target is a Boolean question of no outer row. Reuse
-                # an EXISTS body's own constant projection where possible;
-                # a compound predicate uses the already-required policy singleton.
-                # schema.sources imports this package during app loading; a
-                # top-level model import would precede Django's ready registry.
-                from ..models.generation import SchemaGeneration
-
-                child = target_q.children[0] if len(target_q.children) == 1 else None
-                singleton: QuerySet[Any]
-                if not target_q.negated and isinstance(child, Exists):
-                    singleton = QuerySet(
-                        model=child.query.model, query=child.query, using=self.using
-                    )
-                else:
-                    singleton = (
-                        SchemaGeneration.objects.using(self.using)
-                        .filter(pk=1)
-                        .filter(target_q)
-                        .values("pk")
-                    )
-                target_q = Q(Exists(self._ids(singleton)))
+                target_q = Q(Exists(self._ids(self._fixed_rows(target_q))))
             if target_q is _FALSE and self._left_out(
                 target_key, fixed, at, bound, visits, depth_possible
             ):

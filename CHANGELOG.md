@@ -15,6 +15,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   of each arm to the same related row in a separate subquery.
   A filtered constant can also exclude rows by a local flag when the
   resource identity is unique and non-null and the target uses only built-ins.
+  Keys scopes honour inherited selections and fixed-target reach answers,
+  rechecking selected grants in the statement that reads the rows.
   Unsupported reads keep the compiled statement and report the reason.
   The default and existing correlated modes are unchanged.
 - `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused

@@ -1187,7 +1187,14 @@ def test_inherited_selection_rechecks_witness_without_reopening_sibling(settings
         pinned = rows().scoped()
         assert list(pinned.all()) == [1]
         backend().delete_relationship(grant)
-        assert compare("pinned-choice", lambda: list(pinned.all()), origin="embedded") == []
+        with capture(False):
+            assert list(pinned.all()) == []
+        with capture() as (counts, _):
+            assert list(pinned.all()) == list(pinned.all()) == []
+        assert counts.dispatched == {(*READ, "embedded", "lowered"): 2}
+        for entry in map(json.loads, counts.json_lines().splitlines()):
+            assert {"kind": "spec/folder#read", "label": "kept:witness"} in entry["arms"]
+            assert all(arm["kind"] != "spec/folder#viewer" for arm in entry["arms"])
         # A new unit can select the sibling. The original evaluator keeps
         # the positive choice and rechecks only the revoked witness.
         with evaluator_scope():
@@ -1211,7 +1218,11 @@ def test_pinned_reach_answer_without_an_inherited_selection(settings):
             backend=backend(), actor=USER, action="read", model=Doc, using="default", origin="root"
         )
         assert not expr.inherited and expr.answers == {("spec/role", "member", "admin"): False}
-        compare("pinned-choice", lambda: list(Doc._base_manager.filter(expr)))
+        with capture(False):
+            assert list(Doc._base_manager.filter(expr)) == []
+        with capture() as (counts, _):
+            assert list(Doc._base_manager.filter(expr)) == []
+        assert counts.dispatched == {(*READ, "root", "lowered"): 1}
 
 
 def wide(n):
@@ -1331,8 +1342,7 @@ def test_bind_ceiling(monkeypatch, zed, action):
                     alias="default",
                     origin="root",
                     slots=remaining + extra,
-                    pinned=False,
-                    fold=False,
+                    reference=lambda: operation.compiler(operation.verdicts((DOC, action))),
                     candidate_probe=False,
                 )
             assert not sent

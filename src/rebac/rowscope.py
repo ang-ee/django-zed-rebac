@@ -63,7 +63,7 @@ on any row, so they are built once and kept (``_built``).
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -83,6 +83,7 @@ from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
 from .actors import is_anonymous_actor
 from .codec import _Conversion, identity_codec
 from .compile.predicate import (
+    _BOUND,
     _FALSE,
     _TRUE,
     PROFILE_ANY,
@@ -95,6 +96,7 @@ from .compile.predicate import (
     _one_level_out,
     _or,
     _Param,
+    _PlannerBound,
     _StoredShape,
     _StoredUnion,
     _truth,
@@ -481,8 +483,7 @@ def _preflight(
     alias: str,
     origin: Origin,
     slots: int | None,
-    pinned: bool,
-    fold: bool,
+    reference: Callable[[], Compiler],
     candidate_probe: bool,
 ) -> tuple[str, _Keys | None]:
     """Decide this render before a kept lookup. Never compile a trial fallback."""
@@ -495,8 +496,6 @@ def _preflight(
         return "subject-shape", None
     if operation.context is not None:
         return "caveat", None
-    if pinned:
-        return "pinned-choice", None
     if obstacle:
         return obstacle, None
     if type(at.key) not in _NATIVE_INTEGER_FIELDS:
@@ -512,8 +511,7 @@ def _preflight(
             if target is not None and target[0]._base_manager.db != alias:
                 return "alias", None
 
-    compiler = operation.compiler(operation.verdicts(key), fold=key if fold else None)
-    keys = _Keys(compiler, key, at)
+    keys = _Keys(reference(), key, at)
     # Fence pk and revision, one more operand for a manual revision, two
     # per deadline and the SELECT literal of EXISTS around a nonconstant gate.
     binds = 2 + int(operation.backend._schema_is_manual) + 2 * len(policy.fence)
@@ -538,8 +536,11 @@ class _Keys:
 
     def __init__(self, compiler: Compiler, key: Key, at: At) -> None:
         self.compiler = compiler
+        self._visits: dict[Key, int] = {}
         self._terms: dict[tuple[Key, At, str | None], Q] = {}
         self._lookups: dict[F, _StoredShape | Q] = {}
+        self._witnesses: dict[Key | tuple[str, str, str], F] = {}
+        self._named_witnesses: dict[F, models.QuerySet[Any]] = {}
         self._sources: dict[F, tuple[At, type[models.Model]]] = {}
         self._local_binds: dict[F, int] = {}
         # Actor arms keep their source ids. Arrow arms keep the target's
@@ -577,6 +578,18 @@ class _Keys:
     def arms(self) -> tuple[tuple[str, str], ...]:
         return tuple(arm for ref in self._uses for arm in self._labels[ref])
 
+    def _witness(self, question: Key | tuple[str, str, str], predicate: Q) -> Q:
+        """Only the live recheck is independent of the incoming link."""
+        if is_true(predicate) or is_false(predicate) or predicate is _BOUND:
+            return predicate
+        if question not in self._witnesses:
+            ref = self._witnesses[question] = F(f"_rebac_lookup_{len(self._lookups)}")
+            self._lookups[ref] = predicate
+            self._labels[ref] = (
+                ((f"{question[0]}#{question[1]}", "kept:witness"),) if len(question) == 2 else ()
+            )
+        return Q(self._witnesses[question])
+
     def _holds(self, key: Key, at: At, target: str | None = None) -> Q:
         memo = (key, at, target)
         if memo in self._terms:
@@ -585,7 +598,15 @@ class _Keys:
         if definition is None:
             return _FALSE
         found = member(definition, key[1])
-        if isinstance(found, Relation) and found.backing is not None:
+        # The policy check ruled out cycles. Give union selection the actual
+        # descent anyway, including the aliases above a fixed target.
+        if target is None:
+            self._visits[key] = 1
+        if target is None and key in self.compiler.witnessed:
+            result = self._witness(key, self.compiler.constant(key, inline=True))
+            if not at.row and at.key is not None:
+                result = _and(_not_null(at.ref), result)
+        elif isinstance(found, Relation) and found.backing is not None:
             result = self._backed(definition, found, at, target)
         elif isinstance(found, Relation):
             result = self._stored(definition, found, at, target)
@@ -593,6 +614,8 @@ class _Keys:
             result = _FALSE
         else:
             result = self._expression(definition, found.expression, at)
+        if target is None:
+            del self._visits[key]
         self._terms[memo] = result
         return result
 
@@ -637,6 +660,8 @@ class _Keys:
                     asked = (name, target)
                     _, key_field = model_identity_fields(remote_model, identity)
                     child = self._holds(asked, At(name, F(identity), key_field, True))
+                    if child is _BOUND:
+                        return self.compiler._bounded(at)
                     if is_false(child):
                         return _FALSE
                     # Size just the source join, with the same target lookup
@@ -673,6 +698,8 @@ class _Keys:
                 _, scalar = model_identity_fields(field.target_model, field.target_id_attr)
                 remote = At(field.allowed.type, F(column), scalar, False)
                 condition = self._holds((remote.resource_type, target), remote)
+                if condition is _BOUND:
+                    return self.compiler._bounded(at)
                 if is_true(condition):
                     condition = Q(**{f"{column}__isnull": False})
                 else:
@@ -689,10 +716,16 @@ class _Keys:
                     fixed, replace(at, row=True), Bound.LOWER, {}, None, False
                 )
             else:
-                # Preflight ruled out cycles, overrides and pins. No path
-                # from this fixed object depends on the carrying row.
+                # A row flag is in negative position. Only a granting arrow
+                # may fold on a negative reach answer.
+                if not exclude:
+                    absent = self.compiler._pinned_absence(fixed, at, Bound.LOWER, target)
+                    if absent is not None:
+                        return absent
                 question = (fixed.target_resource_type, target, fixed.target_id)
                 condition = self.compiler.constant_target(question, inline=True)
+                if not exclude and self.compiler.answers.get(question):
+                    condition = self._witness(question, condition)
                 if exclude:
                     # Preflight proved the target depends only on actor shape.
                     # Its false arm removes nothing, even for a matching row.
@@ -785,9 +818,11 @@ class _Keys:
         if expr.op == "+":
             # Share the compiler's grouping after profile pruning. A grouped
             # lookup belongs to this union, never to any member's memo entry.
-            arms = self.compiler._group_union_arms(
-                definition, self.compiler._union_arms(expr), Bound.LOWER, {}
+            selected, tagged = self.compiler._selected_union_arms(
+                definition, expr, Bound.LOWER, self._visits
             )
+            assert not tagged
+            arms = self.compiler._group_union_arms(definition, selected, Bound.LOWER, self._visits)
             parts = [
                 self._stored(definition, arm, at, None)
                 if isinstance(arm, _StoredUnion)
@@ -818,8 +853,23 @@ class _Keys:
         # Below a repeated target, count a complete copy toward the limits.
         # Its children occur only once in the named definition at emission.
         pending: list[tuple[Any, int, bool]] = [(self.root, 0, True)]
+        # Only repeated PostgreSQL rechecks need the compiler's named
+        # singleton. Count its full body at every reference, before _ids.
+        witnesses = set(self._witnesses.values()) if connection.vendor == "postgresql" else set()
+        deferred: dict[F, list[int]] = {}
         selects = 0
-        while pending:
+        while pending or deferred:
+            if not pending:
+                ref, levels = deferred.popitem()
+                predicate = self._lookups[ref]
+                assert isinstance(predicate, Q)
+                if self._uses[ref] > 1:
+                    singleton = self._named_witnesses[ref] = self.compiler._fixed_rows(predicate)
+                    selects += len(levels)
+                    binds += len(levels)  # EXISTS projection over the named singleton.
+                    pending.extend((singleton.query, depth + 1, False) for depth in levels)
+                else:
+                    pending.extend((predicate, depth, False) for depth in levels)
             node, level, record = pending.pop()
             if isinstance(node, F):
                 if node not in self._lookups:
@@ -831,6 +881,9 @@ class _Keys:
                     self._uses[node] = self._uses.pop(node, 0) + int(record)
                 elif record:
                     self._uses[node] += 1
+                if node in witnesses:
+                    deferred.setdefault(node, []).append(level)
+                    continue
                 shape = self._lookups[node]
                 if isinstance(shape, Q):
                     if node in self._sources:
@@ -870,6 +923,9 @@ class _Keys:
                         pending.append(
                             (identity_codec(target).to_column("resource_id"), level, record)
                         )
+            elif isinstance(node, _PlannerBound):
+                selects += 1
+                level += 1
             elif isinstance(node, Query):
                 selects += 1
                 level += 1
@@ -914,6 +970,9 @@ class _Keys:
                 projected[self._labels[ref], shape.at.key] += uses
         for ref in reversed(self._uses) if self._mixed else self._lookups:
             if ref not in self._uses:
+                continue
+            if ref in self._named_witnesses:
+                emitted[ref] = Q(Exists(self.compiler._ids(self._named_witnesses[ref])))
                 continue
             lookup = self._lookups[ref]
             if isinstance(lookup, Q):

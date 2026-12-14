@@ -1808,8 +1808,9 @@ def _scope_statement(
     key: Key,
     *,
     mode: str,
+    alias: str,
+    reason: str,
     origin: rowscope.Origin = "other",
-    lowered: rowscope._Keys | None = None,
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
@@ -1821,7 +1822,7 @@ def _scope_statement(
     writing: bool = False,
     generic_types: TypeChoices = (),
     candidate_ref: Col | None = None,
-) -> _Kept | bool:
+) -> tuple[_Kept | bool, str, rowscope._Keys | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
     ``False`` when there are none.  ``every`` is set when every row qualifies
@@ -1840,7 +1841,7 @@ def _scope_statement(
         # The constant gate is all-row and no reach answer could change it.
         # Scope preparation pins none beside a positive own witness; a map
         # handed in regardless is ignored, which is the setting-off result.
-        return _constant_statement(operation, key)
+        return _constant_statement(operation, key), reason, None
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower
     fold = key if witness is False else None
@@ -1855,21 +1856,40 @@ def _scope_statement(
         and candidate_ref is not None
     )
 
+    at = _model_at(model)
+    if restricted:
+        at = replace(at, restricted=True)
+
+    def reference() -> Compiler:
+        # The builder and the fallback see exactly the same choices. A size
+        # refusal discards the builder's inline predicates with its compiler.
+        return operation.compiler(
+            verdicts,
+            fold=fold,
+            witnessed=frozenset(inherited),
+            answers=answers,
+            actor_identity=actor_identity,
+            even_exclusion_facts=even_exclusion_facts,
+            point=PointRow(at.ref, (), generic_types) if generic_types else None,
+        )
+
+    lowered = None
+    if not reason:
+        reason, lowered = rowscope._preflight(
+            operation,
+            model,
+            key,
+            at,
+            alias=alias,
+            origin=origin,
+            slots=slots,
+            reference=reference,
+            candidate_probe=candidate_ref is not None,
+        )
+
     def build() -> bool | tuple[models.QuerySet[Any], bool]:
         if lowered is None:
-            at = _model_at(model)
-            if restricted:
-                at = replace(at, restricted=True)
-            point = PointRow(at.ref, (), generic_types) if generic_types else None
-            compiler = operation.compiler(
-                verdicts,
-                fold=fold,
-                witnessed=frozenset(inherited),
-                answers=answers,
-                actor_identity=actor_identity,
-                even_exclusion_facts=even_exclusion_facts,
-                point=point,
-            )
+            compiler = reference()
             predicate = compiler.holds(key, at, Bound.LOWER)
         else:
             compiler = lowered.compiler
@@ -1927,7 +1947,7 @@ def _scope_statement(
         return compiler.statement(selected), False
 
     answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
-    return operation.statement(
+    statement = operation.statement(
         ("scope", mode, origin, label, key, fold is not None, inherited, slots)
         + (("lowered",) if lowered is not None else ())
         + ((answer_key,) if answer_key else ())
@@ -1952,6 +1972,7 @@ def _scope_statement(
         build,
         allow_keep=allow_keep,
     )
+    return statement, reason, lowered
 
 
 def _literal_constraints(
@@ -2077,7 +2098,7 @@ class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
     ``witness`` is the own constant-arm answer when built. ``inherited`` names
-    positive target witnesses; their other grants remain in the statement.
+    positive target witnesses. Only their constant arms are rechecked.
     ``answers`` pins only known fixed-target answers, including those not used
     by lowering. The identical map partitions the kept statement and compiler.
     """
@@ -2226,27 +2247,14 @@ class _Scope(Expression):
             else None
         )
         slots = None if identities is None else _candidate_slots(len(identities))
-        lowered = None
-        if not reason and not self.witness:
-            reason, lowered = rowscope._preflight(
-                operation,
-                self.model,
-                key,
-                _model_at(self.model),
-                alias=connection.alias,
-                origin=origin,
-                slots=slots,
-                pinned=bool(self.inherited or self.answers),
-                fold=self.witness is False,
-                candidate_probe=candidate_ref is not None,
-            )
-        compiled = _scope_statement(
+        compiled, reason, lowered = _scope_statement(
             operation,
             self.model,
             key,
             mode=mode,
+            alias=connection.alias,
+            reason=reason,
             origin=origin,
-            lowered=lowered,
             slots=slots,
             witness=self.witness,
             inherited=self.inherited,
@@ -2441,11 +2449,13 @@ class _CorrelatedScope(Expression):
         )
 
         mode, origin, reason = rowscope.eligibility("other")
-        compiled = _scope_statement(
+        compiled, reason, _ = _scope_statement(
             self.operation,
             self.model,
             self.key,
             mode=mode,
+            alias=connection.alias,
+            reason=reason,
             origin=origin,
             actor_identity=operand,
             carrying_aliases=occupied,

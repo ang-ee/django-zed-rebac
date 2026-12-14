@@ -252,7 +252,7 @@ def test_candidates(method, settings):
             "check_access": True,
         }[method]
     )
-    expected = {scope("candidates", outcome="compiled:pinned-choice"): 1}
+    expected = {scope("candidates"): 1}
     if method == "held_many":
         expected[scope("candidates", action="write", outcome="lowered")] = 1
     assert counts.dispatched == expected
@@ -373,12 +373,8 @@ def test_candidate_miss_cannot_decide_admission(settings, gate):
 
     _, counts = paired(run)
     assert counts.dispatched == {
-        scope("root", outcome="compiled:pinned-choice"): 2,
-        scope(
-            "candidates",
-            action=action,
-            outcome="compiled:pinned-choice" if gate == "joined" else "lowered",
-        ): 1,
+        scope("root"): 2,
+        scope("candidates", action=action): 1,
         scope("other", action=action): 1,
     }
     assert counts.no_scope == {

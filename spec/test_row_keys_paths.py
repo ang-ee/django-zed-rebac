@@ -409,8 +409,7 @@ def test_path_bind_ceiling(paths, monkeypatch, action):
             alias="default",
             origin="root",
             slots=remaining + extra,
-            pinned=False,
-            fold=False,
+            reference=lambda: operation.compiler(operation.verdicts((GROUP, action))),
             candidate_probe=False,
         )
         assert reason == expected and (plan is None) == bool(expected)

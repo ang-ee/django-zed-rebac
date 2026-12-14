@@ -5453,7 +5453,7 @@ surfaces = ["check", "bulk", "held", "queryset", "lookup_resources", "lookup_sub
 oracle = "documented"
 dimensions = []
 priority = "P1"
-notes = "Proposal 0030 adds REBAC_SPEC_MECHANISMS=keys for the full suite, including the SEM.* SpiceDB contracts on both layouts. It sets REBAC_ROW_SCOPE to the string 'keys' with other switches at their defaults. See KEYS.equal-rows for the anchor invariant."
+notes = "Proposal 0030 adds keys and keys-reach for the full suite, including the SEM.* SpiceDB contracts on both layouts. Both set REBAC_ROW_SCOPE to 'keys'. The latter also enables REBAC_CONSTANT_ARM_REACH, REBAC_EVEN_EXCLUSION_FACTS and REBAC_CHECK_ROW_SCOPE. See KEYS.equal-rows for the anchor invariant."
 
 [CFG.mechanisms-narrow-after-writes]
 statement = "After writes inside an evaluator scope, a mechanism's answer is a subset of the fresh answer: stale facts may narrow a read, never widen it."
@@ -6112,13 +6112,13 @@ priority = "P1"
 notes = "Proposed in 0030, not yet covered."
 
 [KEYS.pinned-choices]
-statement = "A lowered scope honours the pinned fold, inherited selections and reach answers at the root and at every prefix of an anchor route. With the anchor invariant intact it is never wider than the compiled scope with the same choices."
+statement = "A lowered scope honours the pinned fold, inherited selections and reach answers at the root and at every prefix of an anchor route. A negative answer folds only its arrow. A qualifying positive answer selects its live union arm. An inherited selection rechecks only the selected key's constant arms, retaining the incoming link and its guards. With the anchor invariant intact the rows equal the compiled scope with the same choices."
 source = "docs/proposals/0030-row-scope-through-keys.md § Constant arms and pinned choices"
 surfaces = ["queryset", "held", "check"]
 oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P1"
-notes = "Proposed in 0030, not yet covered."
+notes = "spec/test_row_keys_choices.py and spec/test_row_keys.py cover ordinary routes. Anchor routes remain proposed."
 
 [KEYS.false-root]
 statement = "A root scope proved empty dispatches no data statement. A false scope elsewhere stays a local false."

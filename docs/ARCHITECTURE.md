@@ -3646,7 +3646,12 @@ selects one live union arm under the equality guards above.
   does not exclude, an explicit matching `isnull` does, and JSON null at
   a key keeps its usual meaning. The bind budget includes every parameter
   Django emits for the filter on the statement's database.
-  Inherited selections and pinned reach answers keep the compiled path.
+  The builder uses the scope compiler's pinned choices. An inherited
+  selection rechecks the selected permission's constant arms alone, with
+  the incoming link and its guards intact. A negative reach answer folds
+  just its arrow and retains PostgreSQL's planner bound. A positive
+  answer that qualifies for union selection leaves only that live arm.
+  The expanded limits include these rechecks at every use.
   Each statement reads its grants, links and nested memberships live.
 - **`rebac.snapshot.read_snapshot()`** opens or joins one transaction for a unit of reading in which the library
   keeps decisions; a relationship write through the library inside it ends its standing. The isolation level is
@@ -6355,7 +6360,7 @@ alone, without other workers competing for its planning and memory budgets.
 | Local PostgreSQL verification | `make test-pg`, `dev` | The entire specification on PostgreSQL, not a marked delta. Requires `REBAC_TEST_POSTGRES_URL`; binding and other dimensions may be set in the environment. |
 | Local MySQL verification | `make spec-mysql`, `dev` | The entire specification on MySQL 8.4. Requires `REBAC_TEST_MYSQL_URL`; layout, scope and second database may be set in the environment. |
 | Pull request | `make spec-ci`, `pr`, plus quality | Six configurations below, each with four pytest-split shards and three workers per shard; predicted wall time must stay below 480 seconds including setup. Quality runs pinned actionlint 1.7.12, `uv lock --check` and `make quality`. Test commands retain a 660-second budget and up to 10 seconds to shut down; the whole job has a 12-minute limit. The single required aggregate retains the name `tier 1`. |
-| Nightly / release | `make test-release`, `nightly` | The same six configurations, the two remaining `keys` combinations, MySQL 8.4 on both relationship layouts, mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout; retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
+| Nightly / release | `make test-release`, `nightly` | The same six configurations, the two remaining `keys` combinations, four `keys-reach` configurations, MySQL 8.4 on both relationship layouts, mechanisms off and each mechanism alone on PostgreSQL server binding, and all retained checks. Specification shards have a six-hour ceiling, accommodating the nightly per-test timeout. Retained checks have 90 minutes. Scale runs separately. Never part of an ordinary fix loop. |
 
 Pull-request configurations, also reused by the nightly (which retains twelve
 registry shards for its larger example and volume counts):
@@ -6374,8 +6379,11 @@ registry shards for its larger example and volume counts):
 and leaves the other switches at their defaults. Run the full specification,
 including the `SEM.*` SpiceDB contracts, with this value on both layouts.
 Pull requests cover SQLite denormalized and PostgreSQL registry. Nightly
-also covers SQLite registry and PostgreSQL denormalized. Keep a compiled
-control with `REBAC_ROW_SCOPE = False` for comparison.
+also covers SQLite registry and PostgreSQL denormalized. All four combinations
+run nightly with `REBAC_SPEC_MECHANISMS=keys-reach`, which additionally enables
+`REBAC_CONSTANT_ARM_REACH`, `REBAC_EVEN_EXCLUSION_FACTS` and
+`REBAC_CHECK_ROW_SCOPE`. Keep a compiled control with `REBAC_ROW_SCOPE = False`
+for comparison.
 
 Nightly additionally runs MySQL 8.4 on four shards per layout: denormalized with
 a same-vendor second database, and registry with SQLite second. Both use the

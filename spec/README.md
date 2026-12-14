@@ -30,7 +30,7 @@ implied by that world's rows. Built-ins use the explicit translation below.
 | `REBAC_SPEC_SECOND_POSTGRES_NAME` | first PostgreSQL database name + `_two` | Separate PostgreSQL database name |
 | `REBAC_SPEC_SECOND_MYSQL_NAME` | first MySQL database name + `_two` | Separate MySQL database name |
 | `REBAC_SPEC_LAYOUT` | `denormalized` | `denormalized`, `registry` |
-| `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, `keys`, one switch name below |
+| `REBAC_SPEC_MECHANISMS` | `default` | `default`, `off`, `on`, `keys`, `keys-reach`, one switch name below |
 | `REBAC_SPEC_SCOPE` | `none` | `none`, `request` |
 | `REBAC_SPEC_PROFILE` | `dev` | `dev`, `pr`, `nightly` |
 
@@ -40,6 +40,8 @@ The seven answer-neutral switches are `REBAC_ACTOR_PROFILES`,
 `default` leaves the library defaults intact; `off` disables all seven, `on`
 enables them, and a named switch enables only that switch. `keys` sets
 `REBAC_ROW_SCOPE = "keys"` and leaves every other switch at its library default.
+`keys-reach` also enables `REBAC_CONSTANT_ARM_REACH`,
+`REBAC_EVEN_EXCLUSION_FACTS` and `REBAC_CHECK_ROW_SCOPE` on both layouts.
 `test_row_keys_origin.py` compares every dispatched statement with the
 compiled control and checks the origin and outcome of each scope. The header shows the
 effective values, including other read settings, the runtime SQLite version and

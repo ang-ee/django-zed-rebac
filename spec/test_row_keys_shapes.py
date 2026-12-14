@@ -23,7 +23,7 @@ def _capture(project, layout):
     import django
 
     os.environ["DJANGO_SETTINGS_MODULE"] = (
-        "tests.settings_bench" if project == "bench" else "tests.settings"
+        "tests.settings_bench" if project in ("bench", "choices") else "tests.settings"
     )
     os.environ["REBAC_BENCH_STORAGE"] = layout
     os.environ.pop("REBAC_TEST_POSTGRES_URL", None)
@@ -67,9 +67,49 @@ def _capture(project, layout):
     ):
         if project == "bench":
             _benchmark(record)
+        elif project == "choices":
+            _selection_paths()
         else:
             _plans(record)
     return results
+
+
+def _selection_paths():
+    """Exercise every lowerable benchmark union with its fixed targets pinned yes."""
+    from rebac import SubjectRef, rowscope
+    from rebac.compile import Compiler, read
+    from rebac.resources import model_for_resource_type
+    from rebac.testing import install_schema
+    from tests.benchapp import models as standins
+
+    local = install_schema(standins.POLICY)
+    operation = read._Operation.begin(
+        local, SubjectRef.of("auth/user", "1"), "default", use_profile=False
+    )
+    policy = operation.policy
+    checked = set()
+    path = Compiler._path
+
+    def verify(compiler, key, visits):
+        proof = path(compiler, key, visits)
+        if visits and compiler.answers:
+            assert not proof, (key, visits)
+            checked.add(key)
+        return proof
+
+    with patch.object(Compiler, "_path", verify):
+        for definition in policy.schema.definitions:
+            model = model_for_resource_type(definition.resource_type)
+            for permission in definition.permissions:
+                key = definition.resource_type, permission.name
+                if policy.row_reason(key):
+                    continue
+                answers = dict.fromkeys(policy.program.constant_questions(key), True)
+                if answers:
+                    assert model is not None, key
+                    compiler = operation.compiler(operation.verdicts(key), answers=answers)
+                    rowscope._Keys(compiler, key, read._model_at(model))
+    assert checked
 
 
 def _benchmark(record):
