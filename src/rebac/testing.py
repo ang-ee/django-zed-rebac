@@ -144,6 +144,7 @@ class _ScopeCounts:
         self._rendered: Counter[_Observation] = Counter()
         self._no_scope: Counter[_Observation] = Counter()
         self._statements: Counter[str] = Counter(builds=0, hits=0, evictions=0, oversized=0)
+        self._definitions: Counter[str] = Counter(builds=0, hits=0)
         self._facts: Counter[tuple[str, str]] = Counter()
 
     @property
@@ -165,6 +166,10 @@ class _ScopeCounts:
                 self._statements["bytes"] = read._statement_bytes
                 self._statements["entries"] = len(read._statements)
         return MappingProxyType(self._statements)
+
+    @property
+    def definitions(self) -> Mapping[str, int]:
+        return MappingProxyType(self._definitions)
 
     @property
     def facts(self) -> Mapping[tuple[str, str], int]:

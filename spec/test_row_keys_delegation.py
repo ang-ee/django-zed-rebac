@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from sys import getsizeof
 from unittest.mock import patch
 
@@ -12,14 +13,17 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connection, transaction
 from django.db.models import Count, Exists, OuterRef
 from django.test import override_settings
+from django.utils import timezone
 
 from rebac import (
     ObjectRef,
     RelationshipTuple,
+    SubjectRef,
     backend,
     evaluator_scope,
     rowscope,
     system_context,
+    testing,
     write_relationships,
 )
 from rebac.compile import ctes, read
@@ -44,7 +48,7 @@ from spec.scenarios.library import materialize
 from spec.scenarios.review import edge, subject, world
 from spec.security import security_world
 from spec.surfaces.spicedb import SpiceDB
-from spec.test_row_keys_shapes import compiler_for
+from spec.test_row_keys_shapes import _profile_costs, compiler_for
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -896,6 +900,104 @@ def test_composed_dispatch(settings):
                         )
 
 
+@STRUCTURE
+@pytest.mark.contract("COST.distinct-id-sets", "COST.caches-bounded")
+def test_two_profile_page(settings, record_property):
+    settings.REBAC_ACTOR_PROFILES = True
+    settings.REBAC_ROW_SCOPE = "keys" if settings.SPEC_MECHANISMS.startswith("keys") else False
+    controls = {}
+
+    def page(actor):
+        statements = []
+        with evaluator_scope():
+            for model in (Doc, GenericEdge, TreeNode, TreeNullable):
+                resource = model._meta.rebac_resource_type
+                for action in ACTIONS:
+                    for origin, width in (
+                        ("root", 0),
+                        ("embedded", 0),
+                        ("candidates", 1),
+                        ("candidates", 16),
+                        ("candidates", 256),
+                    ):
+                        query = testing._size_query(
+                            model,
+                            resource,
+                            action,
+                            actor,
+                            "default",
+                            origin,
+                            list(range(1, width + 1)),
+                            True,
+                        )
+                        statements.append(query.query.get_compiler(using="default").as_sql())
+        if actor in controls:
+            for (text, values), (sql, params) in zip(controls[actor], statements, strict=True):
+                assert text == sql and ctes._same_params(values, params)
+        else:
+            controls[actor] = statements
+
+    with security_world(SHAPES):
+        with system_context(reason="generic arrows into two lineages"):
+            node = TreeNode.objects.create(pk=1, path="/000001/")
+            shelf = TreeNullable.objects.create(pk=2, path="/000002/")
+            folder = Folder.objects.create(pk=1)
+            doc = Doc.objects.create(pk=1, generic_parent=node)
+            Doc.objects.create(pk=2, generic_parent=folder)
+            for pk, target in enumerate((node, shelf, folder, doc), 1):
+                GenericEdge.objects.create(pk=pk, target=target)
+        write_relationships(
+            [
+                *(
+                    RelationshipTuple(ObjectRef(PAGE, "1"), "viewer", actor)
+                    for actor in (USER, OTHER)
+                ),
+                *(
+                    RelationshipTuple(ObjectRef(SHELF, "2"), "viewer", actor)
+                    for actor in (USER, OTHER)
+                ),
+                VIEWER,
+            ]
+        )
+        costs = _profile_costs((USER, OTHER), page)
+        off, on = costs["off"]["B"], costs["on"]["B"]
+        assert on["definition_hits"] and off["builds"] == on["builds"]
+        assert on["filters"] < off["filters"] and on["clones"] < off["clones"]
+        record_property("spec.two_profiles", json.dumps(costs, sort_keys=True))
+
+
+@EQUAL
+@pytest.mark.contract("KEYS.grants-in-statement", "COST.distinct-id-sets")
+def test_shared_target_binds_its_reader_and_clock(settings):
+    settings.REBAC_ACTOR_PROFILES = True
+    policy = "use expiration\n" + LINKS.replace(
+        "relation viewer: auth/user", "relation viewer: auth/user with expiration", 1
+    )
+    with security_world(policy):
+        with system_context(reason="one folder per document"):
+            for pk in (1, 2):
+                Folder.objects.create(pk=pk)
+                Doc.objects.create(pk=pk, folder_id=pk)
+        now = timezone.now()
+        expires = now + timedelta(hours=1)
+        write_relationships(
+            [
+                VIEWER,
+                RelationshipTuple(ObjectRef(DOC, "1"), "editor", USER),
+                RelationshipTuple(ObjectRef(FOLDER, "2"), "viewer", OTHER, expires_at=expires),
+            ]
+        )
+        for mode in (False, "keys"):
+            read.reset()
+            with evaluator_scope(), capture(mode), patch.object(timezone, "now", return_value=now):
+                assert list(rows()) == [1]
+            with evaluator_scope(), capture(mode) as (counts, _):
+                assert list(rows(OTHER)) == [2]
+                assert counts.definitions["hits"] == 1
+                with patch.object(timezone, "now", return_value=expires):
+                    assert list(rows(OTHER)) == []
+
+
 @EQUAL
 @pytest.mark.contract("KEYS.pinned-choices", "KEYS.grants-in-statement")
 @pytest.mark.parametrize(
@@ -1135,6 +1237,135 @@ def test_reader_past_the_bound(linked, settings, monkeypatch):
         assert first is not second
         assert build(("viewer", "editor", "unused")) is second
     assert {"builds": 2, "hits": 1, "evictions": 0}.items() <= counts.statements.items()
+
+
+@pytest.mark.contract("COST.caches-bounded")
+def test_target_key_and_shared_budget(linked, settings):
+    settings.REBAC_ACTOR_PROFILES = True
+    with evaluator_scope():
+        op = read._Operation.begin(backend(), USER, "default")
+    read.reset()
+    key = FOLDER, "read"
+
+    def project(*, profile=op.profile, visits=None, bound=Bound.LOWER, **pins):
+        compiler = op.compiler(op.verdicts(key), **pins)
+        compiler.profile = profile
+        return compiler._target_ids(*key, Folder, "pk", bound, visits or {}, True)
+
+    with testing.count_scopes() as counts:
+        project()
+        assert counts.definitions == {"builds": 1, "hits": 0}
+        assert counts.statements["entries"] == 1
+        budget = counts.statements["bytes"]
+        # Unrelated choices and visit markers disappear. A broad name in
+        # reach, even one made redundant by a concrete grant, must not.
+        project(profile=op.profile | {(DOC, "unused")}, visits={(DOC, "read"): 1})
+        project(answers={QUESTION: False}, witnessed=frozenset({(DOC, "read")}))
+        assert counts.definitions["hits"] == 2
+        project(profile=op.profile | {(read.PROFILE_ANY, "viewer")})
+        project(bound=Bound.UPPER)
+        project(visits={key: 1, ("#seen", "spec/folder#read"): 0, ("#hops", ""): 1})
+        assert counts.definitions["builds"] == 4
+        assert counts.statements["entries"] == 4
+        # Refresh the original, then evict even that definition with a
+        # whole statement under the same budget.
+        project()
+        with override_settings(REBAC_KEPT_STATEMENT_BYTES=budget):
+            op._remember(("constant",), False)
+            assert counts.statements["entries"] == 1 and counts.statements["evictions"] == 4
+            project()
+            assert counts.statements["entries"] == 1 and counts.statements["bytes"] == budget
+            assert counts.statements["evictions"] == 5
+        read.reset()
+        assert counts.statements["bytes"] == counts.statements["entries"] == 0
+        with override_settings(REBAC_KEPT_STATEMENT_BYTES=1):
+            project()
+            assert counts.statements["oversized"] == 1 and counts.statements["entries"] == 0
+
+    # A reachable pinned answer or fold distinguishes otherwise identical
+    # targets. A positive inherited witness expands the projection instead.
+    key = FOLDER, "admin_read"
+    role = op.profile | {QUESTION[:2]}
+    with testing.count_scopes() as choices:
+        project(profile=role)
+        project(profile=role, answers={QUESTION: False})
+        project(profile=role, answers={QUESTION: True})
+        project(profile=role, fold=key)
+        project(profile=role, witnessed=frozenset({key}))
+        assert choices.definitions == {"builds": 4, "hits": 0, "refused:expanded": 1}
+
+
+@STRUCTURE
+def test_shared_target_refusals(settings, record_property):
+    settings.REBAC_ACTOR_PROFILES = True
+    schema = "caveat flag(on bool) { on }\n" + LINKS.replace(
+        "relation hidden: auth/user",
+        "relation hidden: auth/user with flag\n    relation members: auth/user | spec/folder#members",
+    )
+    with security_world(schema), evaluator_scope(), testing.count_scopes() as counts:
+        write_relationships([VIEWER])
+        op = read._Operation.begin(backend(), USER, "default")
+        key = FOLDER, "read"
+        verdicts = op.verdicts(key)
+
+        def project(compiler, name="read"):
+            compiler._target_ids(FOLDER, name, Folder, "pk", Bound.LOWER, {}, True)
+
+        first = op.compiler(verdicts)
+        project(first)
+        assert counts.definitions["builds"] == 1
+        # A collision on the final name must leave no earlier registration
+        # behind. Compare against a fresh build with the same occupied name.
+        before = list(first._id_sets.values())
+        assert len(before) > 1
+        op.tables.add(before[-1].name)
+        collision = op.compiler(verdicts)
+        project(collision)
+        with patch.object(read._Operation, "_definitions", lambda *_: ((), (), "")):
+            ordinary = op.compiler(verdicts)
+            project(ordinary)
+        assert list(collision._id_sets.values()) == list(ordinary._id_sets.values()) != before
+        op.tables.remove(before[-1].name)
+        project(op.compiler(op.verdicts((FOLDER, "twice"))), "twice")
+        project(op.compiler(replace(verdicts, true_keys=frozenset({"key"}))))
+        project(replace(op, context={}).compiler(verdicts))
+        project(replace(op, constraint=True).compiler(verdicts))
+        project(op.compiler(verdicts, parametric=False))
+        actor = SubjectRef.of(FOLDER, "1", "viewer")
+        project(read._Operation.begin(backend(), actor, "default").compiler(verdicts))
+        project(replace(op, grants=None).compiler(verdicts))
+        project(op.compiler(verdicts), "members")
+        project(op.compiler(verdicts), "never")
+        project(op.compiler(verdicts, witnessed=frozenset({key})))
+        inline = op.compiler(verdicts)
+        inline._inline_target = True
+        project(inline)
+        sizing = op.compiler(verdicts)
+        sizing._sizing = True
+        project(sizing)
+        fixed = op.compiler(verdicts)
+        fixed._fixed_probes = frozenset({(FOLDER, "viewer")})
+        project(fixed)
+        assert counts.definitions == {
+            "hits": 0,
+            "builds": 1,
+            "refused:name": 1,
+            "refused:caveat": 1,
+            "refused:verdicts": 1,
+            "refused:context": 1,
+            "refused:wildcard-constraint": 1,
+            "refused:binding": 1,
+            "refused:subject-set": 1,
+            "refused:unprofiled": 1,
+            "refused:set-closure": 1,
+            "refused:no-definition": 1,
+            "refused:expanded": 1,
+            "refused:inline-target": 1,
+            "refused:sizing": 1,
+            "refused:fixed-memo": 1,
+        }
+        assert counts.statements["entries"] == 1
+        record_property("spec.target_refusals", json.dumps(dict(counts.definitions)))
 
 
 @pytest.mark.contract("COST.caches-bounded")

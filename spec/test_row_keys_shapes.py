@@ -5,7 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -29,7 +29,7 @@ def _capture(project, layout, *partition):
 
     os.environ["DJANGO_SETTINGS_MODULE"] = (
         "tests.settings_bench"
-        if project in ("bench", "choices", "census", "every_link")
+        if project in ("bench", "choices", "census", "every_link", "profiles")
         else "tests.settings"
     )
     os.environ["REBAC_BENCH_STORAGE"] = layout
@@ -94,8 +94,10 @@ def _capture(project, layout, *partition):
     ):
         if project == "bench":
             results["w4"] = _benchmark(record)
+        elif project == "profiles":
+            return _profiles()
         elif project in ("census", "every_link"):
-            return _census(templates, *map(int, partition))
+            return _paired_census(templates, *map(int, partition))
         elif project == "parent-links":
             _parent_links()
         elif project == "choices":
@@ -335,7 +337,81 @@ definition projects/project_binding {
 """
 
 
-def _census(templates, shard, total):
+def _paired_census(templates, shard, total):
+    """Same policy objects and clock, fresh stores and evaluator scopes on each side."""
+    from django.conf import settings
+    from django.core.exceptions import EmptyResultSet
+
+    from rebac import testing
+    from rebac.compile import ctes, read
+    from rebac.schema import parse_zed
+    from tests.bench import data
+    from tests.benchapp import models as standins
+
+    schema = testing.install_schema(standins.POLICY).schema()
+    extra = parse_zed(_SHARED_DRIVE)
+    every_link = settings.REBAC_BENCH_POLICY == "every_link"
+    bench = data.load(settings.REBAC_BENCH_POLICY, "tiny" if every_link else "small")
+    data.build(bench)
+    baseline = deque()
+    paired = Counter()
+    keys = []
+    lookup, remember = read._Operation._kept, read._Operation._remember
+
+    def observe(full, value):
+        # Only the final template, never the tentative inputs of a size
+        # probe. Include a false/empty template and every lowered key.
+        if isinstance(value, (read._Kept, bool)):
+            definitions = value.definitions if isinstance(value, read._Kept) else ()
+            keys.append((full, tuple(d.template for d in definitions)))
+
+    def hit(op, full, limits=None):
+        value = lookup(op, full, limits)
+        observe(full, value)
+        return value
+
+    def built(op, full, value):
+        observe(full, value)
+        remember(op, full, value)
+
+    def render(query, alias, observed):
+        keys.clear()
+        try:
+            sql, params = query.query.clone().get_compiler(using=alias).as_sql()
+        except EmptyResultSet:
+            sql, params = None, ()
+        mode = "keys" if settings.REBAC_ROW_SCOPE == "keys" else "compiled"
+        cell = mode, connections[alias].vendor
+        if sharing:
+            original, text, values, expected = baseline.popleft()
+            assert cell == original and keys == expected, cell
+            assert sql == text and ctes._same_params(params, values), cell
+            paired[mode if sql is not None else f"{mode}-empty"] += 1
+            paired.update({f"{mode}-{k}": n for k, n in observed.definitions.items()})
+        else:
+            assert not observed.definitions["hits"]
+            baseline.append((cell, sql, params, list(keys)))
+        if sql is None:
+            raise EmptyResultSet
+        return sql, params
+
+    for sharing in (False, True):
+        testing.install_schema(schema)
+        with (
+            patch.object(read._Operation, "_kept", hit),
+            patch.object(read._Operation, "_remember", built),
+            nullcontext()
+            if sharing
+            else patch.object(read._Operation, "_definitions", lambda *_: ((), (), "")),
+        ):
+            single, multiple = _census(templates, shard, total, bench, extra, render)
+    assert not baseline
+    assert paired["compiled"] + paired["compiled-empty"] == 2 * (len(single) + len(multiple))
+    assert paired["keys"] + paired["keys-empty"] == 2 * (len(single) + len(multiple))
+    return single, multiple, paired
+
+
+def _census(templates, shard, total, bench, shared_drive, render):
     """Render the selected small-benchmark reads at the installed limits."""
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
@@ -343,14 +419,10 @@ def _census(templates, shard, total):
     from rebac import backend, evaluator_scope, rowscope, testing
     from rebac.compile import ctes, read
     from rebac.resources import model_for_resource_type, stores_rows
-    from tests.bench import data
     from tests.benchapp import models as standins
 
-    testing.install_schema(standins.POLICY)
     policy = read._policy(backend())
     every_link = settings.REBAC_BENCH_POLICY == "every_link"
-    bench = data.load(settings.REBAC_BENCH_POLICY, "tiny" if every_link else "small")
-    data.build(bench)
     # Compare the entire assembled statement once per layout, in addition
     # to the single-scope sample. Prepare on the fixture, render on both
     # vendors. An occurrence is a reference, not a copy of its named size.
@@ -404,7 +476,7 @@ def _census(templates, shard, total):
                             patch.object(read._Scope, "as_sql", fragment),
                         ):
                             templates.clear()
-                            sql, params = query.query.clone().get_compiler(using="default").as_sql()
+                            sql, params = render(query, "default", observed)
                         scopes = observed.rendered_not_sent
                         assert not observed.dispatched
                         assert sum(scopes.values()) == (2 if every_link else 3)
@@ -498,7 +570,7 @@ def _census(templates, shard, total):
             ):
                 templates.clear()
                 try:
-                    sql, params = query.query.clone().get_compiler(using=alias).as_sql()
+                    sql, params = render(query, alias, observed)
                 except EmptyResultSet:
                     report = dict(outcome="empty", sql_bytes=0, binds=0)
                 else:
@@ -533,7 +605,7 @@ def _census(templates, shard, total):
     ):
         for selected in samples:
             if selected is extra:
-                testing.install_schema(_SHARED_DRIVE)
+                testing.install_schema(shared_drive)
             for names, profiles in (
                 (("heavy", "light", "outsider", "admin"), True),
                 (("heavy",), False),
@@ -567,6 +639,106 @@ def _census(templates, shard, total):
     permissions = sum(len(names) for sample in samples for names in sample.values())
     assert len(records) == permissions * 200 > 0
     return records, multiple
+
+
+def _profile_costs(readers, page):
+    """One cold sequence per side. Only counts leave the process."""
+    from contextlib import ExitStack
+
+    from django.db.models.sql.compiler import SQLCompiler
+    from django.db.models.sql.query import Query
+
+    from rebac.compile import Compiler, read
+    from rebac.testing import count_scopes
+
+    calls = Counter()
+
+    def count(method, name):
+        def counted(*args, **kwargs):
+            calls[name] += 1
+            return method(*args, **kwargs)
+
+        return counted
+
+    results = {}
+    for sharing in (False, True):
+        read.reset()
+        totals = Counter()
+        report = results["on" if sharing else "off"] = {}
+        with ExitStack() as stack:
+            if not sharing:
+                stack.enter_context(
+                    patch.object(read._Operation, "_definitions", lambda *_: ((), (), ""))
+                )
+            for owner, method, name in (
+                (Query, "build_filter", "filters"),
+                (Query, "clone", "clones"),
+                (Compiler, "__init__", "compilers"),
+                (SQLCompiler, "__init__", "django_compilers"),
+            ):
+                stack.enter_context(
+                    patch.object(owner, method, count(getattr(owner, method), name))
+                )
+            for index, actor in enumerate(readers, 1):
+                calls.clear()
+                with count_scopes() as counts:
+                    page(actor)
+                calls.update(counts.statements)
+                calls.update({f"definition_{k}": v for k, v in counts.definitions.items()})
+                if index == 2:
+                    report["B"] = dict(calls)
+                size = {k: calls.pop(k) for k in ("bytes", "entries")}
+                totals.update(calls)
+                if index in (2, 4, 8):
+                    report[str(index)] = {**totals, **size}
+        if not sharing:
+            assert totals["definition_hits"] == totals["definition_builds"] == 0
+    read.reset()
+    return results
+
+
+def _profiles():
+    """Run the tiny scenarios for eight genuinely distinct reference profiles."""
+    from django.conf import settings
+
+    from rebac import SubjectRef, evaluator_scope
+    from rebac.compile import read
+    from rebac.testing import install_schema
+    from tests.bench import data
+    from tests.benchapp import models as standins
+
+    local = install_schema(standins.POLICY)
+    bench = data.load(settings.REBAC_BENCH_POLICY, "tiny")
+    data.build(bench)
+    readers = {}
+    cast = ["heavy", "light", "outsider", "admin", "teams", "sparse", "author"]
+    with evaluator_scope():
+        for actor in (
+            *(bench.actor(name) for name in cast),
+            *(
+                SubjectRef.of(bench.user_type, str(i))
+                for i in range(bench.cast.background + 1, bench.rows[bench.user] + 1)
+            ),
+        ):
+            profile = read._Operation.begin(local, actor, "default").profile
+            if profile is not None:
+                readers.setdefault(profile, actor)
+            if len(readers) == 8:
+                break
+    assert len(readers) == 8
+
+    def page(actor):
+        # A fresh reader page must also pay for first sample discovery.
+        bench._samples.clear()
+        for scenario in bench.profile.SCENARIOS.values():
+            with evaluator_scope():
+                scenario(bench, actor)
+
+    results = {}
+    for mode in (False, "keys"):
+        with override_settings(REBAC_ROW_SCOPE=mode):
+            results[str(mode)] = _profile_costs(readers.values(), page)
+    return results
 
 
 def _benchmark(record):
@@ -1258,6 +1430,19 @@ def test_parent_statements(settings, project, tmp_path):
     assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
 
 
+@pytest.mark.contract("COST.caches-bounded", "COST.distinct-id-sets")
+def test_tiny_profiles(settings, record_property):
+    if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
+        pytest.skip("the SQLite keys cell measures both modes")
+    output = subprocess.check_output(
+        [sys.executable, "-m", "spec.test_row_keys_shapes", "profiles", settings.SPEC_LAYOUT],
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+    )
+    record_property("spec.tiny_profiles", json.dumps(json.loads(output), sort_keys=True))
+
+
 @pytest.mark.contract(
     "KEYS.structure", "KEYS.size-record", "KEYS.delegated-target", "KEYS.fallback"
 )
@@ -1269,7 +1454,7 @@ def test_parent_statements(settings, project, tmp_path):
     if spec_settings.SPEC_PROFILE == "nightly"
     else [(layout, 39, 64) for layout in ("denormalized", "registry")],
 )
-def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path):
+def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path, record_property):
     if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
         pytest.skip("the SQLite keys cells run both renderers")
     projects = ("census", "every_link") if shard == 39 % stride else ("census",)
@@ -1288,7 +1473,8 @@ def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path):
             env={**os.environ, "PYTHONHASHSEED": "0"},
             cwd=Path(__file__).resolve().parents[1],
         )
-        single, multiple = json.loads(output)
+        single, multiple, paired = json.loads(output)
+        record_property(f"spec.paired_{project}", json.dumps(paired, sort_keys=True))
         records.extend(single)
         if shard == 39 % stride:
             assert len(multiple) == 8

@@ -81,6 +81,7 @@ if TYPE_CHECKING:
 
 # Markers kept beside the visit counts of a path through the policy.
 _HOPS: Key = ("#hops", "")
+type _Dependencies = dict[str, ctes.Definition]
 
 
 class Bound(StrEnum):
@@ -526,14 +527,19 @@ class Compiler:
         if actor_identity is not None:
             # Named ids have separate concrete branches outside this compiler.
             self.shape = replace(self.shape, canonical=True, authenticated=True, named_id=None)
-        self._memo: dict[tuple[Any, ...], Q] = {}
+        # A memo hit can supply definitions registered before the current
+        # target began. Keep their first-use order alongside the local Q.
+        self._memo: dict[tuple[Any, ...], tuple[Q, _Dependencies | None]] = {}
+        self._dependencies: _Dependencies | None = None
+        self._sizing = False
+        self._fixed_probes: frozenset[Key] = frozenset()
         # Querysets refer to this compiler's id sets. In particular a sizing
         # compiler and the one emitting the statement have separate memos.
         self._subjects: dict[tuple[Any, ...], QuerySet[Any]] = {}
-        self._targets: dict[tuple[int, bool, bool], QuerySet[Any]] = {}
+        self._targets: dict[tuple[Any, ...], tuple[QuerySet[Any], _Dependencies | None]] = {}
         self._cte_tables: set[str] = operation.tables if operation else set()
         # The statement's id sets, in definition order, and by SQL and parameters.
-        self._id_sets: list[ctes.Definition] = []
+        self._id_sets: _Dependencies = {}
         self._inline_target = False
         self._id_set_names: dict[bytes, CTE] = {}
         # The constant arms compiled as false at the lower bound, by identity:
@@ -544,6 +550,7 @@ class Compiler:
         # permission, and reads neither the actor's profile nor its id.
         self._arm_memo = arm_memo
         self._folded = frozenset(map(id, self.constant_arms(fold))) if fold else frozenset()
+        self._fold = fold if self._folded else None
 
     def _cte_name(self, name: str) -> str:
         """A CTE name that no model table of the project already uses."""
@@ -566,7 +573,7 @@ class Compiler:
         """
         if not self._id_sets:
             return rows
-        return ctes.attach(rows, tuple(self._id_sets))
+        return ctes.attach(rows, tuple(self._id_sets.values()))
 
     def _ids(
         self, rows: QuerySet[Any], *, materialized: bool = False, existing_only: bool = False
@@ -606,21 +613,27 @@ class Compiler:
         key = signature(sql, (tuple(params), materialize))
         cte = self._id_set_names.get(key)
         if cte is None:
-            if existing_only:
-                return rows
             # Enumeration binds its values while building each separate root.
             # Keep its SQL stable without hashing the actor or clock into names.
             name_key = key if self.parametric else len(self._id_sets).to_bytes(8, "big")
+            name = self._cte_name(id_name(name_key))
+            previous = self._id_sets.get(name)
+            if existing_only and (previous is None or previous.template != key):
+                return rows
+            # A replayed dependency can already be registered without a
+            # local Django projection. Create that projection on first use.
             cte = CTE(
                 QuerySet(model=rows.model, query=body, using=self.using),
-                name=self._cte_name(id_name(name_key)),
+                name=name,
             )
-            definition = ctes.Definition(cte.name, sql, tuple(params), key, materialize)
             # Check the full signature, even when the short name collides.
-            if any(item.name == cte.name and item.template != key for item in self._id_sets):
+            if previous is not None and previous.template != key:
                 raise SchemaError("Conflicting REBAC id-set CTE definitions")
-            self._id_sets.append(definition)
+            if previous is None:
+                self._id_sets[name] = ctes.Definition(name, sql, tuple(params), key, materialize)
             self._id_set_names[key] = cte
+        if self._dependencies is not None:
+            self._dependencies[cte.name] = self._id_sets[cte.name]
         # A selection of ids has no order, the model's default one included.
         return self._cte_queryset(cte).order_by()
 
@@ -904,9 +917,10 @@ class Compiler:
         """Share a live fixed predicate already reached inside a field target."""
         type_, name, id_ = question
         fixed = At(type_, Value(id_), None, False)
-        found = self._memo.get(self._memo_key((type_, name), fixed, Bound.LOWER, {}, True))
-        if found is None:
+        entry = self._memo.get(self._memo_key((type_, name), fixed, Bound.LOWER, {}, True))
+        if entry is None:
             return None
+        found, _ = entry
         if repeated or connections[self.using].vendor == "postgresql":
             rows = self._fixed_rows(found)
             ids = self._ids(rows, existing_only=not repeated)
@@ -926,18 +940,28 @@ class Compiler:
         if key not in self.program.dependencies:
             return _FALSE
         memo = self._memo_key(key, at, bound, visits, depth_possible)
-        found = self._memo.get(memo)
-        if found is None:
+        entry = self._memo.get(memo)
+        if entry is None:
             # A positive inherited witness selects the same denial-only
             # statement as an own witness: recheck its constant arms now.
             # Live-target membership remains owned by _subject_rows/the relation.
-            found = (
-                self.constant(key)
-                if bound is Bound.LOWER and not self._converging and key in self.witnessed
-                else self._node(key, at, bound, visits, depth_possible=depth_possible)
-            )
-            found = _or(self._reflexive(key, at), found)
-            self._memo[memo] = found
+            outer = self._dependencies
+            self._dependencies = {} if self.profile is not None else None
+            try:
+                found = (
+                    self.constant(key)
+                    if bound is Bound.LOWER and not self._converging and key in self.witnessed
+                    else self._node(key, at, bound, visits, depth_possible=depth_possible)
+                )
+                entry = self._memo[memo] = _or(self._reflexive(key, at), found), self._dependencies
+            finally:
+                self._dependencies = outer
+        found, dependencies = entry
+        if self._dependencies is not None:
+            if dependencies is None:
+                self._dependencies = None
+            else:
+                self._dependencies.update(dependencies)
         return found
 
     def _reflexive(self, key: Key, at: At) -> Q:
@@ -964,6 +988,9 @@ class Compiler:
             relevant = self._relevant[key] = frozenset(
                 [
                     *reach,
+                    # Same broad-name projection as row_reach. These keys
+                    # cannot be visit markers or policy nodes.
+                    *((PROFILE_ANY, name) for _, name in reach),
                     *(("#seen", f"{node[0]}#{node[1]}") for node in reach),
                     *(
                         ("#entered", f"{first[0]}#{first[1]}")
@@ -2341,6 +2368,10 @@ class Compiler:
             if self.shape.type != allowed_type or self.shape.relation:
                 return False
             direct = (model, identity)
+            if direct != self.shape.identity:
+                # _canonical must check this other domain against the actual
+                # reader id. Its result isn't part of the operation shape.
+                self._dependencies = None
             if direct not in self._subjects:
                 if not self._canonical(model, identity):
                     return False
@@ -2381,12 +2412,26 @@ class Compiler:
         depth_possible: bool,
     ) -> QuerySet[Any] | bool | Q:
         """The target row projection of a field arm, independent of the incoming link."""
-        subjects = self._subject_rows(
-            allowed_type, name, model, identity, bound, visits, depth_possible
-        )
-        if name is None or not isinstance(subjects, QuerySet):
-            return subjects
+        from ..evaluator import _counting
+
+        if name is None:
+            return self._subject_rows(
+                allowed_type, name, model, identity, bound, visits, depth_possible
+            )
         key = (allowed_type, name)
+        _, scalar = model_identity_fields(model, identity)
+        at = At(allowed_type, F(identity), scalar, True)
+        predicate = self._memo_key(key, at, bound, visits, depth_possible)
+        memo = model, identity, predicate
+        cached = self._targets.get(memo)
+        if cached is not None:
+            ids, local = cached
+            if self._dependencies is not None:
+                if local is None:
+                    self._dependencies = None
+                else:
+                    self._dependencies.update(local)
+            return ids
         inline = (
             bound is Bound.LOWER
             and bool(self.witnessed)
@@ -2395,13 +2440,77 @@ class Compiler:
                 or not self.witnessed.isdisjoint(self.program.inherited_targets(key))
             )
         )
-        # _subjects owns the queryset for this compiler's lifetime. A live
-        # witness, an expanded target and a named id set project differently.
-        memo = (id(subjects), inline, self._inline_target)
-        if memo not in self._targets:
-            target_ids = subjects.order_by().values(identity)
-            self._targets[memo] = target_ids if inline else self._ids(target_ids)
-        return self._targets[memo]
+        operation = self._operation
+        counts = _counting(self.using)
+        full: tuple[Any, ...] = ()
+        reason = ""
+        if self._inline_target or inline:
+            reason = "inline-target" if self._inline_target else "expanded"
+        elif operation is None or not isinstance(self.now, _Param) or self.now.marker is not CLOCK:
+            reason = "binding"
+        else:
+            full, definitions, reason = operation._definitions(self, model, identity, predicate)
+            if definitions:
+                # Names are content-addressed. Allocate every name here
+                # before importing any part of the dependency chain. If
+                # safe_name would change a reference, let Django rebuild it.
+                for item in definitions:
+                    if self._cte_name(id_name(item.template)) != item.name:
+                        reason = "name"
+                        break
+                    previous = self._id_sets.get(item.name)
+                    if previous is not None and previous.template != item.template:
+                        reason = "name"
+                        break
+                    if previous is not None and not ctes._same_params(previous.params, item.params):
+                        reason = "binding"
+                        break
+                else:
+                    # Only the final column is consumed here. A dependency
+                    # needed separately gets its own Django tree in _ids.
+                    target = definitions[-1]
+                    cte = self._id_set_names.get(target.template)
+                    if cte is None:
+                        column = model._base_manager.using(self.using).order_by().values(identity)
+                        cte = CTE(column, name=target.name)
+                        self._id_set_names[target.template] = cte
+                    ids = self._cte_queryset(cte).order_by()
+                    local = {d.name: self._id_sets.setdefault(d.name, d) for d in definitions}
+                    if self._dependencies is not None:
+                        self._dependencies.update(local)
+                    self._targets[memo] = ids, local
+                    if counts is not None:
+                        counts._definitions["hits"] += 1
+                    return ids
+        if reason and counts is not None:
+            counts._definitions[f"refused:{reason}"] += 1
+        subjects = self._subject_rows(
+            allowed_type, name, model, identity, bound, visits, depth_possible
+        )
+        if not isinstance(subjects, QuerySet):
+            if full and not reason and counts is not None:
+                counts._definitions["refused:no-definition"] += 1
+            return subjects
+        target_ids = subjects.order_by().values(identity)
+        ids = target_ids if inline or self._inline_target else self._ids(target_ids)
+        _, dependencies = self._memo[predicate]
+        local = dependencies
+        if ids is not target_ids and dependencies is not None:
+            definition = self._id_sets[ids.query.base_table]
+            local = {**dependencies, definition.name: definition}
+            if full and not reason:
+                assert operation is not None
+                # Keep the projected definition last even if an earlier
+                # operand registered the same set. Registration is idempotent.
+                operation._remember(full, (*dependencies.values(), definition))
+                if counts is not None:
+                    counts._definitions["builds"] += 1
+        elif full and not reason and counts is not None:
+            counts._definitions[
+                "refused:binding" if dependencies is None else "refused:no-definition"
+            ] += 1
+        self._targets[memo] = ids, local
+        return ids
 
     def _field_relation(
         self,

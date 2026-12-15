@@ -3535,8 +3535,9 @@ A statement is compiled once and kept as Django's SQL with placeholders.
 Its body and ordered id-set definitions are frozen SQL and parameter tuples,
 not retained Django query graphs. Embedding binds parameters and registers
 these definitions without asking Django to render the kept statement again.
-The process keeps statements, fixed-target probes, Boolean constants and
-size-refusal descriptions in one LRU under `REBAC_KEPT_STATEMENT_BYTES`.
+The process keeps statements, fixed-target probes, Boolean constants,
+size-refusal descriptions and shared target definitions in one LRU under
+`REBAC_KEPT_STATEMENT_BYTES`.
 Each hit refreshes recency. Each insertion reads the current budget and
 evicts the least recently used entries until the total fits. An entry
 larger than the budget serves the current call without displacing smaller
@@ -3551,6 +3552,26 @@ A Boolean or refusal has only a small fixed charge. Dispatch measurements
 belong to the observer so they cannot grow an entry after insertion.
 The budget excludes shared objects behind the key, model graphs, allocator
 overhead and the other caches.
+
+Two profiled readers may share a named field target's frozen id set and the
+definitions registered while producing it, in first-use order. Its separate
+key starts with the unprofiled statement shape. It distinguishes the target
+relation or permission, model and identity column, row reference, bound,
+normalized visits, depth and polarity state, projection and relevant pinned
+choices. Intersect the reference profile with the original target reach,
+including broad relation names. Keep the outer statement key unchanged.
+Only the SQL and parameter templates travel between compilers. Each compiler
+allocates names against its own tables, keeps earlier registrations in place
+and binds its own reader and clock at execution. A name or operand mismatch
+rejects the entire import before registration. Never rewrite a Django body.
+
+Compile normally for caveated targets (even with no tuples), verdicts,
+contexts, wildcard constraints, subject-set or correlated readers, and
+any state the key cannot represent. Expanded witnesses and inline targets
+have no named projection to import. Sizing retains its independent Django
+trees for expression height and predicate discovery. Emission that needs a
+delegated target's fixed predicate memo also builds it locally. A definition
+supplies no permission decision. Every use still reads its live facts.
 
 The assembled SQL text has its own 512-entry least-recently-used cache, keyed by
 connection alias and vendor, body SQL, ordered definition names/SQL/materialization and
@@ -4048,6 +4069,8 @@ and `oversized` attempts to keep an entry larger than the budget. A refusal
 to keep an entry does not count as an eviction or change the read. The
 `bytes` and `entries` figures show the whole process's current store,
 including entries kept before counting started. They freeze at context exit.
+`counts.definitions` counts shared target `builds`, successful `hits` and
+`refused:<reason>` separately from whole-statement builds and hits.
 While counting, `PermissionEvaluator.stats()`
 also reports the three totals as `scope_dispatched`, `scope_rendered_not_sent`
 and `scope_no_scope` and the template counts with a `statement_` prefix.
@@ -6917,6 +6940,9 @@ both the SQLite and PostgreSQL compilers. It compares bind counts and UTF-8
 bytes without executing the measured statements. For every compiled fallback
 compare the full template key, SQL bytes and ordered parameters with the
 compiled control. Nightly covers every permission in each layout's job.
+For both modes, replay the same reader sequence with definition sharing
+disabled in the test and enabled. Compare SQL bytes, ordered typed operands
+and template keys for every render, including lowered and embedded scopes.
 Dev and PR take every 64th permission starting at zero-based index 39
 separately for eligible permissions and those refused under both row-flag
 settings, and run both layouts in the same job. All

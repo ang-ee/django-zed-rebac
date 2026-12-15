@@ -881,6 +881,9 @@ class _Targets:
         if projected not in self.targets:
             if self.compiler is None:
                 self.compiler = self.reference()
+                # Height uses the real ORM trees. Discovery below also
+                # inspects which predicates this compiler actually reached.
+                self.compiler._sizing = True
             target = _Target(field, visits)
             projection: tuple[str, int, Query] | Q = _FALSE
             with ctes.isolated():
@@ -966,7 +969,7 @@ class _Keys:
             # at the original visits, never a predicate from another profile.
             assert sizing is not None and sizing.compiler is not None
             reference = sizing.compiler
-            definitions = {item.name for item in reference._id_sets}
+            definitions = set(reference._id_sets)
             for ref in (*self._columns, *self._paths):
                 if ref in self._columns:
                     field, asked, _ = self._columns[ref]
@@ -2079,7 +2082,9 @@ class _Keys:
         height, terms = self._expression_height(model, slots=slots, fence=fence)
         if references:
             assert self._sizing is not None and self._sizing.compiler is not None
-            measured = ctes.measure(self._sizing.compiler._id_sets, references, connection)
+            measured = ctes.measure(
+                tuple(self._sizing.compiler._id_sets.values()), references, connection
+            )
             if measured is None:
                 self.size = _Size(
                     selects,
@@ -2106,6 +2111,14 @@ class _Keys:
         """Children were described first. Register only repeated, surviving lookups."""
         emitted: dict[Any, Any] = {}
         delegated: dict[_TargetKey, models.QuerySet[Any]] = {}
+        if self._delegated:
+            # _existing_constant needs the actual fixed Q reached during
+            # delegation. Frozen id sets cannot supply a predicate memo.
+            self.compiler._fixed_probes = frozenset(
+                (question[0], question[1])
+                for question, ref in self._witnesses.items()
+                if len(question) == 3 and ref in self._uses
+            )
         for marker, (projected, column) in self._delegated.items():
             if marker not in self._uses:
                 continue

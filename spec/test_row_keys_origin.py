@@ -693,8 +693,9 @@ def test_oversized_template_runs_without_displacing_a_smaller_one(settings):
 
 
 @pytest.mark.contract("COST.distinct-id-sets", "SEM.field-forward")
-def test_two_paths_share_a_projection_only_inside_their_compiler(settings, monkeypatch):
-    from rebac.compile import predicate
+@pytest.mark.parametrize("sharing", [False, True])
+def test_two_paths_share_a_projection_only_inside_their_compiler(settings, monkeypatch, sharing):
+    from rebac.compile import predicate, read
     from rebac.testing import install_schema
 
     settings.REBAC_ACTOR_PROFILES = True
@@ -741,14 +742,23 @@ def test_two_paths_share_a_projection_only_inside_their_compiler(settings, monke
 
     monkeypatch.setattr(predicate, "_resolve_field_backing", backing)
     monkeypatch.setattr(predicate.Compiler, "_target_ids", target)
+    if not sharing:
+        monkeypatch.setattr(read._Operation, "_definitions", lambda *_: ((), (), ""))
     for actor, expected in ((ACTOR, [1, 3]), (READER, [2, 4])):
         with evaluator_scope(), count_scopes() as counts:
             docs = Doc.objects.with_actor(actor).order_by("pk")
             assert list(docs.values_list("pk", flat=True)) == expected
         assert counts.statements["builds"]
         assert sorted(resolved) == ["folder", "parent"]
-    first, again, second, repeated = projections
-    assert first is again and second is repeated and first is not second
+    if sharing:
+        # The second compiler imports the folder, then the whole parent
+        # projection. The latter no longer descends to the folder at all.
+        first, again, second = projections
+        assert first is again and first is not second
+        assert counts.definitions["hits"] == 2
+    else:
+        first, again, second, repeated = projections
+        assert first is again and second is repeated and first is not second
 
 
 def test_point_and_scoped_witness(settings):

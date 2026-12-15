@@ -223,7 +223,8 @@ def _candidate_slots(count: int) -> int:
 _policies: OrderedDict[tuple[Any, ...], _Policy] = OrderedDict()
 # A size entry holds only its refusal description (empty if unobserved).
 # The compiled statement lives under its own key in the same bounded store.
-_statements: OrderedDict[tuple[Any, ...], tuple[_Kept | bool | dict[str, Any], int]] = OrderedDict()
+type _Entry = _Kept | bool | dict[str, Any] | tuple[ctes.Definition, ...]
+_statements: OrderedDict[tuple[Any, ...], tuple[_Entry, int]] = OrderedDict()
 _statement_bytes = 0
 
 
@@ -684,13 +685,73 @@ class _Operation:
             if entry is None:
                 return None
             kept, _ = entry
-            assert not isinstance(kept, dict)
+            assert isinstance(kept, (_Kept, bool))
             if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
                 return None
             _statements.move_to_end(full)
             if counts := _counting(self.using):
                 counts._statements["hits"] += 1
             return kept
+
+    def _definitions(
+        self,
+        compiler: Compiler,
+        model: type[models.Model],
+        identity: str,
+        memo: tuple[Any, ...],
+    ) -> tuple[tuple[Any, ...], tuple[ctes.Definition, ...], str]:
+        """A named target's key and ordered definitions, or why it must stay local."""
+        if compiler.shape.relation:
+            return (), (), "subject-set"
+        if self.constraint or compiler._wildcard_constraint:
+            return (), (), "wildcard-constraint"
+        if self.context is not None:
+            return (), (), "context"
+        if not getattr(compiler.verdicts, "empty", False):
+            return (), (), "verdicts"
+        if compiler.actor_identity is not None or not compiler.parametric:
+            return (), (), "binding"
+        if compiler.profile is None:
+            return (), (), "unprofiled"
+        if compiler._sizing:
+            return (), (), "sizing"
+        key, at, *state = memo
+        if key not in self.policy.caveated:
+            self.policy.caveated[key] = caveated_relations(self.policy.schema, key)
+        if self.policy.caveated[key]:
+            return (), (), "caveat"
+        reach = self.policy.relevant[key]
+        if not compiler._fixed_probes.isdisjoint(reach):
+            return (), (), "fixed-memo"
+        if not self.policy.program.stored_sets.isdisjoint(reach):
+            # The local closure name and its seeds belong to _set_components.
+            return (), (), "set-closure"
+        fold = compiler._fold
+        # A fold can own a disjunct of a same-type alias in the subtree.
+        if fold and not any(node[0] == fold[0] for node in reach):
+            fold = None
+        full = (
+            "definition",
+            *self.unprofiled,
+            key,
+            (model._meta.label_lower, identity, at.key.model._meta.label_lower, at.key.name),
+            *state,  # bound, normalized path, depth, polarity, convergence and point state
+            "named",
+            compiler.even_exclusion_facts,
+            compiler.subject_set_constraints,
+            tuple((*q, answer) for q, answer in sorted(compiler.answers.items()) if q[:2] in reach),
+            fold,
+            compiler.witnessed.intersection(reach),
+            compiler.profile.intersection(reach),
+        )
+        with _lock:
+            entry = _statements.get(full)
+            if entry is None:
+                return full, (), ""
+            definitions, _ = entry
+            assert isinstance(definitions, tuple)
+            _statements.move_to_end(full)
+            return full, definitions, ""
 
     def statement(
         self,
@@ -770,13 +831,17 @@ class _Operation:
             self._remember(full, compiled)
         return compiled
 
-    def _remember(self, full: tuple[Any, ...], compiled: _Kept | bool | dict[str, Any]) -> None:
+    def _remember(self, full: tuple[Any, ...], compiled: _Entry) -> None:
         global _statement_bytes
-        # Only the key tuple itself belongs to the entry. Follow the frozen
-        # template and its containers, stopping at placeholders and ORM objects.
+        # Follow the frozen template and its containers, stopping at
+        # placeholders and ORM objects. Statement keys share their contents.
         # Definition parameters also appear in the flattened parameter tuple.
         size = getsizeof(full)
         pending: list[Any] = [compiled]
+        if isinstance(compiled, tuple):
+            # The projected profile, path and pins belong to this definition.
+            # The operation's unprofiled shape is shared policy metadata.
+            pending.extend(full[1 + len(self.unprofiled) :])
         seen: set[int] = set()
         while pending:
             part = pending.pop()
