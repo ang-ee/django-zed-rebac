@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import partial
 from hashlib import sha256
 from itertools import product
@@ -440,7 +440,10 @@ def _size_read(
     with count_scopes(using=alias) as counts, connection.execute_wrapper(clock):
         try:
             query = build()
-            answers = Counter(query.iterator())
+            # An interrupted Counter.update() retains its iterable in the traceback.
+            rows = query.iterator()
+            with closing(rows) if isinstance(rows, Generator) else nullcontext():
+                answers = Counter(rows)
             result["ran"] = bool(counts._events)
         except Exception as exc:
             result["error"] = type(exc).__name__
@@ -809,11 +812,10 @@ def _pools(
     table = {codec.wire(value, using=alias) for value in rows.iterator()}
     missing: set[str] = set()
     for named, column in read._named_parts(target["resource_type"], schema=schema, using=using):
-        missing.update(
-            value
-            for value in named.order_by().values_list(column, flat=True).distinct().iterator()
-            if value not in table
-        )
+        # Keep the iterator off a generator expression's traceback.
+        for value in named.order_by().values_list(column, flat=True).distinct().iterator():
+            if value not in table:
+                missing.add(value)
     synthetic: set[str] = set()
     numeric = codec.is_canonical("0", using=alias)
     for number in range(len(table) + len(missing) + 1):

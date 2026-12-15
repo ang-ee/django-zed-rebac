@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from io import StringIO
 from pathlib import Path
+from threading import get_ident
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -35,6 +36,7 @@ from django.db.models import (
 )
 from django.db.models.functions import Coalesce
 from django.db.models.signals import post_init
+from django.db.models.sql import compiler
 from django.db.models.sql.constants import LOUTER
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -2606,6 +2608,70 @@ def test_sibling_admission_async_evaluator_scopes(admission_world, consumer):
     assert async_to_sync(concurrent)() == [True, True, False]
     backend().delete_relationship(admission_world)
     assert async_to_sync(read)(ACTOR) is False
+
+
+@pytest.mark.contract("ENF.select-related-guard", "SURF.evaluation-forms")
+@pytest.mark.parametrize("consumer", ["iterator", "aiterator"])
+@pytest.mark.parametrize("stop", ["guard", "close", "close-tuples"])
+def test_iterator_closes_cursor_on_early_exit(admission_world, monkeypatch, consumer, stop):
+    backend().delete_relationship(admission_world)
+    # The first folder is readable. The second chunk must refuse its folder.
+    rows = admission_children((2, 4)).order_by("-pk")
+    if stop == "close-tuples":
+        rows = rows.values_list("pk")
+
+    # Observe only this read, without keeping Django's generators alive.
+    streams = weakref.WeakSet()
+    threads = []
+    cursor_iter = compiler.cursor_iter
+
+    def observe(*args, **kwargs):
+        stream = cursor_iter(*args, **kwargs)
+        streams.add(stream)
+        owner = get_ident()
+        try:
+            yield from stream
+        finally:
+            threads.append((owner, get_ident()))
+
+    monkeypatch.setattr(compiler, "cursor_iter", observe)
+
+    async def read():
+        chunks = rows.aiterator(chunk_size=1)
+        async for first in chunks:
+            assert (first if stop == "close-tuples" else (first.pk,)) == (4,)
+            break
+        assert any(stream.gi_suspended for stream in streams)
+        if stop == "guard":
+            with pytest.raises(PermissionDenied) as refused:
+                await anext(chunks)
+            assert "select_related" in str(refused.value)
+        else:
+            await chunks.aclose()
+        assert not any(stream.gi_suspended for stream in streams)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        if consumer == "aiterator":
+            async_to_sync(read)()
+        else:
+            chunks = rows.iterator(chunk_size=1)
+            first = next(chunks)
+            assert (first if stop == "close-tuples" else (first.pk,)) == (4,)
+            assert any(stream.gi_suspended for stream in streams)
+            if stop == "guard":
+                # A caller retaining the exception also retains its traceback.
+                with pytest.raises(PermissionDenied) as refused:
+                    next(chunks)
+                assert "select_related" in str(refused.value)
+            else:
+                chunks.close()
+            assert not any(stream.gi_suspended for stream in streams)
+        assert threads and all(owner == closer for owner, closer in threads)
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.contract("ENF.select-related-guard", "CONS.scope-policy-snapshot")

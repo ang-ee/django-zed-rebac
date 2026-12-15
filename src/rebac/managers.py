@@ -2233,21 +2233,32 @@ class RebacQuerySet(models.QuerySet[_M]):
         related: tuple[SubjectRef | None, bool] | None,
         called: Context,
     ) -> Iterator[_M]:
-        chunk = _compiling_in(called).run(lambda: list(islice(rows, size)))
-        # The context is not kept past the first rows: nothing after them compiles.
-        del called
-        while chunk:
-            self._stamp(chunk, actor, sudo, related)
-            native = cast(Any, self)
-            if native._prefetch_related_lookups:
-                models.prefetch_related_objects(chunk, *native._prefetch_related_lookups)
-            if actor is not None and not sudo:
-                apply_field_visibility(
-                    chunk, model=self.model, actor=actor, mode=self._effective_field_mode()
-                )
-            self._guard_selected_related_reads(chunk, related, root_scope=(actor, sudo))
-            yield from chunk
-            chunk = list(islice(rows, size))
+        try:
+            chunk = _compiling_in(called).run(lambda: list(islice(rows, size)))
+            # The context is not kept past the first rows: nothing after them compiles.
+            del called
+            while chunk:
+                self._stamp(chunk, actor, sudo, related)
+                native = cast(Any, self)
+                if native._prefetch_related_lookups:
+                    models.prefetch_related_objects(chunk, *native._prefetch_related_lookups)
+                if actor is not None and not sudo:
+                    apply_field_visibility(
+                        chunk, model=self.model, actor=actor, mode=self._effective_field_mode()
+                    )
+                self._guard_selected_related_reads(chunk, related, root_scope=(actor, sudo))
+                yield from chunk
+                chunk = list(islice(rows, size))
+        except BaseException as error:
+            # A refusal's traceback can keep this frame alive. Release even a
+            # values_list() map, which has no close(), and keep the original error.
+            try:
+                if (close := getattr(rows, "close", None)) is not None:
+                    close()
+            except BaseException as failure:
+                error.add_note(f"Closing the row iterator also raised {type(failure).__name__}.")
+            del rows
+            raise
 
     def _stamp(
         self,
@@ -2459,16 +2470,33 @@ class RebacQuerySet(models.QuerySet[_M]):
                     rows, related, root_scope=decision
                 )
 
-        redact, chunk = await sync_to_async(_compiling_in(called).run)(first_slice)
-        # The context is not kept past the first rows: nothing after them compiles.
-        del called
-        while chunk:
-            await finish(chunk)
-            for row in chunk:
-                yield row
-            if len(chunk) < chunk_size:
-                break
-            chunk = await sync_to_async(next_slice)()
+        try:
+            redact, chunk = await sync_to_async(_compiling_in(called).run)(first_slice)
+            # The context is not kept past the first rows: nothing after them compiles.
+            del called
+            while chunk:
+                await finish(chunk)
+                for row in chunk:
+                    yield row
+                if len(chunk) < chunk_size:
+                    break
+                chunk = await sync_to_async(next_slice)()
+        except BaseException as error:
+            # Includes cancellation and GeneratorExit from aclose(). Resolve
+            # the iterator in the worker, after any in-flight first slice.
+            def close() -> None:
+                nonlocal generator
+                # A plain values_list() map must also be released on this thread.
+                rows = generator
+                del generator
+                if (close_rows := getattr(rows, "close", None)) is not None:
+                    close_rows()
+
+            try:
+                await sync_to_async(close, thread_sensitive=True)()
+            except BaseException as failure:
+                error.add_note(f"Closing the row iterator also raised {type(failure).__name__}.")
+            raise
 
     # Django can answer these directly from the cache, without calling _fetch_all.
 

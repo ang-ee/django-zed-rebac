@@ -5062,6 +5062,9 @@ no longer than their first rows. The work done for each chunk runs in the contex
 that consumes it, as in 0.37.0: its prefetches are read there, so a caller's
 `Prefetch(queryset=...)` that pins nothing takes the consumer's actor, while the
 redaction and the related-row guards use the actor taken at the call.
+If finishing a chunk raises or the caller ends the stream with `close()` or `aclose()`,
+the iterator releases its cursor on the thread that read it before returning
+or propagating the original exception.
 `scoped()` pins the actor, or the bypass of the block it runs in, so an eager
 queryset keeps its scope wherever it is embedded, as a queryset's own
 `with_actor()` or `sudo()` does. What a scope pins when it is built is kept with
