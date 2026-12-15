@@ -1615,9 +1615,10 @@ def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path, reco
             cwd=Path(__file__).resolve().parents[1],
         )
         single, multiple, paired, expected = json.loads(output)
-        if project == "census" and shard == 39 % stride:
-            # One additional paired sample in total. The original pair still
-            # compares every operand directly in the same process.
+        if project == "census" and shard == 39 % stride and spec_settings.SPEC_PROFILE == "nightly":
+            # Each replay is a whole census shard. PR and dev keep the cheap
+            # cross-seed checks (test_statement_hash_seeds, the frozen digests
+            # under seed 1) and the in-process sharing pair above.
             for seed, sharing in (("1", "0"), ("2", "1")):
                 replay = subprocess.check_output(
                     [*command, sharing],

@@ -234,6 +234,7 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
     from django.core.management import call_command
     from django.db import IntegrityError, connection, transaction
 
+    from rebac._storage import copying_storage
     from rebac.models import Relationship, RelationshipRegistry
 
     caplog.set_level(logging.DEBUG, logger="rebac.migrations.0011_relationship_identity")
@@ -257,21 +258,30 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
     try:
         call_command("migrate", "rebac", "0010", verbosity=0)
         survivors = {}
-        for model in (Relationship, RelationshipRegistry):
-            for name, xid in (("old", 1), ("new", 7), ("tie", 7)):
-                row = model.objects.create(
-                    resource_type="spec/item",
-                    resource_id="1",
-                    relation="viewer",
-                    subject_type="spec/person",
-                    subject_id="1",
-                    caveat_name=name,
-                    caveat_context=(
-                        {"flag": True} if name == "tie" else {"flag": False, "secret": "do-not-log"}
-                    ),
-                    written_at_xid=xid,
-                )
-                survivors[model] = row.pk
+        # The old state has rows in both physical tables, which E031 refuses
+        # to an ordinary first write. Stage it as a storage copy does, so the
+        # outcome doesn't depend on whether this process already checked.
+        staging = copying_storage.set(True)
+        try:
+            for model in (Relationship, RelationshipRegistry):
+                for name, xid in (("old", 1), ("new", 7), ("tie", 7)):
+                    row = model.objects.create(
+                        resource_type="spec/item",
+                        resource_id="1",
+                        relation="viewer",
+                        subject_type="spec/person",
+                        subject_id="1",
+                        caveat_name=name,
+                        caveat_context=(
+                            {"flag": True}
+                            if name == "tie"
+                            else {"flag": False, "secret": "do-not-log"}
+                        ),
+                        written_at_xid=xid,
+                    )
+                    survivors[model] = row.pk
+        finally:
+            copying_storage.reset(staging)
         call_command("migrate", "rebac", "0012", verbosity=0)
         for model in (Relationship, RelationshipRegistry):
             kept = model.objects.get()
