@@ -1574,6 +1574,10 @@ def test_statement_hash_seeds(settings):
 def test_tiny_profiles(settings, record_property):
     if connection.vendor != "sqlite" or settings.SPEC_MECHANISMS != "keys":
         pytest.skip("the SQLite keys cell measures both modes")
+    if spec_settings.SPEC_PROFILE != "nightly":
+        # A measurement with no assertion beyond its own cast. The paired
+        # sharing rule that gates C3 runs in the census on every profile.
+        pytest.skip("nightly records the 2, 4 and 8 profile measurements")
     output = subprocess.check_output(
         [sys.executable, "-m", "spec.test_row_keys_shapes", "profiles", settings.SPEC_LAYOUT],
         env={**os.environ, "PYTHONHASHSEED": "0"},
