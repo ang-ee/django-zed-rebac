@@ -10,12 +10,13 @@ from __future__ import annotations
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from itertools import batched
+from sys import getsizeof
 from threading import RLock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
@@ -39,14 +40,26 @@ from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 from django_cte import CTE, with_cte
 
-from rebac._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from rebac import rowscope
+from rebac._id import (
+    _NATIVE_INTEGER_FIELDS,
+    integer_primary_key,
+    model_identity_fields,
+    resource_id_attr,
+)
 from rebac.actors import is_anonymous_actor
 from rebac.codec import identity_codec
 from rebac.composition import TaggedComposition, compose_tagged, split_stale_overrides
 from rebac.conf import app_settings
 from rebac.errors import PermissionDepthExceeded, SchemaError
-from rebac.evaluator import _backend_cache_key, _ctx_key, current_evaluator
-from rebac.field_backing import resolve_attribute_backing, resolve_field_backing
+from rebac.evaluator import _backend_cache_key, _counting, _ctx_key, current_evaluator
+from rebac.field_backing import (
+    ResolvedAttributeBacking,
+    ResolvedConstBacking,
+    ResolvedFieldBacking,
+    resolve_attribute_backing,
+    resolve_field_backing,
+)
 from rebac.models import SchemaDefinition, active_relationship_model
 from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
@@ -76,8 +89,10 @@ from .conditions import CaveatVerdicts, caveated_relations
 from .ctes import Marker, safe_name, table_names
 from .evaluate import named_subjects, residual
 from .predicate import (
+    _BOUND,
     PROFILE_ANY,
     ActorOperands,
+    ActorShape,
     PointRow,
     TypeChoices,
     _and,
@@ -101,7 +116,8 @@ _PROFILE_ROWS = 1000
 # The most subject sets whose relations a profile learns by name.
 _PROFILE_SETS = 64
 _RESOURCE_WIRE = Marker("resource wire id")
-_LIMIT = 512
+# Prepared policies and declared generic targets each have their own entry bound.
+_METADATA_ENTRIES = 512
 # The most literal identities a scoped read is bounded to; a longer list uses
 # the general scope (the size crossover, and the vendors' bind limits).
 _CANDIDATE_LIMIT = 256
@@ -135,6 +151,17 @@ class _Kept:
     reads: tuple[str, ...] = ()
     definitions: tuple[ctes.Definition, ...] = ()
     arms: int = 0
+    row_labels: tuple[tuple[str, str], ...] = ()
+    unanchored: bool = False
+    row_size: rowscope._Size = field(default_factory=rowscope._Size)
+    bound_only: bool = False
+    description: dict[str, Any] | None = field(default=None, compare=False)
+
+    def figures(self) -> dict[str, Any]:
+        # Observation must not grow a template after its insertion charge.
+        definitions, body = self._bind(self.params)
+        physical = ctes.figures(body, definitions, connections[self.using])
+        return {"description": self.description, **physical}
 
     @property
     def sql(self) -> str:
@@ -194,14 +221,20 @@ def _candidate_slots(count: int) -> int:
 
 
 _policies: OrderedDict[tuple[Any, ...], _Policy] = OrderedDict()
-_statements: OrderedDict[tuple[Any, ...], _Kept | bool] = OrderedDict()
+# A size entry holds only its refusal description (empty if unobserved).
+# The compiled statement lives under its own key in the same bounded store.
+type _Entry = _Kept | bool | dict[str, Any] | tuple[ctes.Definition, ...]
+_statements: OrderedDict[tuple[Any, ...], tuple[_Entry, int]] = OrderedDict()
+_statement_bytes = 0
 
 
 def reset() -> None:
     """Forget every kept policy and statement (settings or registries changed)."""
+    global _statement_bytes
     with _lock:
         _policies.clear()
         _statements.clear()
+        _statement_bytes = 0
         _generic_types.clear()
     # What the switchable mechanisms keep is derived from a policy too (proposal 0020).
     for module, name in (("rebac.rowscope", "_built"), ("rebac.structural", "_PROOFS")):
@@ -219,7 +252,7 @@ def reset() -> None:
 
 @dataclass(frozen=True)
 class _Policy:
-    key: tuple[Any, ...]
+    key: tuple[int, tuple[Any, ...]]
     snapshot: SchemaSnapshot
     tagged: TaggedComposition
     effective: Schema
@@ -233,6 +266,15 @@ class _Policy:
     constant_arms: dict[tuple[Any, ...], dict[Key, tuple[Any, ...]]] = field(default_factory=dict)
     # The ordinary TRUE proof for a union, under the same policy/actor shape.
     true_unions: dict[tuple[Any, ...], dict[int, bool]] = field(default_factory=dict)
+    # The path markers a predicate can see and which sets are stored-only.
+    # Neither depends on the path actually taken or on an actor's grants.
+    relevant: dict[Key, frozenset[Key]] = field(default_factory=dict)
+    decidable_sets: dict[Key, bool] = field(default_factory=dict)
+    # Resolved declarations only. Filters and generic target checks still
+    # run on the statement's own rows and connection.
+    fields: dict[Key, tuple[ResolvedFieldBacking, ...]] = field(default_factory=dict)
+    constants: dict[Key, ResolvedConstBacking] = field(default_factory=dict)
+    attributes: dict[Key, ResolvedAttributeBacking] = field(default_factory=dict)
     # The program of the effective schema, untagged, that ``lookup_subjects`` walks
     # (``_subjects_program``), built once.
     subjects: list[CompileProgram] = field(default_factory=list)
@@ -240,6 +282,29 @@ class _Policy:
     profiled: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = field(
         default_factory=list
     )
+    # Only structure, for the lifetime of this policy. Never reader choices.
+    row_plans: dict[Key, rowscope._Plan] = field(default_factory=dict)
+    # Original and lowered reach, routes, generic columns and the profile
+    # keys that can affect the statement. The routes themselves are live.
+    row_reach: dict[
+        Key,
+        tuple[
+            frozenset[Key],
+            tuple[str, ...],
+            frozenset[rowscope.Column],
+            frozenset[Key],
+            frozenset[Key],
+        ],
+    ] = field(default_factory=dict)
+    # All declared targets of a column, including other permissions. No data.
+    parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = field(default_factory=dict)
+
+    def row_plan(self, key: Key) -> rowscope._Plan:
+        if key not in self.program.dependencies:
+            return rowscope._Plan()
+        if key not in self.row_plans:
+            self.row_plans[key] = rowscope._policy_plan(self.program, key)
+        return self.row_plans[key]
 
     @property
     def schema(self) -> Schema:
@@ -272,13 +337,16 @@ def _policy(backend: LocalBackend) -> _Policy:
 
     _effective, snapshot = _schema(backend)
     baseline = snapshot.baseline or snapshot.schema
-    key = (
+    # A published revision (or the digest of a manual schema) travels with
+    # the template. The loaded tree's identity only partitions local caches:
+    # changing an identity setting can reload the same revision.
+    template_key = (
         snapshot.using,
         snapshot.revision,
         backend._schema_is_manual,
-        id(baseline),
         tuple(getattr(row, "pk", None) for row in snapshot.overrides),
     )
+    key = (id(baseline), template_key)
     selected_at = timezone.now()
     with _lock:
         kept = _policies.get(key)
@@ -337,7 +405,7 @@ def _policy(backend: LocalBackend) -> _Policy:
         # policy with one is prepared afresh at each construction boundary.
         with _lock:
             _policies[key] = policy
-            while len(_policies) > _LIMIT:
+            while len(_policies) > _METADATA_ENTRIES:
                 _policies.popitem(last=False)
     return policy
 
@@ -350,7 +418,12 @@ class _StatementNow(Expression):
 
 
 def _fence(
-    policy: _Policy, *, backend: LocalBackend, using: str, parametric: bool
+    policy: _Policy,
+    *,
+    backend: LocalBackend,
+    using: str,
+    parametric: bool,
+    tables: set[str] | None = None,
 ) -> models.QuerySet[Any]:
     """Close a prepared predicate when its policy revision or deadline changes."""
 
@@ -380,7 +453,11 @@ def _fence(
     # body stays Django's and is compiled by the statement collector, so a
     # non-parametric deadline still samples the executing statement's clock.
     key = ctes.signature("", (using, backend._schema_is_manual, snapshot.revision, policy.fence))
-    fence = CTE(rows, name=safe_name("rebac_fence_" + key.hex()[:16], table_names()))
+    if tables is None:
+        tables = table_names()
+    elif not tables:
+        tables.update(table_names())
+    fence = CTE(rows, name=safe_name("rebac_fence_" + key.hex()[:16], tables))
     return ctes.attach(fence.queryset().using(using), (), fence=(fence, key))
 
 
@@ -401,6 +478,28 @@ class _Sql(Expression):
         return f"EXISTS {sql}", params
 
 
+@dataclass(frozen=True, slots=True)
+class _Profile:
+    """Refresh the reference keys, the past-bound subjects and their answers together."""
+
+    keys: frozenset[Key]
+    named: Q | None = field(default=None, compare=False)
+    kinds: dict[Key, bool] = field(default_factory=dict, compare=False)
+
+    def probe(self, operation: _Operation, questions: set[Key]) -> None:
+        missing = tuple(sorted(questions.difference(self.kinds)))
+        if not missing or self.named is None:
+            return
+        answers = _profile_probes(operation.using, self.named, missing)
+        if counts := _counting(operation.using):
+            for pair in missing:
+                counts._fact(
+                    "kinds", operation.policy.snapshot.revision, str(operation.actor), pair
+                )
+        if answers is not None:
+            self.kinds.update(zip(missing, answers, strict=True))
+
+
 @dataclass(frozen=True)
 class _Operation:
     """What one statement is compiled for: a policy and an actor."""
@@ -411,12 +510,61 @@ class _Operation:
     using: str
     context: Mapping[str, Any] | None
     shape: tuple[Any, ...]
+    actor_shape: ActorShape
     _verdicts: dict[Key, CaveatVerdicts] = field(default_factory=dict)
-    # The stored relation keys the actor can hold, or None when undecided.
-    profile: frozenset[Key] | None = None
+    # Table names for collision checks, shared by sizing, emission and the fence.
+    tables: set[str] = field(default_factory=set)
+    grants: _Profile | None = None
     # ``shape`` without the profile: what every actor of this shape shares.
     unprofiled: tuple[Any, ...] = ()
     constraint: bool = False
+
+    @property
+    def profile(self) -> frozenset[Key] | None:
+        """The compiler only ever sees the reference keys."""
+        return self.grants.keys if self.grants is not None else None
+
+    def present_types(
+        self, columns: Iterable[models.Field[Any, Any]], *, probe: bool = False
+    ) -> dict[models.Field[Any, Any], tuple[tuple[str, str], ...] | None]:
+        """Eligible columns only. None names a question still to be asked."""
+        from rebac import snapshot, watch
+
+        evaluator = current_evaluator()
+        if evaluator is None:
+            return {}
+        identity = snapshot._identity(self.using)
+        found: dict[models.Field[Any, Any], tuple[tuple[str, str], ...] | None] = {}
+        for column in columns:
+            key = self.using, column, self.policy.key
+            generation = watch._column_generation(self.using, column)
+            observation = evaluator._present_types.get(key)
+            if observation is not None:
+                if observation[:2] == (generation, identity):
+                    found[column] = observation[2]
+                    continue
+                del evaluator._present_types[key]
+            if generation is None:
+                continue
+            if not probe:
+                found[column] = None
+                continue
+            if not self.policy.parents:
+                declarations: dict[models.Field[Any, Any], set[tuple[str, str]]] = {}
+                watch.generic_columns(self.policy.schema, parents=declarations)
+                self.policy.parents.update(declarations)
+            declared = tuple(sorted(self.policy.parents[column]))
+            answer = _parent_types(self.using, column, declared)
+            if counts := _counting(self.using):
+                counts._fact(
+                    "present-types",
+                    self.policy.snapshot.revision,
+                    column.model._meta.label_lower,
+                    column.attname,
+                )
+            evaluator._present_types[key] = generation, identity, answer
+            found[column] = answer
+        return found
 
     @classmethod
     def begin(
@@ -432,17 +580,19 @@ class _Operation:
         constraint: bool = False,
     ) -> _Operation:
         policy = policy if policy is not None else _policy(backend)
-        profile = (
+        grants = (
             _actor_profile(backend, actor, using, fresh=fresh, policy=policy)
             if use_profile
             else None
         )
+        subject = actor_shape(policy.program, actor, using)
+        _, template_key = policy.key
         unprofiled = (
-            policy.key,
+            template_key,
             # A statement's fence carries the policy's deadlines: a policy
             # selected on the other side of one compiles its own statement.
             policy.fence,
-            actor_shape(policy.program, actor, using),
+            subject,
             using,
             connections[using].vendor,
             app_settings.REBAC_DEPTH_LIMIT,
@@ -456,8 +606,9 @@ class _Operation:
             using,
             context,
             # A statement compiled for a profile serves every actor with it.
-            (*unprofiled, profile),
-            profile=profile,
+            (*unprofiled, grants.keys if grants is not None else None),
+            subject,
+            grants=grants,
             unprofiled=unprofiled,
             constraint=constraint,
         )
@@ -503,6 +654,7 @@ class _Operation:
             tagged=self.policy.tagged,
             verdicts=verdicts,
             program=self.policy.program,
+            operation=self,
             parametric=parametric,
             point=point,
             fold=fold,
@@ -519,7 +671,93 @@ class _Operation:
         )
 
     def gate(self, *, parametric: bool = True) -> models.QuerySet[Any]:
-        return _fence(self.policy, backend=self.backend, using=self.using, parametric=parametric)
+        return _fence(
+            self.policy,
+            backend=self.backend,
+            using=self.using,
+            parametric=parametric,
+            tables=self.tables,
+        )
+
+    def _kept(
+        self,
+        full: tuple[Any, ...],
+        limits: rowscope._Size | None = None,
+    ) -> _Kept | bool | None:
+        index = self.policy.key, full
+        with _lock:
+            entry = _statements.get(index)
+            if entry is None:
+                return None
+            kept, _ = entry
+            assert isinstance(kept, (_Kept, bool))
+            if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
+                return None
+            _statements.move_to_end(index)
+            if counts := _counting(self.using):
+                counts._statements["hits"] += 1
+            return kept
+
+    def _definitions(
+        self,
+        compiler: Compiler,
+        model: type[models.Model],
+        identity: str,
+        memo: tuple[Any, ...],
+    ) -> tuple[tuple[Any, ...], tuple[ctes.Definition, ...], str]:
+        """A named target's key and ordered definitions, or why it must stay local."""
+        if compiler.shape.relation:
+            return (), (), "subject-set"
+        if self.constraint or compiler._wildcard_constraint:
+            return (), (), "wildcard-constraint"
+        if self.context is not None:
+            return (), (), "context"
+        if not getattr(compiler.verdicts, "empty", False):
+            return (), (), "verdicts"
+        if compiler.actor_identity is not None or not compiler.parametric:
+            return (), (), "binding"
+        if compiler.profile is None:
+            return (), (), "unprofiled"
+        if compiler._sizing:
+            return (), (), "sizing"
+        key, at, *state = memo
+        if key not in self.policy.caveated:
+            self.policy.caveated[key] = caveated_relations(self.policy.schema, key)
+        if self.policy.caveated[key]:
+            return (), (), "caveat"
+        reach = self.policy.relevant[key]
+        if not compiler._fixed_probes.isdisjoint(reach):
+            return (), (), "fixed-memo"
+        if not self.policy.program.stored_sets.isdisjoint(reach):
+            # The local closure name and its seeds belong to _set_components.
+            return (), (), "set-closure"
+        fold = compiler._fold
+        # A fold can own a disjunct of a same-type alias in the subtree.
+        if fold and not any(node[0] == fold[0] for node in reach):
+            fold = None
+        full = (
+            "definition",
+            *self.unprofiled,
+            key,
+            (model._meta.label_lower, identity, at.key.model._meta.label_lower, at.key.name),
+            *state,  # bound, normalized path, depth, polarity, convergence and point state
+            "named",
+            compiler.even_exclusion_facts,
+            compiler.subject_set_constraints,
+            tuple((*q, answer) for q, answer in sorted(compiler.answers.items()) if q[:2] in reach),
+            fold,
+            compiler.witnessed.intersection(reach),
+            compiler.profile.intersection(reach),
+        )
+        index = self.policy.key, full
+        with _lock:
+            entry = _statements.get(index)
+            if entry is None:
+                return full, (), ""
+            definitions, _ = entry
+            assert isinstance(definitions, tuple)
+            _statements.move_to_end(index)
+            return full, definitions, ""
 
     def statement(
         self,
@@ -529,32 +767,38 @@ class _Operation:
             [],
             models.QuerySet[Any]
             | bool
-            | tuple[models.QuerySet[Any], bool]
+            | tuple[models.QuerySet[Any], bool | Literal["bound"]]
             | tuple[models.QuerySet[Any], bool, tuple[str, ...]]
             | tuple[models.QuerySet[Any], bool, tuple[str, ...], int],
         ],
         *,
         allow_keep: bool = True,
+        lowered: rowscope._Keys | None = None,
     ) -> _Kept | bool:
         """Compile SQL, kept when its only varying values are bound parameters.
 
         ``build`` returns the statement's root (``Compiler.statement``).
+        A scope can mark its predicate as a false PostgreSQL planning
+        bound. Keep the SQL and let the consuming root decide dispatch.
         """
         # A statement can be kept when nothing in it varies but the actor's
         # id, the clock and its candidate identities: that is, when it
         # carries no caveat verdict list.
         keep = allow_keep and verdicts.empty
-        full = (*self.shape, *key)
-        if keep:
-            with _lock:
-                kept = _statements.get(full)
-                if kept is not None:
-                    _statements.move_to_end(full)
-                    return kept
+        full = (
+            (*self.unprofiled, "lowered", lowered.inputs, *key)
+            if lowered is not None
+            else (*self.shape, *key)
+        )
+        if keep and (kept := self._kept(full)) is not None:
+            return kept
+        counts = _counting(self.using)
         # Building a template is not part of the SQL statement currently
         # embedding it. In particular, its actor placeholders must not become
         # that outer statement's CTE definitions.
         with ctes.isolated():
+            if counts is not None:
+                counts._statements["builds"] += 1
             built = build()
         compiled: _Kept | bool
         if isinstance(built, bool):
@@ -579,18 +823,67 @@ class _Operation:
                     body,
                     (*[param for item in definitions for param in item.params], *body_params),
                     self.using,
-                    every,
+                    every is True,
                     cast(tuple[str, ...], extra[0]) if extra else (),
                     definitions=definitions,
                     arms=cast(int, extra[1]) if len(extra) > 1 else 0,
+                    bound_only=every == "bound",
+                    row_labels=lowered.arms if lowered is not None else (),
+                    unanchored=lowered is not None and lowered.unanchored,
+                    row_size=lowered.size if lowered is not None else rowscope._Size(),
+                    description=lowered.description() if lowered is not None else None,
                 )
         if keep:
-            with _lock:
-                _statements[full] = compiled
-                _statements.move_to_end(full)
-                while len(_statements) > _LIMIT:
-                    _statements.popitem(last=False)
+            self._remember(full, compiled)
         return compiled
+
+    def _remember(self, full: tuple[Any, ...], compiled: _Entry) -> None:
+        global _statement_bytes
+        # Follow the frozen template and its containers, stopping at
+        # placeholders and ORM objects. Statement keys share their contents.
+        # Definition parameters also appear in the flattened parameter tuple.
+        index = self.policy.key, full
+        size = getsizeof(index) + getsizeof(full)
+        pending: list[Any] = [compiled]
+        if isinstance(compiled, tuple):
+            # The projected profile, path and pins belong to this definition.
+            # The operation's unprofiled shape is shared policy metadata.
+            pending.extend(full[1 + len(self.unprofiled) :])
+        seen: set[int] = set()
+        while pending:
+            part = pending.pop()
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            size += getsizeof(part)
+            if isinstance(part, (_Kept, ctes.Definition)):
+                for member in fields(part):
+                    pending.append(getattr(part, member.name))
+            elif isinstance(part, (tuple, list, set, frozenset)):
+                pending.extend(part)
+            elif isinstance(part, dict):
+                pending.extend(part)
+                pending.extend(part.values())
+
+        with _lock:
+            budget = app_settings.REBAC_KEPT_STATEMENT_BYTES
+            counts = _counting(self.using)
+            if size > budget:
+                if counts is not None:
+                    counts._statements["oversized"] += 1
+            else:
+                # A concurrent build or a completed refusal can replace an entry.
+                previous = _statements.pop(index, None)
+                if previous is not None:
+                    _statement_bytes -= previous[1]
+                _statements[index] = compiled, size
+                _statement_bytes += size
+            # A smaller budget applies even if this entry didn't fit on its own.
+            while _statement_bytes > budget:
+                _, (_, removed) = _statements.popitem(last=False)
+                _statement_bytes -= removed
+                if counts is not None:
+                    counts._statements["evictions"] += 1
 
     def bound(
         self,
@@ -640,7 +933,7 @@ def _actor_profile(
     *,
     fresh: bool = False,
     policy: _Policy | None = None,
-) -> frozenset[Key] | None:
+) -> _Profile | None:
     """The stored relation keys ``actor`` can hold, decided once per evaluator scope.
 
     A key is in the profile when a relationship row of it names the actor, a
@@ -706,7 +999,7 @@ def _profile_facts(policy: _Policy) -> tuple[tuple[str, ...], tuple[str, ...], t
     return policy.profiled[0]
 
 
-def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[Key] | None:
+def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> _Profile | None:
     """Read ``actor``'s grant profile at a cost that does not grow with its rows.
 
     One statement reads at most ``_PROFILE_ROWS + 1`` rows that name the actor
@@ -804,7 +1097,7 @@ def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[K
         if not stored:
             # No relation of the policy can hold stored rows: past the bound there is
             # no name to probe, and the profile is what was read.
-            return frozenset(keys)
+            return _Profile(frozenset(keys))
         named = Q()
         if read[0] > _PROFILE_ROWS:
             named |= Q(subject_type=actor.subject_type, subject_id__in=(actor.subject_id, "*"))
@@ -820,28 +1113,51 @@ def _read_profile(policy: _Policy, actor: SubjectRef, using: str) -> frozenset[K
             for resource_type, ids in sorted(by_type.items()):
                 named |= Q(subject_type=resource_type, subject_id__in=sorted(set(ids)))
         if named:
-            # Any subject relation: the rows are met in index order, and the
-            # first of a name answers. Wider than the subject, never narrower.
-            probes = {
-                f"rebac_profile_{index}": Exists(rows.filter(named, relation=name).order_by())
-                for index, name in enumerate(stored)
-            }
-            answers = next(
-                iter(
-                    SchemaGeneration.objects.using(using)
-                    .filter(pk=1)
-                    .order_by()
-                    .annotate(**probes)
-                    .values_list(*probes)
-                ),
-                None,
-            )
+            answers = _profile_probes(using, named, tuple((PROFILE_ANY, name) for name in stored))
             if answers is None:
                 return None
             keys.update(
                 (PROFILE_ANY, name) for name, held in zip(stored, answers, strict=True) if held
             )
-    return frozenset(keys)
+    return _Profile(frozenset(keys), named or None)
+
+
+def _profile_probes(using: str, named: Q, questions: tuple[Key, ...]) -> tuple[bool, ...] | None:
+    """One EXISTS per name or pair, with the same past-bound subject condition.
+
+    Any subject relation: the first row answers. Wider than the subject,
+    never narrower. Even during a render these are independent statements.
+    """
+    rows = cast(Any, active_relationship_model().objects.using(using)).wire_projection()
+    root = SchemaGeneration.objects.using(using).filter(pk=1).order_by()
+    with ctes.isolated():
+        probes = {
+            f"rebac_profile_{index}": Exists(
+                rows.filter(
+                    named,
+                    relation=name,
+                    **({} if type_ == PROFILE_ANY else {"resource_type": type_}),
+                ).order_by()
+            )
+            for index, (type_, name) in enumerate(questions)
+        }
+        # All columns have the same shape. For very wide reaches let Django
+        # size a column, reserving one bind for the singleton. PostgreSQL's
+        # target list is limited to 1664 columns.
+        width = 1664
+        limit = connections[using].features.max_query_params or 65_535
+        if len(probes) * (2 * _PROFILE_SETS + 8) >= limit:
+            sample = root.annotate(probe=probes["rebac_profile_0"]).values("probe")
+            _, params = sample.query.get_compiler(using=using).as_sql()
+            width = min(width, max(1, (limit - 1) // (len(params) - 1)))
+        answers: list[bool] = []
+        for batch in batched(probes, width, strict=False):
+            selected = root.annotate(**{name: probes[name] for name in batch}).values_list(*batch)
+            row = next(iter(selected), None)
+            if row is None:
+                return None
+            answers.extend(row)
+        return tuple(answers)
 
 
 def _model_at(model: type[models.Model]) -> At:
@@ -1175,6 +1491,8 @@ def _point_statement(
             return rows.values("pk")
         return compiler.statement(rows.filter(condition).values("pk"))
 
+    if counts := _counting(operation.using):
+        counts._no_scope[*key, "other", "point"] += 1
     return operation.statement(("point", key, which, row_types), verdicts, build)
 
 
@@ -1200,22 +1518,57 @@ def _declared_types(policy: _Policy, key: Key) -> TypeChoices:
             continue
         for resolved in resolve_field_backing(definition, relation):  # type: ignore[arg-type]
             if resolved.generic is not None:
-                field = resolved.source_model._meta.get_field(resolved.generic.ct_field)
-                target = resolved.target_model._meta
-                assert target.model_name is not None
-                found.setdefault(cast(Any, field).attname, set()).add(
-                    (target.app_label, target.model_name)
-                )
+                found.setdefault(resolved.type_column.attname, set()).add(resolved.target_key)
     targets = tuple((name, tuple(sorted(values))) for name, values in sorted(found.items()))
     with _lock:
         _generic_types[memo] = targets
-        while len(_generic_types) > _LIMIT:
+        while len(_generic_types) > _METADATA_ENTRIES:
             _generic_types.popitem(last=False)
     return targets
 
 
 def _type_columns(policy: _Policy, key: Key) -> tuple[str, ...]:
     return tuple(column for column, _ in _declared_types(policy, key))
+
+
+def _parent_types(
+    using: str,
+    column: models.Field[Any, Any],
+    declared: tuple[tuple[str, str], ...],
+    *,
+    indexed: bool | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Read one column's natural keys in one independent ORM statement."""
+    opts = column.model._meta
+    name = column.name
+    if indexed is None:
+        indexed = bool(
+            getattr(column, "db_index", False)
+            or column.unique
+            or any(fields[0] == name for fields in opts.unique_together)
+            or any(
+                index.fields
+                and index.fields[0].removeprefix("-") == name
+                and index.condition is None
+                for index in (*opts.indexes, *opts.total_unique_constraints)
+            )
+        )
+    rows = column.model._base_manager.using(using).order_by()
+    app, model = f"{name}__app_label", f"{name}__model"
+    # For columns too wide for one projection use the single scan too.
+    limit = connections[using].features.max_query_params or 65_535
+    with ctes.isolated():
+        if indexed and len(declared) <= 1664 and 3 * len(declared) + 1 <= limit:
+            probes = [
+                Exists(rows.filter(**{app: label, model: target})) for label, target in declared
+            ]
+            root = SchemaGeneration.objects.using(using).filter(pk=1).order_by()
+            answers = next(iter(root.values_list(*probes)), None)
+            if answers is None:
+                return declared
+            return tuple(key for key, yes in zip(declared, answers, strict=True) if yes)
+        present = set(rows.values_list(app, model).distinct())
+        return tuple(key for key in declared if key in present)
 
 
 def _row_types(
@@ -1347,7 +1700,7 @@ def _points(
 def _recursive(operation: _Operation, key: Key) -> bool:
     """Whether a recursion in reach of ``key`` leaves a depth to probe."""
     program = operation.policy.program
-    return bool(program.reachable(key) & program.recursive)
+    return bool(program.recursive and not program.recursive.isdisjoint(program.reachable(key)))
 
 
 def _point_result(
@@ -1374,6 +1727,8 @@ def _point_result(
     key = resource.resource_type, action
     if witness and _constant_witness(operation, key, recheck=True, fresh=fresh):
         # Decided by its own statement just now: a lower bound.
+        if counts := _counting(using):
+            counts._no_scope[*key, "other", "witness"] += 1
         return True, True, False, operation.policy
     if types is None:
         types = _key_types(operation.policy, using, key, (resource.resource_id,))
@@ -1387,7 +1742,7 @@ def _point_result(
         and not profile_read
         and operation.profile is not None
         and _actor_profile(backend, actor, using, fresh=True, policy=operation.policy)
-        != operation.profile
+        != operation.grants
     ):
         # A check is exact: before it answers no, the profile it was compiled
         # for is read again, and a profile that moved decides it anew. The
@@ -1432,12 +1787,45 @@ def _row_scope_yes(
     codec = identity_codec(model, identity)
     if not codec.is_canonical(resource.resource_id, using=using):
         return None
-    operation = _Operation.begin(backend, actor, using)
     key = resource.resource_type, action
+    policy = _policy(backend)
+    keys = rowscope.mode() == "keys"
+    if keys:
+        # The ordinary point check already checks the own witness. Only
+        # inherited choices and reach answers can justify an extra attempt.
+        if in_model_write(using) or policy.row_plan(key).reason:
+            return None
+        if not policy.program.inherited_targets(key) and not (
+            app_settings.REBAC_CONSTANT_ARM_REACH
+            and policy.program.constant_questions(
+                key, even_exclusion_facts=app_settings.REBAC_EVEN_EXCLUSION_FACTS
+            )
+        ):
+            return None
+    operation = _Operation.begin(backend, actor, using, policy=policy)
+    if keys:
+        # This whole attempt, including its inherited batch, is optional.
+        # A refused attempt goes straight to the ordinary point statement.
+        reason, _ = rowscope._preflight(
+            operation,
+            model,
+            key,
+            _model_at(model),
+            alias=using,
+            origin="candidates",
+            slots=1,
+            candidate_probe=connections[using].vendor == "postgresql",
+            probe=False,
+            reference=lambda: operation.compiler(operation.verdicts(key)),
+        )
+        if reason:
+            return None
     if _constant_witness(operation, key, recheck=True):
+        if counts := _counting(using):
+            counts._no_scope[*key, "other", "witness"] += 1
         return operation.policy
     expression = scope_expression(
-        backend=backend, model=model, action=action, actor=actor, using=using
+        backend=backend, model=model, action=action, actor=actor, using=using, origin="candidates"
     )
     if not isinstance(expression, _Scope):
         return None
@@ -1723,7 +2111,11 @@ def _check_chunk(
         columns = _type_columns(policy, key)
         if columns:
             wanted.setdefault((key[0], columns), set()).add(resource_id)
-    read = {group: _row_types(using, group[0], group[1], ids) for group, ids in wanted.items()}
+    # Only the shared type probe deduplicates ids. The checks below stay in
+    # request order, including repeated positions.
+    read = {
+        group: _row_types(using, group[0], group[1], sorted(ids)) for group, ids in wanted.items()
+    }
     types = [
         read.get((key[0], _type_columns(policy, key)), {}).get(resource_id)
         for _operation, key, resource_id in asked
@@ -1784,6 +2176,10 @@ def _scope_statement(
     model: type[models.Model],
     key: Key,
     *,
+    mode: str,
+    alias: str,
+    reason: str,
+    origin: rowscope.Origin = "other",
     slots: int | None = None,
     witness: bool | None = None,
     inherited: tuple[Key, ...] = (),
@@ -1794,8 +2190,9 @@ def _scope_statement(
     even_exclusion_facts: bool = False,
     writing: bool = False,
     generic_types: TypeChoices = (),
+    candidate_types_read: bool = False,
     candidate_ref: Col | None = None,
-) -> _Kept | bool:
+) -> tuple[_Kept | bool, str, tuple[tuple[str, str], ...] | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
     ``False`` when there are none.  ``every`` is set when every row qualifies
@@ -1814,7 +2211,7 @@ def _scope_statement(
         # The constant gate is all-row and no reach answer could change it.
         # Scope preparation pins none beside a positive own witness; a map
         # handed in regardless is ignored, which is the setting-off result.
-        return _constant_statement(operation, key)
+        return _constant_statement(operation, key), reason, None
     verdicts = operation.verdicts(key)
     label = model._meta.label_lower
     fold = key if witness is False else None
@@ -1829,22 +2226,101 @@ def _scope_statement(
         and candidate_ref is not None
     )
 
-    def build() -> bool | tuple[models.QuerySet[Any], bool]:
-        at = _model_at(model)
-        if restricted:
-            at = replace(at, restricted=True)
-        point = PointRow(at.ref, (), generic_types) if generic_types else None
-        compiler = operation.compiler(
+    at = _model_at(model)
+    if restricted:
+        at = replace(at, restricted=True)
+
+    def reference() -> Compiler:
+        # The builder and the fallback see exactly the same choices. A size
+        # refusal discards the builder's inline predicates with its compiler.
+        return operation.compiler(
             verdicts,
             fold=fold,
             witnessed=frozenset(inherited),
             answers=answers,
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
-            point=point,
+            point=PointRow(at.ref, (), generic_types) if generic_types else None,
         )
-        predicate = compiler.holds(key, at, Bound.LOWER)
-        if is_false(predicate):
+
+    answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
+    scope_shape = (
+        (origin, label, key, fold is not None, inherited, slots)
+        + ((answer_key,) if answer_key else ())
+        + (("even_exclusion_facts",) if even_exclusion_facts else ())
+        + (("materialized",) if materialize else ())
+        + (("restricted",) if restricted else ())
+        + ((generic_types,) if generic_types else ())
+        + (
+            (
+                (
+                    "candidate_row",
+                    candidate_ref.alias,
+                    candidate_ref.target.model._meta.label_lower,
+                    candidate_ref.target.name,
+                    tuple(sorted(carrying_aliases or ())),
+                ),
+            )
+            if candidate_ref is not None
+            else ()
+        )
+    )
+
+    refusal: tuple[Any, ...] | None = None
+    refused: dict[str, Any] | None = {} if not reason and _counting(operation.using) else None
+
+    def lookup(inputs: tuple[Any, ...], limits: rowscope._Size) -> tuple[str, _Kept | bool | None]:
+        nonlocal refusal
+        full = (*operation.unprofiled, "lowered", inputs, "scope", mode, *scope_shape)
+        kept = operation._kept(full, limits)
+        if kept is not None:
+            return "", kept
+        # These inputs can share the decision to skip expansion even when
+        # the readers' full profiles require different compiled templates.
+        refusal = (*full, "size", limits)
+        index = operation.policy.key, refusal
+        with _lock:
+            entry = _statements.get(index)
+            previous = entry[0] if entry is not None else None
+            # Complete an unobserved refusal once when counting starts.
+            if isinstance(previous, dict) and (refused is None or previous):
+                _statements.move_to_end(index)
+                if refused is not None:
+                    refused.update(previous)
+                refusal = None
+                return "size", None
+        return "", None
+
+    lowered = None
+    if not reason:
+        reason, plan = rowscope._preflight(
+            operation,
+            model,
+            key,
+            at,
+            alias=alias,
+            origin=origin,
+            slots=slots,
+            reference=reference,
+            candidate_probe=candidate_ref is not None,
+            candidate_types_read=candidate_types_read,
+            refused=refused,
+            lookup=lookup if allow_keep and verdicts.empty else None,
+        )
+        if isinstance(plan, (_Kept, bool)):
+            return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
+        lowered = plan
+
+    def build() -> bool | tuple[models.QuerySet[Any], bool | Literal["bound"]]:
+        if lowered is None:
+            compiler = reference()
+            predicate = compiler.holds(key, at, Bound.LOWER)
+        else:
+            compiler = lowered.compiler
+            predicate = lowered.emit()
+        if is_false(predicate) or (
+            predicate is _BOUND and lowered is not None and origin == "root"
+        ):
             return False
         gate = operation.gate()
         if is_true(predicate):
@@ -1862,19 +2338,26 @@ def _scope_statement(
             # memberships stay uncorrelated and may be hashed once per statement.
             predicate = Q(Coalesce(predicate, False, output_field=models.BooleanField()))
         selected = rows.filter(Q(Exists(gate)) & predicate).order_by().values(identity)
-        if carrying_aliases is not None:
+        # Key paths can refer to the same source many times. Give that
+        # table one short local name, also inside the candidate probe.
+        key_paths = lowered is not None and (
+            lowered._columns or lowered._paths.keys() - lowered._direct.keys()
+        )
+        if carrying_aliases is not None or key_paths:
             local = set(selected.query.alias_map)
-            names = local | carrying_aliases
+            names = local | (carrying_aliases or set())
             # change_aliases removes and appends each renamed FROM item. A
             # candidate predicate can add joins, so rename its entire FROM
             # sequence in Django's order to keep the base table before them.
             renamed = (
                 list(selected.query.alias_map)
-                if candidate_ref is not None
-                else sorted(local & carrying_aliases)
+                if candidate_ref is not None or key_paths
+                else sorted(local & (carrying_aliases or set()))
             )
             aliases: dict[str | None, str] = {
-                alias: safe_name(f"rebac_projected_resource_{index}", names)
+                alias: safe_name(
+                    f"_k{index}" if key_paths else f"rebac_projected_resource_{index}", names
+                )
                 for index, alias in enumerate(renamed)
             }
             selected.query.change_aliases(aliases)
@@ -1894,33 +2377,23 @@ def _scope_statement(
             # DELETE target. DISTINCT keeps this id set materialized, including
             # when the assembler writes a wide CTE's body in place.
             selected = compiler._ids(selected.distinct())
-        return compiler.statement(selected), False
+        return compiler.statement(selected), "bound" if predicate is _BOUND else False
 
-    answer_key = tuple((*question, answer) for question, answer in sorted((answers or {}).items()))
-    return operation.statement(
-        ("scope", label, key, fold is not None, inherited, slots)
-        + ((answer_key,) if answer_key else ())
-        + (("even_exclusion_facts",) if even_exclusion_facts else ())
-        + (("materialized",) if materialize else ())
-        + (("restricted",) if restricted else ())
-        + ((generic_types,) if generic_types else ())
-        + (
-            (
-                (
-                    "candidate_row",
-                    candidate_ref.alias,
-                    candidate_ref.target.model._meta.label_lower,
-                    candidate_ref.target.name,
-                    tuple(sorted(carrying_aliases or ())),
-                ),
-            )
-            if candidate_ref is not None
-            else ()
-        ),
+    # Only the lowering has its own mode. Every fallback uses the same
+    # template as a compiled read, even on a remembered size refusal.
+    template_mode = "" if mode == "keys" and lowered is None else mode
+    statement = operation.statement(
+        ("scope", template_mode, *scope_shape),
         verdicts,
         build,
         allow_keep=allow_keep,
+        lowered=lowered,
     )
+    if reason == "size" and refusal is not None:
+        operation._remember(refusal, refused or {})
+    if refused and isinstance(statement, _Kept):
+        statement = replace(statement, description=refused)
+    return statement, reason, lowered.arms if lowered is not None else None
 
 
 def _literal_constraints(
@@ -1976,14 +2449,22 @@ def _known_identities(
     if type(lhs) is not Col:
         return None
     identity = resource_id_attr(model)
-    field, scalar = model_identity_fields(model, identity)
-    if type(scalar) not in _NATIVE_INTEGER_FIELDS:
-        return None
-    if field is not scalar and (
-        type(field) not in (models.ForeignKey, models.OneToOneField)
-        or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
-    ):
-        return None
+    if lhs.target is model._meta.pk:
+        field = integer_primary_key(model, identity)
+        if field is None:
+            return None
+        scalar = field.get_col(lhs.alias).output_field
+    else:
+        # A separate unique identity can also bound the compiled read.
+        # Its column may be a single ordinary key to the integer scalar.
+        field, scalar = model_identity_fields(model, identity)
+        if type(scalar) not in _NATIVE_INTEGER_FIELDS:
+            return None
+        if field is not scalar and (
+            type(field) not in (models.ForeignKey, models.OneToOneField)
+            or cast(models.ForeignKey[Any, Any], field).target_field is not scalar
+        ):
+            return None
     if not field.unique or lhs.target is not field or lhs.output_field is not scalar:
         return None
     codec = identity_codec(model, identity)
@@ -2046,7 +2527,7 @@ class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
     ``witness`` is the own constant-arm answer when built. ``inherited`` names
-    positive target witnesses; their other grants remain in the statement.
+    positive target witnesses. Only their constant arms are rechecked.
     ``answers`` pins only known fixed-target answers, including those not used
     by lowering. The identical map partitions the kept statement and compiler.
     """
@@ -2064,6 +2545,8 @@ class _Scope(Expression):
         inherited: tuple[Key, ...] = (),
         answers: Mapping[tuple[str, str, str], bool | None] | None = None,
         even_exclusion_facts: bool = False,
+        *,
+        origin: rowscope.Origin = "other",
     ) -> None:
         super().__init__(output_field=models.BooleanField())
         self.backend = backend
@@ -2076,6 +2559,7 @@ class _Scope(Expression):
         self.witness = witness
         self.inherited = inherited
         self.even_exclusion_facts = even_exclusion_facts
+        self.origin: rowscope.Origin = origin
         self.answers = MappingProxyType(
             {
                 question: answer
@@ -2086,6 +2570,7 @@ class _Scope(Expression):
         self.operation: _Operation | None = None
         self.lhs: Any = F(resource_id_attr(model))
         self.generic_types: TypeChoices = ()
+        self.candidate_types_read = False
         self.candidates: tuple[Any, ...] | None = None
 
     def get_source_expressions(self) -> list[Any]:
@@ -2113,6 +2598,14 @@ class _Scope(Expression):
             else None
         )
         writing = isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler))
+        mode, origin, reason = rowscope.eligibility(
+            self.origin,
+            writing=writing or in_model_write(connection.alias),
+            # A plain queryset can reuse a previously executed root as a
+            # set operand. Django passes the outer connection to its compiler
+            # (ctes.root_call) without marking that Query as a subquery.
+            subquery=compiler.query.subquery or getattr(compiler, "_rebac_scope_embedded", False),
+        )
         generic_types = (
             self.generic_types
             or _known_types(
@@ -2186,11 +2679,16 @@ class _Scope(Expression):
             if candidate_ref is not None
             else None
         )
-        compiled = _scope_statement(
+        slots = None if identities is None else _candidate_slots(len(identities))
+        compiled, reason, lowered = _scope_statement(
             operation,
             self.model,
             key,
-            slots=None if identities is None else _candidate_slots(len(identities)),
+            mode=mode,
+            alias=connection.alias,
+            reason=reason,
+            origin=origin,
+            slots=slots,
             witness=self.witness,
             inherited=self.inherited,
             answers=self.answers,
@@ -2198,36 +2696,68 @@ class _Scope(Expression):
             allow_keep=self.operation is None,
             writing=writing,
             generic_types=generic_types,
+            candidate_types_read=self.candidate_types_read,
             candidate_ref=candidate_ref,
             carrying_aliases=carrying_aliases,
         )
+        params: tuple[Any, ...]
+        if (
+            mode == "keys"
+            and origin == "root"
+            and (isinstance(compiled, bool) or compiled.bound_only)
+        ):
+            if counts := _counting(connection.alias):
+                counts._no_scope[*key, origin, "empty"] += 1
+            raise EmptyResultSet
         if isinstance(compiled, bool):
             # ``True`` cannot occur: a statement that admits rows is a gate.
-            return "(1 = 0)", ()
-        sql, params = compiled.render(operation.bound(compiled.params, candidates=identities or ()))
-        if compiled.every or candidate_ref is not None:
-            return f"EXISTS {sql}", params
-        lhs_sql, lhs_params = compiler.compile(self.lhs)
-        membership = f"({lhs_sql} IN {sql})"
-        if (
-            connection.vendor == "postgresql"
-            and compiler.query.subquery
-            and (
-                compiler.query.get_external_cols()
-                or (restricted_membership and connection.pg_version >= 180000)
+            fragment, params = "(1 = 0)", ()
+        else:
+            sql, params = compiled.render(
+                operation.bound(compiled.params, candidates=identities or ())
             )
-            and isinstance(self.lhs, Col)
-            and not self.lhs.target.null
-            and self.lhs.alias in compiler.query.alias_map
-            and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
-        ):
-            # PostgreSQL 18 can parameterize this nested set without an OuterRef.
-            # Earlier versions retain their measured cheaper base shape.
-            # Never wrap top-level scope membership: its
-            # semi-join must remain available when the set exceeds hash memory.
-            # Only a non-NULL operand can keep its answer under COALESCE.
-            membership = f"COALESCE({membership}, FALSE)"
-        return membership, (*lhs_params, *params)
+            if compiled.every or candidate_ref is not None:
+                fragment = f"EXISTS {sql}"
+            else:
+                lhs_sql, lhs_params = compiler.compile(self.lhs)
+                fragment = f"({lhs_sql} IN {sql})"
+                params = (*lhs_params, *params)
+                if (
+                    connection.vendor == "postgresql"
+                    and compiler.query.subquery
+                    and (
+                        compiler.query.get_external_cols()
+                        or (restricted_membership and connection.pg_version >= 180000)
+                    )
+                    and isinstance(self.lhs, Col)
+                    and not self.lhs.target.null
+                    and self.lhs.alias in compiler.query.alias_map
+                    and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
+                ):
+                    # PostgreSQL 18 can parameterize this nested set without an OuterRef.
+                    # Earlier versions retain their measured cheaper base shape.
+                    # Never wrap top-level scope membership: its
+                    # semi-join must remain available when the set exceeds hash memory.
+                    # Only a non-NULL operand can keep its answer under COALESCE.
+                    fragment = f"COALESCE({fragment}, FALSE)"
+        if counts := _counting(connection.alias):
+            outcome = (
+                "witness"
+                if self.witness
+                else "lowered:unanchored"
+                if isinstance(compiled, _Kept) and compiled.unanchored
+                else "lowered"
+                if lowered is not None
+                else f"compiled:{reason}"
+            )
+            counts._render(
+                fragment,
+                (*key, origin, outcome),
+                lowered or (),
+                policy=self.policy,
+                size=compiled.figures() if isinstance(compiled, _Kept) else None,
+            )
+        return fragment, params
 
 
 @schema_operation
@@ -2238,11 +2768,14 @@ def scope_q(
     action: str,
     actor: SubjectRef,
     using: str,
+    origin: rowscope.Origin = "other",
 ) -> Q:
     if model_resource_type(model) is None:
         return Q(pk__in=[])
     return Q(
-        scope_expression(backend=backend, model=model, action=action, actor=actor, using=using)
+        scope_expression(
+            backend=backend, model=model, action=action, actor=actor, using=using, origin=origin
+        )
     )
 
 
@@ -2255,6 +2788,7 @@ def scope_expression(
     actor: SubjectRef,
     using: str,
     identity: Expression | None = None,
+    origin: rowscope.Origin = "other",
 ) -> Expression:
     """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
     own/inherited witnesses and fixed-target reach answers pinned now.
@@ -2268,11 +2802,23 @@ def scope_expression(
     if resource_type is None:
         return Value(False, output_field=models.BooleanField())
     key = (resource_type, action)
-    operation = _Operation.begin(backend, actor, using, policy=_policy(backend))
+    policy = _policy(backend)
+    reach = current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
+    # Plan the original reach independently of the reader. A refusal still
+    # needs the compiler's fixed-target answers, including on a size miss.
+    _, _, reason = rowscope.eligibility(origin, writing=in_model_write(using))
+    if not reason:
+        policy.row_plan(key)
+    operation = _Operation.begin(backend, actor, using, policy=policy)
     even_exclusion_facts = app_settings.REBAC_EVEN_EXCLUSION_FACTS
     targets: tuple[Key, ...] = ()
     if current_evaluator() is not None and operation.context is None:
-        memo = (operation.shape, key)
+        # Discovery uses the ordinary, unprofiled constant-arm proof. Only
+        # share it when the schema itself rules out caveats.
+        caveated = policy.caveated.get(key)
+        if caveated is None:
+            caveated = policy.caveated[key] = caveated_relations(policy.schema, key)
+        memo = (operation.shape if caveated else operation.unprofiled, key)
         cached = operation.policy.inherited.get(memo)
         if cached is None:
             compiler = operation.compiler(operation.verdicts(key))
@@ -2287,9 +2833,7 @@ def scope_expression(
         (key, *targets),
         inherited=True,
         even_exclusion_facts=even_exclusion_facts,
-        reach=key
-        if current_evaluator() is not None and app_settings.REBAC_CONSTANT_ARM_REACH
-        else None,
+        reach=key if reach else None,
     )
     inherited = tuple(
         target for target, decision in zip(targets, decisions, strict=True) if decision is True
@@ -2306,6 +2850,7 @@ def scope_expression(
         inherited,
         answers,
         even_exclusion_facts=even_exclusion_facts,
+        origin=origin,
     )
     if identity is not None:
         expression.set_source_expressions([identity])
@@ -2369,16 +2914,27 @@ class _CorrelatedScope(Expression):
             ),
         )
 
-        compiled = _scope_statement(
+        mode, origin, reason = rowscope.eligibility("other")
+        compiled, reason, _ = _scope_statement(
             self.operation,
             self.model,
             self.key,
+            mode=mode,
+            alias=connection.alias,
+            reason=reason,
+            origin=origin,
             actor_identity=operand,
             carrying_aliases=occupied,
             allow_keep=False,
             writing=isinstance(compiler, (SQLUpdateCompiler, SQLDeleteCompiler)),
         )
         if isinstance(compiled, bool):
+            if counts := _counting(connection.alias):
+                counts._render(
+                    "(1 = 0)",
+                    (*self.key, origin, f"compiled:{reason}"),
+                    policy=self.operation.policy,
+                )
             return "(1 = 0)", ()
         values = self.operation.bound(compiled.params)
         definitions, body = compiled._bind(tuple(values))
@@ -2388,9 +2944,19 @@ class _CorrelatedScope(Expression):
         local = ctes.Definition(name, seed_sql, tuple(seed_params), b"")
         sql, params = compiled._alone((local, *definitions), body, second=ctes.embedded())
         if compiled.every:
-            return f"EXISTS {sql}", params
-        lhs, lhs_params = compiler.compile(self.resource)
-        return f"({lhs} IN {sql})", (*lhs_params, *params)
+            fragment = f"EXISTS {sql}"
+        else:
+            lhs, lhs_params = compiler.compile(self.resource)
+            fragment = f"({lhs} IN {sql})"
+            params = (*lhs_params, *params)
+        if counts := _counting(connection.alias):
+            counts._render(
+                fragment,
+                (*self.key, origin, f"compiled:{reason}"),
+                policy=self.operation.policy,
+                size=compiled.figures(),
+            )
+        return fragment, params
 
 
 @schema_operation
@@ -2423,7 +2989,7 @@ def correlated_scope_expression(
         actor = SubjectRef.of(subject_type, wire_id)
         operation = _Operation.begin(backend, actor, using, policy=policy, use_profile=False)
         operation.adopt(key, verdicts)
-        scope = _Scope(backend, model, action, actor, using, policy, verdicts)
+        scope = _Scope(backend, model, action, actor, using, policy, verdicts, origin="other")
         scope.lhs = resource
         scope.operation = operation
         named.append(When(Exact(wire, Value(wire_id)), then=scope))
@@ -2591,6 +3157,7 @@ def _accessible_branches(
                     witness,
                     answers=answers,
                     even_exclusion_facts=even_exclusion_facts,
+                    origin="other",
                 )
             )
         else:
@@ -2722,6 +3289,7 @@ def held(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: rowscope.Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """The ids among ``ids`` on which the actor holds the action.
@@ -2733,6 +3301,7 @@ def held(
     """
     return _held(
         backend=backend,
+        origin=origin,
         resource_type=resource_type,
         action=action,
         actor=actor,
@@ -2751,6 +3320,7 @@ def held_many(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: rowscope.Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, set[str]]:
     """The ids among ``ids`` the actor holds, per action, deciding equal permissions once.
@@ -2782,6 +3352,7 @@ def held_many(
             decisions[key] = set(
                 _held(
                     backend=backend,
+                    origin=origin,
                     resource_type=resource_type,
                     action=name,
                     actor=actor,
@@ -2809,18 +3380,29 @@ def _row_verdicts(
     size = _CANDIDATE_LIMIT if generic_types else 500
     for start in range(0, len(values), size):
         chunk = values[start : start + size]
-        expression = scope
-        if generic_types:
-            assert isinstance(scope, _Scope)
-            expression = scope.copy()
-            expression.generic_types = generic_types
-            expression.candidates = tuple(chunk)
-        verdict = models.Case(
-            models.When(expression, then=models.Value(True)),
-            default=models.Value(False),
-            output_field=models.BooleanField(),
-        )
-        yield from rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
+        yield from _row_verdict_query(rows, identity, chunk, scope, generic_types)
+
+
+def _row_verdict_query(
+    rows: models.QuerySet[Any],
+    identity: str,
+    chunk: list[Any],
+    scope: Q | Expression,
+    generic_types: TypeChoices,
+) -> models.QuerySet[Any, tuple[Any, bool]]:
+    """The bounded projection, also used to measure specific candidate widths."""
+    expression = scope
+    if generic_types:
+        assert isinstance(scope, _Scope)
+        expression = scope.copy()
+        expression.generic_types = generic_types
+        expression.candidates = tuple(chunk)
+    verdict = models.Case(
+        models.When(expression, then=models.Value(True)),
+        default=models.Value(False),
+        output_field=models.BooleanField(),
+    )
+    return rows.filter(**{f"{identity}__in": chunk}).values_list(identity, verdict)
 
 
 def _held(
@@ -2832,6 +3414,7 @@ def _held(
     ids: Iterable[str],
     using: str,
     context: Mapping[str, Any] | None,
+    origin: rowscope.Origin = "other",
 ) -> set[str]:
     pending = set(ids)
     pending.discard("")
@@ -2843,9 +3426,11 @@ def _held(
         identity = resource_id_attr(model)
         codec = identity_codec(model, identity)
         _, identity_field = model_identity_fields(model, identity)
+        # Wire order determines both the probe batches and the padded
+        # candidate slots. Neither should inherit the set's iteration order.
         native = {
             identity_field.to_python(value): value
-            for value in pending
+            for value in sorted(pending)
             if codec.is_canonical(value, using=using)
         }
         if not native:
@@ -2854,17 +3439,26 @@ def _held(
         if context is None:
             key = resource_type, action
             policy = _policy(backend)
-            types = _row_types(
-                using, resource_type, _type_columns(policy, key), sorted(pending), named=True
-            )
+            columns = _type_columns(policy, key)
+            types = _row_types(using, resource_type, columns, native.values(), named=True)
             generic_types = (
                 _present_types(_declared_types(policy, key), types.values()) if types else ()
             )
             # A row deleted after preparation must not retry as a tuple-only id.
             pending.difference_update(types)
             scope = scope_expression(
-                backend=backend, model=model, action=action, actor=actor, using=using
+                backend=backend,
+                model=model,
+                action=action,
+                actor=actor,
+                using=using,
+                origin=origin,
             )
+            if columns and isinstance(scope, _Scope):
+                # _present_types deliberately omits a column when the
+                # candidates include every declared type. That is still
+                # an exact choice at this reference, even with an empty map.
+                scope.candidate_types_read = True
             for identity_value, allowed in _row_verdicts(
                 model, identity, native, scope, using, generic_types=generic_types
             ):

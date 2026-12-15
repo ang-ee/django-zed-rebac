@@ -281,9 +281,9 @@ existing shape/profile and answer map share a template. Key separation preserves
 and predictable reuse; a wrong map applied only through the guarded lowerings would still narrow. The
 template key must describe every answer the compiler can use.
 
-The statement cache stays a 512-entry LRU with no new cache or larger limit. For `q` questions there are at
+The statement cache remains a single bounded LRU. For `q` questions there are at
 most `3^q` maps per existing shape/profile (yes, no, unknown), so more variants may reduce reuse.
-Fixed-target probes occupy that same 512-entry cache. Witness templates do not depend on their answers;
+Fixed-target probes occupy that same cache. Witness templates do not depend on their answers;
 caveat-bearing statements remain unkept. The actor, clock and candidate ids retain their existing
 parameter binding, and the policy/deadline fence remains authoritative.
 
@@ -573,8 +573,8 @@ test-tier policy is unchanged.
 - Pruned questions are not probed or remembered by that read. A later read in the same scope that needs
   one pays its own probe unless another current answer supplies it.
 - The library benchmark's planner memory and the scale matrix were not measured. The bound removes role
-  closures but retains a conservative planning estimate. The 512-entry template cache has no byte budget;
-  fixed-target probe templates share it with data statements. SQLite size limits and the existing PostgreSQL scale limits
+  closures but retains a conservative planning estimate. Fixed-target probe templates share the byte
+  budget with data statements. SQLite size limits and the existing PostgreSQL scale limits
   remain. The supplied composed-policy measurements cover 0.41.0 and 0.41.2, not a scale guarantee for
   this order or pruning.
 - Review finding 6's positive-witness template duplication is removed: that witness now has no reach

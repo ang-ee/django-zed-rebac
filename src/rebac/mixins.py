@@ -53,6 +53,7 @@ from .field_visibility import (
 from .managers import RebacManager, TrackedManager, TrackedQuerySet, _BypassEntry, _hidden_from
 from .preflight import _check_new_model
 from .resources import model_resource_type
+from .schema.cache import schema_operation
 from .schema.walker import field_gated_actions
 from .types import CheckResult, Consistency, FieldDenyMode, ObjectRef, SubjectRef
 
@@ -600,7 +601,8 @@ def authorize_deletes(
             raise MissingActorError("Cascaded delete has no actor.")
         identity = resource_id_attr(model)
         identities = {str(getattr(instance, identity)): instance.pk for instance in candidates}
-        granted = backend().held_many(
+        granted = backend()._held_many(
+            origin="other",
             subject=actor,
             actions=("delete",),
             resource_type=resource_type,
@@ -836,6 +838,7 @@ class RebacMixin(RebacTrackedMixin):
         binding an actor.
       - ``instance.is_sudo()`` / ``instance.actor()`` — introspection.
       - ``instance.check_access(action)`` — three-state ``CheckResult``.
+      - ``instance.check_candidate(action)`` — check the proposed row as constructed.
       - ``instance.has_access(action)`` — boolean shorthand.
       - ``instance.check_save(using=..., update_fields=...)`` — the verdict
         the save gates reach for ``save()``, without writing.
@@ -1159,8 +1162,9 @@ class RebacMixin(RebacTrackedMixin):
         self, *, using: str | None = None
     ) -> Mapping[str, Iterable[SubjectRef | models.Model]]:
         """Relations this row will carry once persisted that are not derivable
-        from its fields, keyed by relation name; consulted by the create gate
-        before insert, and by ``check_access("create")`` on an unsaved
+        from its fields, keyed by relation name. Consulted by
+        ``check_candidate(action)``, the create gate before insert,
+        and ``check_access("create")`` on an unsaved
         instance. The complementary owner for field-backed relations is
         ``rebac.field_backing.proposed_forward_relationships``; field-backed
         and const-backed relations belong to the library and must not be
@@ -1507,6 +1511,10 @@ class RebacMixin(RebacTrackedMixin):
     def is_sudo(self) -> bool:
         return self._rebac_sudo_reason is not None
 
+    def sudo_reason(self) -> str | None:
+        """Return this instance's own bypass reason, if pinned."""
+        return self._rebac_sudo_reason
+
     def actor(self) -> SubjectRef | None:
         """Return the pinned actor on this instance, or ``None``."""
         return self._rebac_actor
@@ -1610,6 +1618,82 @@ class RebacMixin(RebacTrackedMixin):
             context=context,
             consistency=consistency,
         )
+
+    @schema_operation
+    def check_candidate(
+        self,
+        action: str,
+        *,
+        context: dict[str, Any] | None = None,
+        consistency: Consistency | None = None,
+    ) -> CheckResult:
+        """Check ``action`` on the proposed row, even if its key already exists.
+
+        Use the fields in hand and ``proposed_relationships()`` on the write
+        alias. Only the targets they name are real. For ``write`` each inherited
+        resource must also allow its proposed values. This never authorizes a
+        stored row or rehearses a save.
+        """
+        from .backends import backend
+        from .types import PermissionResult
+        from .watch import model_tables
+
+        if not model_resource_type(self):
+            return CheckResult.has(reason="no resource type")
+        actor, unscoped = self.effective_actor(strict=True)
+        if unscoped:
+            return CheckResult.has(reason="unscoped")
+        assert actor is not None
+
+        active = backend()
+        if consistency is not None:
+            active._validate_consistency(consistency, None)
+        using = router.db_for_write(type(self), instance=self)
+        tables = model_tables(type(self)) if action == "write" else (type(self),)
+        missing: set[str] | None = None
+        for table in tables:
+            candidate: models.Model = self
+            if table is not type(self):
+                if not model_resource_type(table):
+                    continue
+                # Use the save owner's table list, but never follow a parent
+                # descriptor to the values stored before the proposed write.
+                candidate = table(
+                    **{
+                        field.attname: self.__dict__.get(field.attname, models.DEFERRED)
+                        for field in table._meta.concrete_fields
+                    }
+                )
+                candidate._state.db = using
+
+            # A deferred column must not refresh the row at the candidate's key.
+            # Django assigns the fetch mode on the state itself (Model.from_db);
+            # the stubs declare the descriptor without a setter.
+            state = cast(Any, candidate._state)
+            mode = state.fetch_mode if candidate.get_deferred_fields() else None
+            try:
+                if mode is not None:
+                    state.fetch_mode = models.FETCH_RAISE
+                result = _check_new_model(
+                    candidate,
+                    subject=actor,
+                    action=action,
+                    using=using,
+                    backend=active,
+                    context=context,
+                )
+            finally:
+                if mode is not None:
+                    state.fetch_mode = mode
+            if len(tables) == 1 or result.result is PermissionResult.NO_PERMISSION:
+                return result
+            if result.result is PermissionResult.CONDITIONAL_PERMISSION:
+                if missing is None:
+                    missing = set()
+                missing.update(result.conditional_on)
+        if missing is not None:
+            return CheckResult.conditional(missing=tuple(sorted(missing)))
+        return CheckResult.has()
 
     def has_access(
         self,

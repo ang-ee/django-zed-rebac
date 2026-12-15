@@ -3,6 +3,129 @@
 All notable changes to `django-zed-rebac` are tracked here. The project is in
 pre-1.0; breaking changes within a minor version are explicitly called out.
 
+## [Unreleased]
+
+### Added
+
+- `REBAC_KEPT_STATEMENT_BYTES` bounds compiled statements per process
+  (default 32 MiB). The `count_scopes()` context reports current bytes and
+  entries and counts oversized templates that serve a read without being kept.
+- `rebac scope-sizes` and `rebac.testing.scope_sizes()` compare permission
+  statement sizes and timings with the compiled control on a database copy.
+  `count_scopes()` now reports structural and physical counts at dispatch.
+- Experimental `REBAC_ROW_SCOPE = "keys"` classifies scopes by purpose and
+  lowers supported unions and intersections to live key lookups, including
+  stored arrows, two levels of subject sets, enforced forward keys, actor
+  columns and fixed targets. Source filters and live witnesses still apply.
+  Reverse, multi-hop and many-to-many paths bind the filters and target
+  of each arm to the same related row in a separate subquery.
+  Generic pointers with integer primary keys check the content type and
+  the target's own rows at each hop, including for all-row permissions.
+  These scopes report `lowered:unanchored`.
+  In an evaluator scope, root and candidate reads can omit generic parent
+  types absent from the pointer column. Embedded reads retain declared
+  types. An owned write invalidates the observation. A type first stored
+  by another process can be missed until invalidation or scope exit.
+  A filtered constant can also exclude rows by a local flag when the
+  resource identity is unique and non-null and the target uses only built-ins.
+  Keys scopes honour inherited selections and fixed-target reach answers,
+  rechecking selected grants in the statement that reads the rows.
+  Past the grant profile bound, root and candidate reads probe uncertain
+  stored kinds once per evaluator profile. A first grant committed elsewhere
+  after a negative probe can be missed until refresh or scope exit.
+  Readers with the same relevant profile and choices share a lowered template.
+  Positive unions reuse conditions reached through aliases. Shared lookups
+  have one definition. A root proved empty, including by the fallback,
+  lets Django return the terminal's empty value without a data query.
+  Unsupported reads keep the compiled statement and report the reason.
+  Refused scopes skip speculative reach and exact-kind queries.
+  On both relationship layouts, `"keys"` now allows 512 structural
+  sub-selects and 16 levels on PostgreSQL and SQLite. Unmeasured vendors,
+  including MySQL, keep 24 sub-selects and 8 levels. On SQLite a scope
+  exceeding the connection's expression depth or compound SELECT limit
+  keeps the compiled statement and reports `size`. The size record includes
+  both counts on all vendors. Bind and cursor limits are unchanged.
+  The default and existing correlated modes are unchanged.
+- `rebac.testing.count_scopes()` distinguishes dispatched scopes, unused
+  renders and paths that bypass scope rendering. It reports statement builds,
+  hits and evictions, with totals in `PermissionEvaluator.stats()` while
+  counting. In keys mode `rebac.rowscope.explain()` labels its prediction
+  for the requested origin. Its policy plan identifies each remaining
+  obstacle and each field arrow that could use a compiler-built target set.
+  Compiled dispatches report all remaining policy codes. Eligible field
+  arrows can use compiler-built target sets for exclusions, recursion,
+  lineage and attribute backings. The size check includes named and
+  expanded definitions before emitting a lowered statement.
+- `rebac.testing.sweep` and `manage.py rebac sweep` compare scoped ids,
+  distinct ids, counts and four point APIs under two configurations. They
+  validate both configurations and compare complete three-state checks.
+  The sweep reports statement builds and hits, opens a fresh evaluator for
+  warm reads and fails if interleaved steps never reuse a kept statement.
+  It also fails on uncovered models or a change in policy revision or
+  relationship generation. Use only on a fixed test or benchmark fixture.
+  The sweep resets kept statements and hashes exception messages.
+- Import `schema_operation` from `rebac` to share a validated schema across
+  nested calls, `statement_keys`, `by_key` and `KEY_CHUNK` to batch queryset
+  writes, and `row_alias` to choose the database for a question about a row.
+- `rebac.schema` now exports `find_relation`, `find_permission`,
+  `field_gated_actions` and `subject_allowed_by_relation`. The public API
+  includes the read-only declaration surface of `Schema`, `Definition`,
+  `Relation` and `Permission`, along with `permission_sources`,
+  `relation_dependencies`, `permissions_reaching_relation` and
+  `permission_object_sources`. Permission expressions remain opaque.
+- `queryset.scoped_for_write(reason=...)` gives a read-only, unredacted
+  view of the rows a write selects for its gates. Missing authority raises
+  in both strict modes. A bypass audit row records the writer only when
+  `REBAC_AUDIT_ENABLED` and `REBAC_AUDIT_BYPASSES` are both on.
+- `rebac.audit.AuditConfirmation` identifies the bypass audit's commit
+  callback for consumers observing Django transaction hooks.
+- Querysets and mixin instances expose their own pinned `sudo_reason()`.
+  Import `current_sudo_reason` from `rebac` for the ambient block's reason.
+- `rebac.relationship_rows()` yields ordered, lockable querysets for exact
+  tuple keys on either layout. `as_tuple()` includes stored context and
+  expiration. `rebac.models` publishes `RelationshipRow`, `RelationshipRows`,
+  `relationship_layout()` and `active_relationship_model()`.
+
+### Upgrade
+
+- Migration 0015 applies NO PAD binary comparisons to `caveat_name` in
+  both MySQL relationship tables. Plan for table copies and blocked writes.
+  Run `manage.py migrate rebac` and verify with
+  `manage.py check --database <alias>`. `rebac.E025` now checks these columns after migration. Other
+  database vendors require no schema change.
+
+### Fixed
+
+- `by_key(rows, keys)` now reserves the parameters of the queryset, including
+  its lazy permission scope, when sizing batches on the queryset's database.
+  Updates also reserve their assignment parameters. Empty keys still yield
+  one empty batch and an empty queryset.
+- Stored schemas and their kept statements now survive switches between
+  read mechanisms and changes to unrelated Django settings. Only settings
+  used by schema loading or backing identity resolution invalidate loaded
+  schemas on entering or leaving an override ([#138](https://github.com/ang-ee/django-zed-rebac/issues/138)).
+
+## [0.50.6] - 2026-12-13
+
+### Added
+
+- `instance.check_candidate(action, *, context=None, consistency=None)` checks
+  an action against the row's proposed relations on its write database. For
+  `write` it also checks the proposed values on inherited resource tables.
+  On an unsaved instance, `check_access("create")` gives the same result and
+  `check_access` for other actions still asks about any row of the type.
+
+## [0.50.5] - 2026-12-13
+
+### Security
+
+- Fixed #134. An evaluated queryset now reads again when the actor or bypass
+  state changes. Previously it could expose another reader's rows, counts or
+  membership. In strict mode without an actor or bypass,
+  every operation that uses held rows now raises `MissingActorError`, including
+  indexing, slicing, `first()`, `repr()`, `contains()`, `count()` and `exists()`,
+  as iteration already did.
+
 ## [0.50.4] - 2026-12-11
 
 ### Performance

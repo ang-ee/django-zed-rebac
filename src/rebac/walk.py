@@ -62,7 +62,7 @@ from typing import TYPE_CHECKING, Any, cast
 from django.db import models
 from django.db.models import Exists, Q
 
-from ._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from ._id import integer_primary_key, resource_id_attr
 from .actors import is_anonymous_actor
 from .clock import application_now
 from .codec import identity_codec
@@ -85,6 +85,7 @@ from .types import SubjectRef
 
 if TYPE_CHECKING:
     from .backends.local import LocalBackend
+    from .rowscope import Origin
 
 
 def _relationships() -> Any:
@@ -123,7 +124,12 @@ def enabled() -> bool:
 
 
 def _walk(
-    backend: LocalBackend, actor: SubjectRef, using: str, context: Mapping[str, Any] | None
+    backend: LocalBackend,
+    actor: SubjectRef,
+    using: str,
+    context: Mapping[str, Any] | None,
+    *,
+    origin: Origin = "other",
 ) -> _Walk | None:
     """The walk for one question, or ``None`` where the compiled statement answers alone."""
     if context is not None:
@@ -136,7 +142,7 @@ def _walk(
     # An override retags arms the walk would read as plain expressions.
     if policy.tagged.arms or policy.tagged.sites:
         return None
-    return _Walk(policy, backend, actor, using)
+    return _Walk(policy, backend, actor, using, origin=origin)
 
 
 def proved(
@@ -164,6 +170,7 @@ def decided(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> tuple[set[str], set[str]]:
     """``(held, answered)``: the ids the walk holds, and those whose answer is final.
@@ -174,6 +181,7 @@ def decided(
     """
     return decided_many(
         backend=backend,
+        origin=origin,
         resource_type=resource_type,
         actions=(action,),
         actor=actor,
@@ -191,13 +199,14 @@ def decided_many(
     actor: SubjectRef,
     ids: Iterable[str],
     using: str,
+    origin: Origin = "other",
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[set[str], set[str]]]:
     """``decided`` for several actions on the same candidates, their shared parts read once."""
     names = tuple(dict.fromkeys(actions))
     result: dict[str, tuple[set[str], set[str]]] = {name: (set(), set()) for name in names}
     candidates = sorted(set(ids))
-    walk = _walk(backend, actor, using, context)
+    walk = _walk(backend, actor, using, context, origin=origin)
     if walk is None or not candidates:
         return result
     deciding = [
@@ -231,13 +240,16 @@ def decided_many(
 
 
 class _Walk:
-    def __init__(self, policy: Any, backend: LocalBackend, actor: SubjectRef, using: str) -> None:
+    def __init__(
+        self, policy: Any, backend: LocalBackend, actor: SubjectRef, using: str, *, origin: Origin
+    ) -> None:
         self.policy = policy
         self.schema = policy.schema
         self.program = policy.program
         self.backend = backend
         self.actor = actor
         self.using = using
+        self.origin: Origin = origin
         # What exact() has settled: key -> id -> held.
         self._known: dict[Key, dict[str, bool]] = {}
         # What the proving walk has read of a relation: key -> id -> proved.
@@ -423,6 +435,7 @@ class _Walk:
                 return None
         return held(
             backend=self.backend,
+            origin=self.origin,
             resource_type=key[0],
             action=key[1],
             actor=self.actor,
@@ -862,7 +875,9 @@ class _Walk:
         return {key for key, parent in pairs if parent in parents}
 
 
-def backing_obstacle(definition: Definition, relation: Relation) -> str | None:
+def backing_obstacle(
+    definition: Definition, relation: Relation, *, actor_column: bool = False
+) -> str | None:
     """Why the walk does not read a field backing; ``None`` when it does (``_Walk._backed``)."""
     try:
         arms = resolve_field_backing(definition, relation)
@@ -889,7 +904,12 @@ def backing_obstacle(definition: Definition, relation: Relation) -> str | None:
         return "several subject types"
     if _integer_identity(resolved.source_model) is None:
         return "a source key that is not an integer"
-    if _integer_identity(resolved.target_model) is None:
+    # Comparing a column to the actor needs only the subject mapping. A
+    # traversed target must itself be a resource the walk can follow.
+    if (
+        _integer_identity(resolved.target_model, resolved.target_id_attr if actor_column else None)
+        is None
+    ):
         return "a target key that is not an integer"
     return None
 
@@ -899,7 +919,9 @@ def _keys(
 ) -> list[Any]:
     """The candidates that are canonical identities of ``model``, as column values."""
     codec = identity_codec(model, resource_id_attr(model))
-    return [identity.to_python(value) for value in ids if codec.is_canonical(value, using=using)]
+    return [
+        identity.to_python(value) for value in sorted(ids) if codec.is_canonical(value, using=using)
+    ]
 
 
 def _flat_union(expr: PermExpr) -> Iterator[PermExpr]:
@@ -911,15 +933,13 @@ def _flat_union(expr: PermExpr) -> Iterator[PermExpr]:
     yield expr
 
 
-def _integer_identity(model: type[models.Model]) -> models.Field[Any, Any] | None:
+def _integer_identity(
+    model: type[models.Model], subject_attr: str | None = None
+) -> models.Field[Any, Any] | None:
     """The model's identity column when a wire id is that column's integer, spelled plainly."""
-    if model_for_resource_type_of(model) is None:
+    if subject_attr is None and model_for_resource_type_of(model) is None:
         return None
-    identity = resource_id_attr(model)
-    field, scalar = model_identity_fields(model, identity)
-    if field is not scalar or type(scalar) not in _NATIVE_INTEGER_FIELDS or not scalar.primary_key:
-        return None
-    return scalar
+    return integer_primary_key(model, subject_attr or resource_id_attr(model))
 
 
 def model_for_resource_type_of(model: type[models.Model]) -> Any:

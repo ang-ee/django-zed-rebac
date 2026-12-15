@@ -117,6 +117,20 @@ class ResolvedFieldBacking(_SourceFilters):
     def source_id_attr(self) -> str:
         return resource_id_attr(self.source_model)
 
+    @property
+    def type_column(self) -> models.Field[Any, Any]:
+        """The physical owner is the field's model, including through a proxy or child."""
+        assert self.generic is not None
+        column = self.source_model._meta.get_field(self.generic.ct_field)
+        assert isinstance(column, models.Field)
+        return column
+
+    @property
+    def target_key(self) -> tuple[str, str]:
+        target = self.target_model._meta
+        assert target.model_name is not None
+        return target.app_label, target.model_name
+
     def generic_q(self, using: str, *, exists: bool = True) -> Q:
         """The rows of a GenericForeignKey backing that name a row of the target model.
 
@@ -181,6 +195,7 @@ class ResolvedFieldBacking(_SourceFilters):
         resource_id: str | None = None,
         subject: SubjectRef | None = None,
         target_ids: Iterable[str] | None = None,
+        target_operand: BaseExpression | None = None,
         using: str | None = None,
     ) -> QuerySet[Any]:
         """Constrain the target and through-row predicates in the same SQL join."""
@@ -193,6 +208,10 @@ class ResolvedFieldBacking(_SourceFilters):
             predicate &= Q(**self.target_filter(subject))
         if target_ids is not None:
             predicate &= Q(**self.target_in_filter(target_ids))
+        if target_operand is not None:
+            # The compiler has checked the actor's canonical identity. Keep
+            # its bound native operand intact through the exact lookup.
+            predicate &= Q(**{self.target_values_path(): target_operand})
         return rows.filter(predicate)
 
 
@@ -882,7 +901,7 @@ class ResolvedLineageBacking:
         ahead of pending rows, including when conflicts are ignored. Unchanged
         assigned lineage columns need neither a parent lock nor a read-back.
         """
-        from .watch import KEY_CHUNK
+        from .watch import KEY_CHUNK, by_key
 
         rows = self.model._base_manager.using(using)
         columns = self.columns()
@@ -909,13 +928,10 @@ class ResolvedLineageBacking:
                 if pk is not None and not row._state.adding
             }
         )
-        for part in batched(existing, KEY_CHUNK, strict=False):
+        for _, batch in by_key(rows, existing):
             stored.update(
                 (value["pk"], value)
-                for value in rows.select_for_update()
-                .filter(pk__in=part)
-                .order_by("pk")
-                .values(*value_columns)
+                for value in batch.select_for_update().order_by("pk").values(*value_columns)
             )
         proposals: dict[Any, dict[str, Any]] = {}
         for pk, instance in zip(identities, assigned, strict=True):
@@ -1280,7 +1296,7 @@ def update_lineage_paths[Rows: QuerySet[Any]](
     result = (
         sum(models.QuerySet.update(rows, **assigned) for rows, assigned in parts)
         if parts is not None
-        else sum(write(chunk) for _, chunk in by_key(queryset, keys))
+        else sum(write(chunk) for _, chunk in by_key(queryset, keys, values=values))
     )
     for lineage in lineages:
         lineage.validate_written(keys, using=queryset.db)

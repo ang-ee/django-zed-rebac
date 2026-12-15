@@ -24,6 +24,7 @@ from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from ..errors import SchemaError
+from ..evaluator import _counting
 from ..field_backing import (
     resolve_field_backing,
 )
@@ -59,6 +60,7 @@ from ..types import (
 
 if TYPE_CHECKING:
     from ..evaluator import PermissionEvaluator
+    from ..rowscope import Origin
     from ..watch import WatchSpec
 
 
@@ -769,7 +771,6 @@ class LocalBackend:
             backend=self, items=list(items), using=active_relationship_model().objects.db
         )
 
-    @_schema_operation
     def queryset_filter(
         self,
         *,
@@ -779,11 +780,27 @@ class LocalBackend:
         using: str,
     ) -> models.Q:
         """The compiled scope of ``model`` rows; no row for a model without a resource type."""
+        return self._queryset_filter(
+            model=model, subject=subject, action=action, using=using, origin="embedded"
+        )
+
+    @_schema_operation
+    def _queryset_filter(
+        self,
+        *,
+        model: type[models.Model],
+        subject: SubjectRef,
+        action: str,
+        using: str,
+        origin: Origin = "other",
+    ) -> models.Q:
         if not _enforcing():
             return models.Q()
         from ..compile.read import scope_q
 
-        return scope_q(backend=self, model=model, action=action, actor=subject, using=using)
+        return scope_q(
+            backend=self, model=model, action=action, actor=subject, using=using, origin=origin
+        )
 
     @_schema_operation
     def permission_expression(
@@ -806,6 +823,7 @@ class LocalBackend:
             actor=subject,
             using=using,
             identity=identity,
+            origin="other",
         )
 
     @_schema_operation
@@ -837,7 +855,6 @@ class LocalBackend:
             )
         )
 
-    @_schema_operation
     def held(
         self,
         *,
@@ -849,6 +866,28 @@ class LocalBackend:
         using: str | None = None,
     ) -> set[str]:
         """The candidate ids on which the subject holds the action."""
+        return self._held(
+            subject=subject,
+            action=action,
+            resource_type=resource_type,
+            ids=ids,
+            context=context,
+            using=using,
+            origin="candidates",
+        )
+
+    @_schema_operation
+    def _held(
+        self,
+        *,
+        subject: SubjectRef,
+        action: str,
+        resource_type: str,
+        ids: Iterable[str],
+        context: dict[str, Any] | None = None,
+        using: str | None = None,
+        origin: Origin = "other",
+    ) -> set[str]:
         from .. import walk
         from ..compile.read import held
         from ..models import active_relationship_model
@@ -863,12 +902,13 @@ class LocalBackend:
             from ..evaluator import current_evaluator
 
             if current_evaluator() is not None:
-                return self.held_many(
+                return self._held_many(
                     subject=subject,
                     actions=(action,),
                     resource_type=resource_type,
                     ids=ids,
                     using=alias,
+                    origin=origin,
                 )[action]
         settled: set[str] = set()
         if walk.enabled():
@@ -876,6 +916,7 @@ class LocalBackend:
             ids = tuple(dict.fromkeys(ids))
             settled, answered = walk.decided(
                 backend=self,
+                origin=origin,
                 resource_type=resource_type,
                 action=action,
                 actor=subject,
@@ -883,11 +924,14 @@ class LocalBackend:
                 using=alias,
                 context=context,
             )
+            if answered and (counts := _counting(alias)):
+                counts._no_scope[resource_type, action, origin, "walk"] += 1
             ids = tuple(value for value in ids if value not in answered)
             if not ids:
                 return settled
         return settled | held(
             backend=self,
+            origin=origin,
             resource_type=resource_type,
             action=action,
             actor=subject,
@@ -896,7 +940,6 @@ class LocalBackend:
             context=context,
         )
 
-    @_schema_operation
     def held_many(
         self,
         *,
@@ -908,10 +951,36 @@ class LocalBackend:
         using: str | None = None,
     ) -> dict[str, set[str]]:
         """The held candidate ids per action, equal permissions decided once."""
+        return self._held_many(
+            subject=subject,
+            actions=actions,
+            resource_type=resource_type,
+            ids=ids,
+            context=context,
+            using=using,
+            origin="candidates",
+        )
+
+    @_schema_operation
+    def _held_many(
+        self,
+        *,
+        subject: SubjectRef,
+        actions: Iterable[str],
+        resource_type: str,
+        ids: Iterable[str],
+        context: dict[str, Any] | None = None,
+        using: str | None = None,
+        origin: Origin = "other",
+    ) -> dict[str, set[str]]:
         from .. import walk
         from ..compile.read import held_many
         from ..models import active_relationship_model
 
+        # An unordered request must choose the same first representative of
+        # equal permissions, before either the evaluator or the walk sees it.
+        if isinstance(actions, (set, frozenset)):
+            actions = sorted(actions)
         ids = _candidates(ids)
         if not _enforcing():
             if isinstance(actions, str):
@@ -930,6 +999,7 @@ class LocalBackend:
                 ids = tuple(dict.fromkeys(ids))
                 walked = walk.decided_many(
                     backend=self,
+                    origin=origin,
                     resource_type=resource_type,
                     actions=names,
                     actor=subject,
@@ -938,6 +1008,10 @@ class LocalBackend:
                     context=context,
                 )
                 answers = {name: set(walked[name][0]) for name in names}
+                if counts := _counting(alias):
+                    for name in names:
+                        if walked[name][1]:
+                            counts._no_scope[resource_type, name, origin, "walk"] += 1
                 open_ids = {
                     value for name in names for value in ids if value not in walked[name][1]
                 }
@@ -947,6 +1021,7 @@ class LocalBackend:
                     return answers
             found = held_many(
                 backend=self,
+                origin=origin,
                 resource_type=resource_type,
                 actions=names,
                 actor=subject,
@@ -969,6 +1044,7 @@ class LocalBackend:
             if evaluator is not None and model is not None:
                 return evaluator._held_many(
                     self,
+                    origin=origin,
                     subject=subject,
                     model=model,
                     resource_type=resource_type,
@@ -1372,10 +1448,10 @@ def mark_relationships_changed(*, using: str | None = None) -> None:
 
     written = _uncommitted_transactions()
     for connection in connections.all(initialized_only=True):
-        if _manual_transaction(connection):
+        outermost = _transaction_marker(connection)
+        if outermost is _MANUAL_TRANSACTION:
             written[connection.alias] = _MANUAL_TRANSACTION
-        elif connection.in_atomic_block and connection.atomic_blocks:
-            outermost = connection.atomic_blocks[0]
+        elif outermost is not None:
             if written.get(connection.alias) is not outermost:
                 written[connection.alias] = outermost
                 transaction.on_commit(
@@ -1398,8 +1474,17 @@ def _manual_transaction(connection: Any) -> bool:
     return not connection.get_autocommit()
 
 
-def _uncommitted_transactions() -> dict[str, object]:
-    written: dict[str, object] | None = getattr(_uncommitted_relationships, "written", None)
+def _transaction_marker(connection: BaseDatabaseWrapper) -> object | None:
+    """Identify the transaction owning a relationship or type-column write."""
+    if _manual_transaction(connection):
+        return _MANUAL_TRANSACTION
+    if connection.in_atomic_block and connection.atomic_blocks:
+        return connection.atomic_blocks[0]
+    return None
+
+
+def _uncommitted_transactions() -> dict[object, object]:
+    written: dict[object, object] | None = getattr(_uncommitted_relationships, "written", None)
     if written is None:
         written = _uncommitted_relationships.written = {}
     return written
@@ -1436,27 +1521,35 @@ def uncommitted_relationship_writes(using: str) -> bool:
     if recorded is None:
         return False
     connection = connections[using]
-    if recorded is _MANUAL_TRANSACTION:
-        still_open = _manual_transaction(connection)
-    else:
-        still_open = (
-            connection.in_atomic_block
-            and bool(connection.atomic_blocks)
-            and connection.atomic_blocks[0] is recorded
-        )
+    still_open = _transaction_marker(connection) is recorded
     if not still_open:
         del written[using]
     return still_open
 
 
-def mark_db_loaded_schemas_stale(**kwargs: Any) -> None:
-    """Invalidate all live LocalBackend instances backed by Schema* DB rows."""
+# The stored decoder and loader currently read no settings. Backing resolution
+# uses resources.py for the type mappings and _id.py for the prefix and keys.
+# Reloading for anything else would give an unchanged baseline a new identity
+# and prevent reuse of every statement compiled against it.
+_SCHEMA_SETTINGS = frozenset(
+    {
+        "REBAC_GROUP_TYPE",
+        "REBAC_RESOURCE_ID_ATTR",
+        "REBAC_TYPE_PREFIX",
+        "REBAC_USER_ID_ATTR",
+        "REBAC_USER_TYPE",
+    }
+)
+
+
+def mark_db_loaded_schemas_stale(*, setting: str | None = None, **kwargs: Any) -> None:
+    """Invalidate on policy writes (no setting) and schema-dependent settings changes."""
+    if setting is not None and setting not in _SCHEMA_SETTINGS:
+        return
     with _backend_registry_lock:
         backends = list(_db_loaded_backends)
     for backend in backends:
         backend.mark_schema_stale()
 
 
-# Settings affect backing identities and interval sentinels too. Reuse the
-# backend's invalidation registry, including explicit/manual backend facts.
 setting_changed.connect(mark_db_loaded_schemas_stale)

@@ -1,15 +1,18 @@
 """A SQL consumer must not bypass a queryset's lazy actor scope."""
 
+import ast
 import asyncio
 import gc
+import json
 import time
 import weakref
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from io import StringIO
-from itertools import combinations
+from pathlib import Path
+from threading import get_ident
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -33,7 +36,9 @@ from django.db.models import (
 )
 from django.db.models.functions import Coalesce
 from django.db.models.signals import post_init
+from django.db.models.sql import compiler
 from django.db.models.sql.constants import LOUTER
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django.utils.deprecation import RemovedInDjango2028Warning
@@ -48,6 +53,7 @@ from rebac import (
     RelationshipTuple,
     SubjectRef,
     actor_context,
+    app_settings,
     backend,
     display,
     evaluator_scope,
@@ -59,7 +65,7 @@ from rebac.backends import reset_backend
 from rebac.field_visibility import omitted_fields, redacted_fields
 from rebac.models import SchemaDefinition, SchemaPermission
 from rebac.snapshot import read_snapshot
-from rebac.testing import install_schema
+from rebac.testing import count_scopes, install_schema
 from spec.app.models import (
     CodedFolder,
     CodeRef,
@@ -260,6 +266,90 @@ def revision_reads(queries):
     return sum(query["sql"].startswith(f"SELECT {column} ") for query in queries)
 
 
+@pytest.mark.contract("SET.schema-invalidation")
+def test_schema_invalidation_covers_loader_and_backing_settings(stored_query_world):
+    # Include conditional reads even when this fixture doesn't use that backing.
+    # In mixed modules, exclude decision caching and SQL conversion switches.
+    root = Path(__file__).resolve().parents[1] / "src" / "rebac"
+    owners = {
+        "backends/local.py": {
+            "schema",
+            "_schema_snapshot",
+            "_load_schema_snapshot",
+            "_read_schema_revision",
+            "_load_schema_from_db",
+            "_enforced_schema_errors",
+        },
+        "models/generation.py": {"revision"},
+        "codec.py": {"identity_codec"},
+        "schema/stored.py": set(),
+        "schema/cache.py": set(),
+        "schema/ast.py": set(),
+        "schema/parser.py": set(),
+        "composition.py": set(),
+        "field_backing.py": set(),
+        "resources.py": set(),
+        "_id.py": set(),
+    }
+    reads = set()
+    for path, functions in owners.items():
+        tree = ast.parse((root / path).read_text())
+        nodes = [tree]
+        if functions:
+            nodes = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name in functions
+            ]
+            assert {node.name for node in nodes} == functions, path
+        for owner in nodes:
+            for node in ast.walk(owner):
+                if isinstance(node, ast.Attribute) and node.attr.startswith("REBAC_"):
+                    reads.add(node.attr)
+                # Also catch literal names passed to getattr or app_settings.problem.
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if node.value.startswith("REBAC_") and node.value.isidentifier():
+                        reads.add(node.value)
+
+    # Exercise the actual receiver on both signals. Overriding with the
+    # current value keeps every identity valid, including the type prefix.
+    assert reads
+    with evaluator_scope():
+        for name in sorted(reads):
+            before = backend().schema()
+            with override_settings(**{name: getattr(app_settings, name)}):
+                during = backend().schema()
+                assert during is not before, name
+            assert backend().schema() is not during, name
+
+
+@pytest.mark.contract("SET.schema-invalidation")
+def test_unrelated_settings_keep_the_pinned_policy(
+    stored_query_world, settings, django_assert_num_queries
+):
+    with evaluator_scope():
+        schema = backend().schema()
+        with override_settings(
+            DEBUG=not settings.DEBUG,
+            REBAC_FIELD_READ_MODE="redact",
+            REBAC_TRUSTED_IDS=True,
+            REBAC_ANONYMOUS_TYPE="spec/guest",
+        ):
+            with django_assert_num_queries(0):
+                assert backend().schema() is schema
+        with django_assert_num_queries(0):
+            assert backend().schema() is schema
+
+
+@pytest.mark.contract("SET.schema-invalidation", "CONS.scope-policy-snapshot")
+def test_policy_write_still_invalidates_the_pinned_policy(stored_query_world):
+    definition = SchemaDefinition.objects.get(resource_type="spec/doc")
+    with evaluator_scope():
+        assert backend().schema().get_permission("spec/doc", "preview") is None
+        SchemaPermission.objects.create(definition=definition, name="preview", expression="reader")
+        assert backend().schema().get_permission("spec/doc", "preview") is not None
+
+
 COMPILE_SHAPES = ("plain", "in", "exists", "subquery", "cte", "set")
 
 
@@ -317,11 +407,12 @@ class CompileDuringRender(Value):
         return super().as_sql(compiler, connection)
 
 
-@pytest.mark.contract("CONS.scope-policy-snapshot", "SURF.embedded-same-rows")
+@pytest.mark.contract(
+    "CONS.scope-policy-snapshot", "SET.schema-invalidation", "SURF.embedded-same-rows"
+)
 @pytest.mark.parametrize("scope", ["none", "request", "transaction"])
 def test_evaluation_includes_nested_compilation(stored_query_world, settings, scope):
     settings.REBAC_FIELD_READ_MODE = "redact"
-    backend().schema()  # setting_changed invalidates the fixture's warm policy.
     _oracle, expected = stored_query_world
     context = evaluator_scope() if scope != "none" else nullcontext()
     atomic = transaction.atomic() if scope == "transaction" else nullcontext()
@@ -485,18 +576,18 @@ def test_field_ordering_inspection_does_not_apply_scope(
     ordering_world, settings, monkeypatch, record_property, profiles, ordering, consumer
 ):
     settings.REBAC_ACTOR_PROFILES = profiles
-    # Observe the public compiled-scope seam even in the all-mechanisms run.
+    # Count preparations at the common backend boundary, including unused scopes.
     settings.REBAC_ROW_SCOPE = False
     local = backend()
     local.schema()
     scopes = []
-    prepare = local.queryset_filter
+    prepare = local._queryset_filter
 
     def counted_scope(*args, **kwargs):
         scopes.append((kwargs["model"], kwargs["action"]))
         return prepare(*args, **kwargs)
 
-    monkeypatch.setattr(local, "queryset_filter", counted_scope)
+    monkeypatch.setattr(local, "_queryset_filter", counted_scope)
     counts = {}
     with evaluator_scope(), transaction.atomic():
         # A profile cannot be reused while relationship writes are uncommitted,
@@ -2047,13 +2138,6 @@ def admission_world(settings, request):
         yield grants[0]
 
 
-@pytest.fixture
-def admission_clock(monkeypatch):
-    # Stable public SQL fingerprints for the expiration negative count control.
-    instant = timezone.now()
-    monkeypatch.setattr(timezone, "now", lambda: instant)
-
-
 def admission_children(ids=(2, 3, 4), *, actor=ACTOR, path="folder"):
     rows = Doc.objects.filter(pk__in=ids).order_by("pk").rebac_select_related(path)
     return rows.with_actor(actor) if actor is not None else rows
@@ -2100,28 +2184,44 @@ def assert_admission_delivery(root, shape):
     assert all(row.actor() == row.folder.actor() == ACTOR for rows in lists for row in rows)
 
 
+@contextmanager
 def assert_admission_batches(
-    captured, candidates, record_property, *, resource_type="spec/folder", actions=("read",)
+    candidates, record_property, *, resource_type="spec/folder", action="read"
 ):
-    # Fingerprint every possible nonempty subset through the public bounded
-    # check. This catches redundant full batches as well as missing batches.
-    all_ids = sorted({key for keys in candidates for key in keys})
-    fingerprints = {}
-    for size in range(1, len(all_ids) + 1):
-        for keys in combinations(all_ids, size):
-            with CaptureQueriesContext(connection) as reference:
-                backend().held_many(
-                    subject=ACTOR, actions=actions, resource_type=resource_type, ids=keys
-                )
-            assert len(reference) == 1
-            fingerprints[keys] = reference[0]["sql"]
-    expected = Counter(fingerprints[tuple(sorted(keys))] for keys in candidates)
-    actual = Counter(query["sql"] for query in captured)
-    observed = Counter({sql: actual[sql] for sql in fingerprints.values() if actual[sql]})
+    # Public held_many can lower its candidates. Joined rows and field gates
+    # must dispatch a compiled projection for each group of undecided ids.
+    gate = (resource_type, action, "other", "compiled:origin")
+    batches = []
+    statements = 0
+
+    def capture(execute, sql, params, many, context):
+        nonlocal statements
+        statements += 1
+        # count_scopes is the outer wrapper. It has already counted this dispatch.
+        dispatched = counts.dispatched.get(gate, 0)
+        if dispatched > len(batches):
+            assert dispatched == len(batches) + 1
+            batches.append(params)
+        return execute(sql, params, many, context)
+
+    with count_scopes() as counts, connection.execute_wrapper(capture):
+        yield
+
+    gates = {key: n for key, n in counts.dispatched.items() if key[2] != "root"}
+    assert gates == {gate: len(candidates)}
+    events = map(json.loads, counts.json_lines().splitlines())
+    projections = (event for event in events if event.get("origin") == "other")
+    observed = Counter()
+    for params, event in zip(batches, projections, strict=True):
+        # After the scope (including its padded slots) come the two CASE
+        # results and the outer, unpadded identity list.
+        yes, no, *ids = params[event["size"]["placed"]["binds"] :]
+        assert (yes, no) == (True, False)
+        observed[tuple(sorted(map(str, ids)))] += 1
     record_property("spec.admission_candidates", repr(candidates))
-    record_property("spec.admission_batches", sum(observed.values()))
-    record_property("spec.prefetch_statements", len(captured))
-    assert observed == expected
+    record_property("spec.admission_batches", observed.total())
+    record_property("spec.prefetch_statements", statements)
+    assert observed == Counter(tuple(sorted(keys)) for keys in candidates)
 
 
 @pytest.mark.contract(
@@ -2131,11 +2231,14 @@ def assert_admission_batches(
 @pytest.mark.parametrize("consumer", ["list", "iterator", "optimizer_fetch"])
 @pytest.mark.parametrize("snapshot", [False, True])
 def test_sibling_admission_reuses_eligible_decisions(
-    admission_world, admission_clock, shape, consumer, snapshot, record_property
+    admission_world, shape, consumer, snapshot, record_property
 ):
     list(admission_shape(shape))  # warm policy state outside the measured evaluator
+    candidates = [("10",)] if shape == "nested" else [("10", "11")]
+    if shape == "overlap":
+        candidates.append(("12",))
     with evaluator_scope(), read_snapshot() if snapshot else nullcontext():
-        with CaptureQueriesContext(connection) as captured:
+        with assert_admission_batches(candidates, record_property):
             rows = admission_shape(shape)
             if consumer == "iterator":
                 (root,) = rows.iterator(chunk_size=1)
@@ -2144,10 +2247,6 @@ def test_sibling_admission_reuses_eligible_decisions(
             else:
                 (root,) = rows
         assert_admission_delivery(root, shape)
-    candidates = [("10",)] if shape == "nested" else [("10", "11")]
-    if shape == "overlap":
-        candidates.append(("12",))
-    assert_admission_batches(captured, candidates, record_property)
 
 
 @pytest.mark.contract("ENF.select-related-guard", "CONS.evaluator-ineligible")
@@ -2165,41 +2264,38 @@ def test_sibling_admission_reuses_eligible_decisions(
     indirect=["admission_world"],
 )
 def test_sibling_admission_ineligible_decides_each_guard(
-    admission_world, admission_clock, shape, reason, record_property
+    admission_world, shape, reason, record_property
 ):
     list(admission_shape(shape))
-    try:
-        if reason == "manual_transaction":
-            transaction.set_autocommit(False)
-        with evaluator_scope() if reason != "no_scope" else nullcontext():
-            with transaction.atomic() if reason == "atomic" else nullcontext():
-                with CaptureQueriesContext(connection) as captured:
-                    (root,) = admission_shape(shape)
-                assert_admission_delivery(root, shape)
-    finally:
-        if reason == "manual_transaction":
-            transaction.rollback()
-            transaction.set_autocommit(True)
     candidates = {
         "two": [("10", "11")] * 2,
         "three": [("10", "11")] * 3,
         "nested": [("10",)] * 3,
         "overlap": [("10", "11"), ("11", "12"), ("10", "12")],
     }[shape]
-    assert_admission_batches(captured, candidates, record_property)
+    try:
+        if reason == "manual_transaction":
+            transaction.set_autocommit(False)
+        with evaluator_scope() if reason != "no_scope" else nullcontext():
+            with transaction.atomic() if reason == "atomic" else nullcontext():
+                with assert_admission_batches(candidates, record_property):
+                    (root,) = admission_shape(shape)
+                assert_admission_delivery(root, shape)
+    finally:
+        if reason == "manual_transaction":
+            transaction.rollback()
+            transaction.set_autocommit(True)
 
 
 @pytest.mark.contract("ENF.select-related-guard", "ENF.display-fields-delivery")
-def test_sibling_admission_reuses_denied_ids(
-    admission_world, admission_clock, settings, record_property
-):
+def test_sibling_admission_reuses_denied_ids(admission_world, settings, record_property):
     settings.REBAC_DISPLAY_FIELDS = "fallback"
     display.declare(Folder, "id")
     backend().delete_relationship(
         RelationshipTuple(ObjectRef("spec/folder", "12"), "reader", ACTOR)
     )
     try:
-        with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+        with evaluator_scope(), assert_admission_batches([("10", "11"), ("12",)], record_property):
             (root,) = admission_shape("overlap")
         for index, wanted in enumerate(([10, 11], [11, 12], [10, 12])):
             children = getattr(root, f"sibling_{index}")
@@ -2208,18 +2304,15 @@ def test_sibling_admission_reuses_denied_ids(
                 assert row.folder.actor() == ACTOR
                 assert display.is_display_row(row.folder) == (row.folder.pk == 12)
                 assert row.folder.parent_id == (None if row.folder.pk == 12 else 20)
-        assert_admission_batches(captured, [("10", "11"), ("12",)], record_property)
     finally:
         display.declare(Folder)
 
 
 @pytest.mark.contract("ENF.select-related-guard", "CONS.evaluator-invalidate")
 @pytest.mark.parametrize("boundary", ["invalidate", "fresh_scope"])
-def test_sibling_admission_reuses_later_evaluations(
-    admission_world, admission_clock, boundary, record_property
-):
+def test_sibling_admission_reuses_later_evaluations(admission_world, boundary, record_property):
     list(admission_shape("two"))
-    with CaptureQueriesContext(connection) as captured:
+    with assert_admission_batches([("10", "11")] * 2, record_property):
         with evaluator_scope() as evaluator:
             for _ in range(2):
                 (root,) = admission_shape("two")
@@ -2230,32 +2323,28 @@ def test_sibling_admission_reuses_later_evaluations(
             with evaluator_scope() if boundary == "fresh_scope" else nullcontext():
                 (root,) = admission_shape("two")
                 assert_admission_delivery(root, "two")
-    assert_admission_batches(captured, [("10", "11")] * 2, record_property)
 
 
 @pytest.mark.contract("ENF.select-related-guard", "CONS.evaluator-bound")
 @pytest.mark.parametrize("budget", [1, 2])
 def test_sibling_admission_bounds_per_id_decisions(
-    admission_world, admission_clock, settings, budget, record_property
+    admission_world, settings, budget, record_property
 ):
     settings.REBAC_EVALUATOR_CACHE_SIZE = budget
-    with evaluator_scope() as evaluator, CaptureQueriesContext(connection) as captured:
+    candidates = [("10", "11"), ("12",) if budget == 2 else ("11", "12"), ("10",)]
+    with evaluator_scope() as evaluator, assert_admission_batches(candidates, record_property):
         (root,) = admission_page(
             admission_children((2, 4)), admission_children((4, 5)), admission_children((2,))
         )
         assert root.sibling_2[0].folder.pk == 10
         stats = evaluator.stats()
         assert stats["visibility_entries"] == stats["visibility_ids"] <= budget
-    candidates = [("10", "11"), ("12",) if budget == 2 else ("11", "12"), ("10",)]
-    assert_admission_batches(captured, candidates, record_property)
 
 
 @pytest.mark.contract("ENF.select-related-guard", "ENF.prefetch-related-scoped")
-def test_sibling_admission_reuses_held_row_completion(
-    admission_world, admission_clock, record_property
-):
+def test_sibling_admission_reuses_held_row_completion(admission_world, record_property):
     list(admission_shape("two"))
-    with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+    with evaluator_scope(), assert_admission_batches([("10", "11")], record_property):
         (root,) = (
             Doc.objects.with_actor(ACTOR)
             .filter(pk=1)
@@ -2266,13 +2355,10 @@ def test_sibling_admission_reuses_held_row_completion(
         children = list(root.doc_set.all())
         assert [row.folder.pk for row in children] == [10, 10, 11]
         assert all(row.actor() == row.folder.actor() == ACTOR for row in children)
-    assert_admission_batches(captured, [("10", "11")], record_property)
 
 
 @pytest.mark.contract("ENF.field-omit", "ENF.field-all-rows-not-refused", "CONS.evaluator-bound")
-def test_field_visibility_reuses_per_id_equal_actions(
-    admission_world, admission_clock, settings, record_property
-):
+def test_field_visibility_reuses_per_id_equal_actions(admission_world, settings, record_property):
     settings.REBAC_FIELD_READ_MODE = "redact"
     install_schema(
         ADMISSION_SCHEMA.replace(
@@ -2282,7 +2368,13 @@ def test_field_visibility_reuses_per_id_equal_actions(
         )
     )
     write_relationships([RelationshipTuple(ObjectRef("spec/doc", "2"), "field_reader", ACTOR)])
-    with evaluator_scope(), CaptureQueriesContext(connection) as captured:
+    # The two equal actions share the first action's projection.
+    with (
+        evaluator_scope(),
+        assert_admission_batches(
+            [("2",), ("3",)], record_property, resource_type="spec/doc", action="read__label"
+        ),
+    ):
         copies = [
             list(Doc.objects.with_actor(ACTOR).filter(pk__in=keys).order_by("pk"))
             for keys in ((2,), (2, 3), (3,))
@@ -2293,13 +2385,6 @@ def test_field_visibility_reuses_per_id_equal_actions(
         (None, None),
         (None, None),
     ]
-    assert_admission_batches(
-        captured,
-        [("2",), ("3",)],
-        record_property,
-        resource_type="spec/doc",
-        actions=("read__label", "read__object_id"),
-    )
 
 
 @pytest.mark.contract(
@@ -2523,6 +2608,70 @@ def test_sibling_admission_async_evaluator_scopes(admission_world, consumer):
     assert async_to_sync(concurrent)() == [True, True, False]
     backend().delete_relationship(admission_world)
     assert async_to_sync(read)(ACTOR) is False
+
+
+@pytest.mark.contract("ENF.select-related-guard", "SURF.evaluation-forms")
+@pytest.mark.parametrize("consumer", ["iterator", "aiterator"])
+@pytest.mark.parametrize("stop", ["guard", "close", "close-tuples"])
+def test_iterator_closes_cursor_on_early_exit(admission_world, monkeypatch, consumer, stop):
+    backend().delete_relationship(admission_world)
+    # The first folder is readable. The second chunk must refuse its folder.
+    rows = admission_children((2, 4)).order_by("-pk")
+    if stop == "close-tuples":
+        rows = rows.values_list("pk")
+
+    # Observe only this read, without keeping Django's generators alive.
+    streams = weakref.WeakSet()
+    threads = []
+    cursor_iter = compiler.cursor_iter
+
+    def observe(*args, **kwargs):
+        stream = cursor_iter(*args, **kwargs)
+        streams.add(stream)
+        owner = get_ident()
+        try:
+            yield from stream
+        finally:
+            threads.append((owner, get_ident()))
+
+    monkeypatch.setattr(compiler, "cursor_iter", observe)
+
+    async def read():
+        chunks = rows.aiterator(chunk_size=1)
+        async for first in chunks:
+            assert (first if stop == "close-tuples" else (first.pk,)) == (4,)
+            break
+        assert any(stream.gi_suspended for stream in streams)
+        if stop == "guard":
+            with pytest.raises(PermissionDenied) as refused:
+                await anext(chunks)
+            assert "select_related" in str(refused.value)
+        else:
+            await chunks.aclose()
+        assert not any(stream.gi_suspended for stream in streams)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        if consumer == "aiterator":
+            async_to_sync(read)()
+        else:
+            chunks = rows.iterator(chunk_size=1)
+            first = next(chunks)
+            assert (first if stop == "close-tuples" else (first.pk,)) == (4,)
+            assert any(stream.gi_suspended for stream in streams)
+            if stop == "guard":
+                # A caller retaining the exception also retains its traceback.
+                with pytest.raises(PermissionDenied) as refused:
+                    next(chunks)
+                assert "select_related" in str(refused.value)
+            else:
+                chunks.close()
+            assert not any(stream.gi_suspended for stream in streams)
+        assert threads and all(owner == closer for owner, closer in threads)
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.contract("ENF.select-related-guard", "CONS.scope-policy-snapshot")

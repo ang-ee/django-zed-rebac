@@ -19,11 +19,11 @@ Three rules shape every statement:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
@@ -34,7 +34,7 @@ from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact, In, IntegerFieldExact, IsNull, LessThan
 from django_cte import CTE, with_cte
 
-from .._id import _NATIVE_INTEGER_FIELDS, model_identity_fields, resource_id_attr
+from .._id import integer_primary_key, model_identity_fields, resource_id_attr
 from ..actors import is_anonymous_actor
 from ..codec import identity_codec
 from ..composition import TaggedComposition
@@ -76,8 +76,12 @@ from . import ctes
 from .ctes import ActorNative, Marker, id_name, safe_name, signature, statement_now, table_names
 from .program import CompileProgram, Key
 
+if TYPE_CHECKING:
+    from .read import _Operation
+
 # Markers kept beside the visit counts of a path through the policy.
 _HOPS: Key = ("#hops", "")
+type _Dependencies = dict[str, ctes.Definition]
 
 
 class Bound(StrEnum):
@@ -119,6 +123,15 @@ class _StoredUnion:
     relations: tuple[Relation, ...]
     allowed_subjects: tuple[AllowedSubject, ...]
     with_expiration: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredShape:
+    """Live relationship rows at an identity, with subject admission applied last."""
+
+    at: At
+    rows: QuerySet[Any]
+    last: Q | None
 
 
 # ---------- Constants and two-valued connectives ----------
@@ -366,6 +379,8 @@ class ActorShape:
     named_id: str | None
     authenticated: bool
     anonymous: bool
+    # The model used to establish canonicality, not another statement key.
+    identity: tuple[Any, str] | None = field(compare=False, repr=False)
 
 
 def actor_shape(program: CompileProgram, actor: SubjectRef, using: str) -> ActorShape:
@@ -386,6 +401,7 @@ def actor_shape(program: CompileProgram, actor: SubjectRef, using: str) -> Actor
         actor.subject_id if actor.subject_id in program.named_ids(actor.subject_type) else None,
         not anonymous and actor.subject_id != "",
         anonymous,
+        target,
     )
 
 
@@ -437,6 +453,7 @@ class Compiler:
         now: Expression | None = None,
         depth_limit: int | None = None,
         program: CompileProgram | None = None,
+        operation: _Operation | None = None,
         parametric: bool = False,
         point: PointRow | None = None,
         fold: Key | None = None,
@@ -487,7 +504,13 @@ class Compiler:
         # The stored relation keys the actor can hold, or None when undecided
         # (proposal 0019): a decidable arm outside it is not compiled.
         self.profile = profile
-        self._decidable_sets: dict[Key, bool] = {}
+        self._operation = operation
+        policy = operation.policy if operation is not None else None
+        self._decidable_sets: dict[Key, bool] = policy.decidable_sets if policy else {}
+        self._relevant: dict[Key, frozenset[Key]] = policy.relevant if policy else {}
+        self._fields: dict[Key, tuple[ResolvedFieldBacking, ...]] = policy.fields if policy else {}
+        self._constants: dict[Key, ResolvedConstBacking] = policy.constants if policy else {}
+        self._attributes: dict[Key, ResolvedAttributeBacking] = policy.attributes if policy else {}
         self._set_components: dict[tuple[Any, ...], QuerySet[Any]] = {}
         self.even_exclusion_facts = even_exclusion_facts
         # Legacy fact placement; De Morgan and diagnostics also increment it,
@@ -499,17 +522,25 @@ class Compiler:
         self._converging = 0
         # This compiler without the profile, built when first asked (``_left_out``).
         self._unprofiled: Compiler | None = None
-        self.shape = actor_shape(self.program, actor, using)
+        self.shape = operation.actor_shape if operation else actor_shape(self.program, actor, using)
         self.actor_identity = actor_identity
         if actor_identity is not None:
             # Named ids have separate concrete branches outside this compiler.
             self.shape = replace(self.shape, canonical=True, authenticated=True, named_id=None)
-        self._memo: dict[tuple[Any, ...], Q] = {}
-        self._relevant: dict[Key, frozenset[Key]] = {}
-        self._own_identity = model_for_subject_type(actor.subject_type)
-        self._cte_tables: set[str] | None = None
+        # A memo hit can supply definitions registered before the current
+        # target began. Keep their first-use order alongside the local Q.
+        self._memo: dict[tuple[Any, ...], tuple[Q, _Dependencies | None]] = {}
+        self._dependencies: _Dependencies | None = None
+        self._sizing = False
+        self._fixed_probes: frozenset[Key] = frozenset()
+        # Querysets refer to this compiler's id sets. In particular a sizing
+        # compiler and the one emitting the statement have separate memos.
+        self._subjects: dict[tuple[Any, ...], QuerySet[Any]] = {}
+        self._targets: dict[tuple[Any, ...], tuple[QuerySet[Any], _Dependencies | None]] = {}
+        self._cte_tables: set[str] = operation.tables if operation else set()
         # The statement's id sets, in definition order, and by SQL and parameters.
-        self._id_sets: list[ctes.Definition] = []
+        self._id_sets: _Dependencies = {}
+        self._inline_target = False
         self._id_set_names: dict[bytes, CTE] = {}
         # The constant arms compiled as false at the lower bound, by identity:
         # the policy's own expression nodes.
@@ -519,11 +550,12 @@ class Compiler:
         # permission, and reads neither the actor's profile nor its id.
         self._arm_memo = arm_memo
         self._folded = frozenset(map(id, self.constant_arms(fold))) if fold else frozenset()
+        self._fold = fold if self._folded else None
 
     def _cte_name(self, name: str) -> str:
         """A CTE name that no model table of the project already uses."""
-        if self._cte_tables is None:
-            self._cte_tables = table_names()
+        if not self._cte_tables:
+            self._cte_tables.update(table_names())
         return safe_name(name, self._cte_tables)
 
     def _cte_queryset(self, cte: CTE) -> QuerySet[Any]:
@@ -541,9 +573,11 @@ class Compiler:
         """
         if not self._id_sets:
             return rows
-        return ctes.attach(rows, tuple(self._id_sets))
+        return ctes.attach(rows, tuple(self._id_sets.values()))
 
-    def _ids(self, rows: QuerySet[Any], *, materialized: bool = False) -> QuerySet[Any]:
+    def _ids(
+        self, rows: QuerySet[Any], *, materialized: bool = False, existing_only: bool = False
+    ) -> QuerySet[Any]:
         """An uncorrelated id set, selected from the CTE that defines it.
 
         A policy reaches the same id set from many arms: a permission referred
@@ -555,6 +589,11 @@ class Compiler:
         ``filter()``, and SQLite's expression depth, which does not count a
         CTE's body, stays linear in an arrow chain's length.
         """
+        if self._inline_target:
+            # The keys builder needs the expanded fixed question before
+            # SQL generation. A reused EXISTS body already has no ordering
+            # and Django has sliced it to one row.
+            return rows if rows.query.is_sliced else rows.order_by()
         body = rows.query.clone()
         # An id set has no order; Django 6.1 applies a model's default
         # ordering to a combined query, which an id projection cannot sort by.
@@ -577,16 +616,24 @@ class Compiler:
             # Enumeration binds its values while building each separate root.
             # Keep its SQL stable without hashing the actor or clock into names.
             name_key = key if self.parametric else len(self._id_sets).to_bytes(8, "big")
+            name = self._cte_name(id_name(name_key))
+            previous = self._id_sets.get(name)
+            if existing_only and (previous is None or previous.template != key):
+                return rows
+            # A replayed dependency can already be registered without a
+            # local Django projection. Create that projection on first use.
             cte = CTE(
                 QuerySet(model=rows.model, query=body, using=self.using),
-                name=self._cte_name(id_name(name_key)),
+                name=name,
             )
-            definition = ctes.Definition(cte.name, sql, tuple(params), key, materialize)
             # Check the full signature, even when the short name collides.
-            if any(item.name == cte.name and item.template != key for item in self._id_sets):
+            if previous is not None and previous.template != key:
                 raise SchemaError("Conflicting REBAC id-set CTE definitions")
-            self._id_sets.append(definition)
+            if previous is None:
+                self._id_sets[name] = ctes.Definition(name, sql, tuple(params), key, materialize)
             self._id_set_names[key] = cte
+        if self._dependencies is not None:
+            self._dependencies[cte.name] = self._id_sets[cte.name]
         # A selection of ids has no order, the model's default one included.
         return self._cte_queryset(cte).order_by()
 
@@ -600,6 +647,16 @@ class Compiler:
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
         ids = self._ids(rows, materialized=materialized)
+        return self._membership(expr, ids, materialized=materialized, converted=converted)
+
+    def _membership(
+        self,
+        expr: Expression | F | OuterRef,
+        ids: QuerySet[Any],
+        *,
+        materialized: bool,
+        converted: bool,
+    ) -> Q:
         selected = ids.query.selected
         assert selected is not None and len(selected) == 1
         column = next(iter(selected))
@@ -633,7 +690,7 @@ class Compiler:
         return self.actor.subject_id
 
     def _canonical(self, model: type[models.Model], attr: str) -> bool:
-        if self._own_identity is not None and self._own_identity == (model, attr):
+        if self.shape.identity == (model, attr):
             return self.shape.canonical
         if self.actor_identity is not None:
             return False
@@ -672,7 +729,10 @@ class Compiler:
         return self._holds(key, at, bound, {}, depth_possible=True)
 
     def has_recursion(self, key: Key) -> bool:
-        return bool(self.program.reachable(key) & self.program.recursive)
+        return bool(
+            self.program.recursive
+            and not self.program.recursive.isdisjoint(self.program.reachable(key))
+        )
 
     def constant_arms(self, key: Key) -> tuple[PermExpr, ...]:
         """The disjuncts of ``key`` that hold on every object of its type or on none.
@@ -749,6 +809,7 @@ class Compiler:
             now=self.now,
             depth_limit=self.depth_limit,
             program=self.program,
+            operation=self._operation,
             parametric=self.parametric,
         )
         at = At(key[0], Value("", output_field=models.TextField()), None, False)
@@ -772,7 +833,7 @@ class Compiler:
             )
         )
 
-    def constant(self, key: Key, arm: PermExpr | None = None) -> Q:
+    def constant(self, key: Key, arm: PermExpr | None = None, *, inline: bool = False) -> Q:
         """Whether one of ``key``'s constant arms, or ``arm`` alone, holds: a predicate of no object.
 
         False when ``key`` has none to witness (``constant_arms``).
@@ -782,21 +843,30 @@ class Compiler:
             return _FALSE
         # The arms read no object; the empty id stands for one.
         at = At(key[0], Value("", output_field=models.TextField()), None, False)
-        return _or(
-            *(
-                self._expression(definition, each, at, Bound.LOWER, {}, depth_possible=True)
-                for each in (self.constant_arms(key) if arm is None else (arm,))
+        previous = self._inline_target
+        self._inline_target = previous or inline
+        try:
+            return _or(
+                *(
+                    self._expression(definition, each, at, Bound.LOWER, {}, depth_possible=True)
+                    for each in (self.constant_arms(key) if arm is None else (arm,))
+                )
             )
-        )
+        finally:
+            self._inline_target = previous
 
-    def constant_target(self, question: tuple[str, str, str]) -> Q:
+    def constant_target(self, question: tuple[str, str, str], *, inline: bool = False) -> Q:
         """A fixed target's lower bound, independent of any source row or arm tag.
 
         Called on an ordinary compiler with the root's verdicts and empty visits.
         Source filters stay with the arrow; this probe reads only its target.
         """
         type_, name, id_ = question
-        return self.holds((type_, name), At(type_, Value(id_), None, False))
+        self._inline_target = inline
+        try:
+            return self.holds((type_, name), At(type_, Value(id_), None, False))
+        finally:
+            self._inline_target = False
 
     def depth_unknown(self, key: Key, at: At) -> Q:
         """Whether an undecided case is undecided only because a cycle was cut.
@@ -820,6 +890,44 @@ class Compiler:
 
     # ---------- Nodes ----------
 
+    def _memo_key(
+        self,
+        key: Key,
+        at: At,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        depth_possible: bool,
+    ) -> tuple[Any, ...]:
+        return (
+            key,
+            at,
+            bound,
+            self._path(key, visits),
+            depth_possible,
+            self._negated > 0,
+            self._converging > 0,
+            self._wildcard_constraint,
+            self._inline_target,
+            # F(identity) compares equal across different same-type rows. Only
+            # the exact reference carrying this proof may reuse its predicate.
+            self.point is not None and at.ref is self.point.ref,
+        )
+
+    def _existing_constant(self, question: tuple[str, str, str], *, repeated: bool) -> Q | None:
+        """Share a live fixed predicate already reached inside a field target."""
+        type_, name, id_ = question
+        fixed = At(type_, Value(id_), None, False)
+        entry = self._memo.get(self._memo_key((type_, name), fixed, Bound.LOWER, {}, True))
+        if entry is None:
+            return None
+        found, _ = entry
+        if repeated or connections[self.using].vendor == "postgresql":
+            rows = self._fixed_rows(found)
+            ids = self._ids(rows, existing_only=not repeated)
+            if ids is not rows:
+                return Q(Exists(ids))
+        return found
+
     def _holds(
         self,
         key: Key,
@@ -831,31 +939,29 @@ class Compiler:
     ) -> Q:
         if key not in self.program.dependencies:
             return _FALSE
-        memo = (
-            key,
-            at,
-            bound,
-            self._path(key, visits),
-            depth_possible,
-            self._negated > 0,
-            self._converging > 0,
-            self._wildcard_constraint,
-            # F(identity) compares equal across different same-type rows. Only
-            # the exact reference carrying this proof may reuse its predicate.
-            self.point is not None and at.ref is self.point.ref,
-        )
-        found = self._memo.get(memo)
-        if found is None:
+        memo = self._memo_key(key, at, bound, visits, depth_possible)
+        entry = self._memo.get(memo)
+        if entry is None:
             # A positive inherited witness selects the same denial-only
             # statement as an own witness: recheck its constant arms now.
             # Live-target membership remains owned by _subject_rows/the relation.
-            found = (
-                self.constant(key)
-                if bound is Bound.LOWER and not self._converging and key in self.witnessed
-                else self._node(key, at, bound, visits, depth_possible=depth_possible)
-            )
-            found = _or(self._reflexive(key, at), found)
-            self._memo[memo] = found
+            outer = self._dependencies
+            self._dependencies = {} if self.profile is not None else None
+            try:
+                found = (
+                    self.constant(key)
+                    if bound is Bound.LOWER and not self._converging and key in self.witnessed
+                    else self._node(key, at, bound, visits, depth_possible=depth_possible)
+                )
+                entry = self._memo[memo] = _or(self._reflexive(key, at), found), self._dependencies
+            finally:
+                self._dependencies = outer
+        found, dependencies = entry
+        if self._dependencies is not None:
+            if dependencies is None:
+                self._dependencies = None
+            else:
+                self._dependencies.update(dependencies)
         return found
 
     def _reflexive(self, key: Key, at: At) -> Q:
@@ -882,6 +988,9 @@ class Compiler:
             relevant = self._relevant[key] = frozenset(
                 [
                     *reach,
+                    # Same broad-name projection as row_reach. These keys
+                    # cannot be visit markers or policy nodes.
+                    *((PROFILE_ANY, name) for _, name in reach),
                     *(("#seen", f"{node[0]}#{node[1]}") for node in reach),
                     *(
                         ("#entered", f"{first[0]}#{first[1]}")
@@ -897,6 +1006,29 @@ class Compiler:
             for node, count in visits.items()
             if node in relevant
         )
+
+    def _enter(self, key: Key, visits: Mapping[Key, int]) -> dict[Key, int] | None:
+        """Enter a key at the current identity. None means the component's depth was exceeded."""
+        count = visits.get(key, 0)
+        hops = visits.get(_HOPS, 0)
+        seen_at: Key = ("#seen", f"{key[0]}#{key[1]}")
+        updated = dict(visits)
+        if key in self.program.recursive:
+            # The bound counts the relations followed since the component was
+            # entered, whichever of its nodes they pass through.
+            first = min(self.program.components[key])
+            entered: Key = ("#entered", f"{first[0]}#{first[1]}")
+            if hops - updated.setdefault(entered, hops) > self.depth_limit:
+                return None
+        if count > len(self.program.dependencies) + self.depth_limit + 1:
+            raise SchemaError(f"Permission graph did not terminate at {key!r}")
+        updated[key] = count + 1
+        updated[seen_at] = hops
+        return updated
+
+    @staticmethod
+    def _follow(visits: Mapping[Key, int]) -> dict[Key, int]:
+        return {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
 
     def _node(
         self,
@@ -937,18 +1069,9 @@ class Compiler:
                     self._converging -= converging
                 if flattened is not None:
                     return flattened
-        updated = dict(visits)
-        if recursive:
-            # The bound counts the relations followed since the component was
-            # entered, whichever of its nodes they pass through.
-            first = min(self.program.components[key])
-            entered: Key = ("#entered", f"{first[0]}#{first[1]}")
-            if hops - updated.setdefault(entered, hops) > self.depth_limit:
-                return _and(_truth(bound is Bound.UPPER and depth_possible), _not_null(at.ref))
-        if count > len(self.program.dependencies) + self.depth_limit + 1:
-            raise SchemaError(f"Permission graph did not terminate at {key!r}")
-        updated[key] = count + 1
-        updated[seen_at] = hops
+        updated = self._enter(key, visits)
+        if updated is None:
+            return _and(_truth(bound is Bound.UPPER and depth_possible), _not_null(at.ref))
         definition = self.schema.get_definition(key[0])
         if definition is None:
             return _FALSE
@@ -1222,9 +1345,11 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == recursive_arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved_arms = resolve_field_backing(definition, relation)
+        declaration = definition.resource_type, relation.name
+        resolved_arms = self._fields.get(declaration) or resolve_field_backing(definition, relation)
         if len(resolved_arms) != 1:
             return None
+        self._fields[declaration] = resolved_arms
         (resolved,) = resolved_arms
         if (
             resolved.source_model is not model
@@ -1340,9 +1465,11 @@ class Compiler:
         relation = next((r for r in definition.relations if r.name == arm.via), None)
         if relation is None or not isinstance(relation.backing, FieldBinding):
             return None
-        resolved_arms = resolve_field_backing(definition, relation)
+        declaration = definition.resource_type, relation.name
+        resolved_arms = self._fields.get(declaration) or resolve_field_backing(definition, relation)
         if len(resolved_arms) != 1:
             return None
+        self._fields[declaration] = resolved_arms
         (resolved,) = resolved_arms
         if (
             resolved.generic is not None
@@ -1352,8 +1479,8 @@ class Compiler:
         ):
             return None
         identity = resource_id_attr(model)
-        _, field = model_identity_fields(model, identity)
-        row_at = At(key[0], F(identity), field, True)
+        _, scalar = model_identity_fields(model, identity)
+        row_at = At(key[0], F(identity), scalar, True)
         inside = {key: 1}
 
         def base_at(where: At) -> list[Q]:
@@ -1385,8 +1512,7 @@ class Compiler:
                 .values_list(identity, flat=True)
             )
 
-        if bound is Bound.LOWER and self._finite_path(model, identity, resolved, source):
-            _, scalar = model_identity_fields(model, identity)
+        if bound is Bound.LOWER and self._finite_path(model, identity, scalar, resolved, source):
 
             def path_rows(cte: CTE) -> QuerySet[Any]:
                 first = (
@@ -1437,6 +1563,7 @@ class Compiler:
         self,
         model: type[models.Model],
         identity: str,
+        scalar: models.Field[Any, Any],
         resolved: ResolvedFieldBacking,
         source: QuerySet[Any],
     ) -> bool:
@@ -1446,12 +1573,10 @@ class Compiler:
         path's column, so both must be plain columns of stock integer fields
         compared by Django's own lookups, reached through forward keys only.
         """
-        query_field, scalar = model_identity_fields(model, identity)
+        query_field = integer_primary_key(model, identity)
         if not (
             self.depth_limit > 1
-            and query_field is model._meta.pk
-            and query_field is scalar
-            and type(scalar) in _NATIVE_INTEGER_FIELDS
+            and query_field is not None
             and identity != "_rebac_depth"
             and connections[self.using].vendor in ("postgresql", "sqlite")
         ):
@@ -1472,32 +1597,32 @@ class Compiler:
             return False
         target_field = target.target
         if not (
-            own.target is scalar
+            own.target is query_field
             and own.output_field is scalar
             and (
-                (target_field is scalar and target.output_field is scalar)
+                (target_field is query_field and target.output_field is scalar)
                 or (
                     isinstance(target_field, models.ForeignKey)
                     and type(target_field) in (models.ForeignKey, models.OneToOneField)
                     and target_field is resolved.field
-                    and target_field.target_field is scalar
+                    and target_field.target_field is query_field
                     and (target.output_field is scalar or target.output_field is target_field)
                 )
             )
         ):
             return False
-        compared = target.output_field
-        exact, membership = (
-            (RelatedExact, RelatedIn)
-            if isinstance(compared, (models.ForeignKey, models.OneToOneField))
-            else (IntegerFieldExact, In)
-        )
-        return (
-            scalar.get_lookup("exact") is IntegerFieldExact
-            and scalar.get_lookup("in") is In
-            and compared.get_lookup("exact") is exact
-            and compared.get_lookup("in") is membership
-        )
+        for compared in (scalar, query_field, target.output_field):
+            exact, membership = (
+                (RelatedExact, RelatedIn)
+                if isinstance(compared, (models.ForeignKey, models.OneToOneField))
+                else (IntegerFieldExact, In)
+            )
+            if (
+                compared.get_lookup("exact") is not exact
+                or compared.get_lookup("in") is not membership
+            ):
+                return False
+        return True
 
     def _flat_self_tuple(
         self,
@@ -1722,123 +1847,7 @@ class Compiler:
             tag = self.tagged.sites.get(id(expr)) if self.tagged is not None else None
             live = _before(self.now, tag.deadline) if tag is not None and tag.deadline else None
             if expr.op == "+":
-                arms = self._union_arms(expr)
-                tagged = len(arms) == 1
-                if tagged:
-                    # A tagged union: its own tag applies below, its operands here.
-                    arms = [expr.left, expr.right]
-                if (
-                    bound is Bound.LOWER
-                    and not self._converging
-                    and (self._negated == 0 or self.even_exclusion_facts)
-                    and True in self.answers.values()
-                ):
-                    # Disjuncts as in _find_constant_arms, restricted to untagged
-                    # nonrecursive aliases; never across & or - boundaries.
-                    # Keep the alias visits for the target-path proof, since
-                    # the ordinary arm would have entered those nodes first.
-                    pending = [(arm, dict(visits)) for arm in arms]
-                    seen: set[str] = set()
-                    selected: PermArrow | None = None
-                    while pending:
-                        candidate, path = pending.pop(0)
-                        if id(candidate) in self._folded:
-                            continue
-                        if isinstance(candidate, PermRef):
-                            key = (type_, candidate.name)
-                            if (
-                                candidate.name not in seen
-                                and not (
-                                    self.tagged is not None and id(candidate) in self.tagged.arms
-                                )
-                                and not (
-                                    path.get(key, 0)
-                                    and (
-                                        key in self.program.alias_cycles
-                                        or path.get(("#seen", f"{type_}#{candidate.name}"))
-                                        == path.get(_HOPS, 0)
-                                    )
-                                )
-                                # Keep recursive aliases at the ordinary bounded
-                                # compiler; reach selection does not open them.
-                                and key not in self.program.recursive
-                                and (named := self.schema.get_permission(*key)) is not None
-                            ):
-                                seen.add(candidate.name)
-                                pending.extend(
-                                    (arm, {**path, key: path.get(key, 0) + 1})
-                                    for arm in self._union_arms(named.expression)
-                                )
-                            continue
-                        if not isinstance(candidate, PermArrow):
-                            continue
-                        relation = next(
-                            (r for r in definition.relations if r.name == candidate.via), None
-                        )
-                        if relation is None or not _fixed(relation):
-                            continue
-                        resolved = resolve_const_backing(definition, relation)
-                        if resolved is None or relation.allowed_subjects[0].with_caveat:
-                            continue
-                        target_key = (resolved.target_resource_type, candidate.target)
-                        if (
-                            self.answers.get((*target_key, resolved.target_id)) is not True
-                            or self._path(target_key, path)
-                            or (
-                                self.witnessed
-                                and self.witnessed.intersection(
-                                    self.program.reachable(target_key) | {target_key}
-                                )
-                            )
-                        ):
-                            # A stale inherited choice can make this target's
-                            # recheck narrower than its fresh ordinary probe.
-                            continue
-                        source = (
-                            self.tagged.arms.get(id(candidate)) if self.tagged is not None else None
-                        )
-                        if (
-                            source is not None
-                            and source.deadline is not None
-                            and not any(
-                                ahead and deadline <= source.deadline
-                                for deadline, ahead in self.fence
-                            )
-                        ):
-                            # Proposal 0026, G5: a true target cannot drop a live
-                            # sibling beside an expired source override.
-                            continue
-                        selected = candidate
-                        break
-                    if selected is not None:
-                        outright = self._true_unions.get(id(expr))
-                        if outright is None:
-                            # As in _find_constant_arms, ask an ordinary compiler
-                            # at an empty identity. Its exploratory id sets must
-                            # never become definitions of this statement.
-                            ordinary = Compiler(
-                                self.schema,
-                                self.actor,
-                                self.using,
-                                tagged=self.tagged,
-                                verdicts=self.verdicts,
-                                now=self.now,
-                                depth_limit=self.depth_limit,
-                                program=self.program,
-                                parametric=self.parametric,
-                            )
-                            empty = At(
-                                type_, Value("", output_field=models.TextField()), None, False
-                            )
-                            outright = self._true_unions[id(expr)] = is_true(
-                                ordinary._expression(
-                                    definition, expr, empty, Bound.LOWER, {}, depth_possible=True
-                                )
-                            )
-                        if not outright:
-                            # Compile the actual arm, retaining its source tag,
-                            # target membership and this expression's outer tag.
-                            arms = [selected]
+                arms, tagged = self._selected_union_arms(definition, expr, bound, visits)
                 result = self._union(
                     at,
                     self._arms(
@@ -1894,6 +1903,130 @@ class Compiler:
         if arm is not None and arm.deadline:
             return _and(result, _before(self.now, arm.deadline))
         return result
+
+    def _selected_union_arms(
+        self,
+        definition: Definition,
+        expr: PermBinOp,
+        bound: Bound,
+        visits: Mapping[Key, int],
+    ) -> tuple[Sequence[PermExpr], bool]:
+        """Apply a pinned selection before grouping. A tagged union keeps its boundary."""
+        type_ = definition.resource_type
+        arms = self._union_arms(expr)
+        tagged = len(arms) == 1
+        if tagged:
+            # A tagged union: its own tag applies below, its operands here.
+            arms = [expr.left, expr.right]
+        if (
+            bound is Bound.LOWER
+            and not self._converging
+            and (self._negated == 0 or self.even_exclusion_facts)
+            and True in self.answers.values()
+        ):
+            # Disjuncts as in _find_constant_arms, restricted to untagged
+            # nonrecursive aliases; never across & or - boundaries.
+            # Keep the alias visits for the target-path proof, since
+            # the ordinary arm would have entered those nodes first.
+            pending = [(arm, dict(visits)) for arm in arms]
+            seen: set[str] = set()
+            selected: PermArrow | None = None
+            while pending:
+                candidate, path = pending.pop(0)
+                if id(candidate) in self._folded:
+                    continue
+                if isinstance(candidate, PermRef):
+                    key = (type_, candidate.name)
+                    if (
+                        candidate.name not in seen
+                        and not (self.tagged is not None and id(candidate) in self.tagged.arms)
+                        and not (
+                            path.get(key, 0)
+                            and (
+                                key in self.program.alias_cycles
+                                or path.get(("#seen", f"{type_}#{candidate.name}"))
+                                == path.get(_HOPS, 0)
+                            )
+                        )
+                        # Keep recursive aliases at the ordinary bounded
+                        # compiler; reach selection does not open them.
+                        and key not in self.program.recursive
+                        and (named := self.schema.get_permission(*key)) is not None
+                    ):
+                        seen.add(candidate.name)
+                        pending.extend(
+                            (arm, {**path, key: path.get(key, 0) + 1})
+                            for arm in self._union_arms(named.expression)
+                        )
+                    continue
+                if not isinstance(candidate, PermArrow):
+                    continue
+                relation = next((r for r in definition.relations if r.name == candidate.via), None)
+                if relation is None or not _fixed(relation):
+                    continue
+                declaration = definition.resource_type, relation.name
+                resolved = self._constants.get(declaration) or resolve_const_backing(
+                    definition, relation
+                )
+                if resolved is None or relation.allowed_subjects[0].with_caveat:
+                    continue
+                self._constants[declaration] = resolved
+                target_key = (resolved.target_resource_type, candidate.target)
+                if (
+                    self.answers.get((*target_key, resolved.target_id)) is not True
+                    or self._path(target_key, path)
+                    or (
+                        self.witnessed
+                        and self.witnessed.intersection(
+                            self.program.reachable(target_key) | {target_key}
+                        )
+                    )
+                ):
+                    # A stale inherited choice can make this target's
+                    # recheck narrower than its fresh ordinary probe.
+                    continue
+                source = self.tagged.arms.get(id(candidate)) if self.tagged is not None else None
+                if (
+                    source is not None
+                    and source.deadline is not None
+                    and not any(
+                        ahead and deadline <= source.deadline for deadline, ahead in self.fence
+                    )
+                ):
+                    # Proposal 0026, G5: a true target cannot drop a live
+                    # sibling beside an expired source override.
+                    continue
+                selected = candidate
+                break
+            if selected is not None:
+                outright = self._true_unions.get(id(expr))
+                if outright is None:
+                    # As in _find_constant_arms, ask an ordinary compiler
+                    # at an empty identity. Its exploratory id sets must
+                    # never become definitions of this statement.
+                    ordinary = Compiler(
+                        self.schema,
+                        self.actor,
+                        self.using,
+                        tagged=self.tagged,
+                        verdicts=self.verdicts,
+                        now=self.now,
+                        depth_limit=self.depth_limit,
+                        program=self.program,
+                        operation=self._operation,
+                        parametric=self.parametric,
+                    )
+                    empty = At(type_, Value("", output_field=models.TextField()), None, False)
+                    outright = self._true_unions[id(expr)] = is_true(
+                        ordinary._expression(
+                            definition, expr, empty, Bound.LOWER, {}, depth_possible=True
+                        )
+                    )
+                if not outright:
+                    # Compile the actual arm, retaining its source tag,
+                    # target membership and this expression's outer tag.
+                    arms = [selected]
+        return arms, tagged
 
     def _group_union_arms(
         self,
@@ -2135,14 +2268,17 @@ class Compiler:
             return None
         if not isinstance(relation.backing, FieldBinding):
             return None
-        visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
-        try:
-            resolved = _resolve_field_backing(definition, relation)
-        except ValueError as exc:
-            raise SchemaError(
-                f"Field backing {definition.resource_type}#{relation.name} does not resolve "
-                f"against the models (rebac.E009): {exc}"
-            ) from exc
+        visits = self._follow(visits)
+        key = definition.resource_type, relation.name
+        resolved = self._fields.get(key)
+        if resolved is None:
+            try:
+                resolved = self._fields[key] = _resolve_field_backing(definition, relation)
+            except ValueError as exc:
+                raise SchemaError(
+                    f"Field backing {definition.resource_type}#{relation.name} does not resolve "
+                    f"against the models (rebac.E009): {exc}"
+                ) from exc
         return [
             self._field_relation(arm, at, bound, visits, target, depth_possible) for arm in resolved
         ]
@@ -2164,33 +2300,37 @@ class Compiler:
         if parts is not None:
             return self._union(at, parts)
         # Following a relation moves to its subjects: one hop.
-        visits = {**visits, _HOPS: visits.get(_HOPS, 0) + 1}
+        visits = self._follow(visits)
         if isinstance(relation, _StoredUnion):
             # Nonrecursive members cannot be reached from their targets. The
             # hop is shared, but no group's result enters a member's memo/visits.
             return self._stored_relation(
                 definition, relation, at, bound, visits, target, depth_possible
             )
+        key = definition.resource_type, relation.name
         if isinstance(relation.backing, ConstBinding):
-            resolved_const = resolve_const_backing(definition, relation)
+            resolved_const = self._constants.get(key) or resolve_const_backing(definition, relation)
             if resolved_const is None:
                 raise SchemaError(
                     f"Constant backing {definition.resource_type}#{relation.name} does not resolve "
                     "against the models (rebac.E009)."
                 )
+            self._constants[key] = resolved_const
             return self._const_relation(resolved_const, at, bound, visits, target, depth_possible)
         if isinstance(relation.backing, AttributeBinding):
-            resolved_attr = resolve_attribute_backing(definition, relation)
+            resolved_attr = self._attributes.get(key) or resolve_attribute_backing(
+                definition, relation
+            )
             if resolved_attr is None:
                 raise SchemaError(
                     f"Attribute backing {definition.resource_type}#{relation.name} does not resolve "
                     "against the models (rebac.E009)."
                 )
+            self._attributes[key] = resolved_attr
             return self._attribute_relation(
                 resolved_attr, relation, at, bound, visits, target, depth_possible
             )
         if isinstance(relation.backing, LineageBinding):
-            key = (definition.resource_type, relation.name)
             if key not in self.program._lineages:
                 self.program._lineages[key] = resolve_lineage_backing(definition, relation)
             resolved_lineage = self.program._lineages[key]
@@ -2224,12 +2364,21 @@ class Compiler:
         ``_BOUND`` when no row does and only folded constant arms say so: the
         relation through them is then a bound of its own type (``_bounded``).
         """
-        rows = model._base_manager.using(self.using)
-        own = self.shape.type == allowed_type and self._canonical(model, identity)
         if name is None:
-            if not own or self.shape.relation:
+            if self.shape.type != allowed_type or self.shape.relation:
                 return False
-            return rows.filter(**{identity: self._native(model, identity)})
+            direct = (model, identity)
+            if direct != self.shape.identity:
+                # _canonical must check this other domain against the actual
+                # reader id. Its result isn't part of the operation shape.
+                self._dependencies = None
+            if direct not in self._subjects:
+                if not self._canonical(model, identity):
+                    return False
+                self._subjects[direct] = model._base_manager.using(self.using).filter(
+                    **{identity: self._native(model, identity)}
+                )
+            return self._subjects[direct]
         _, field = model_identity_fields(model, identity)
         member = self._holds(
             (allowed_type, name),
@@ -2244,7 +2393,124 @@ class Compiler:
             return _BOUND
         if member is _TRUE:
             return True
-        return rows.filter(member)
+        # _holds retains the predicate for its exact path, bound, point and
+        # compiler state in _memo. Reuse only that very predicate, never a
+        # structurally equal Q that might carry different operands.
+        memo = (model, identity, id(member))
+        if memo not in self._subjects:
+            self._subjects[memo] = model._base_manager.using(self.using).filter(member)
+        return self._subjects[memo]
+
+    def _target_ids(
+        self,
+        allowed_type: str,
+        name: str | None,
+        model: type[models.Model],
+        identity: str,
+        bound: Bound,
+        visits: Mapping[Key, int],
+        depth_possible: bool,
+    ) -> QuerySet[Any] | bool | Q:
+        """The target row projection of a field arm, independent of the incoming link."""
+        from ..evaluator import _counting
+
+        if name is None:
+            return self._subject_rows(
+                allowed_type, name, model, identity, bound, visits, depth_possible
+            )
+        key = (allowed_type, name)
+        _, scalar = model_identity_fields(model, identity)
+        at = At(allowed_type, F(identity), scalar, True)
+        predicate = self._memo_key(key, at, bound, visits, depth_possible)
+        memo = model, identity, predicate
+        cached = self._targets.get(memo)
+        if cached is not None:
+            ids, local = cached
+            if self._dependencies is not None:
+                if local is None:
+                    self._dependencies = None
+                else:
+                    self._dependencies.update(local)
+            return ids
+        inline = (
+            bound is Bound.LOWER
+            and bool(self.witnessed)
+            and (
+                key in self.witnessed
+                or not self.witnessed.isdisjoint(self.program.inherited_targets(key))
+            )
+        )
+        operation = self._operation
+        counts = _counting(self.using)
+        full: tuple[Any, ...] = ()
+        reason = ""
+        if self._inline_target or inline:
+            reason = "inline-target" if self._inline_target else "expanded"
+        elif operation is None or not isinstance(self.now, _Param) or self.now.marker is not CLOCK:
+            reason = "binding"
+        else:
+            full, definitions, reason = operation._definitions(self, model, identity, predicate)
+            if definitions:
+                # Names are content-addressed. Allocate every name here
+                # before importing any part of the dependency chain. If
+                # safe_name would change a reference, let Django rebuild it.
+                for item in definitions:
+                    if self._cte_name(id_name(item.template)) != item.name:
+                        reason = "name"
+                        break
+                    previous = self._id_sets.get(item.name)
+                    if previous is not None and previous.template != item.template:
+                        reason = "name"
+                        break
+                    if previous is not None and not ctes._same_params(previous.params, item.params):
+                        reason = "binding"
+                        break
+                else:
+                    # Only the final column is consumed here. A dependency
+                    # needed separately gets its own Django tree in _ids.
+                    target = definitions[-1]
+                    cte = self._id_set_names.get(target.template)
+                    if cte is None:
+                        column = model._base_manager.using(self.using).order_by().values(identity)
+                        cte = CTE(column, name=target.name)
+                        self._id_set_names[target.template] = cte
+                    ids = self._cte_queryset(cte).order_by()
+                    local = {d.name: self._id_sets.setdefault(d.name, d) for d in definitions}
+                    if self._dependencies is not None:
+                        self._dependencies.update(local)
+                    self._targets[memo] = ids, local
+                    if counts is not None:
+                        counts._definitions["hits"] += 1
+                    return ids
+        if reason and counts is not None:
+            counts._definitions[f"refused:{reason}"] += 1
+        subjects = self._subject_rows(
+            allowed_type, name, model, identity, bound, visits, depth_possible
+        )
+        if not isinstance(subjects, QuerySet):
+            if full and not reason and counts is not None:
+                counts._definitions["refused:no-definition"] += 1
+            return subjects
+        target_ids = subjects.order_by().values(identity)
+        ids = target_ids if inline or self._inline_target else self._ids(target_ids)
+        _, dependencies = self._memo[predicate]
+        local = dependencies
+        if ids is not target_ids and dependencies is not None:
+            definition = self._id_sets[ids.query.base_table]
+            local = {**dependencies, definition.name: definition}
+            if full and not reason:
+                assert operation is not None
+                # Keep the projected definition last even if an earlier
+                # operand registered the same set. Registration is idempotent.
+                operation._remember(full, (*dependencies.values(), definition))
+                if counts is not None:
+                    counts._definitions["builds"] += 1
+        elif full and not reason and counts is not None:
+            counts._definitions[
+                "refused:binding" if dependencies is None else "refused:no-definition"
+            ] += 1
+        self._targets[memo] = ids, local
+        return ids
 
     def _field_relation(
         self,
@@ -2267,7 +2533,7 @@ class Compiler:
             return _FALSE
         target_path = resolved.target_values_path()
         name = target if target is not None else (allowed.relation or None)
-        subjects = self._subject_rows(
+        subjects = self._target_ids(
             allowed.type,
             name,
             resolved.target_model,
@@ -2293,17 +2559,7 @@ class Compiler:
             )
             through_rows = False
         else:
-            target_ids = subjects.order_by().values(resolved.target_id_attr)
-            key = (allowed.type, name)
-            inline = (
-                bound is Bound.LOWER
-                and bool(self.witnessed)
-                and (
-                    key in self.witnessed
-                    or self.witnessed.intersection(self.program.inherited_targets(key))
-                )
-            )
-            source_q = Q(**{f"{target_path}__in": target_ids if inline else self._ids(target_ids)})
+            source_q = Q(**{f"{target_path}__in": subjects})
         # A GenericForeignKey backing holds the rows of one content type.
         generic = resolved.generic_q(self.using, exists=not through_rows)
         source_q = Q(**resolved.filters) & generic & source_q
@@ -2367,6 +2623,44 @@ class Compiler:
             at, rows.filter(**{f"{identity}__in": self._ids(members)}), model, identity
         )
 
+    def _fixed_rows(self, target_q: Q) -> QuerySet[Any]:
+        # A fixed target is a Boolean question of no outer row. Reuse
+        # an EXISTS body's own constant projection where possible;
+        # a compound predicate uses the already-required policy singleton.
+        # schema.sources imports this package during app loading; a
+        # top-level model import would precede Django's ready registry.
+        from ..models.generation import SchemaGeneration
+
+        child = target_q.children[0] if len(target_q.children) == 1 else None
+        singleton: QuerySet[Any]
+        if not target_q.negated and isinstance(child, Exists):
+            singleton = QuerySet(model=child.query.model, query=child.query, using=self.using)
+        else:
+            singleton = (
+                SchemaGeneration.objects.using(self.using)
+                .filter(pk=1)
+                .filter(target_q)
+                .values("pk")
+            )
+        return singleton
+
+    def _pinned_absence(
+        self, resolved: ResolvedConstBacking, at: At, bound: Bound, target: str | None
+    ) -> Q | None:
+        if (
+            target is not None
+            and bound is Bound.LOWER
+            and not self._converging
+            and (self._negated == 0 or self.even_exclusion_facts)
+            and self.answers.get((resolved.target_resource_type, target, resolved.target_id))
+            is False
+        ):
+            # This whole arrow is absent, including a filtered occurrence.
+            # Preserve the id set's planning size without exploring the target
+            # or requiring an actor profile; one-object predicates size no set.
+            return self._bounded(at) if connections[self.using].vendor == "postgresql" else _FALSE
+        return None
+
     def _const_relation(
         self,
         resolved: ResolvedConstBacking,
@@ -2379,17 +2673,9 @@ class Compiler:
         allowed = resolved.relation.allowed_subjects[0]
         if allowed.relation and not self._is_relation(allowed.type, allowed.relation):
             return _FALSE
-        if (
-            target is not None
-            and bound is Bound.LOWER
-            and not self._converging
-            and (self._negated == 0 or self.even_exclusion_facts)
-            and self.answers.get((allowed.type, target, resolved.target_id)) is False
-        ):
-            # This whole arrow is absent, including a filtered occurrence.
-            # Preserve the id set's planning size without exploring the target
-            # or requiring an actor profile; one-object predicates size no set.
-            return self._bounded(at) if connections[self.using].vendor == "postgresql" else _FALSE
+        absent = self._pinned_absence(resolved, at, bound, target)
+        if absent is not None:
+            return absent
         if target is not None or allowed.relation:
             name = target if target is not None else allowed.relation
             target_key = (allowed.type, name)
@@ -2402,27 +2688,7 @@ class Compiler:
                 and target_key not in self.program.alias_cycles
                 and all(target_q is not q for q in (_TRUE, _FALSE, _BOUND))
             ):
-                # A fixed target is a Boolean question of no outer row. Reuse
-                # an EXISTS body's own constant projection where possible;
-                # a compound predicate uses the already-required policy singleton.
-                # schema.sources imports this package during app loading; a
-                # top-level model import would precede Django's ready registry.
-                from ..models.generation import SchemaGeneration
-
-                child = target_q.children[0] if len(target_q.children) == 1 else None
-                singleton: QuerySet[Any]
-                if not target_q.negated and isinstance(child, Exists):
-                    singleton = QuerySet(
-                        model=child.query.model, query=child.query, using=self.using
-                    )
-                else:
-                    singleton = (
-                        SchemaGeneration.objects.using(self.using)
-                        .filter(pk=1)
-                        .filter(target_q)
-                        .values("pk")
-                    )
-                target_q = Q(Exists(self._ids(singleton)))
+                target_q = Q(Exists(self._ids(self._fixed_rows(target_q))))
             if target_q is _FALSE and self._left_out(
                 target_key, fixed, at, bound, visits, depth_possible
             ):
@@ -2494,6 +2760,7 @@ class Compiler:
                 now=self.now,
                 depth_limit=self.depth_limit,
                 program=self.program,
+                operation=self._operation,
                 parametric=self.parametric,
                 constraint=self._wildcard_constraint,
             )
@@ -2572,6 +2839,28 @@ class Compiler:
         depth_possible: bool,
         only: Sequence[AllowedSubject] | None = None,
     ) -> Q:
+        def follow(key: Key, subject: At) -> Q:
+            return self._holds(key, subject, bound, visits, depth_possible=depth_possible)
+
+        return self._named_membership(
+            self._stored_shape(definition, relation, at, bound, target, follow, only)
+        )
+
+    def _stored_shape(
+        self,
+        definition: Definition,
+        relation: Relation | _StoredUnion,
+        at: At,
+        bound: Bound,
+        target: str | None,
+        follow: Callable[[Key, At], Q],
+        only: Sequence[AllowedSubject] | None = None,
+    ) -> _StoredShape | Q:
+        """Resolve sets and arrows at their wire subject through the caller's traversal.
+
+        A constant or point already has its answer. Only a row lookup needs an
+        emitter to choose how to project and reference its identity rows.
+        """
         if isinstance(relation, _StoredUnion):
             condition = Q(
                 resource_type=definition.resource_type,
@@ -2629,17 +2918,9 @@ class Compiler:
             subject_at = At(allowed_type, F("subject_id"), None, False)
             if kind == "arrow":
                 assert target is not None
-                member = self._holds(
-                    (allowed_type, target), subject_at, bound, visits, depth_possible=depth_possible
-                )
+                member = follow((allowed_type, target), subject_at)
             elif kind == "set":
-                member = self._holds(
-                    (allowed_type, detail),
-                    subject_at,
-                    bound,
-                    visits,
-                    depth_possible=depth_possible,
-                )
+                member = follow((allowed_type, detail), subject_at)
             elif kind == "wildcard":
                 member = _truth(
                     self.shape.type == allowed_type
@@ -2662,7 +2943,7 @@ class Compiler:
             return _FALSE
         if admitted is _BOUND:
             return self._bounded(at)
-        return self._tuple_membership(
+        return self._tuple_shape(
             at, condition, admitted, live=self._live_q(relation.with_expiration, bound)
         )
 
@@ -2738,6 +3019,11 @@ class Compiler:
     def _tuple_membership(
         self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
     ) -> Q:
+        return self._named_membership(self._tuple_shape(at, rows, last, live=live))
+
+    def _tuple_shape(
+        self, at: At, rows: QuerySet[Any] | Q, last: Q | None = None, *, live: Q | None = None
+    ) -> _StoredShape | Q:
         point = at.key is None and _one_object(at.ref)
         if point:
             # A point must supply its positive type condition, not already
@@ -2754,11 +3040,60 @@ class Compiler:
             selected = selected.filter(live)
         if point:
             return Q(Exists(selected.filter(last) if last is not None else selected))
-        ids, converted = self._tuple_identity_rows(at, selected, last)
-        return self._in(at.ref, ids, materialized=at.candidates and converted, converted=converted)
+        return _StoredShape(at, selected, last)
+
+    def _named_membership(self, shape: _StoredShape | Q, *, inline_guard: bool = False) -> Q:
+        if isinstance(shape, Q):
+            return shape
+        ids, converted = self._tuple_identity_rows(shape.at, shape.rows, shape.last)
+        if inline_guard:
+            # This projection is only consumed positively inside the keys
+            # WHERE. Neither a null link nor a failed conversion can match.
+            # The surrounding scope, not this IN, may be negated by a caller.
+            if ids.query.selected and "_rebac_native_id" in ids.query.selected:
+                ids = ids.values(_key=F("_rebac_native_id"))
+            named = self._ids(ids, materialized=shape.at.candidates and converted)
+            return Q(In(shape.at.ref, named))
+        return self._in(
+            shape.at.ref, ids, materialized=shape.at.candidates and converted, converted=converted
+        )
+
+    def _inline_membership(self, shape: _StoredShape | Q, *, reuse: bool = False) -> Q:
+        """A nested lookup, including any identity bridge, registering no new set."""
+        if isinstance(shape, Q):
+            return shape
+        ids, converted = self._project_identity(shape.at, shape.rows, shape.last, named=False)
+        if reuse:
+            # An accepted target can already define this exact projection.
+            # Compare the full signature, including its operands, never a
+            # permission name or a predicate from another compiler.
+            ids = self._ids(ids, existing_only=True)
+        ref = shape.at.ref
+        if converted:
+            return self._inline_match(shape.at, ids)
+        return self._membership(ref, ids, materialized=False, converted=False)
+
+    def _inline_match(self, at: At, ids: QuerySet[Any]) -> Q:
+        """Two-valued membership in a projection of native identities."""
+        ref = at.ref
+        if at.key is None:
+            # A tuple names a row whose columns carry the next edge.
+            model = model_for_resource_type(at.resource_type)
+            assert model is not None
+            ref = identity_codec(model).to_column(cast(Expression, ref))
+        # Filtering the projected annotation for NULL would repeat the
+        # entire conversion. IN can be true only for a non-null reference.
+        # Both false and unknown leave the CASE null, even under negation.
+        match = models.Case(models.When(In(ref, ids), then=at.ref))
+        return Q(IsNull(match, False))
 
     def _tuple_identity_rows(
         self, at: At, rows: QuerySet[Any], last: Q | None = None
+    ) -> tuple[QuerySet[Any], bool]:
+        return self._project_identity(at, rows, last, named=True)
+
+    def _project_identity(
+        self, at: At, rows: QuerySet[Any], last: Q | None, *, named: bool
     ) -> tuple[QuerySet[Any], bool]:
         """The resource ids in ``at``'s domain, and whether conversion was needed.
 
@@ -2783,10 +3118,11 @@ class Compiler:
         )
         if last is not None:
             converted = converted.filter(last)
+        native = converted.order_by().values("_rebac_native_id")
         if at.key is identity_field:
-            return cast(QuerySet[Any], converted.order_by().values("_rebac_native_id")), True
+            return cast(QuerySet[Any], native), True
         bridge = model._base_manager.using(self.using).filter(
-            **{f"{identity}__in": self._ids(converted.order_by().values("_rebac_native_id"))}
+            **{f"{identity}__in": self._ids(native) if named else native}
         )
         return cast(QuerySet[Any], bridge.order_by().values(at.key.name)), True
 

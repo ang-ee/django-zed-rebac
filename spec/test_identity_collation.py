@@ -187,7 +187,7 @@ def identity_errors(databases=("default",)):
 
 @contextmanager
 def altered_identity_column(model_name, column, collation):
-    """Simulate an operator changing one column, then restore migration 0014."""
+    """Simulate an operator changing one column, then restore the migrated collation."""
     model = apps.get_model("rebac", model_name)
     before = copy(model._meta.get_field(column))
     before.db_collation = "utf8mb4_nopad_bin" if connection.mysql_is_mariadb else "utf8mb4_0900_bin"
@@ -284,12 +284,13 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property):
             "subject_type",
             "subject_id",
             "optional_subject_relation",
+            "caveat_name",
         ),
-        "RelationshipRegistry": ("relation", "optional_subject_relation"),
+        "RelationshipRegistry": ("relation", "optional_subject_relation", "caveat_name"),
         "RebacResource": ("resource_type", "resource_id"),
     }
     before = [("rebac", "0013_relationship_capture_indexes")]
-    after = [("rebac", "0014_mysql_identity_collations")]
+    after = [("rebac", "0015_mysql_caveat_name_collations")]
     owned_names = {name.lower() for name in owned}
 
     class AppMigrations:
@@ -342,8 +343,8 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property):
             assert not identity_errors()  # Pending 0014 can repair this alias.
             with override_settings(DATABASE_ROUTERS=[ExternalMigrations()]):
                 issues = identity_errors()
-                assert len(issues) == 10
-                assert len(identity_errors(None)) == 10  # Routed aliases without --database.
+                assert len(issues) == 12
+                assert len(identity_errors(None)) == 12  # Routed aliases without --database.
                 assert all("NO PAD binary" in issue.msg for issue in issues)
                 assert all("Migrations cannot reach this alias" in issue.hint for issue in issues)
                 assert all(issue.hint.count("ALTER TABLE") == 3 for issue in issues)
@@ -353,11 +354,13 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property):
                 with connection.execute_wrapper(record):
                     MigrationExecutor(connection).migrate(after)
                 assert ddl == []
-                assert len(identity_errors()) == 10
+                assert len(identity_errors()) == 12
             # An applied migration never excuses unsafe columns.
             issues = identity_errors()
-            assert len(issues) == 10
-            assert all("0014 is already recorded" in issue.hint for issue in issues)
+            assert len(issues) == 12
+            assert all("0015 is already recorded" in issue.hint for issue in issues)
+            assert sum(".caveat_name " in issue.msg for issue in issues) == 2
+            assert all(issue.hint.count("MODIFY `caveat_name`") == 2 for issue in issues)
             assert all(old_collation in issue.msg for issue in issues)
             with override_settings(DATABASE_ROUTERS=[UnrelatedDatabase()]):
                 assert not identity_errors()  # Ignore stale tables on an unrelated alias.
@@ -366,6 +369,14 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property):
         with override_settings(DATABASE_ROUTERS=[AppMigrations()]):
             assert not identity_errors()
             with connection.execute_wrapper(record):
+                MigrationExecutor(connection).migrate([("rebac", "0014_mysql_identity_collations")])
+                # Existing installations can reach 0015 with checks enabled.
+                assert not identity_errors()
+                if connection.vendor == "mysql":
+                    with override_settings(DATABASE_ROUTERS=[ExternalMigrations()]):
+                        pending = identity_errors()
+                        assert len(pending) == 2
+                        assert all(".caveat_name " in issue.msg for issue in pending)
                 call_command("migrate", "rebac", database="default", skip_checks=False, verbosity=0)
         assert not identity_errors()
         repair_pending = False
@@ -373,8 +384,9 @@ def test_identity_collation_upgrade_and_check(old_collation, record_property):
         assert state.models == state_before.models
         call_command("makemigrations", "rebac", "--check", "--dry-run", verbosity=0)
         if connection.vendor == "mysql":
-            assert len(ddl) == 3
-            assert sorted(sql.count("MODIFY") for sql in ddl) == [2, 2, 6]
+            assert len(ddl) == 5
+            assert sorted(sql.count("MODIFY") for sql in ddl) == [1, 1, 2, 2, 6]
+            assert sum("MODIFY `caveat_name`" in sql for sql in ddl) == 2
             record_property("spec.identity_upgrade_ddl", ddl)
         else:
             assert ddl == []

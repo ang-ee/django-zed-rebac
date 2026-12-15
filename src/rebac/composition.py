@@ -264,14 +264,14 @@ def group_overrides(
     if perm_pks and permission_targets is None:
         for sp in (
             SchemaPermission.objects.using(using)
-            .filter(pk__in=perm_pks)
+            .filter(pk__in=sorted(perm_pks))
             .select_related("definition")
         ):
             perm_lookup[sp.pk] = (sp.definition.resource_type, sp.name)
 
     caveat_lookup = caveat_targets if caveat_targets is not None else {}
     if caveat_pks and caveat_targets is None:
-        for sc in SchemaCaveat.objects.using(using).filter(pk__in=caveat_pks):
+        for sc in SchemaCaveat.objects.using(using).filter(pk__in=sorted(caveat_pks)):
             caveat_lookup[sc.pk] = sc.name
 
     for row in rows:

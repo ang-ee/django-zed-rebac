@@ -23,6 +23,7 @@ from rebac import (
     write_relationships,
 )
 from rebac.field_visibility import redacted_fields
+from rebac.testing import count_scopes
 from spec.app.models import CodedFolder, Doc, Folder, GenericEdge, Key
 from spec.scenarios.review import edge, subject, world
 from spec.security import security_world
@@ -468,7 +469,11 @@ def test_batch_shape_shares_equal_permissions_and_bounds_one_scope(oracle_channe
 
 
 @pytest.mark.contract(
-    "COST.held-many-shared", "COST.exact-generic-pruning", "ENF.field-redacted-fields-pure"
+    "COST.held-many-shared",
+    "COST.exact-generic-pruning",
+    "ENF.field-redacted-fields-pure",
+    "KEYS.origin",
+    "KEYS.present-types",
 )
 def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
     schema = SCHEMA.replace(
@@ -476,7 +481,11 @@ def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
     )
     with materialized(oracle_channel, schema=schema) as (oracle, _types, _folder):
         readable = expected(oracle, "alice", "read__label", (row[0] for row in ROWS))
-        with library.observation_scope(), CaptureQueriesContext(connection) as capture:
+        with (
+            library.observation_scope(),
+            count_scopes() as counts,
+            CaptureQueriesContext(connection) as capture,
+        ):
             page = list(scoped("alice", "read").on_field_deny("redact").order_by("pk")[:8])
         assert {row.pk for row in page} >= {1, 3, 4, 6}
         for row in page:
@@ -485,9 +494,18 @@ def test_generic_field_gate_materializes_one_scope_per_page(oracle_channel):
             queries = [
                 entry["sql"] for entry in capture if GenericEdge._meta.db_table in entry["sql"]
             ]
-            # Root page, exact types, then one gate scope: both declared types
-            # are present alongside NULL and an undeclared type.
-            assert len(queries) == 3
+            # Only the lowered root can probe the column, once per evaluator.
+            # The gate still reads exact page types and one compiled projection.
+            keys = settings.SPEC_MECHANISMS in {"keys", "keys-reach"}
+            probes = sum(n for (kind, _), n in counts.facts.items() if kind == "present-types")
+            assert probes == int(keys and settings.SPEC_SCOPE == "request")
+            if keys:
+                assert counts.dispatched[TYPE, "read", "root", "lowered:unanchored"] == 1
+            assert counts.dispatched[TYPE, "read__label", "other", "compiled:origin"] == 1
+            assert len(queries) == 3 + probes
+            # Any column probe must precede the page that loads the label.
+            assert connection.ops.quote_name("label") in queries[probes]
+            assert ContentType._meta.db_table in queries[probes + 1]
 
 
 # Adversarial shapes from the independent W2 review, projected from these rows.
@@ -671,7 +689,7 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
             statements = []
 
             def capture(execute, sql, params, many, context):
-                statements.append((sql, tuple(params or ())))
+                statements.append((sql, len(params or ())))
                 return execute(sql, params, many, context)
 
             with connection.execute_wrapper(capture):
@@ -686,16 +704,16 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
             # undeclared type, on the compiled path. The optional bounded walk
             # can prove the candidates without that statement. Oracle answers
             # remain unconditional, as in the other bounded shape tests above.
-            decisions = [sql for sql, _ in statements if GenericEdge._meta.db_table in sql]
-            compiled = settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}
-            if compiled:
+            decisions = [s for s in statements if GenericEdge._meta.db_table in s[0]]
+            uses_scope = settings.SPEC_MECHANISMS not in {"on", "REBAC_BOUNDED_WALK"}
+            if uses_scope:
                 assert len(decisions) == 2
                 for kind, model in targets.items():
-                    assert (model._meta.db_table in decisions[-1]) == (kind in kept)
+                    assert (model._meta.db_table in decisions[-1][0]) == (kind in kept)
             if presence == "full":
-                # The public ordinary scope, in the same Boolean projection as
-                # a bounded read, is the pre-pruning statement. Compare raw SQL,
-                # without importing the compiler or normalizing its text.
+                # The public projection stays compiled. With every type present
+                # the compiled candidate has the same text. A lowered candidate
+                # must retain every type and fit within the projection's size.
                 predicate = backend().permission_expression(
                     model=GenericEdge,
                     subject=actor,
@@ -718,8 +736,14 @@ def test_multi_type_backing_exact_pruning(oracle_channel, presence):
                 statements.clear()
                 with connection.execute_wrapper(capture):
                     assert {str(pk) for pk, allowed in ordinary if allowed} == wanted
-                if compiled:
-                    assert statements[-1][0] == decisions[-1]
+                if settings.SPEC_MECHANISMS in {"keys", "keys-reach"}:
+                    candidate, candidate_binds = decisions[-1]
+                    projection, projection_binds = statements[-1]
+                    assert all(model._meta.db_table in projection for model in targets.values())
+                    assert len(candidate.encode()) <= len(projection.encode())
+                    assert candidate_binds <= projection_binds
+                elif uses_scope:
+                    assert statements[-1][0] == decisions[-1][0]
             selected = ids(GenericEdge._base_manager.filter(restriction))
             predicate = backend().queryset_filter(
                 model=GenericEdge, subject=actor, action="read", using="default"

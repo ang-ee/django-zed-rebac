@@ -114,13 +114,17 @@ def resource_id_field_names(model: type[models.Model], attr: str) -> set[str]:
 
 
 def model_identity_fields(
-    model: type[models.Model], attr: str
+    model: type[models.Model],
+    attr: str,
+    *,
+    links: list[models.ForeignKey[Any, Any]] | None = None,
 ) -> tuple[models.Field[Any, Any], models.Field[Any, Any]]:
     """Return the query field and scalar conversion owner for an identity.
 
     Django exposes an MTI child primary key as its parent-link ``OneToOneField``.
     Relation attnames likewise address the stored scalar, while relation names
     materialize model instances and cannot be wire identities.
+    When supplied, ``links`` collects each relation on the way to the scalar.
     """
 
     field = model._meta.pk if attr == "pk" else model._meta.get_field(attr)
@@ -139,10 +143,38 @@ def model_identity_fields(
         ):
             raise ValueError(f"{model.__name__} identity {attr!r} must be a scalar field")
         seen.add(id(scalar_field))
+        if links is not None:
+            links.append(scalar_field)
         scalar_field = scalar_field.target_field
     if isinstance(scalar_field, models.CompositePrimaryKey):
         raise ValueError(f"{model.__name__} identity {attr!r} must be a scalar field")
     return field, scalar_field
+
+
+def integer_primary_key(model: type[models.Model], attr: str) -> models.Field[Any, Any] | None:
+    """Return the model's own key field if its identity is a stock integer primary
+    key, directly or through primary-key parent links. Otherwise return ``None``.
+    """
+    links: list[models.ForeignKey[Any, Any]] = []
+    try:
+        field, scalar = model_identity_fields(model, attr, links=links)
+    except FieldDoesNotExist, ValueError:
+        return None
+    if (
+        field is not model._meta.pk
+        or type(scalar) not in _NATIVE_INTEGER_FIELDS
+        or not scalar.primary_key
+    ):
+        return None
+    for link in links:
+        if not (
+            isinstance(link, models.OneToOneField)
+            and link.primary_key
+            and link is link.model._meta.pk
+            and link.remote_field.parent_link
+        ):
+            return None
+    return field
 
 
 def model_identity_filter(

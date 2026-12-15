@@ -27,6 +27,7 @@ SPEC_READ_SETTINGS = (
     "REBAC_DISPLAY_FIELDS",
     "REBAC_TRUSTED_IDS",
     "REBAC_EVALUATOR_CACHE_SIZE",
+    "REBAC_KEPT_STATEMENT_BYTES",
     "REBAC_FIELD_READ_MODE",
     "REBAC_FIELD_READ_FAIL_CLOSED_ON_CONDITIONAL",
     "REBAC_ENABLED",
@@ -34,7 +35,9 @@ SPEC_READ_SETTINGS = (
     "REBAC_DEPTH_LIMIT",
 )
 SPEC_MECHANISMS = choice(
-    "REBAC_SPEC_MECHANISMS", "default", ("default", "off", "on", *SPEC_READ_SWITCHES)
+    "REBAC_SPEC_MECHANISMS",
+    "default",
+    ("default", "off", "on", "keys", "keys-reach", *SPEC_READ_SWITCHES),
 )
 SPEC_SCOPE = choice("REBAC_SPEC_SCOPE", "none", ("none", "request"))
 SPEC_PROFILE = choice("REBAC_SPEC_PROFILE", "dev", ("dev", "pr", "nightly"))
@@ -168,7 +171,11 @@ REBAC_USER_TYPE = "auth/user"
 # ARCHITECTURE.md, Settings catalog / Switchable read mechanisms. Display
 # fields intentionally changes delivery, and trusted IDs changes malformed-ID
 # behavior, so neither belongs to the answer-neutral mechanisms dimension.
-if SPEC_MECHANISMS != "default":
+if SPEC_MECHANISMS in {"keys", "keys-reach"}:
+    REBAC_ROW_SCOPE = "keys"
+    if SPEC_MECHANISMS == "keys-reach":
+        REBAC_CONSTANT_ARM_REACH = REBAC_EVEN_EXCLUSION_FACTS = REBAC_CHECK_ROW_SCOPE = True
+elif SPEC_MECHANISMS != "default":
     for setting_name in SPEC_READ_SWITCHES:
         globals()[setting_name] = SPEC_MECHANISMS in {"on", setting_name}
 

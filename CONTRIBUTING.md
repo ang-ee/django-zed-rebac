@@ -155,19 +155,14 @@ the command budget. Their logs show interruption with tests still pending, not
 complete passes; setup-only timings from interrupted tests are not measurements.
 
 `spec/conftest.py::pr_budget` caps heavy properties only under `pr`, using
-`floor(64 * 90 / ceil(slowest measured seconds))`, with a minimum of one example.
-The 90-second target leaves headroom below 120 seconds for timing variation.
-The measured maxima and resulting caps are:
-
-| Generated case | Measured maximum | PR examples |
-|---|---:|---:|
-| `test_all_read_surfaces[default]` / `[second]` | 485.75 / 482.40 s | 11 each (both use 486 s) |
-| `test_plain_actors[algebra]` | 170.58 s | 33 |
-| `test_plain_actors[tuple_arrows]` | 152.79 s | 37 |
-| `test_plain_actors[field_arrows]` | 197.06 s | 29 |
-| `test_plain_actors[mixed]` | 292.40 s | 19 |
-| `test_subject_set_actors[mixed]` | 150.03 s | 38 |
-| `test_permission_language[caveats]` | 196.95 s | 29 |
+`floor(64 * 90 / ceil(slowest measured seconds))`, with a minimum of one example
+(registry layouts multiply the measurement by 2.5 first). The 90-second target
+leaves headroom below 120 seconds for timing variation. The semantics properties'
+measurements come from PR run **49340121261**: each case's time scaled to 64
+examples, the slowest non-registry configuration, rounded up; registry times
+divided by 2.5 where larger. Re-measure them the same way when a shard's wall
+time nears its budget. `test_all_read_surfaces` keeps its run-47472625062
+measurement of 486 seconds (11 examples each).
 
 The plain-reader/nested-member and irrelevant-caveated-target volume cases use
 10,000 rows under `pr` instead of 30,000; decided caveat instances use 10,000

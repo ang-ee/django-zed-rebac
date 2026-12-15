@@ -70,7 +70,7 @@ how design intent erodes.
 | Python module | `rebac` |
 | Settings prefix | `REBAC_*` |
 | Management command | `manage.py rebac <subcommand>` |
-| System-check IDs | `rebac.E001` … `rebac.E033`, `rebac.W001` … `rebac.W024` (with gaps and retired IDs documented in the check table) |
+| System-check IDs | `rebac.E001` … `rebac.E034`, `rebac.W001` … `rebac.W025` (proposal 0030 reserves E034 and W025, with gaps and retired IDs documented in the check table) |
 | Schema header comments | `// @rebac_package`, `// @rebac_package_version`, `// @rebac_schema_revision` |
 | App label | `rebac` |
 | Public Python imports | `from rebac import ...` |
@@ -141,11 +141,16 @@ it, and a new surface is tested against the `ENF.disabled-*` contracts in
   explicit public emissions, without changing permissions or required reasons.
   Read the shared decision in `audit.py` before any audit-only work.
 - `REBAC_STRICT_MODE = True` is the production default.
-- Bypass requires explicit `.sudo(reason="...")` or `with sudo(reason="..."):`.
+- Use `sudo(reason=...)` or `system_context(reason=...)` for explicit bypasses.
+  `scoped_for_write(reason=...)` bypasses field redaction for the writer's
+  selected rows. It requires a nonblank reason and refuses mutations and
+  `raw()`. Without an actor or effective bypass it raises `MissingActorError`
+  in both strict modes when enforcement is on.
   With `REBAC_AUDIT_ENABLED = True` (default) and
   `REBAC_AUDIT_BYPASSES = True` (default `False`), every public bypass
   writes one structured audit event when it takes effect: block context at entry; queryset at the first evaluation/update/delete of
-  any queryset derived from the `sudo()`/`system_context()` call, once per
+  any queryset derived from `sudo()`, `system_context()` or `scoped_for_write()`
+  (the last records the pinned writer even without an ambient actor), once per
   actor and evaluator scope (a row in a rolled-back transaction does not
   count); instance at first check/save/delete. Outside an evaluator scope a
   queryset bypass is audited once per actor for the entry's life, so a

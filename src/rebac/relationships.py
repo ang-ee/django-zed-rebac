@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import batched
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,7 +15,7 @@ from .resources import model_for_subject_type, stores_rows
 from .types import RelationshipFilter, RelationshipTuple, SubjectRef, Zookie
 
 if TYPE_CHECKING:
-    from .models.relationship import RelationshipQuerySet, RelationshipRegistryQuerySet
+    from .models import RelationshipRows
 
 
 def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
@@ -24,13 +24,13 @@ def _identity(tuple_: RelationshipTuple) -> dict[str, str]:
     return _wire_identity(tuple_)
 
 
-def _binary_order(using: str) -> tuple[Collate, ...]:
+def _binary_order(using: str, **aliases: str) -> tuple[Collate, ...]:
     from .models.relationship import WIRE_IDENTITY_FIELDS
 
     connection = connections[using]
     collation = binary_collation(connection)
     fields = (*WIRE_IDENTITY_FIELDS[:-1], "subject_relation")
-    return tuple(Collate(field, collation) for field in fields)
+    return tuple(Collate(aliases.get(field, field), collation) for field in fields)
 
 
 def _capture(rows: QuerySet[Any], *, metadata: bool = True) -> list[Any]:
@@ -51,6 +51,43 @@ def _identity_order(tuple_: RelationshipTuple) -> tuple[bytes, ...]:
     return tuple(value.encode("utf-8") for value in _identity(tuple_).values())
 
 
+def relationship_rows(
+    tuples: Iterable[RelationshipTuple], *, using: str | None = None
+) -> Iterator[RelationshipRows]:
+    """Yield exact, lockable batches in the same binary identity order as TOUCH."""
+    from .models import active_relationship_model
+    from .watch import by_key
+
+    requested = {item.canonical_key(): item for item in tuples}
+    if not requested:
+        return
+    manager = active_relationship_model().objects.get_queryset()
+    manager = manager.using(using or manager.db).select_related(None)
+    probes = manager._wire_identity_probes()
+    aliases = {name: f"_wire_{name}" for name in probes}
+    ordered = manager.annotate(**{aliases[name]: probe for name, probe in probes.items()}).order_by(
+        *_binary_order(manager.db, subject_relation="optional_subject_relation", **aliases)
+    )
+    if connections[manager.db].features.has_select_for_update_of:
+        ordered.query.select_for_update_of = ("self",)
+
+    for batch in batched(
+        sorted(requested.values(), key=_identity_order),
+        manager._snapshot_batch_size(),
+        strict=False,
+    ):
+        # The native probes only narrow the possible primary keys. The final
+        # statement must still see the complete wire key before returning or
+        # locking a row, even if an endpoint or a caveat changed in between.
+        candidates = manager._identity_rows(batch, manager._identity_refs(batch), metadata=False)
+        keys = list(candidates.values_list("id", flat=True))
+        exact = models.Q()
+        for item in batch:
+            exact |= manager._identity_recheck(item) & models.Q(caveat_name=item.caveat_name)
+        for _, rows in by_key(ordered.filter(exact), keys):
+            yield rows
+
+
 def _metadata(row: Any) -> dict[str, Any]:
     return {
         "caveat_name": row.caveat_name,
@@ -60,7 +97,7 @@ def _metadata(row: Any) -> dict[str, Any]:
 
 
 def _snapshots(
-    manager: RelationshipQuerySet | RelationshipRegistryQuerySet,
+    manager: RelationshipRows,
     tuples: list[RelationshipTuple],
     refs: Mapping[tuple[str, str], int],
 ) -> dict[tuple[str, ...], RelationshipTuple]:
@@ -190,6 +227,8 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
     the same underlying object id.
     """
     refs_by_type: dict[str, list[SubjectRef]] = {}
+    if isinstance(refs, (set, frozenset)):
+        refs = sorted(refs, key=str)
     for ref in refs:
         if not isinstance(ref, SubjectRef):
             ref = SubjectRef.parse(str(ref))
@@ -204,7 +243,7 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
         if not stores_rows(model):
             continue
         ids = {ref.subject_id for ref in refs_for_type}
-        rows = model._base_manager.filter(**{f"{id_attr}__in": list(ids)})
+        rows = model._base_manager.filter(**{f"{id_attr}__in": sorted(ids)})
         by_id = {str(getattr(row, id_attr)): row for row in rows}
         for ref in refs_for_type:
             row = by_id.get(ref.subject_id)

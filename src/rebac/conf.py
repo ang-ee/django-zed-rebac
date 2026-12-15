@@ -52,6 +52,7 @@ _DEFAULTS: dict[str, Any] = {
     # Write a queryset's scope as conditions on each of its rows instead of membership in the
     # ids the actor holds (proposal 0020). "named": only where the queryset's own conditions bind
     # its primary key or a foreign key to literal values. True: for every read the policy allows.
+    # "keys" classifies the compiled scope by origin (proposal 0030).
     "REBAC_ROW_SCOPE": False,
     # Deliver a related row that rebac_select_related loaded with its declared display fields
     # (Meta.rebac_display_fields) where the actor may not read the row (proposal 0020).
@@ -146,6 +147,9 @@ _DEFAULTS: dict[str, Any] = {
     # for workloads that genuinely benefit (rare); lower on
     # tight-memory hosts.
     "REBAC_EVALUATOR_CACHE_SIZE": 10_000,
+    # Per-process byte budget for compiled statement templates, including
+    # constant results and size-refusal descriptions. Applied at insertion.
+    "REBAC_KEPT_STATEMENT_BYTES": 32 * 1024 * 1024,
     # Explicitly accept one scope's decisions about live backings and transactions.
     "REBAC_EVALUATOR_SCOPE_REUSE": False,
     # Field-level read gate behavior for schema permissions named
@@ -258,7 +262,7 @@ _TYPES: dict[str, _Type] = {
     "REBAC_CHECK_ROW_SCOPE": _bool(closed=False),
     "REBAC_STRUCTURAL_PREFETCH": _bool(closed=False),
     "REBAC_BOUNDED_WALK": _switch("prove", "decide"),
-    "REBAC_ROW_SCOPE": _switch("named", also=("always",)),
+    "REBAC_ROW_SCOPE": _switch("named", "keys", also=("always",)),
     "REBAC_DISPLAY_FIELDS": _switch("fallback", also=("always",)),
     "REBAC_TRUSTED_IDS": _bool(closed=False),
     "REBAC_STRICT_MODE": _bool(closed=True),
@@ -284,6 +288,9 @@ _TYPES: dict[str, _Type] = {
     "REBAC_LOCAL_BACKEND_STORAGE": _one_of("denormalized", "registry", report="rebac.E006"),
     "REBAC_LOCAL_BACKEND_REGISTRY_BATCH_SIZE": _INT,
     "REBAC_EVALUATOR_CACHE_SIZE": _INT,
+    "REBAC_KEPT_STATEMENT_BYTES": _Type(
+        "a positive int", lambda value: _is_int(value) and value > 0
+    ),
     "REBAC_EVALUATOR_SCOPE_REUSE": _bool(closed=False),
     # Every field gate validates the mode and raises ValueError for any other value.
     "REBAC_FIELD_READ_MODE": _one_of(

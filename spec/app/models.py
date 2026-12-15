@@ -112,6 +112,18 @@ class LooseRef(RebacMixin):
         rebac_resource_type = "spec/looseref"
 
 
+class FlagRow(RebacMixin):
+    """The same columns can be scoped by pk or by a shared integer identity."""
+
+    rid = models.IntegerField()
+    hidden = models.BooleanField(default=False)
+    flag = models.IntegerField(null=True, unique=True)
+    data = models.JSONField(null=True)
+
+    class Meta:
+        rebac_resource_type = "spec/flag_row"
+
+
 class Doc(RebacMixin, models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL)
     folder = models.ForeignKey(Folder, null=True, on_delete=models.SET_NULL)
@@ -135,6 +147,11 @@ class FieldCollection(RebacMixin):
 class FieldLink(RebacMixin):
     collection = models.ForeignKey(FieldCollection, on_delete=models.CASCADE)
     folder = models.ForeignKey(Folder, on_delete=models.CASCADE)
+    task = models.ForeignKey("WriteTask", null=True, on_delete=models.SET_NULL)
+    role = models.CharField(max_length=16, default="viewer")
+    confirmed = models.BooleanField(default=True)
+    dismissed = models.BooleanField(default=False)
+    data = models.JSONField(null=True)
 
     class Meta:
         rebac_resource_type = "spec/fieldlink"

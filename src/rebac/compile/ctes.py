@@ -18,12 +18,16 @@ from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from itertools import accumulate, chain
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from django.apps import apps
 from django.core.exceptions import EmptyResultSet
 from django.db import connections, models
 from django.db.models import QuerySet
+from django.db.models.expressions import Col, ExpressionList
+from django.db.models.fields.json import HasKeyLookup, KeyTransform
+from django.db.models.functions.text import ConcatPair
+from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.sql.compiler import (
     SQLCompiler,
     SQLDeleteCompiler,
@@ -32,15 +36,18 @@ from django.db.models.sql.compiler import (
 )
 from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 from django_cte import CTE, with_cte
 
 # All django-cte private integration lives in this module. See the named
 # adapter debt and its pinned compatibility tests in ARCHITECTURE.md.
 from django_cte.jitmixin import JITMixin, jit_mixin, jit_mixin_type
 from django_cte.join import QJoin
+from django_cte.meta import CTEColumn, CTEColumnRef
 from django_cte.query import CTECompiler, _ignore_with_col_aliases
 
 from .. import clock as application_clock
+from ..codec import _Conversion
 from ..errors import SchemaError
 
 type SQL = tuple[str, tuple[Any, ...]]
@@ -181,19 +188,8 @@ def assemble(
     """
     if not body[0]:
         return body
-    if definitions and connection.vendor == "postgresql":
-        body, definitions = _single_use(body, definitions, connection.ops.quote_name)
-    if definitions and counts_cte_copies(connection):
-        # The statement around a second binding cannot be rewritten once a
-        # nested WITH defines its names again, so that binding never keeps one.
-        budget = 0 if second else _CURSOR_BUDGET
-        body, definitions = _in_place(
-            body,
-            definitions,
-            connection.ops.quote_name,
-            keep=frozenset(item.name for item in definitions if not item.template),
-            budget=budget,
-        )
+    if definitions and (texts := _placement(body, definitions, connection, second)):
+        body, definitions = _in_place(body, definitions, texts)
     if not definitions and not explain:
         if _RECURSION_HINT in body[0]:
             return _recursion_hint(body[0]), body[1]
@@ -249,47 +245,79 @@ def counts_cte_copies(connection: Any) -> bool:
     )
 
 
-def _in_place(
+def _texts(
     body: SQL,
     definitions: tuple[Definition, ...],
     quote: Callable[[str], str],
-    *,
-    keep: frozenset[str],
-    budget: int | None = None,
-) -> tuple[SQL, tuple[Definition, ...]]:
-    """Place definitions outside ``keep``; optionally bound SQLite's copied text.
-
-    Returns the body and the definitions that keep their names: all of them for
-    a statement that stays as it is, the explicit keep-set otherwise. Values
-    follow the text: a set written at several places binds its values at each.
-    """
-    texts: tuple[_Text, ...] = (
+    keep: frozenset[str] = frozenset(),
+) -> tuple[_Text, ...]:
+    return (
         *(
-            (
-                None if item.name in keep else quote(item.name),
-                item.sql,
-                len(item.params),
-            )
+            (None if item.name in keep else quote(item.name), item.sql, len(item.params))
             for item in definitions
         ),
         (None, body[0], len(body[1])),
     )
+
+
+def _placement(
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    connection: Any,
+    second: bool = False,
+) -> tuple[_Text, ...] | None:
+    """One vendor decision for assembly and measurement. Unnamed inputs stay in place."""
+    quote = connection.ops.quote_name
+    budget = None
+    if connection.vendor == "postgresql":
+        keep = _single_use(body, definitions, quote)
+        if keep is None:
+            return None
+    elif counts_cte_copies(connection):
+        # A second binding must not shadow names used by the outer statement.
+        budget = 0 if second else _CURSOR_BUDGET
+        keep = frozenset(item.name for item in definitions if not item.template)
+    else:
+        return None
+    texts = _texts(body, definitions, quote, keep)
     unfolded = _unfolded(texts)
     if unfolded is None:
-        return body, definitions
-    cursors, size = unfolded
-    if budget is not None and (not budget <= cursors <= _CURSOR_CEILING or size > _IN_PLACE_SIZE):
-        return body, definitions
+        return None
+    if budget is not None and (
+        not budget <= unfolded.cursors <= _CURSOR_CEILING or unfolded.length > _IN_PLACE_SIZE
+    ):
+        return None
+    return texts
+
+
+def _in_place(
+    body: SQL,
+    definitions: tuple[Definition, ...],
+    texts: tuple[_Text, ...],
+) -> tuple[SQL, tuple[Definition, ...]]:
+    """Bind once per occurrence, retaining the unnamed definitions in order."""
     pool = (*chain.from_iterable(item.params for item in definitions), *body[1])
     *applications, (sql, order) = _placed(texts)
     kept = tuple(
         replace(item, sql=placed_sql, params=tuple(pool[position] for position in placed_order))
         for item, (placed_sql, placed_order) in zip(
-            (item for item in definitions if item.name in keep),
+            (item for index, item in enumerate(definitions) if texts[index][0] is None),
             applications,
             strict=True,
         )
     )
+    # A pending observation can name a set just written in place. Give its
+    # fragment the identical placement, without caching measurement text or
+    # changing the statement. Application CTEs can carry scopes too.
+    from ..evaluator import _counting
+
+    if (counts := _counting()) and counts._pending:
+        for index, (fragment, key) in enumerate(counts._pending):
+            if fragment in body[0] or any(
+                fragment in item.sql for item in definitions if not item.template
+            ):
+                placed, _ = _placed.__wrapped__((*texts[:-1], (None, fragment, 0)))[-1]
+                counts._pending[index] = placed, key
     return (sql, tuple(pool[position] for position in order)), kept
 
 
@@ -326,63 +354,331 @@ def _reference_counts(texts: tuple[_Text, ...]) -> tuple[int, ...] | None:
 
 def _single_use(
     body: SQL, definitions: tuple[Definition, ...], quote: Callable[[str], str]
-) -> tuple[SQL, tuple[Definition, ...]]:
-    """Place PostgreSQL's single-use id sets before planning expands their chains.
+) -> frozenset[str] | None:
+    """Identify which names survive placement of PostgreSQL's single-use id sets before planning expands their chains.
 
     Only model-candidate conversions request MATERIALIZED during compilation;
     multiply referenced sets retain the planner's default. Application CTEs,
     policy fences and explicit materialization choices keep their names.
     A nested binding that shadows a name keeps its existing placement.
     """
-    counts = _reference_counts(
-        (
-            *((quote(item.name), item.sql, len(item.params)) for item in definitions),
-            (None, body[0], len(body[1])),
-        )
-    )
+    counts = _reference_counts(_texts(body, definitions, quote))
     if counts is None:
-        return body, definitions
-    keep = frozenset(
+        return None
+    return frozenset(
         item.name
         for item, count in zip(definitions, counts[:-1], strict=True)
-        if not item.template or item.independent or item.materialized is not None or count != 1
+        if not _place_once(item, count)
     )
-    return _in_place(body, definitions, quote, keep=keep)
+
+
+def _place_once(item: Definition, count: int) -> bool:
+    return bool(item.template and not item.independent and item.materialized is None and count == 1)
+
+
+# An expression's parsed height, the deepest resolution below it and the
+# widest single compound. A SELECT supplies its complete resolution cost
+# in the second slot, ready for the IN or EXISTS containing it.
+type _Height = tuple[int, int, int]
+
+
+class _Expansion(NamedTuple):
+    cursors: int
+    length: int
+    binds: int
+    nesting: int
+    named: int
+    selects: int = 0
+
+    @staticmethod
+    def expression_height(
+        node: Any, connection: Any, definitions: Mapping[str, _Height]
+    ) -> _Height:
+        """SQLite exprSetHeight and sqlite3ResolveExprNames on Django's tree.
+
+        The parser includes a SELECT's tallest expression in its parent.
+        The resolver then *adds* the enclosing expression's entire height
+        while visiting that SELECT. A FROM item, named or written in place,
+        is resolved before the local WHERE, at the incoming height.
+        """
+
+        def height(expr: Any) -> _Height:
+            if isinstance(expr, tuple):
+                # A child already measured by the keys description.
+                return cast(_Height, expr)
+            if isinstance(expr, QuerySet):
+                expr = expr.query
+            if isinstance(expr, Query):
+                width = len(expr.combined_queries)
+                peak = 0
+                for cte in getattr(expr, "_with_ctes", ()):
+                    # Local recursive helpers keep their own binding. The
+                    # recursive reference is a table, not another expansion.
+                    _, below, terms = height(cte.query)
+                    peak, width = max(peak, below), max(width, terms)
+                if expr.combined_queries:
+                    tallest = 0
+                    for branch in expr.combined_queries:
+                        h, below, terms = height(branch)
+                        tallest, peak, width = max(tallest, h), max(peak, below), max(width, terms)
+                    return tallest, peak, width
+                parsed, nested, terms = height(expr.where)
+                width = max(width, terms)
+                resolved = parsed
+                for alias, table in expr.alias_map.items():
+                    if not expr.alias_refcount[alias]:
+                        continue
+                    if table.table_name in definitions:
+                        _, below, terms = definitions[table.table_name]
+                        peak, width = max(peak, below), max(width, terms)
+                    if table.join_type:
+                        # SQLite moves each ON to the end of WHERE before
+                        # name resolution, after parsing the enclosing IN.
+                        on, below, terms = height(getattr(table, "on_clause", (3, 0, 0)))
+                        resolved = max(resolved, on) + bool(resolved)
+                        nested, width = max(nested, below), max(width, terms)
+                peak = max(peak, resolved + nested)
+                # A qualified column and LIMIT with a literal both have
+                # height two. Each projection resolves independently.
+                tallest = max(2, parsed)
+                for field in (*expr.select, *expr.annotation_select.values()):
+                    h, below, terms = height(field)
+                    tallest, peak, width = max(tallest, h), max(peak, h + below), max(width, terms)
+                return tallest, max(tallest, peak), width
+            if isinstance(expr, (WhereNode, models.Q)):
+                # WhereNode joins children in order. Both connectors parse
+                # left-associatively, even with no inner parentheses.
+                h = nested = width = 0
+                for child in expr.children:
+                    operand, below, terms = height(child)
+                    h = max(h, operand) + bool(h)
+                    nested, width = max(nested, below), max(width, terms)
+                return h + expr.negated, nested, width
+            if isinstance(expr, _Conversion):
+                return height(expr._expression(expr.get_source_expressions()[0], connection))
+            if isinstance(expr, (Col, models.F, CTEColumn, CTEColumnRef)):
+                return 2, 0, 0  # table.column is a DOT over two leaves.
+            if not hasattr(expr, "get_source_expressions"):
+                return 1, 0, 0
+            h = nested = width = 0
+            for part in expr.get_source_expressions():
+                operand, below, terms = height(part)
+                if (
+                    isinstance(part, Query)
+                    and isinstance(expr, Lookup)
+                    and not isinstance(expr, In)
+                ):
+                    operand += 1  # Scalar subquery in a comparison.
+                h, nested, width = max(h, operand), max(nested, below), max(width, terms)
+            # WHEN and expression lists contribute operands, not operators.
+            extra = int(
+                not isinstance(expr, (models.When, models.ExpressionWrapper, ExpressionList))
+            )
+            if (
+                isinstance(expr, Exact)
+                and expr.rhs is True
+                and isinstance(expr.lhs, (models.Exists, Lookup, WhereNode))
+            ):
+                extra = 0
+            elif isinstance(expr, KeyTransform):
+                # CASE over JSON_TYPE ... IN, JSON_TYPE and JSON_EXTRACT.
+                extra = 3
+            elif isinstance(expr, ConcatPair):
+                # Django coalesces both operands of SQLite concatenation.
+                extra = 2
+            elif (
+                isinstance(expr, In)
+                and isinstance(expr.lhs, Col)
+                and isinstance(expr.lhs.output_field, models.JSONField)
+            ):
+                extra = 4
+            elif isinstance(expr, HasKeyLookup):
+                extra = 2 + (len(expr.rhs) - 1 if isinstance(expr.rhs, (list, tuple)) else 0)
+            return h + extra, nested, width
+
+        return height(node)
+
+
+def _frame(match: re.Match[str]) -> tuple[str, str]:
+    # An unaliased set keeps its name, which its columns are qualified by.
+    return f"{match[1]} (", f") {match[3] or match[2]}"
+
+
+_SELECT = re.compile(r"\bSELECT\b|[()]")
+
+
+def _levels(sql: str, positions: list[int]) -> tuple[int, list[int]]:
+    """SELECT nesting at each reference and the deepest SELECT in this text.
+
+    Parentheses around expressions don't count. UNION siblings share a
+    level. This measures query nesting, not a backend's expression depth.
+    """
+    depth = deepest = 0
+    selects: list[int] = []
+    levels: list[int] = []
+    for token in _SELECT.finditer(sql):
+        while len(levels) < len(positions) and positions[len(levels)] < token.start():
+            levels.append(len(selects))
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            if selects and selects[-1] == depth:
+                selects.pop()
+            depth -= 1
+        elif not selects or selects[-1] != depth:
+            selects.append(depth)
+            deepest = max(deepest, len(selects))
+    levels.extend([len(selects)] * (len(positions) - len(levels)))
+    return deepest, levels
+
+
+def measure(
+    definitions: Sequence[Definition], references: Sequence[tuple[str, int, int]], connection: Any
+) -> _Expansion | None:
+    """Place the surviving projections, without producing expanded SQL.
+
+    A second binding can require every definition in place. Count that
+    worst case on vendors that copy, even below the usual cursor budget.
+    """
+    quote = connection.ops.quote_name
+    texts: tuple[_Text, ...] = (
+        *((quote(d.name), d.sql, len(d.params)) for d in definitions),
+        *((None, sql, binds) for sql, binds, _ in references),
+    )
+    once = (
+        tuple(_place_once(d, 1) for d in definitions) if connection.vendor == "postgresql" else ()
+    )
+    return _unfolded(
+        texts, tuple(level for _, _, level in references), counts_cte_copies(connection), once
+    )
 
 
 @lru_cache(maxsize=512)
-def _unfolded(texts: tuple[_Text, ...]) -> tuple[int, int] | None:
-    """The cursors SQLite allocates for a statement, and its length written in place.
+def _unfolded(
+    texts: tuple[_Text, ...],
+    levels: tuple[int, ...] = (),
+    copies: bool = True,
+    once: tuple[bool, ...] = (),
+    *,
+    details: bool = False,
+) -> _Expansion | None:
+    """Sum a definition graph in order. No text is copied and no value is kept.
 
-    Counted as SQLite does: every FROM item of a text, and at each one naming
-    an id set or fence, that definition's count again. The length adds up the same way. None
-    when the statement cannot be written in place.
+    Assembly supplies a body and possibly application CTEs (unnamed here).
+    Preflight supplies one root per surviving reference with its enclosing
+    depth. Discard definitions belonging only to discarded arms.
     """
     token, sets = _references(texts)
-    if not sets:
+    if not sets and not levels and not details:
         return None
-    cursors: list[int] = []
-    sizes: list[int] = []
+    edges: list[list[tuple[int, int]]] = []
+    heights: list[int] = []
+    framing: dict[int, int] = {}
     for index, (_name, sql, count) in enumerate(texts):
-        referred = []
+        referred: list[int] = []
+        positions: list[int] = []
         bound = 0
-        for match in token.finditer(sql):
-            if match[0] == "%s":
-                bound += 1
-            elif match[2]:
-                referred.append(sets[match[2]])
-            elif match[4] and not match[5]:
-                # The name is used some other way: a nested WITH that defines
-                # it again, for a second binding. Its references are its own.
+        if sets:
+            for match in token.finditer(sql):
+                if match[0] == "%s":
+                    bound += 1
+                elif match[2]:
+                    referred.append(sets[match[2]])
+                    positions.append(match.start())
+                    if details:
+                        opening, closing = _frame(match)
+                        framing[index] = (
+                            framing.get(index, 0)
+                            + len((opening + closing).encode())
+                            - len(match[0].encode())
+                        )
+                elif match[4] and not match[5]:
+                    # A nested WITH shadows a name.
+                    return None
+            if bound != count or any(other >= index for other in referred):
                 return None
-        if bound != count or any(other >= index for other in referred):
-            # Values that cannot be told apart by their placeholders; or a set
-            # that names itself, or one defined after it.
-            return None
-        cursors.append(len(_FROM_ITEM.findall(sql)) + sum(cursors[other] for other in referred))
-        sizes.append(len(sql) + sum(sizes[other] for other in referred))
-    stay = [index for index, (name, _sql, _count) in enumerate(texts) if name is None]
-    return sum(cursors[index] for index in stay), sum(sizes[index] for index in stay)
+        height, offsets = _levels(sql, positions)
+        heights.append(height)
+        edges.append(list(zip(referred, offsets, strict=True)))
+
+    uses = [int(name is None) for name, _, _ in texts]
+    for index in reversed(range(len(texts))):
+        if uses[index]:
+            for other, _ in edges[index]:
+                uses[other] += 1
+
+    cursors = length = binds = nesting = named = selects = 0
+    placed: dict[int, _Expansion] = {}
+    for index, (name, sql, count) in enumerate(texts):
+        if not uses[index]:
+            continue
+        named += count
+        items = len(_FROM_ITEM.findall(sql))
+        # Ordinary placement uses its existing character budget. The
+        # observer counts UTF-8 bytes including the actual replacement frame.
+        size = len(sql.encode()) + framing.get(index, 0) if details else len(sql)
+        queries = sql.count("SELECT ") if details else 0
+        height = heights[index]
+        for other, offset in edges[index]:
+            if other in placed:
+                child = placed[other]
+                items += child.cursors
+                size += child.length
+                queries += child.selects
+                count += child.binds
+                height = max(height, offset + child.nesting)
+        if name and (copies or (once and once[index] and uses[index] == 1)):
+            placed[index] = _Expansion(items, size, count, height, 0, queries)
+        else:
+            cursors += items
+            length += size
+            selects += queries
+            binds += count
+            level = levels[index - len(sets)] if levels and name is None else 0
+            nesting = max(nesting, level + height)
+    return _Expansion(cursors, length, binds, nesting, named, selects)
+
+
+def figures(body: SQL, definitions: tuple[Definition, ...], connection: Any) -> dict[str, Any]:
+    """Count the template in each placement. Never write out a copy of a referenced set."""
+
+    def cost(texts: tuple[_Text, ...]) -> dict[str, int] | None:
+        expanded = _unfolded.__wrapped__(texts, details=True)
+        if expanded is None:
+            return None  # A nested WITH shadows a name.
+        # Only the frame belongs to django-cte. Ask it for that overhead
+        # with the original definitions, before inserting any copies.
+        kept = tuple(
+            (item.name, item.sql, item.materialized)
+            for index, item in enumerate(definitions)
+            if texts[index][0] is None
+        )
+        length = expanded.length
+        if kept:
+            sql = _assembled_sql(connection.alias, connection.vendor, body[0], kept, None)
+            length += (
+                len(sql.encode())
+                - len(body[0].encode())
+                - sum(len(text.encode()) for _, text, _ in kept)
+            )
+        return dict(
+            bytes=length,
+            binds=expanded.binds,
+            cursors=expanded.cursors,
+            nesting=expanded.nesting,
+            selects=expanded.selects,
+        )
+
+    quote = connection.ops.quote_name
+    named = cost(_texts(body, definitions, quote, frozenset(item.name for item in definitions)))
+    inline = placed = named
+    if definitions:
+        copies = _texts(body, definitions, quote)
+        inline = cost(copies)
+        placement = _placement(body, definitions, connection)
+        if placement:
+            placed = inline if placement == copies else cost(placement)
+    return dict(definitions=len(definitions), named=named, in_place=inline, placed=placed)
 
 
 @lru_cache(maxsize=64)
@@ -406,8 +702,8 @@ def _placed(texts: tuple[_Text, ...]) -> tuple[tuple[str, tuple[int, ...]], ...]
                 positions.append(taken)
                 taken += 1
             elif match[2]:
-                # An unaliased set keeps its name, which its columns are qualified by.
-                reference = (f"{match[1]} (", sets[match[2]], f") {match[3] or match[2]}")
+                opening, closing = _frame(match)
+                reference = (opening, sets[match[2]], closing)
                 pieces.append((sql[start : match.start()], tuple(positions), reference))
                 positions = []
                 start = match.end()

@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import batched
+from math import ceil
 from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -167,7 +167,11 @@ def watched_for(schema: Schema) -> Mapping[str, WatchSpec]:
     return watches.freeze()
 
 
-def generic_columns(schema: Schema) -> Mapping[str, frozenset[str]]:
+def generic_columns(
+    schema: Schema,
+    *,
+    parents: dict[models.Field[Any, Any], set[tuple[str, str]]] | None = None,
+) -> Mapping[str, frozenset[str]]:
     """The content-type and object-id columns of GenericForeignKey backings, by model."""
     found: dict[str, set[str]] = {}
     for definition in sorted(schema.definitions, key=lambda d: d.resource_type):
@@ -175,6 +179,8 @@ def generic_columns(schema: Schema) -> Mapping[str, frozenset[str]]:
             for field in resolve_field_backing(definition, relation):
                 if field.generic is None:
                     continue
+                if parents is not None:
+                    parents.setdefault(field.type_column, set()).add(field.target_key)
                 names = found.setdefault(field.source_model._meta.label_lower, set())
                 for name in (field.generic.ct_field, field.generic.fk_field):
                     column = field.source_model._meta.get_field(name)
@@ -337,6 +343,7 @@ class GatePolicy:
     # The columns of a GenericForeignKey backing, by model label: an edge is
     # not moved under an actor.
     edges: Mapping[str, frozenset[str]]
+    type_columns: frozenset[models.Field[Any, Any]]
     lineages: Mapping[str, tuple[ResolvedLineageBacking, ...]]
 
     def lineages_for(
@@ -469,10 +476,12 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
             resolved = resolve_lineage_backing(definition, relation)
             if resolved is not None:
                 lineages.setdefault(resolved.model._meta.label_lower, []).append(resolved)
+    parents: dict[models.Field[Any, Any], set[tuple[str, str]]] = {}
     policy = GatePolicy(
         schema,
         watched_for(schema),
-        generic_columns(schema),
+        generic_columns(schema, parents=parents),
+        frozenset(parents),
         MappingProxyType({label: tuple(values) for label, values in sorted(lineages.items())}),
     )
     with _lock:
@@ -480,6 +489,68 @@ def gate_policy(using: str, backend: LocalBackend | None = None) -> GatePolicy |
         while len(_policies) > 64:
             _policies.popitem(last=False)
     return policy
+
+
+# Only invalidation generations survive a unit. The natural keys themselves
+# belong to the evaluator. A Django field names its concrete model and attname.
+_column_generations: dict[tuple[str, models.Field[Any, Any]], int] = {}
+
+
+def _column_generation(using: str, column: models.Field[Any, Any]) -> int | None:
+    """Decline observation while this thread's write can still roll back."""
+    from .backends.local import _transaction_marker, _uncommitted_transactions
+
+    key = using, column
+    written = _uncommitted_transactions()
+    pending = written.get(key)
+    if pending is not None:
+        if _transaction_marker(connections[using]) is pending:
+            return None
+        del written[key]
+    return _column_generations.get(key, 0)
+
+
+def _columns_changed(
+    policy: GatePolicy,
+    model: type[models.Model],
+    using: str,
+    names: Iterable[str] | None = None,
+) -> None:
+    """Invalidate at the owning write, and again for concurrent readers at commit."""
+    if not policy.type_columns:
+        return
+    tables = model_tables(model)
+    changed = tuple(
+        column
+        for column in policy.type_columns
+        if column.model in tables
+        and (names is None or column.name in names or column.attname in names)
+    )
+    if not changed:
+        return
+    from .backends.local import _transaction_marker, _uncommitted_transactions
+
+    marker = _transaction_marker(connections[using])
+    assert marker is not None
+    written = _uncommitted_transactions()
+
+    def invalidate() -> None:
+        with _lock:
+            for column in changed:
+                key = using, column
+                _column_generations[key] = _column_generations.get(key, 0) + 1
+
+    def committed() -> None:
+        for column in changed:
+            key = using, column
+            if written.get(key) is marker:
+                del written[key]
+        invalidate()
+
+    invalidate()
+    for column in changed:
+        written[using, column] = marker
+    transaction.on_commit(committed, using=using)
 
 
 @contextmanager
@@ -494,10 +565,14 @@ def model_write(
     """
     held = _open.get()
     policy = gate_policy(using)
+    if names is not None and policy is not None and policy.type_columns:
+        names = frozenset(names)
     token = _open.set({**held, using: (policy, False)}) if using not in held else None
     try:
         with transaction.atomic(using=using):
             yield policy is not None and model_is_watched(policy.watched, model, names)
+            if policy is not None:
+                _columns_changed(policy, model, using, names)
             from .conf import app_settings
 
             if app_settings.REBAC_EVALUATOR_SCOPE_REUSE and (
@@ -530,39 +605,56 @@ def statement_keys(queryset: models.QuerySet[Any]) -> list[Any]:
 def by_key[Rows: models.QuerySet[Any]](
     rows: Rows, keys: Sequence[Any], *, values: dict[str, Any] | None = None
 ) -> Iterator[tuple[Sequence[Any], Rows]]:
-    """``rows`` restricted to ``keys``, in parts that fit one statement each,
-    with the keys of each part."""
-    size = KEY_CHUNK
+    """Yield key batches and their restricted querysets, including one empty pair.
+
+    The library passes ``values`` to budget for its own update assignments.
+    """
+    from django.core.exceptions import EmptyResultSet, FullResultSet
+
+    if not keys:
+        yield (), rows.filter(pk__in=())
+        return
+
+    using = rows.db
+    # Use the portable ceiling even with client binding.
+    budget = min(32766, connections[using].features.max_query_params or 32766)
+    case_cost = 0
     if values:
-        from django.core.exceptions import EmptyResultSet, FullResultSet
         from django.db.models.sql.subqueries import UpdateQuery
 
         query: Any = rows.query.chain(UpdateQuery)
         query.add_update_values(values)
-        fixed = 0
-        try:
-            fixed = len(query.get_compiler(rows.db).compile(query.where)[1])
-        except EmptyResultSet, FullResultSet:
-            pass
-        policy = gate_policy(rows.db)
-        per_row = 1  # The captured key in the UPDATE's IN predicate.
+        policy = gate_policy(using)
         for update in (query, *query.get_related_updates()):
-            compiler = update.get_compiler(rows.db)
+            compiler = update.get_compiler(using)
             for field, _, value in update.values:
                 if callable(getattr(value, "resolve_expression", None)):
+                    # The gate's SELECT evaluates the original expression.
                     value = value.resolve_expression(update, allow_joins=False, for_save=True)
-                    fixed += len(compiler.compile(value)[1])
+                    budget -= len(compiler.compile(value)[1])
                     if policy is not None and model_is_watched(
                         policy.watched, rows.model, (field.attname,)
                     ):
-                        per_row += 2  # WHEN key THEN computed value, for each field.
+                        case_cost += 2  # WHEN key THEN computed value, for each field.
                 else:
-                    fixed += 1
-        # Reserve the original expression parameters too: the gate's SELECT
-        # still evaluates them. Use the portable ceiling even with client binding.
-        limit = min(32766, connections[rows.db].features.max_query_params or 32766)
-        size = max(1, min(size, (limit - fixed) // per_row))
-    for chunk in batched(keys, size, strict=False):
-        yield chunk, rows.filter(pk__in=chunk)
-    if not keys:
-        yield (), rows.filter(pk__in=())
+                    budget -= 1
+
+    per_key = 1 + case_cost  # One IN parameter plus any update assignments.
+    size = max(1, min(KEY_CHUNK, budget // per_key))
+    start = 0
+    while start < len(keys):
+        chunk = tuple(keys[start : start + size])
+        selected = rows.filter(pk__in=chunk)
+        # Compile the restricted SELECT on its own alias. Its lazy scope can
+        # bind the keys again, in a different number of slots as the list shrinks.
+        try:
+            bound = len(selected.query.clone().get_compiler(using=using).as_sql()[1])
+        except EmptyResultSet, FullResultSet:
+            bound = 0
+        excess = bound + case_cost * len(chunk) - budget
+        if excess > 0 and len(chunk) > 1:
+            # Trim the excess, at most halving before measuring the new scope.
+            size = max(len(chunk) // 2, len(chunk) - ceil(excess / per_key))
+            continue
+        yield chunk, selected
+        start += len(chunk)

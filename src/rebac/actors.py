@@ -181,10 +181,14 @@ def resolve(
     return None, True
 
 
-def require_sudo_allowed(reason: str | None, *, allow_when_disabled: bool = False) -> None:
+def require_sudo_allowed(
+    reason: str | None, *, allow_when_disabled: bool = False, required: bool = False
+) -> None:
     """Validate a public bypass before its state changes."""
     if not allow_when_disabled and not app_settings.REBAC_ALLOW_SUDO:
         raise SudoNotAllowedError("sudo() denied: REBAC_ALLOW_SUDO is False")
+    if required and not (reason and reason.strip()):
+        raise SudoReasonRequiredError("A nonblank reason is required")
     if app_settings.REBAC_REQUIRE_SUDO_REASON and not reason:
         raise SudoReasonRequiredError("sudo() requires reason= when REBAC_REQUIRE_SUDO_REASON=True")
 

@@ -234,6 +234,7 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
     from django.core.management import call_command
     from django.db import IntegrityError, connection, transaction
 
+    from rebac._storage import copying_storage
     from rebac.models import Relationship, RelationshipRegistry
 
     caplog.set_level(logging.DEBUG, logger="rebac.migrations.0011_relationship_identity")
@@ -257,21 +258,30 @@ def test_relationship_identity_migration_keeps_highest_write_and_reports(caplog)
     try:
         call_command("migrate", "rebac", "0010", verbosity=0)
         survivors = {}
-        for model in (Relationship, RelationshipRegistry):
-            for name, xid in (("old", 1), ("new", 7), ("tie", 7)):
-                row = model.objects.create(
-                    resource_type="spec/item",
-                    resource_id="1",
-                    relation="viewer",
-                    subject_type="spec/person",
-                    subject_id="1",
-                    caveat_name=name,
-                    caveat_context=(
-                        {"flag": True} if name == "tie" else {"flag": False, "secret": "do-not-log"}
-                    ),
-                    written_at_xid=xid,
-                )
-                survivors[model] = row.pk
+        # The old state has rows in both physical tables, which E031 refuses
+        # to an ordinary first write. Stage it as a storage copy does, so the
+        # outcome doesn't depend on whether this process already checked.
+        staging = copying_storage.set(True)
+        try:
+            for model in (Relationship, RelationshipRegistry):
+                for name, xid in (("old", 1), ("new", 7), ("tie", 7)):
+                    row = model.objects.create(
+                        resource_type="spec/item",
+                        resource_id="1",
+                        relation="viewer",
+                        subject_type="spec/person",
+                        subject_id="1",
+                        caveat_name=name,
+                        caveat_context=(
+                            {"flag": True}
+                            if name == "tie"
+                            else {"flag": False, "secret": "do-not-log"}
+                        ),
+                        written_at_xid=xid,
+                    )
+                    survivors[model] = row.pk
+        finally:
+            copying_storage.reset(staging)
         call_command("migrate", "rebac", "0012", verbosity=0)
         for model in (Relationship, RelationshipRegistry):
             kept = model.objects.get()
@@ -488,6 +498,71 @@ def test_revoke_metadata_arguments_warn_instead_of_silently_ignoring():
         )
         assert out.getvalue().strip() == "1"
         assert "deprecated and ignored" in err.getvalue()
+
+
+@pytest.mark.contract("IDENT.type-prefix", "IDENT.id-attr", "IDENT.rebac-subject")
+def test_resource_and_subject_models_follow_registry_and_prefix(monkeypatch):
+    from django.apps import apps
+    from django.test.utils import isolate_apps
+
+    from rebac import RebacMixin, resources
+    from spec.app.models import Key
+
+    with isolate_apps("spec.app") as registry:
+        monkeypatch.setattr(apps, "get_models", registry.get_models)
+
+        class Parent(RebacMixin):
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/shared"
+
+        class Child(Parent):
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/shared"
+
+        class Proxy(Parent):
+            class Meta:
+                app_label = "spec_app"
+                proxy = True
+                rebac_resource_type = "spec/shared"
+
+        assert registry.get_models() == [Parent, Child, Proxy]
+        # Django caches the list, so count visits to its first model, not
+        # calls to get_models(). Misses and subject lookups share the scan.
+        original = resources.model_resource_type
+        scans = 0
+
+        def observe(model):
+            nonlocal scans
+            if model is Parent:
+                scans += 1
+            return original(model)
+
+        monkeypatch.setattr(resources, "model_resource_type", observe)
+        assert resources.model_for_resource_type("spec/shared") is Parent
+        assert resources.model_for_subject_type("spec/shared") == (Parent, "pk")
+        assert resources.model_for_resource_type("spec/late") is None
+        assert resources.model_for_subject_type("spec/late") is None
+        assert scans == 1
+
+        class Late(RebacMixin):
+            class Meta:
+                app_label = "spec_app"
+                rebac_resource_type = "spec/late"
+
+        assert resources.model_for_resource_type("spec/late") is Late
+        assert resources.model_for_resource_type("spec/shared") is Parent
+        assert scans == 2
+        with override_settings(REBAC_TYPE_PREFIX="tenant/"):
+            assert resources.model_for_resource_type("spec/late") is None
+            assert resources.model_for_resource_type("tenant/spec/late") is Late
+            assert resources.model_for_subject_type("tenant/spec/shared") == (Parent, "pk")
+            assert resources.model_for_subject_type("tenant/spec/key") == (Key, "pk")
+            assert scans == 3
+        assert resources.model_for_resource_type("tenant/spec/shared") is None
+        assert resources.model_for_resource_type("spec/shared") is Parent
+        assert scans == 4
 
 
 @pytest.mark.django_db(transaction=True)

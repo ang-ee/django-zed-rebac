@@ -1205,6 +1205,7 @@ def _check_edge_writes(
 
         allowed = held(
             backend=active,
+            origin="other",
             resource_type=resource_type,
             action="write",
             actor=actor,
@@ -1434,7 +1435,7 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     watched column is gated on the rows it selects now and frozen to them:
     Django then writes exactly those rows, by key.
     """
-    from .watch import KEY_CHUNK, gate_policy, model_is_watched
+    from .watch import _columns_changed, by_key, gate_policy, model_is_watched
 
     using = collector.using
     policy = gate_policy(using)
@@ -1447,7 +1448,14 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
     # Lineage is a data constraint, including on bypassed collector writes.
     # Django's collector can write UpdateQuery directly, bypassing managers.
     removed_keys: dict[type[Model], set[Any]] = {}
+    root = (
+        type(collector.origin)
+        if isinstance(collector.origin, Model)
+        else getattr(collector.origin, "model", None)
+    )
     for model, instances in collected:
+        if instances and model is not root:
+            _columns_changed(policy, model, using)
         concrete = model._meta.concrete_model
         assert concrete is not None
         removed_keys.setdefault(concrete, set()).update(row.pk for row in instances)
@@ -1466,26 +1474,25 @@ def _gate_collection(collector: Collector, *, actor: SubjectRef | None, bypass: 
                 models.DB_CASCADE,
             ):
                 continue
-            for chunk in batched(sorted(keys), KEY_CHUNK, strict=False):
-                selected = (
-                    lineage.model._base_manager.using(using)
-                    .filter(**{f"{lineage.parent.name}__pk__in": chunk})
-                    .values_list("pk", flat=True)
-                )
+            lineage_rows = lineage.model._base_manager.using(using)
+            for chunk, _ in by_key(lineage_rows, sorted(keys)):
+                # These keys identify the parents of the rows to update.
+                selected = lineage_rows.filter(
+                    **{f"{lineage.parent.name}__pk__in": chunk}
+                ).values_list("pk", flat=True)
                 surviving = sorted(set(selected) - keys)
+                if not surviving:
+                    continue
                 if operation is models.DB_SET_NULL:
-                    for part in batched(surviving, KEY_CHUNK, strict=False):
-                        native.add_field_update(
-                            lineage.parent,
-                            None,
-                            lineage.model._base_manager.using(using).filter(pk__in=part),
-                        )
-                elif surviving:
+                    for _, children in by_key(lineage_rows, surviving):
+                        native.add_field_update(lineage.parent, None, children)
+                else:
                     raise LineageValidationError(
                         {lineage.path.name: "parent: delete would leave an unvalidated lineage"}
                     )
     proposed: dict[tuple[str, str], tuple[ResolvedLineageBacking, dict[Any, Model], set[str]]] = {}
     for (updated, value), batches in list(native.field_updates.items()):
+        _columns_changed(policy, updated.model, using, (updated.name,))
         lineages = policy.lineages_for(updated.model, [updated.name])
         if not lineages:
             continue

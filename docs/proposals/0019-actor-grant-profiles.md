@@ -219,7 +219,7 @@ large. What changes is how many times that is said.
   25 to 114 ms; that gain is given up.
 - A type with no constant arm has no bound. Its id sets are estimated from the actor's rows with or without a
   profile, as today.
-- A statement is kept per profile, so the 512-entry statement cache serves fewer permissions when many distinct
+- A statement is kept per profile, so the statement cache can serve fewer permissions when many distinct
   profiles are in use. Keying by the part of the profile a permission can reach (below) is the remedy.
 - **Past the bound a relation is known by name, not by type.** An actor with more than 1,000 rows keeps the arms
   of a relation it holds compiled on every type that declares a relation of that name. In the scale matrix the

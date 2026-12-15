@@ -30,7 +30,8 @@ REGISTRY_SLOWDOWN = 2.5
 def pr_budget(measured_seconds=0):
     """Scale a heavy property's 64-example CI timing to 90s, only in PRs.
 
-    Callers round up the slowest completed measurement from run 47472625062.
+    Callers round up the slowest completed measurement from PR run 49340121261,
+    scaled to 64 examples, over the non-registry configurations.
     Leave headroom below 120s for generation variance and worker contention.
     Dev/nightly retain their profile counts; independent liveness samples do too.
     """
