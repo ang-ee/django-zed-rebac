@@ -252,7 +252,7 @@ def reset() -> None:
 
 @dataclass(frozen=True)
 class _Policy:
-    key: tuple[Any, ...]
+    key: tuple[int, tuple[Any, ...]]
     snapshot: SchemaSnapshot
     tagged: TaggedComposition
     effective: Schema
@@ -337,13 +337,16 @@ def _policy(backend: LocalBackend) -> _Policy:
 
     _effective, snapshot = _schema(backend)
     baseline = snapshot.baseline or snapshot.schema
-    key = (
+    # A published revision (or the digest of a manual schema) travels with
+    # the template. The loaded tree's identity only partitions local caches:
+    # changing an identity setting can reload the same revision.
+    template_key = (
         snapshot.using,
         snapshot.revision,
         backend._schema_is_manual,
-        id(baseline),
         tuple(getattr(row, "pk", None) for row in snapshot.overrides),
     )
+    key = (id(baseline), template_key)
     selected_at = timezone.now()
     with _lock:
         kept = _policies.get(key)
@@ -583,8 +586,9 @@ class _Operation:
             else None
         )
         subject = actor_shape(policy.program, actor, using)
+        _, template_key = policy.key
         unprofiled = (
-            policy.key,
+            template_key,
             # A statement's fence carries the policy's deadlines: a policy
             # selected on the other side of one compiles its own statement.
             policy.fence,
@@ -680,15 +684,16 @@ class _Operation:
         full: tuple[Any, ...],
         limits: rowscope._Size | None = None,
     ) -> _Kept | bool | None:
+        index = self.policy.key, full
         with _lock:
-            entry = _statements.get(full)
+            entry = _statements.get(index)
             if entry is None:
                 return None
             kept, _ = entry
             assert isinstance(kept, (_Kept, bool))
             if limits is not None and isinstance(kept, _Kept) and kept.row_size.exceeds(limits):
                 return None
-            _statements.move_to_end(full)
+            _statements.move_to_end(index)
             if counts := _counting(self.using):
                 counts._statements["hits"] += 1
             return kept
@@ -744,13 +749,14 @@ class _Operation:
             compiler.witnessed.intersection(reach),
             compiler.profile.intersection(reach),
         )
+        index = self.policy.key, full
         with _lock:
-            entry = _statements.get(full)
+            entry = _statements.get(index)
             if entry is None:
                 return full, (), ""
             definitions, _ = entry
             assert isinstance(definitions, tuple)
-            _statements.move_to_end(full)
+            _statements.move_to_end(index)
             return full, definitions, ""
 
     def statement(
@@ -836,7 +842,8 @@ class _Operation:
         # Follow the frozen template and its containers, stopping at
         # placeholders and ORM objects. Statement keys share their contents.
         # Definition parameters also appear in the flattened parameter tuple.
-        size = getsizeof(full)
+        index = self.policy.key, full
+        size = getsizeof(index) + getsizeof(full)
         pending: list[Any] = [compiled]
         if isinstance(compiled, tuple):
             # The projected profile, path and pins belong to this definition.
@@ -866,10 +873,10 @@ class _Operation:
                     counts._statements["oversized"] += 1
             else:
                 # A concurrent build or a completed refusal can replace an entry.
-                previous = _statements.pop(full, None)
+                previous = _statements.pop(index, None)
                 if previous is not None:
                     _statement_bytes -= previous[1]
-                _statements[full] = compiled, size
+                _statements[index] = compiled, size
                 _statement_bytes += size
             # A smaller budget applies even if this entry didn't fit on its own.
             while _statement_bytes > budget:
@@ -2104,7 +2111,11 @@ def _check_chunk(
         columns = _type_columns(policy, key)
         if columns:
             wanted.setdefault((key[0], columns), set()).add(resource_id)
-    read = {group: _row_types(using, group[0], group[1], ids) for group, ids in wanted.items()}
+    # Only the shared type probe deduplicates ids. The checks below stay in
+    # request order, including repeated positions.
+    read = {
+        group: _row_types(using, group[0], group[1], sorted(ids)) for group, ids in wanted.items()
+    }
     types = [
         read.get((key[0], _type_columns(policy, key)), {}).get(resource_id)
         for _operation, key, resource_id in asked
@@ -2267,12 +2278,13 @@ def _scope_statement(
         # These inputs can share the decision to skip expansion even when
         # the readers' full profiles require different compiled templates.
         refusal = (*full, "size", limits)
+        index = operation.policy.key, refusal
         with _lock:
-            entry = _statements.get(refusal)
+            entry = _statements.get(index)
             previous = entry[0] if entry is not None else None
             # Complete an unobserved refusal once when counting starts.
             if isinstance(previous, dict) and (refused is None or previous):
-                _statements.move_to_end(refusal)
+                _statements.move_to_end(index)
                 if refused is not None:
                     refused.update(previous)
                 refusal = None
@@ -3414,9 +3426,11 @@ def _held(
         identity = resource_id_attr(model)
         codec = identity_codec(model, identity)
         _, identity_field = model_identity_fields(model, identity)
+        # Wire order determines both the probe batches and the padded
+        # candidate slots. Neither should inherit the set's iteration order.
         native = {
             identity_field.to_python(value): value
-            for value in pending
+            for value in sorted(pending)
             if codec.is_canonical(value, using=using)
         }
         if not native:
@@ -3426,7 +3440,7 @@ def _held(
             key = resource_type, action
             policy = _policy(backend)
             columns = _type_columns(policy, key)
-            types = _row_types(using, resource_type, columns, sorted(pending), named=True)
+            types = _row_types(using, resource_type, columns, native.values(), named=True)
             generic_types = (
                 _present_types(_declared_types(policy, key), types.values()) if types else ()
             )

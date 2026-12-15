@@ -2798,6 +2798,12 @@ bounds select the same objects.
 
 #### Statement shape
 
+Given the same policy, reader, facts, clock, vendor and query, changing
+`PYTHONHASHSEED` must preserve the SQL bytes, ordered typed parameters and
+template keys. Keep declared operand order and register definitions after
+their dependencies. Sort candidate ID sets and unordered action sets before
+they choose batches, projections or the first use of a shared statement.
+
 - **PostgreSQL lifts row-independent fixed-target checks into id sets.**
   Equal compiled SQL and parameters share one definition, with the explicit
   candidate-conversion materialization choice also part of its identity.
@@ -3583,6 +3589,9 @@ Django's own.
 The statement-template key includes the policy, operation and permission, actor shape, database
 alias and vendor, depth limit, active relationship model and scope model, and inside an evaluator
 scope the actor's grant profile (see [Actor grant profiles](#actor-grant-profiles)).
+The policy revision identifies the schema in this key. The local store also
+distinguishes loaded schema trees so reloading a revision after an identity
+setting changes cannot reuse an old statement.
 The scope key also distinguishes the row-scope mode, effective origin,
 own-arm fold and positive inherited choices. After checking eligibility, every
 keys-mode fallback uses the compiled mode's key, including its full reference
@@ -6943,6 +6952,9 @@ compiled control. Nightly covers every permission in each layout's job.
 For both modes, replay the same reader sequence with definition sharing
 disabled in the test and enabled. Compare SQL bytes, ordered typed operands
 and template keys for every render, including lowered and embedded scopes.
+Compare the small sample and a per-row projection through a generic pointer
+and a lineage across three process hash seeds. The default and keys PR jobs
+check the same frozen dispatch digests under different seeds in each layout.
 Dev and PR take every 64th permission starting at zero-based index 39
 separately for eligible permissions and those refused under both row-flag
 settings, and run both layouts in the same job. All

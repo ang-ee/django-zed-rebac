@@ -227,6 +227,8 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
     the same underlying object id.
     """
     refs_by_type: dict[str, list[SubjectRef]] = {}
+    if isinstance(refs, (set, frozenset)):
+        refs = sorted(refs, key=str)
     for ref in refs:
         if not isinstance(ref, SubjectRef):
             ref = SubjectRef.parse(str(ref))
@@ -241,7 +243,7 @@ def resolve_subjects(refs: Iterable[SubjectRef | str]) -> dict[SubjectRef, model
         if not stores_rows(model):
             continue
         ids = {ref.subject_id for ref in refs_for_type}
-        rows = model._base_manager.filter(**{f"{id_attr}__in": list(ids)})
+        rows = model._base_manager.filter(**{f"{id_attr}__in": sorted(ids)})
         by_id = {str(getattr(row, id_attr)): row for row in rows}
         for ref in refs_for_type:
             row = by_id.get(ref.subject_id)

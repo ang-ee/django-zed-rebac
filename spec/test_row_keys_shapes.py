@@ -40,7 +40,7 @@ def _capture(project, layout, *partition):
     django.setup()
     from django.core.management import call_command
 
-    from rebac.compile import read
+    from rebac.compile import ctes, read
     from tests.scope_scale_limits import query_fingerprints
 
     assert connection.vendor == "sqlite" and connection.settings_dict["NAME"] == ":memory:"
@@ -54,7 +54,7 @@ def _capture(project, layout, *partition):
     def lookup(operation, full, limits=None):
         # Observe the actual compiled lookup, including the full profile.
         # Lowered lookups and remembered size decisions have a different prefix.
-        if full[len(operation.shape)] == "scope":
+        if project == "columns" or full[len(operation.shape)] == "scope":
             templates.append((full, operation.actor))
         return kept(operation, full, limits)
 
@@ -71,6 +71,8 @@ def _capture(project, layout, *partition):
             nonlocal count
             if sql.lstrip("(").startswith(("SELECT", "WITH")):
                 pair = query_fingerprints(sql, params or ())
+                if project == "columns":
+                    dispatched.append(pair)
                 if group in ("False", "keys"):
                     dispatched.append((pair["sql_sha256"], pair["params_sha256"], tuple(templates)))
                     templates.clear()
@@ -82,14 +84,21 @@ def _capture(project, layout, *partition):
         with connection.execute_wrapper(capture):
             yield dispatched
         assert count and group not in results
-        results[group] = [count, digest.hexdigest()]
+        if project == "columns":
+            results[group] = {
+                "sql": [pair["sql_sha256"] for pair in dispatched],
+                "params": [pair["params_sha256"] for pair in dispatched],
+                "keys": ctes.signature("", tuple(templates)).hex(),
+            }
+        else:
+            results[group] = [count, digest.hexdigest()]
 
     # Fix inputs, never rewrite the SQL or strip a bind from the result.
     with (
         override_settings(DEBUG=False, REBAC_LOCAL_BACKEND_STORAGE=layout),
         patch("django.utils.timezone.now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
         patch.object(read._Operation, "_kept", lookup)
-        if project in ("bench", "census", "every_link")
+        if project in ("bench", "census", "every_link", "columns")
         else nullcontext(),
     ):
         if project == "bench":
@@ -98,6 +107,88 @@ def _capture(project, layout, *partition):
             return _profiles()
         elif project in ("census", "every_link"):
             return _paired_census(templates, *map(int, partition))
+        elif project == "columns":
+            from rebac import (
+                CheckItem,
+                ObjectRef,
+                RelationshipTuple,
+                SubjectRef,
+                permission_expression,
+                resolve_subjects,
+                system_context,
+            )
+            from rebac.testing import install_schema
+            from tests.testapp.models import Attachment, Shelf, TreeNode
+
+            local = install_schema("""
+                definition auth/user {}
+                definition tree/node {
+                    relation viewer: auth/user
+                    relation lineage: tree/node // rebac:lineage={"path":"path","parent":"parent","scope":["space","zone"],"width":6}
+                    permission read = lineage->viewer
+                }
+                definition test/shelf {
+                    relation viewer: auth/user
+                    permission read = viewer
+                }
+                definition test/attachment {
+                    relation target: tree/node | test/shelf // rebac:field={"path":"target","generic":true}
+                    relation viewer: auth/user
+                    permission read = (target->read + viewer)
+                    permission inspect = target->read
+                }
+            """)
+            actor = SubjectRef.of("auth/user", "1")
+            with system_context(reason="one inherited, one direct and one denied attachment"):
+                root = TreeNode.objects.create(pk=1, path="/000001/")
+                child = TreeNode.objects.create(pk=2, parent=root, path="/000001/000002/")
+                shelf = Shelf.objects.create(pk=1)
+                for pk, target in enumerate((child, shelf, shelf), 1):
+                    Attachment.objects.create(pk=pk, target=target)
+            kind = "test/attachment"
+            local.write_relationships(
+                [
+                    RelationshipTuple(ObjectRef("tree/node", "1"), "viewer", actor),
+                    RelationshipTuple(ObjectRef(kind, "2"), "viewer", actor),
+                ]
+            )
+            ids = ("3", "1", "2")
+            candidates = dict(subject=actor, resource_type=kind, ids=ids)
+            for mode in (False, "keys"):
+                with override_settings(REBAC_ROW_SCOPE=mode, REBAC_BOUNDED_WALK=False):
+                    rows = Attachment._base_manager.filter(pk__in=[3, 1, 2]).order_by("pk")
+                    column = permission_expression(Attachment, "read", actor=actor)
+                    query = rows.values_list("pk", column)
+                    with record(f"{mode}-column"):
+                        assert list(query) == [(1, True), (2, True), (3, False)]
+                        assert templates
+                    # The restricted EXISTS shape is PostgreSQL's. Render only,
+                    # on the same in-memory SQLite fixture as the census.
+                    with compiler_for("postgresql"):
+                        templates.clear()
+                        sql, params = query.query.clone().get_compiler(using="default").as_sql()
+                        assert "CASE WHEN EXISTS (WITH RECURSIVE" in sql and templates
+                        results[f"{mode}-exists"] = {
+                            **query_fingerprints(sql, params),
+                            "keys": ctes.signature("", tuple(templates)).hex(),
+                        }
+                    with record(f"{mode}-held"):
+                        assert local.held(action="read", **candidates) == {"1", "2"}
+                    with record(f"{mode}-actions"):
+                        assert local.held_many(
+                            actions=frozenset({"read", "viewer", "inspect"}), **candidates
+                        ) == {"read": {"1", "2"}, "viewer": {"2"}, "inspect": {"1"}}
+                    with record(f"{mode}-bulk"):
+                        checks = [CheckItem(actor, "read", ObjectRef(kind, pk)) for pk in ids]
+                        assert [r.allowed for r in local.check_bulk_permissions(checks)] == [
+                            False,
+                            True,
+                            True,
+                        ]
+            with override_settings(REBAC_BOUNDED_WALK="decide"), record("walk"):
+                assert local.held(action="viewer", **candidates) == {"2"}
+            with record("subjects"):
+                assert len(resolve_subjects(SubjectRef.of(kind, pk) for pk in ids)) == 3
         elif project == "parent-links":
             _parent_links()
         elif project == "choices":
@@ -337,7 +428,7 @@ definition projects/project_binding {
 """
 
 
-def _paired_census(templates, shard, total):
+def _paired_census(templates, shard, total, replay=None):
     """Same policy objects and clock, fresh stores and evaluator scopes on each side."""
     from django.conf import settings
     from django.core.exceptions import EmptyResultSet
@@ -356,6 +447,7 @@ def _paired_census(templates, shard, total):
     baseline = deque()
     paired = Counter()
     keys = []
+    fingerprints = {name: sha256() for name in ("sql", "params", "keys")}
     lookup, remember = read._Operation._kept, read._Operation._remember
 
     def observe(full, value):
@@ -382,7 +474,15 @@ def _paired_census(templates, shard, total):
             sql, params = None, ()
         mode = "keys" if settings.REBAC_ROW_SCOPE == "keys" else "compiled"
         cell = mode, connections[alias].vendor
-        if sharing:
+        if replay is not None or not sharing:
+            # Preserve order, types, empty renders, repeated lookups and the
+            # ordered definition templates. Only fingerprints leave the child.
+            fingerprints["sql"].update(ctes.signature(sql or "", (*cell, sql is None)))
+            fingerprints["params"].update(ctes.signature("", tuple(params)))
+            fingerprints["keys"].update(ctes.signature("", tuple(keys)))
+        if replay is not None:
+            paired[mode] += 1
+        elif sharing:
             original, text, values, expected = baseline.popleft()
             assert cell == original and keys == expected, cell
             assert sql == text and ctes._same_params(params, values), cell
@@ -395,7 +495,7 @@ def _paired_census(templates, shard, total):
             raise EmptyResultSet
         return sql, params
 
-    for sharing in (False, True):
+    for sharing in (False, True) if replay is None else (bool(replay),):
         testing.install_schema(schema)
         with (
             patch.object(read._Operation, "_kept", hit),
@@ -408,7 +508,8 @@ def _paired_census(templates, shard, total):
     assert not baseline
     assert paired["compiled"] + paired["compiled-empty"] == 2 * (len(single) + len(multiple))
     assert paired["keys"] + paired["keys-empty"] == 2 * (len(single) + len(multiple))
-    return single, multiple, paired
+    digests = {name: digest.hexdigest() for name, digest in fingerprints.items()}
+    return (single, multiple, paired, digests) if replay is None else digests
 
 
 def _census(templates, shard, total, bench, shared_drive, render):
@@ -1322,7 +1423,8 @@ if __name__ == "__main__":
 # L10 lowers the three keys project selections in tasks (heavy, light,
 # outsider), delegating source_proposal->read_track. The task reads still compile.
 # W1 shares the live fixed checks and shortens positive key references.
-# Only the two bench keys digests change.
+# W1 changed only the two bench keys digests. D1 orders held candidates
+# by wire ID, changing the binds in all bench modes at the same counts.
 _PARENT = {
     "plans": {
         "denormalized": {
@@ -1364,18 +1466,18 @@ _PARENT = {
     },
     "bench": {
         "denormalized": {
-            "False": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
-            "True": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
-            "always": [225, "399950ebe42cead3d285edf0d4dfa3e969012b8e69b3a1d06c899062c61902c6"],
-            "keys": [227, "6a36365120d7ee9e26be581fd604b1abd1e7b69d87b8bff52274f1aebadc46d7"],
-            "named": [230, "0091147428dcea39b7cf5203c21b54713d6dc97fd06f122cd9c7b8fb70d38147"],
+            "False": [230, "2ab18896e59bfc76700426ac860ad5ec93090fb1781713b536750c900dc3359d"],
+            "True": [225, "a88451ffd6b8e2b8f937c6ee86484be60484b177bf0e7fc62f455d876b0ccd66"],
+            "always": [225, "a88451ffd6b8e2b8f937c6ee86484be60484b177bf0e7fc62f455d876b0ccd66"],
+            "keys": [227, "71fb2af445e9c99281127aaf7a0857a929806b47d6010b7433fb10638231ab04"],
+            "named": [230, "2ab18896e59bfc76700426ac860ad5ec93090fb1781713b536750c900dc3359d"],
         },
         "registry": {
-            "False": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
-            "True": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
-            "always": [225, "e7d7091826e4fe04e2554d30d381c17dd1b5e092ea79c692f7968d28aa6437f4"],
-            "keys": [227, "f5767b85da2e7d026887aa794959b323908702fffccec81fac80092c45d4e63b"],
-            "named": [230, "679e7dc2541db036b403690a864a35e822211f9feca585c6874b78e356d3da46"],
+            "False": [230, "73f8fd03ed9e960edc5ddc77c36198bafcf2edb0f9358b606dbafba81501d387"],
+            "True": [225, "7a34915ee2713022273a093ebf610b28e195a33dd75d2cf4746ce35defc51f60"],
+            "always": [225, "7a34915ee2713022273a093ebf610b28e195a33dd75d2cf4746ce35defc51f60"],
+            "keys": [227, "4b2d22f8d8cd7f4bcd0f3a1182b3cc81b42b42eb138064365f2fecf3cbfea719"],
+            "named": [230, "73f8fd03ed9e960edc5ddc77c36198bafcf2edb0f9358b606dbafba81501d387"],
         },
     },
 }
@@ -1411,12 +1513,13 @@ _PARENT = {
     ],
 )
 def test_parent_statements(settings, project, tmp_path):
-    # Each project has its own installed models. Run the same module as the
-    # parent capture with a fresh process (also fixes hash order and sequences).
+    # PR runs default and keys for each layout. Check the same frozen values
+    # under both seeds without another build of either project's fixtures.
     layout = settings.SPEC_LAYOUT
+    seed = "1" if settings.SPEC_MECHANISMS == "keys" else "0"
     output = subprocess.check_output(
         [sys.executable, "-m", "spec.test_row_keys_shapes", project, layout],
-        env={**os.environ, "PYTHONHASHSEED": "0"},
+        env={**os.environ, "PYTHONHASHSEED": seed},
         cwd=Path(__file__).resolve().parents[1],
         text=True,
     )
@@ -1427,7 +1530,44 @@ def test_parent_statements(settings, project, tmp_path):
             json.dumps(fallbacks, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
         )
     expected = _PARENT[project][layout]
-    assert groups == expected, {k: v for k, v in groups.items() if v != expected.get(k)}
+    changed = {k: v for k, v in groups.items() if v != expected.get(k)}
+    assert groups == expected, f"seed {seed}\n{json.dumps(changed, sort_keys=True, indent=2)}"
+
+
+@pytest.mark.contract(
+    "SURF.permission-expression-equals-scope",
+    "SEM.lineage-chain",
+    "SURF.held-many",
+    "COST.exact-generic-pruning",
+    "KEYS.structure",
+)
+def test_statement_hash_seeds(settings):
+    if connection.vendor != "sqlite":
+        pytest.skip("the SQLite cells run both renderers")
+    runs = [
+        json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-m",
+                    "spec.test_row_keys_shapes",
+                    "columns",
+                    settings.SPEC_LAYOUT,
+                ],
+                env={**os.environ, "PYTHONHASHSEED": str(seed)},
+                cwd=Path(__file__).resolve().parents[1],
+            )
+        )
+        for seed in (0, 1, 2)
+    ]
+    differences = [
+        (seed, group, field)
+        for seed, run in enumerate(runs[1:], 1)
+        for group, fields in runs[0].items()
+        for field, value in fields.items()
+        if run[group][field] != value
+    ]
+    assert not differences, differences
 
 
 @pytest.mark.contract("COST.caches-bounded", "COST.distinct-id-sets")
@@ -1460,20 +1600,31 @@ def test_lowered_benchmark_sizes(settings, layout, shard, stride, tmp_path, reco
     projects = ("census", "every_link") if shard == 39 % stride else ("census",)
     records = []
     for project in projects:
+        command = [
+            sys.executable,
+            "-m",
+            "spec.test_row_keys_shapes",
+            project,
+            layout,
+            str(shard),
+            str(stride),
+        ]
         output = subprocess.check_output(
-            [
-                sys.executable,
-                "-m",
-                "spec.test_row_keys_shapes",
-                project,
-                layout,
-                str(shard),
-                str(stride),
-            ],
+            command,
             env={**os.environ, "PYTHONHASHSEED": "0"},
             cwd=Path(__file__).resolve().parents[1],
         )
-        single, multiple, paired = json.loads(output)
+        single, multiple, paired, expected = json.loads(output)
+        if project == "census" and shard == 39 % stride:
+            # One additional paired sample in total. The original pair still
+            # compares every operand directly in the same process.
+            for seed, sharing in (("1", "0"), ("2", "1")):
+                replay = subprocess.check_output(
+                    [*command, sharing],
+                    env={**os.environ, "PYTHONHASHSEED": seed},
+                    cwd=Path(__file__).resolve().parents[1],
+                )
+                assert json.loads(replay) == expected, (layout, seed)
         record_property(f"spec.paired_{project}", json.dumps(paired, sort_keys=True))
         records.extend(single)
         if shard == 39 % stride:

@@ -977,6 +977,10 @@ class LocalBackend:
         from ..compile.read import held_many
         from ..models import active_relationship_model
 
+        # An unordered request must choose the same first representative of
+        # equal permissions, before either the evaluator or the walk sees it.
+        if isinstance(actions, (set, frozenset)):
+            actions = sorted(actions)
         ids = _candidates(ids)
         if not _enforcing():
             if isinstance(actions, str):

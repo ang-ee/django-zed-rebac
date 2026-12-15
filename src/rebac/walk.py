@@ -919,7 +919,9 @@ def _keys(
 ) -> list[Any]:
     """The candidates that are canonical identities of ``model``, as column values."""
     codec = identity_codec(model, resource_id_attr(model))
-    return [identity.to_python(value) for value in ids if codec.is_canonical(value, using=using)]
+    return [
+        identity.to_python(value) for value in sorted(ids) if codec.is_canonical(value, using=using)
+    ]
 
 
 def _flat_union(expr: PermExpr) -> Iterator[PermExpr]:
