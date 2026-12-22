@@ -5723,11 +5723,11 @@ dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P3"
 
 [COST.gfk-type-scalar]
-statement = "A generic backing compares its content-type column with the one id its natural key selects, a scalar subquery the database evaluates once, never an IN semi-join over content types: PostgreSQL then probes the type column's index with the value instead of reading every edge row. Answers equal the oracle's for every grant shape on the target, inside and outside an evaluator scope, through union, intersection and exclusion arms."
+statement = "A generic backing compares its content-type column with the one id its natural key selects, as a scalar subquery, never an IN over content types, inside and outside an evaluator scope. A missing content type grants nothing through that arm, also beside an intersection or under an exclusion."
 source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
 surfaces = ["queryset"]
-oracle = "spicedb"
-dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms"]
 priority = "P3"
 
 [COST.recursive-size-data-independent]

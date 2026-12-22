@@ -1682,15 +1682,16 @@ class _Keys:
                     child = condition(part, source)
                 elif isinstance(part, tuple):
                     name, value = part
-                    if isinstance(value, models.QuerySet):
-                        h, peak, terms = height(value.query)
-                        # IN adds its operator. A scalar subquery in a
-                        # comparison adds one more, as in expression_height.
-                        child = (h + 1 + (not name.endswith("__in")), peak, terms)
-                    elif source is not None and "__" in name:
-                        # Resolve transforms (notably JSON paths) on the
-                        # declaring model. Stored tuple fields are scalar.
+                    if source is not None and (isinstance(value, models.QuerySet) or "__" in name):
+                        # Resolve the lookup on the declaring model, so
+                        # expression_height measures a subquery operand and
+                        # transforms (notably JSON paths) by their types.
                         child = Query(source).build_filter(part)[0]
+                    elif isinstance(value, models.QuerySet):
+                        # Stored tuple fields compare subqueries only by IN.
+                        assert name.endswith("__in"), name
+                        h, peak, terms = height(value.query)
+                        child = (h + 1, peak, terms)
                     else:
                         child = (3, 0, 0)  # qualified column and comparison
                 else:

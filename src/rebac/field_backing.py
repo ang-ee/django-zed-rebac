@@ -138,14 +138,11 @@ class ResolvedFieldBacking(_SourceFilters):
         constrains the object id, so an edge can name a row that is gone.
         Empty for any other backing.
 
-        The content type is compared as a scalar subquery: its natural key is
-        unique, so the subquery yields at most one id and its ``LIMIT 1`` drops
-        nothing. PostgreSQL evaluates it
-        once and probes the type column's index with the value, where an
-        ``IN`` semi-join reads every row of the source model before matching
-        the type. The predicate only appears in positive filters (exclusions
-        wrap it in ``NOT EXISTS``), where the NULL of a missing content type
-        rejects a row as the empty ``IN`` did.
+        The content type is compared with the one id its unique natural key
+        selects (``LIMIT 1`` drops nothing). A missing content type makes the
+        comparison NULL, so use the predicate only positively: a negation
+        belongs around a ``NOT EXISTS``. See docs/ARCHITECTURE.md § Relations
+        backed by a GenericForeignKey.
         """
         if self.generic is None:
             return Q()

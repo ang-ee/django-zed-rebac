@@ -1425,7 +1425,7 @@ if __name__ == "__main__":
 # W1 shares the live fixed checks and shortens positive key references.
 # W1 changed only the two bench keys digests. D1 orders held candidates
 # by wire ID, changing the binds in all bench modes at the same counts.
-# G1 compares generic content types as scalar subqueries, changing the
+# #149 compares generic content types as scalar subqueries, changing the
 # targets and bench digests at the same counts.
 _PARENT = {
     "plans": {

@@ -460,7 +460,7 @@ GRANTS = {
 
 
 @pytest.mark.spicedb
-@pytest.mark.contract("COST.gfk-type-scalar", "SEM.caveat-missing-conditional")
+@pytest.mark.contract("COST.gfk-type-scalar", "DIV.enumeration-definite", "SEM.gfk-relation")
 @pytest.mark.parametrize("grant", sorted(GRANTS))
 def test_generic_scope_matches_oracle_across_grant_shapes(oracle_channel, grant):
     expression, facts = GRANTS[grant]
@@ -513,20 +513,44 @@ def test_generic_scope_matches_oracle_across_grant_shapes(oracle_channel, grant)
     case = world(text, (*facts, *direct), rows, projected=projected)
     oracle = SpiceDB(oracle_channel)
     oracle.materialize(case)
+    column = re.escape(Doc._meta.get_field("content_type").column)
+    scalar = re.compile(rf"{column}[`\"]? = \(SELECT")
+    member = re.compile(rf"{column}[`\"]? IN \(SELECT")
+
+    def read(name):
+        answers = {}
+        for scope in (nullcontext, evaluator_scope):
+            with scope():
+                found, statements = capture_sql(
+                    lambda: set(
+                        Doc.objects.with_actor(A).with_action(name).values_list("pk", flat=True)
+                    )
+                )
+            rendered = " ".join(sql for sql, _params in statements)
+            # A generic arm compares its content type with one natural-key id.
+            assert scalar.search(rendered) and not member.search(rendered), (name, scope)
+            answers[scope] = {str(pk) for pk in found}
+        return answers
+
     with materialize(case):
         for name in ("multi", "either", "both", "unless"):
             expected = oracle.resources(ACTOR, name, "spec/doc")
-            for scope in (nullcontext, evaluator_scope):
-                with scope():
-                    rows_read, statements = capture_sql(
-                        lambda name=name: set(
-                            Doc.objects.with_actor(A).with_action(name).values_list("pk", flat=True)
-                        )
-                    )
-                assert {str(pk) for pk in rows_read} == expected, (grant, name, scope)
-                # A generic arm compares its content type with one natural-key id.
-                rendered = " ".join(sql for sql, _params in statements)
-                assert not re.search(r"content_type_id[`\"]? IN \(SELECT", rendered), name
+            for scope, found in read(name).items():
+                assert found == expected, (grant, name, scope)
+        # Without the folder's content type its natural key selects no id, so
+        # the folder arm grants nothing: as a union arm, beside an
+        # intersection or as an exclusion.
+        folder = ContentType.objects.get_for_model(Folder)
+        ContentType.objects.filter(pk=folder.pk).update(model="gone")
+        try:
+            missing = {"multi": set(), "either": {"2", "3", "4", "8"}, "both": set()}
+            missing["unless"] = missing["either"]
+            for name, expected in missing.items():
+                for scope, found in read(name).items():
+                    assert found == expected, (grant, name, scope, "missing")
+        finally:
+            ContentType.objects.filter(pk=folder.pk).update(model=folder.model)
+            ContentType.objects.clear_cache()
 
 
 @pytest.mark.contract("SCHEMA.arrow-target-warning")
