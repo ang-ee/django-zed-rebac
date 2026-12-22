@@ -137,6 +137,12 @@ class ResolvedFieldBacking(_SourceFilters):
         ``exists`` also requires the named row to be there: nothing
         constrains the object id, so an edge can name a row that is gone.
         Empty for any other backing.
+
+        The content type is compared with the one id its unique natural key
+        selects (``LIMIT 1`` drops nothing). A missing content type makes the
+        comparison NULL, so use the predicate only positively: a negation
+        belongs around a ``NOT EXISTS``. See docs/ARCHITECTURE.md § Relations
+        backed by a GenericForeignKey.
         """
         if self.generic is None:
             return Q()
@@ -146,7 +152,7 @@ class ResolvedFieldBacking(_SourceFilters):
             app_label=self.target_model._meta.app_label,
             model=self.target_model._meta.model_name,
         )
-        predicate = Q(**{f"{self.generic.ct_field}__in": content_types.values("pk")})
+        predicate = Q(**{self.generic.ct_field: content_types.values("pk")[:1]})
         if exists:
             rows = self.target_model._base_manager.using(using).order_by().values("pk")
             predicate &= Q(**{f"{self.path}__in": rows})

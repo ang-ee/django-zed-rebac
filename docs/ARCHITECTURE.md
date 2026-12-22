@@ -339,7 +339,13 @@ definition tags/tag_assignment {
   model and an object id among the primary keys of `T`'s rows that hold the
   target permission. Nothing constrains the object id, so the predicate reads
   the target's rows, and an edge whose target row is gone names
-  nothing and grants nothing. A scope over the edge model is the compiled
+  nothing and grants nothing. The content type is compared with the one id
+  its natural key selects, a scalar subquery evaluated once, which lets
+  PostgreSQL probe the type column's index with that value; an `IN`
+  semi-join can instead be planned to read every edge row before matching
+  the type. The comparison sits only in positive filters (an exclusion wraps
+  it in `NOT EXISTS`), where a missing content type grants nothing, as an
+  empty set would. A scope over the edge model is the compiled
   predicate as for any resource, so the edges of one record are
   `Edge.objects.with_actor(actor).filter(**rebac.generic_target(record).lookups(Edge, "target"))`.
 - **Writes.** Creating an edge needs `create` on the edge as proposed: the

@@ -174,7 +174,9 @@ def test_sqlite_preparation_boundary(family, monkeypatch, tmp_path):
         ("chain", "direct", 19, False, "depth"),
         ("chain", "delegated", 80, False, "height"),
         ("json", "direct", 484, False, "height"),
-        ("json", "delegated", 484, False, "height"),
+        # One lower than direct: the generic pointer compares its content type
+        # as a scalar subquery, one level deeper in SQLite than IN.
+        ("json", "delegated", 483, False, "height"),
         ("width16", "direct", 85, False, "selects"),
         ("width16", "delegated", 31, False, "compound_terms"),
         ("diamond", "direct", 16, False, "selects"),

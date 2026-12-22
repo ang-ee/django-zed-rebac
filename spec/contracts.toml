@@ -5722,6 +5722,14 @@ oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P3"
 
+[COST.gfk-type-scalar]
+statement = "A generic backing compares its content-type column with the one id its natural key selects, as a scalar subquery, never an IN over content types, inside and outside an evaluator scope. A missing content type grants nothing through that arm, also beside an intersection or under an exclusion."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "mechanisms"]
+priority = "P3"
+
 [COST.recursive-size-data-independent]
 statement = "The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data, and does not depend on the number of users or rows."
 source = "docs/ARCHITECTURE.md § Reference and semantics suites (Structural); docs/ZED.md § Set operations in recursion"
