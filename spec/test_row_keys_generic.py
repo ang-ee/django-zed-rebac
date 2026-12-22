@@ -1,6 +1,7 @@
 """Proposal 0030. A generic type selects existing target rows at every hop."""
 
 import json
+import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -446,7 +447,7 @@ def test_generic_routing_and_exclusion(pointers):
     compare("exclusion", lambda: list(rows(action="subtract")), key=(DOC, "subtract"))
 
 
-@pytest.mark.contract("KEYS.fallback")
+@pytest.mark.contract("KEYS.fallback", "COST.scope-set-once")
 def test_generic_unused_lineage(settings):
     # Keep the empty reader's profile from proving the compiled root false.
     settings.REBAC_ACTOR_PROFILES = False
@@ -468,7 +469,17 @@ def test_generic_unused_lineage(settings):
             assert list(rows().scoped()) == []
         with capture() as (counts, sent):
             assert list(rows().scoped()) == []
-        assert not counts.facts and sent == control
+        assert not counts.facts
+        if connection.vendor == "postgresql":
+            # A compiled read materializes its scope set (COST.scope-set-once);
+            # the lowering keeps its inline structure. Both share one fence.
+            [(sql, _)], [(compiled, _)] = sent, control
+            assert compiled.count(" AS MATERIALIZED (") == 1
+            assert " AS MATERIALIZED (" not in sql
+            fence = re.compile(r'"rebac_fence_\w+" AS \(')
+            assert len(fence.findall(sql)) == len(fence.findall(compiled)) == 1
+        else:
+            assert sent == control
         assert counts.dispatched == {(DOC, "read", "embedded", OUTCOME): 1}
         assert json.loads(counts.json_lines())["arms"][0]["label"] == "kept:delegated"
 

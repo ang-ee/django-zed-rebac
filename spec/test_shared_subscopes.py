@@ -276,7 +276,9 @@ def test_permission_target_is_defined_once(oracle_channel, uses, mixed_sides):
             assert sql.count('FROM "spec_app_folder"') == 1
             sets = re.findall(
                 r'"(_*rebac_ids_[0-9a-f]+)" AS (?:MATERIALIZED )?'
-                r'\(SELECT [^)]*FROM "spec_app_folder"',
+                # The set's own FROM, not a folder body nested inside a
+                # read's materialized scope set (COST.scope-set-once).
+                r'\(SELECT [^()]*FROM "spec_app_folder"',
                 sql,
             )
             assert len(sets) == (1 if uses > 1 else 0)
@@ -553,7 +555,9 @@ def test_target_at_both_polarities_is_one_definition(oracle_channel):
             assert sql.count('FROM "spec_app_folder"') == 1
             sets = re.findall(
                 r'"(_*rebac_ids_[0-9a-f]+)" AS (?:MATERIALIZED )?'
-                r'\(SELECT [^)]*FROM "spec_app_folder"',
+                # The set's own FROM, not a folder body nested inside a
+                # read's materialized scope set (COST.scope-set-once).
+                r'\(SELECT [^()]*FROM "spec_app_folder"',
                 sql,
             )
             assert len(sets) == 1

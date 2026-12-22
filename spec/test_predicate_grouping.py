@@ -2,6 +2,7 @@
 
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import replace
 from io import StringIO
 
@@ -24,7 +25,7 @@ from rebac import (
 )
 from rebac.backends import reset_backend
 from rebac.models import SchemaDefinition, SchemaOverride, SchemaPermission
-from spec.app.models import Doc
+from spec.app.models import Doc, Folder
 from spec.scenarios.builtins import ANONYMOUS
 from spec.scenarios.data import Definition, Relation, Row, Scenario
 from spec.scenarios.grammar import binary, ref
@@ -791,9 +792,9 @@ def test_partial_profile_pruning_under_even_exclusion(
                 assert " = 'alpha'" in sql
 
 
-@pytest.mark.contract("COST.converted-id-set", "SEM.direct-relation")
+@pytest.mark.contract("COST.converted-id-set", "COST.scope-set-once", "SEM.direct-relation")
 @pytest.mark.parametrize("nested", [False, True])
-def test_only_candidate_converted_id_set_is_materialized_on_postgres(oracle_channel, nested):
+def test_candidate_conversion_and_read_scope_are_materialized_on_postgres(oracle_channel, nested):
     scenario = Scenario(
         definitions=(
             Definition("auth/user"),
@@ -843,14 +844,119 @@ def test_only_candidate_converted_id_set_is_materialized_on_postgres(oracle_chan
             for statement in statements:
                 assert relation_groups(statement) == []
                 assert "NOT MATERIALIZED" not in statement
+                # The candidate conversion, and for the scope read also the
+                # readable set its membership selects from. held_many binds
+                # candidate slots and keeps its scope inline.
                 assert len(re.findall(r'"rebac_ids_[^"]+" AS MATERIALIZED \(', statement)) == (
-                    1 if connection.vendor == "postgresql" else 0
+                    (2 if statement is sql else 1) if connection.vendor == "postgresql" else 0
                 )
                 if connection.vendor == "postgresql" and not app_settings.REBAC_TRUSTED_IDS:
                     # The nested target is not fenced, but its guard must not
                     # also be copied into a projected-column NULL filter.
                     # held_many also has a Boolean CASE, whose ELSE is False.
                     assert statement.count("ELSE NULL END") == (2 if nested else 1)
+
+
+# Folder grant shapes a nested read must decide exactly as the oracle does.
+FOLDER_GRANTS = {
+    # The folder grant is held on every folder through a constant arm.
+    "type_wide": ("(viewer + admin->staff)", (edge("spec/doc:9#staff@auth/user:1"),)),
+    "type_wide_excluded": (
+        "((viewer + admin->staff) - banned)",
+        (edge("spec/doc:9#staff@auth/user:1"), edge("spec/folder:1#banned@auth/user:1")),
+    ),
+    "object": ("viewer", (edge("spec/folder:1#viewer@auth/user:1"),)),
+    "caveated": ("viewer", (edge("spec/folder:1#viewer@auth/user:1", caveat="flag"),)),
+    "expiring": (
+        "viewer",
+        (
+            edge("spec/folder:1#viewer@auth/user:1", expires_at=FUTURE),
+            edge("spec/folder:2#viewer@auth/user:1", expires_at=PAST),
+        ),
+    ),
+    "wildcard": ("viewer", (edge("spec/folder:2#viewer@auth/user:*"),)),
+    "negative": ("viewer", (edge("spec/folder:1#viewer@auth/user:2"),)),
+}
+
+
+@pytest.mark.contract("COST.scope-set-once", "SEM.arrow-to-relation", "DIV.enumeration-definite")
+@pytest.mark.parametrize("grant", sorted(FOLDER_GRANTS))
+def test_nested_read_scopes_match_oracle_as_materialized_sets(oracle_channel, grant):
+    expression, facts = FOLDER_GRANTS[grant]
+    folder_of = {pk: str(pk % 3 + 1) for pk in range(1, 10)}
+    scenario = world(
+        f"""
+        use expiration
+        caveat flag(on bool) {{ on }}
+        definition auth/user {{}}
+        definition spec/folder {{
+            relation viewer: auth/user | auth/user:* | auth/user with flag | auth/user with expiration
+            relation banned: auth/user
+            relation admin: spec/doc // rebac:const=9
+            permission read = {expression}
+        }}
+        definition spec/doc {{
+            relation viewer: auth/user
+            relation staff: auth/user
+            relation folder: spec/folder // rebac:field=folder
+            permission read = (viewer + folder->read)
+        }}
+        """,
+        [*facts, *(edge(f"spec/doc:{pk}#viewer@auth/user:1") for pk in (2, 5, 8))],
+        [
+            *(Row("spec/folder", value) for value in ("1", "2", "3")),
+            *(Row("spec/doc", str(pk), folder=folder) for pk, folder in folder_of.items()),
+        ],
+        projected=[
+            *(
+                edge(f"spec/doc:{pk}#folder@spec/folder:{folder}")
+                for pk, folder in folder_of.items()
+            ),
+            *(edge(f"spec/folder:{value}#admin@spec/doc:9") for value in ("1", "2", "3")),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    folders = oracle.resources(USER, "read", "spec/folder")
+    expected = {
+        pk for pk in oracle.resources(USER, "read", "spec/doc") if folder_of[int(pk)] in folders
+    }
+    with materialize(scenario):
+        for scope in (nullcontext, evaluator_scope):
+            with scope(), CaptureQueriesContext(connection) as captured:
+                found = set(
+                    Doc.objects.with_actor(ACTOR)
+                    .with_action("read")
+                    .filter(folder__in=Folder.objects.with_actor(ACTOR).with_action("read"))
+                    .values_list("pk", flat=True)
+                )
+            assert set(map(str, found)) == expected, (grant, scope)
+            sql = captured[-1]["sql"]
+            if connection.vendor != "postgresql":
+                assert "MATERIALIZED" not in sql
+                continue
+            if app_settings.REBAC_ROW_SCOPE:
+                # Lowered scopes keep their own inline structure.
+                continue
+            # Each scope membership selects from one materialized readable set,
+            # built once per statement rather than once per outer row.
+            fenced = set(re.findall(r'"(rebac_ids_[^"]+)" AS MATERIALIZED \(', sql))
+            members = re.findall(
+                r'"(spec_app_doc|U0)"\."id" IN \(SELECT "(rebac_ids_[^"]+)"\."pk" AS "pk" '
+                r'FROM "\2" WHERE EXISTS\(SELECT \S+ AS "a" FROM "(rebac_fence_[^"]+)"',
+                sql,
+            )
+            # A constant witness turns the folder scope into its fence alone.
+            witnessed = grant == "type_wide" and scope is evaluator_scope
+            assert sorted(alias for alias, _, _ in members) == (
+                ["spec_app_doc"] if witnessed else ["U0", "spec_app_doc"]
+            ), (grant, scope)
+            assert {name for _, name, _ in members} <= fenced, (grant, scope)
+            # The policy fence filters each selection and stays one shared
+            # definition of the statement, never a copy inside a scope set.
+            fences = {fence for _, _, fence in members}
+            assert len(fences) == 1, (grant, scope)
+            assert sql.count(f'"{fences.pop()}" AS (') == 1, (grant, scope)
 
 
 @pytest.mark.contract("SEM.gfk-multi-type", "SEM.union", "SEM.exclusion", "COST.same-shape-union")
@@ -931,8 +1037,9 @@ def test_polymorphic_arrow_beside_grouped_relations_and_under_exclusion(oracle_c
     "COST.same-shape-union",
     "COST.distinct-id-sets",
     "COST.converted-id-set",
+    "COST.scope-set-once",
 )
-def test_polymorphic_target_shares_id_set_and_keeps_only_candidate_fence(oracle_channel):
+def test_polymorphic_target_shares_id_set_and_fences_candidates_and_scope(oracle_channel):
     # Folder.editor is reached both through poly->editor and folder->read.
     # It must not disappear into the differently grouped (editor + reader).
     scenario = world(
@@ -1004,7 +1111,10 @@ def test_polymorphic_target_shares_id_set_and_keeps_only_candidate_fence(oracle_
                     definitions = re.findall(
                         r'("rebac_ids_[^"]+") AS (MATERIALIZED )?\(', statement
                     )
-                    assert sum(bool(fenced) for _, fenced in definitions) == 1
+                    # The candidate conversion, plus the scope read's own set.
+                    assert sum(bool(fenced) for _, fenced in definitions) == (
+                        2 if statement is sql else 1
+                    )
                     shared = []
                     for name, fenced in definitions:
                         references = re.findall(

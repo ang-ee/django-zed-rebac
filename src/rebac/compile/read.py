@@ -2216,15 +2216,21 @@ def _scope_statement(
     label = model._meta.label_lower
     fold = key if witness is False else None
     materialize = writing and not connections[operation.using].features.update_can_self_select
-    identity = resource_id_attr(model)
-    identity_field, _ = model_identity_fields(model, identity)
-    restricted = (
+    # PostgreSQL can plan an inline membership as the rescanned inner side of
+    # a nested loop, rebuilding the readable set for every outer row. A compiled
+    # read's uncorrelated membership is therefore one MATERIALIZED id set, built
+    # once per statement. Candidate probes, bounded slots and correlated subject
+    # operands are row-dependent or already small and stay inline. A keys
+    # lowering keeps its own inline structure and size contracts.
+    postgres_read = (
         connections[operation.using].vendor == "postgresql"
-        and identity_field.unique
         and not writing
         and not in_model_write(operation.using)
-        and candidate_ref is not None
     )
+    once = postgres_read and candidate_ref is None and slots is None and actor_identity is None
+    identity = resource_id_attr(model)
+    identity_field, _ = model_identity_fields(model, identity)
+    restricted = postgres_read and identity_field.unique and candidate_ref is not None
 
     at = _model_at(model)
     if restricted:
@@ -2249,6 +2255,7 @@ def _scope_statement(
         + ((answer_key,) if answer_key else ())
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
+        + (("once",) if once else ())
         + (("restricted",) if restricted else ())
         + ((generic_types,) if generic_types else ())
         + (
@@ -2337,7 +2344,15 @@ def _scope_statement(
             # Block semi-join pullup inside the indexed candidate probe. Target
             # memberships stay uncorrelated and may be hashed once per statement.
             predicate = Q(Coalesce(predicate, False, output_field=models.BooleanField()))
-        selected = rows.filter(Q(Exists(gate)) & predicate).order_by().values(identity)
+        # The policy fence belongs to the statement, not to a materialized
+        # set's body: it is applied to the selection from that set instead.
+        materialized_set = once and lowered is None
+        fenced = Q(Exists(gate))
+        selected = (
+            rows.filter(predicate if materialized_set else fenced & predicate)
+            .order_by()
+            .values(identity)
+        )
         # Key paths can refer to the same source many times. Give that
         # table one short local name, also inside the candidate probe.
         key_paths = lowered is not None and (
@@ -2377,6 +2392,8 @@ def _scope_statement(
             # DELETE target. DISTINCT keeps this id set materialized, including
             # when the assembler writes a wide CTE's body in place.
             selected = compiler._ids(selected.distinct())
+        elif materialized_set:
+            selected = compiler._ids(selected, materialized=True).filter(fenced)
         return compiler.statement(selected), "bound" if predicate is _BOUND else False
 
     # Only the lowering has its own mode. Every fallback uses the same

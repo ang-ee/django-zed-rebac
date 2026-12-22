@@ -96,6 +96,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ### Fixed
 
+- A compiled PostgreSQL read builds each uncorrelated readable set once per
+  statement as a `MATERIALIZED` id set. Inline, the planner could rescan the whole
+  readable union for every outer row, so a read filtered to readable related
+  rows (messages of readable threads) took minutes. Results are unchanged.
 - `by_key(rows, keys)` now reserves the parameters of the queryset, including
   its lazy permission scope, when sizing batches on the queryset's database.
   Updates also reserve their assignment parameters. Empty keys still yield

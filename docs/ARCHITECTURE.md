@@ -2847,10 +2847,11 @@ they choose batches, projections or the first use of a shared statement.
   the optional bounded walk keeps its own proof path. Correlated row conditions
   keep one `EXISTS` per relation instead of applying this grouping.
 - **One PostgreSQL assembly rule owns placement and materialization.** A tuple
-  identity conversion requests `MATERIALIZED` only for the statement's model
+  identity conversion requests `MATERIALIZED` for the statement's model
   candidates (`At.candidates`), in either layout and for ungrouped relations too.
   Its projected column avoids repeating the guard in the enclosing semi-join.
-  Only this model-candidate conversion requests `MATERIALIZED`. Shared targets
+  Besides this model-candidate conversion, only a compiled read's uncorrelated
+  scope membership requests `MATERIALIZED` (below). Shared targets
   retain the planner's default, which already materializes a multiply referenced
   CTE on PostgreSQL. Singly referenced ordinary id sets are written at their reference
   using their frozen Django SQL and parameter positions. Explicit materialization
@@ -2861,6 +2862,21 @@ they choose batches, projections or the first use of a shared statement.
   arrow depth. PostgreSQL placement does not multiply text and is not subject
   to SQLite's copy-size limits; ambiguous bindings or dependencies retain their
   named definitions. Other vendors keep their existing assembly rules.
+- **A compiled PostgreSQL read builds each uncorrelated readable set once.** A
+  compiled scope with no candidate probe, candidate slots or correlated subject
+  operand is one `MATERIALIZED` id set, and its membership selects from that set. Inline,
+  PostgreSQL may plan the membership as a semi-join's rescanned inner side and
+  rebuild the readable union for every outer row; a nested read of a related
+  model's scope (a message filtered to readable threads) took minutes instead of
+  milliseconds. The id set is the same rows: only its placement changes. The
+  policy fence filters the selection from the set and stays the statement's
+  one shared definition. A materialized set is not probed per outer row, so a
+  read with `LIMIT` or a selective non-identity filter builds the whole readable
+  set; measured paginated inbox lists stayed within noise, and small literal
+  identity filters keep the candidate probe. Writes, candidate probes, slots,
+  correlated operands and a keys lowering, with its own inline structure and
+  size contracts, keep their shapes; a keys fallback to the compiled template
+  is materialized. Other vendors keep their shapes.
 - **PostgreSQL reads each ordinary registry endpoint through one join.**
   The wire type and id share that endpoint's `RebacResource` row, so the
   canonical conversion guard reads a column rather than repeating scalar

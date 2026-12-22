@@ -357,8 +357,9 @@ def _single_use(
 ) -> frozenset[str] | None:
     """Identify which names survive placement of PostgreSQL's single-use id sets before planning expands their chains.
 
-    Only model-candidate conversions request MATERIALIZED during compilation;
-    multiply referenced sets retain the planner's default. Application CTEs,
+    Only model-candidate conversions and a compiled read's uncorrelated scope set
+    request MATERIALIZED during compilation; multiply referenced sets retain the
+    planner's default. Application CTEs,
     policy fences and explicit materialization choices keep their names.
     A nested binding that shadows a name keeps its existing placement.
     """
