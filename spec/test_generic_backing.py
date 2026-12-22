@@ -1,7 +1,9 @@
 """Generic arms have the same answers and SQL as the explicit per-type union."""
 
 import json
+import re
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import replace
 from io import StringIO
 
@@ -22,6 +24,7 @@ from rebac import (
     SubjectRef,
     actor_context,
     backend,
+    evaluator_scope,
     proposed_forward_relationships,
 )
 from rebac.backends import reset_backend
@@ -32,7 +35,7 @@ from rebac.testing import install_schema
 from spec.app.models import Doc, Folder
 from spec.scenarios.data import Row, Subject
 from spec.scenarios.library import materialize
-from spec.scenarios.review import edge, world
+from spec.scenarios.review import FUTURE, PAST, edge, world
 from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
 
@@ -433,6 +436,97 @@ def test_dangling_and_unknown_targets_never_form_edges(oracle_channel):
         assert not backend().check_access(
             subject=A, action="multi", resource=ObjectRef("spec/doc", "5")
         )
+
+
+GRANTS = {
+    # The folder grant is held on every folder through a constant arm.
+    "type_wide": ("(viewer + admin->staff)", (edge("spec/doc:9#staff@auth/user:1"),)),
+    "type_wide_excluded": (
+        "((viewer + admin->staff) - banned)",
+        (edge("spec/doc:9#staff@auth/user:1"), edge("spec/folder:1#banned@auth/user:1")),
+    ),
+    "object": ("viewer", (edge("spec/folder:1#viewer@auth/user:1"),)),
+    "caveated": ("viewer", (edge("spec/folder:1#viewer@auth/user:1", caveat="flag"),)),
+    "expiring": (
+        "viewer",
+        (
+            edge("spec/folder:1#viewer@auth/user:1", expires_at=FUTURE),
+            edge("spec/folder:2#viewer@auth/user:1", expires_at=PAST),
+        ),
+    ),
+    "wildcard": ("viewer", (edge("spec/folder:2#viewer@auth/user:*"),)),
+    "negative": ("viewer", (edge("spec/folder:1#viewer@auth/user:2"),)),
+}
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("COST.gfk-type-scalar", "SEM.caveat-missing-conditional")
+@pytest.mark.parametrize("grant", sorted(GRANTS))
+def test_generic_scope_matches_oracle_across_grant_shapes(oracle_channel, grant):
+    expression, facts = GRANTS[grant]
+    text = f"""
+    use expiration
+    caveat flag(on bool) {{ on }}
+    definition auth/user {{}}
+    definition spec/folder {{
+        relation viewer: auth/user | auth/user:* | auth/user with flag | auth/user with expiration
+        relation banned: auth/user
+        relation admin: spec/doc // rebac:const=9
+        permission base = {expression}
+    }}
+    definition spec/doc {{
+        relation viewer: auth/user
+        relation staff: auth/user
+        relation parent: spec/doc | spec/folder // rebac:field={MARKER}
+        permission base = viewer
+        permission multi = parent->base
+        permission either = (viewer + parent->base)
+        permission both = (viewer & parent->base)
+        permission unless = (viewer - parent->base)
+    }}
+    """
+    rows = (
+        Row("spec/folder", "1"),
+        Row("spec/folder", "2"),
+        Row("spec/folder", "3"),
+        Row("spec/doc", "1"),
+        Row("spec/doc", "2", generic_parent=Subject("spec/folder", "1")),
+        Row("spec/doc", "3", generic_parent=Subject("spec/folder", "2")),
+        Row("spec/doc", "4", generic_parent=Subject("spec/folder", "3")),
+        Row("spec/doc", "5", generic_parent=Subject("spec/folder", "99")),
+        Row("spec/doc", "6", generic_parent=Subject("auth/user", "1")),
+        Row("spec/doc", "7", generic_parent=Subject("spec/doc", "1")),
+        Row("spec/doc", "8"),
+        Row("spec/doc", "9"),
+    )
+    projected = [
+        edge(f"spec/doc:{doc}#parent@{target}")
+        for doc, target in (
+            (2, "spec/folder:1"),
+            (3, "spec/folder:2"),
+            (4, "spec/folder:3"),
+            (7, "spec/doc:1"),
+        )
+    ]
+    projected.extend(edge(f"spec/folder:{value}#admin@spec/doc:9") for value in (1, 2, 3))
+    direct = tuple(edge(f"spec/doc:{value}#viewer@auth/user:1") for value in (2, 3, 4, 8))
+    case = world(text, (*facts, *direct), rows, projected=projected)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        for name in ("multi", "either", "both", "unless"):
+            expected = oracle.resources(ACTOR, name, "spec/doc")
+            for scope in (nullcontext, evaluator_scope):
+                with scope():
+                    rows_read, statements = capture_sql(
+                        lambda name=name: set(
+                            Doc.objects.with_actor(A).with_action(name).values_list("pk", flat=True)
+                        )
+                    )
+                assert {str(pk) for pk in rows_read} == expected, (grant, name, scope)
+                # A generic arm compares its content type with one natural-key id.
+                rendered = " ".join(sql for sql, _params in statements)
+                assert not re.search(r"content_type_id[`\"]? IN \(SELECT", rendered), name
 
 
 @pytest.mark.contract("SCHEMA.arrow-target-warning")

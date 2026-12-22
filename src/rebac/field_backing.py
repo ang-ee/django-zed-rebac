@@ -137,6 +137,15 @@ class ResolvedFieldBacking(_SourceFilters):
         ``exists`` also requires the named row to be there: nothing
         constrains the object id, so an edge can name a row that is gone.
         Empty for any other backing.
+
+        The content type is compared as a scalar subquery: its natural key is
+        unique, so the subquery yields at most one id and its ``LIMIT 1`` drops
+        nothing. PostgreSQL evaluates it
+        once and probes the type column's index with the value, where an
+        ``IN`` semi-join reads every row of the source model before matching
+        the type. The predicate only appears in positive filters (exclusions
+        wrap it in ``NOT EXISTS``), where the NULL of a missing content type
+        rejects a row as the empty ``IN`` did.
         """
         if self.generic is None:
             return Q()
@@ -146,7 +155,7 @@ class ResolvedFieldBacking(_SourceFilters):
             app_label=self.target_model._meta.app_label,
             model=self.target_model._meta.model_name,
         )
-        predicate = Q(**{f"{self.generic.ct_field}__in": content_types.values("pk")})
+        predicate = Q(**{self.generic.ct_field: content_types.values("pk")[:1]})
         if exists:
             rows = self.target_model._base_manager.using(using).order_by().values("pk")
             predicate &= Q(**{f"{self.path}__in": rows})

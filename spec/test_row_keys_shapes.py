@@ -1425,6 +1425,8 @@ if __name__ == "__main__":
 # W1 shares the live fixed checks and shortens positive key references.
 # W1 changed only the two bench keys digests. D1 orders held candidates
 # by wire ID, changing the binds in all bench modes at the same counts.
+# G1 compares generic content types as scalar subqueries, changing the
+# targets and bench digests at the same counts.
 _PARENT = {
     "plans": {
         "denormalized": {
@@ -1442,7 +1444,7 @@ _PARENT = {
             "sets": [6, "8ef80f4a93cb25afdc0dd0010baa9635caa4aa2bb92650b14a29ea148e660da2"],
             "shared": [53, "d156149a9eac17ff8e6337fdc81eb4b4dd7b689c6f33615c8cbaec3cb05178f4"],
             "single": [53, "d55af44c20388b1c96d56019f12894977edc19efe7851fdf63011084ec900914"],
-            "targets": [26, "7bf6d4fd767723425a2cedf1c4ff025698077abcc25c1d3e973520f9dbf5a612"],
+            "targets": [26, "9cc39e5ba4b3bfd0a92c38544d979dd986f1aace2fbf5a1b3751f0e27a69ebda"],
             "wire": [12, "55e551edd952a4d46d2dc276891182ab3d806a67edb79b77182f1b843ea3c6fc"],
         },
         "registry": {
@@ -1460,24 +1462,24 @@ _PARENT = {
             "sets": [6, "7acc5ceaae4fc43214ff848a563df397e26dad787ecf1ffde6b1bbe17fed0e14"],
             "shared": [53, "cc07e9d7a0c2a51f4b02963066ff804ec1a741b8ceb059c7fb549381ffb68b97"],
             "single": [53, "0febbbca3020fe92596c9cb73c0f8abfd9fc342c3789454d1b38266ce13d52a9"],
-            "targets": [26, "9136c51153d27fcc835c930ef903d601a435f7cbb573ba1844a139d317b291e5"],
+            "targets": [26, "fe50381ee61a6ec6da40c479df3caa7bfe06e655b18dfb4f7f10c15582496bbb"],
             "wire": [12, "3071609ddfb9e11c6510ba767d8447dc19da3297daa2de8b67262c810de5d167"],
         },
     },
     "bench": {
         "denormalized": {
-            "False": [230, "2ab18896e59bfc76700426ac860ad5ec93090fb1781713b536750c900dc3359d"],
-            "True": [225, "a88451ffd6b8e2b8f937c6ee86484be60484b177bf0e7fc62f455d876b0ccd66"],
-            "always": [225, "a88451ffd6b8e2b8f937c6ee86484be60484b177bf0e7fc62f455d876b0ccd66"],
-            "keys": [227, "71fb2af445e9c99281127aaf7a0857a929806b47d6010b7433fb10638231ab04"],
-            "named": [230, "2ab18896e59bfc76700426ac860ad5ec93090fb1781713b536750c900dc3359d"],
+            "False": [230, "d19d4d5992d3fd875718334582fef226834b982041c048140dd3ec776d30a429"],
+            "True": [225, "6f2ad09f4091a2d4fec0bfbf8b0761d6f763210593307f58a4069a8dae49b75d"],
+            "always": [225, "6f2ad09f4091a2d4fec0bfbf8b0761d6f763210593307f58a4069a8dae49b75d"],
+            "keys": [227, "9c5f613da739df01876ec2c9e9d4ce87973da9bc98107fd5f7f885a99c7dd3c9"],
+            "named": [230, "d19d4d5992d3fd875718334582fef226834b982041c048140dd3ec776d30a429"],
         },
         "registry": {
-            "False": [230, "73f8fd03ed9e960edc5ddc77c36198bafcf2edb0f9358b606dbafba81501d387"],
-            "True": [225, "7a34915ee2713022273a093ebf610b28e195a33dd75d2cf4746ce35defc51f60"],
-            "always": [225, "7a34915ee2713022273a093ebf610b28e195a33dd75d2cf4746ce35defc51f60"],
-            "keys": [227, "4b2d22f8d8cd7f4bcd0f3a1182b3cc81b42b42eb138064365f2fecf3cbfea719"],
-            "named": [230, "73f8fd03ed9e960edc5ddc77c36198bafcf2edb0f9358b606dbafba81501d387"],
+            "False": [230, "c167fddffb341a84c5f93a8cc33098f118099683187720807c059ef9528afb2d"],
+            "True": [225, "a1abf01329740e880d0808709eead6fb152ad5fe489b953b816035b203e365e5"],
+            "always": [225, "a1abf01329740e880d0808709eead6fb152ad5fe489b953b816035b203e365e5"],
+            "keys": [227, "8b779977de2b8cc867fbfbfdd29f2af0bae32403d3832109f6940ad2007296f5"],
+            "named": [230, "c167fddffb341a84c5f93a8cc33098f118099683187720807c059ef9528afb2d"],
         },
     },
 }

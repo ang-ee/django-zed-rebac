@@ -5722,6 +5722,14 @@ oracle = "documented"
 dimensions = ["vendor", "binding", "layout", "mechanisms", "scope", "database"]
 priority = "P3"
 
+[COST.gfk-type-scalar]
+statement = "A generic backing compares its content-type column with the one id its natural key selects, a scalar subquery the database evaluates once, never an IN semi-join over content types: PostgreSQL then probes the type column's index with the value instead of reading every edge row. Answers equal the oracle's for every grant shape on the target, inside and outside an evaluator scope, through union, intersection and exclusion arms."
+source = "docs/ARCHITECTURE.md § Relations backed by a GenericForeignKey"
+surfaces = ["queryset"]
+oracle = "spicedb"
+dimensions = ["vendor", "binding", "layout", "mechanisms", "scope"]
+priority = "P3"
+
 [COST.recursive-size-data-independent]
 statement = "The scope statement of a recursive permission has the same size and parse depth whatever the depth of the data, and does not depend on the number of users or rows."
 source = "docs/ARCHITECTURE.md § Reference and semantics suites (Structural); docs/ZED.md § Set operations in recursion"

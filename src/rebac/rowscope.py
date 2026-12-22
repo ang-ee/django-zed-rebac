@@ -1684,7 +1684,9 @@ class _Keys:
                     name, value = part
                     if isinstance(value, models.QuerySet):
                         h, peak, terms = height(value.query)
-                        child = (h + 1, peak, terms)
+                        # IN adds its operator. A scalar subquery in a
+                        # comparison adds one more, as in expression_height.
+                        child = (h + 1 + (not name.endswith("__in")), peak, terms)
                     elif source is not None and "__" in name:
                         # Resolve transforms (notably JSON paths) on the
                         # declaring model. Stored tuple fields are scalar.

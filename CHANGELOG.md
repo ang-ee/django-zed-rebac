@@ -104,6 +104,12 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   read mechanisms and changes to unrelated Django settings. Only settings
   used by schema loading or backing identity resolution invalidate loaded
   schemas on entering or leaving an override ([#138](https://github.com/ang-ee/django-zed-rebac/issues/138)).
+- A relation backed by a `GenericForeignKey` compares its content-type column
+  with the single id its natural key selects, instead of an `IN` subquery over
+  content types. PostgreSQL evaluates the id once and probes the type
+  column's index; the `IN` semi-join read every edge row before matching the
+  type, which cost seconds per generic arm on tables with hundreds of
+  thousands of edges. Answers are unchanged.
 
 ## [0.50.6] - 2026-12-13
 
