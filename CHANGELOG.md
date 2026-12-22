@@ -5,6 +5,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.50.7] - 2026-12-22
+
+0.50.5 and 0.50.6 were never published to PyPI: their version-bump commits
+reached `main` only inside a merge, which the tag-driven publish gate cannot
+qualify. Their changes, listed in their own sections below, ship in 0.50.7
+together with the changes listed here.
+
 ### Added
 
 - `REBAC_KEPT_STATEMENT_BYTES` bounds compiled statements per process
