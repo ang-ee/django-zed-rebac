@@ -203,20 +203,28 @@ def test_restricted_nested_scope_keeps_bare_membership_on_postgresql_18():
         [Row("spec/doc", "1")],
     )
     wrapped = re.compile(r'COALESCE\(\("[^"]+"\."id" IN \(')
-    with materialize(scenario), library.observation_scope(), compiler_for("postgresql", 180000):
+    with materialize(scenario), library.observation_scope():
         scoped = Doc.objects.with_actor(SubjectRef.of("auth/user", "1"))
+        # A foreign-key list above the parent-probe limit and a plain column list.
+        nested = [
+            Doc._base_manager.filter(pk__in=restricted.values("pk"))
+            for restricted in (scoped.filter(folder_id__in=range(1, 20)), scoped.filter(label="a"))
+        ]
+        correlated = Doc._base_manager.filter(
+            Exists(scoped.filter(label="a", pk__gte=OuterRef("pk")))
+        )
+        # Build and read each statement on the native store first; the
+        # PostgreSQL 18 compiler below only renders, it never connects.
+        for rows in (*nested, correlated):
+            list(rows)
 
         def rendered(rows):
             return rows.query.get_compiler(using="default").as_sql()[0]
 
-        # A foreign-key list above the parent-probe limit and a plain column list.
-        for restricted in (scoped.filter(folder_id__in=range(1, 20)), scoped.filter(label="a")):
-            nested = Doc._base_manager.filter(pk__in=restricted.values("pk"))
-            assert not wrapped.search(rendered(nested))
-        correlated = Doc._base_manager.filter(
-            Exists(scoped.filter(label="a", pk__gte=OuterRef("pk")))
-        )
-        assert wrapped.search(rendered(correlated))
+        with compiler_for("postgresql", 180000):
+            for rows in nested:
+                assert not wrapped.search(rendered(rows))
+            assert wrapped.search(rendered(correlated))
 
 
 @pytest.mark.contract("COST.correlated-membership")
