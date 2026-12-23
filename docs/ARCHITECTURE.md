@@ -3220,6 +3220,18 @@ never admits extra rows":
   revocation, by library write or out of band, applies to reads compiled under
   the next evaluator. Reusing one evaluator across scopes reuses its answers.
 
+**A covered arm is its link's existence test.** A read the witnesses do not
+cover still folds each covered target in positive position (a union or
+intersection operand, the kept side of an exclusion; discovery follows
+`inherited_targets(positive=True)`): a field arm to it compiles to `fk IS NOT
+NULL`, or for a generic field its content type and a live object id, with no
+target set. Every other route to that target (stored-tuple, subject-set,
+fixed-target and lineage arms, same-type references) and every arm in negated
+position stays exact. A target covered through its own field arms brings
+their exception rows along: the target row counts as readable though its own
+link is empty. Shared id-set definitions key the covered targets they reach,
+so a fold never serves another actor or evaluator.
+
 A queryset pinned under one evaluator and evaluated under another or outside
 any rechecks the constant arms in its statement, as below. Bounded candidate
 reads (`held`, `held_many`) of the read action are covered like list reads.

@@ -89,7 +89,7 @@ class CompileProgram:
     stored_sets: frozenset[Key] = frozenset()
     single_union_uses: frozenset[Key] = frozenset()
     _lineages: dict[Key, ResolvedLineageBacking | None] = field(default_factory=dict, compare=False)
-    _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
+    _inherited: dict[tuple[Key, bool], tuple[Key, ...]] = field(default_factory=dict, compare=False)
     _covered: dict[tuple[Key, frozenset[Key]], bool] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
     _questions: dict[
@@ -147,15 +147,19 @@ class CompileProgram:
             single_union_uses=_single_union_uses(schema),
         )
 
-    def inherited_targets(self, root: Key) -> tuple[Key, ...]:
+    def inherited_targets(self, root: Key, *, positive: bool = False) -> tuple[Key, ...]:
         """Positive single-valued field-arrow reach, derived once per program/root.
 
         Discovery is metadata only. An invalid backing is left for the actual
         compiler traversal, whose relation owner raises the contracted E009.
         Intersections, exclusions, tagged subtrees and recursion are boundaries.
+        ``positive`` also follows intersections and the kept side of
+        exclusions: every target in positive position, for a covered arm
+        (``CONS.covered-read-scope``).
         """
-        if root in self._inherited:
-            return self._inherited[root]
+        memo = root, positive
+        if memo in self._inherited:
+            return self._inherited[memo]
         found: set[Key] = set()
         seen: set[Key] = set()
 
@@ -164,9 +168,11 @@ class CompileProgram:
                 id(expr) in self.tagged.arms or id(expr) in self.tagged.sites
             ):
                 return
-            if isinstance(expr, PermBinOp) and expr.op == "+":
+            if isinstance(expr, PermBinOp) and (expr.op == "+" or (positive and expr.op == "&")):
                 expression(key, expr.left)
                 expression(key, expr.right)
+            elif isinstance(expr, PermBinOp) and positive and expr.op == "-":
+                expression(key, expr.left)
             elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
                 visit((key[0], expr.name))
             elif isinstance(expr, PermArrow):
@@ -190,7 +196,7 @@ class CompileProgram:
                 expression(key, permission.expression)
 
         visit(root)
-        result = self._inherited[root] = tuple(sorted(found))
+        result = self._inherited[memo] = tuple(sorted(found))
         return result
 
     def covered(self, root: Key, witnessed: frozenset[Key]) -> bool:

@@ -16,7 +16,10 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   become visible, and a revocation applies from the next evaluator scope (request).
   `held()`/`held_many()` follow the reads; other actors and actions, write and delete
   guards, single checks and reads outside an evaluator scope keep the exact policy.
-  Scope counters report `covered`.
+  Scope counters report `covered`. A read that is not covered (an admin's read that
+  also needs a non-admin grant, say) still compiles each field arm to a covered
+  target in positive position as its link's existence test instead of the target's
+  readable set; other arms stay exact.
 
 ## [0.50.8] - 2026-12-22
 

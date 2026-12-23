@@ -902,27 +902,28 @@ definition spec/doc {{
 @pytest.mark.spicedb
 @pytest.mark.contract("CONS.covered-read-scope", "COST.covered-read", "SEM.gfk-relation")
 @pytest.mark.parametrize(
-    "parent, permission, covered",
+    "parent, permission, covered, reads_grants",
     [
         # One side of a union covers the arm an exclusion names.
-        ("spec/folder", "((parent->manage - banned) + parent->read)", True),
+        ("spec/folder", "((parent->manage - banned) + parent->read)", True, False),
         # A wholly constant target has no witness: covers nothing.
-        ("spec/folder", "parent->manage", False),
+        ("spec/folder", "parent->manage", False, True),
         # A stored arm beside a covering field arrow adds nothing to cover.
-        ("spec/folder", "(parent->read + staff)", True),
+        ("spec/folder", "(parent->read + staff)", True, False),
         # An intersection with a stored relation is row-dependent.
-        ("spec/folder", "(parent->read & staff)", False),
+        ("spec/folder", "(parent->read & staff)", False, True),
         # An exclusion alone is row-dependent.
-        ("spec/folder", "(parent->manage - banned)", False),
+        ("spec/folder", "(parent->manage - banned)", False, True),
         # Another named field is not covered: doc 6 has no parent, but its
-        # home names a folder the actor cannot view.
-        ("spec/folder", "(parent->read + home->view)", False),
+        # home names a folder the actor cannot view. The covered arm is its
+        # link and the profile prunes view: no grant is read.
+        ("spec/folder", "(parent->read + home->view)", False, False),
         # Every type the field names must be covered: recursive docs are not.
-        ("spec/folder | spec/doc", "parent->read", False),
+        ("spec/folder | spec/doc", "parent->read", False, True),
     ],
 )
 def test_covered_read_folds_only_what_the_witness_decides(
-    oracle_channel, parent, permission, covered
+    oracle_channel, parent, permission, covered, reads_grants
 ):
     policy = COVERED_SHAPES.replace("PARENT", parent).replace("READ", permission)
     case = covered_world(
@@ -937,4 +938,145 @@ def test_covered_read_folds_only_what_the_witness_decides(
         expected = oracle.resources(ACTOR, "read", "spec/doc")
         found, single, sql = covered_reads()
         assert found == single == (set(map(str, range(1, 10))) if covered else expected)
-        assert ("rebac_relationship" not in sql) is covered
+        assert ("rebac_relationship" in sql) is reads_grants
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("CONS.covered-read-scope", "COST.covered-read", "SEM.intersection")
+@pytest.mark.parametrize(
+    "permission",
+    [
+        "(parent->read & staff)",
+        "(home->read & staff)",
+        # One covered and one exact arm inside the intersection.
+        "((parent->read + home->view) & staff)",
+        # A covered target under an exclusion stays exact.
+        "(staff - parent->read)",
+        "(staff - (parent->read & banned))",
+    ],
+)
+def test_covered_arm_is_its_links_existence_test(oracle_channel, permission):
+    policy = COVERED_SHAPES.replace("PARENT", "spec/folder").replace("READ", permission)
+    staffed = (
+        edge(f"spec/doc:{doc}#staff@auth/user:{user}")
+        for doc, user in (("3", "1"), ("6", "1"), ("7", "1"), ("4", "2"), ("6", "2"))
+    )
+    case = covered_world(
+        (STAFF, *staffed, edge("spec/folder:2#viewer@auth/user:2")),
+        policy,
+        extra=[edge("spec/doc:6#home@spec/folder:2")],
+        homes={"6": "2"},
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        _, _, exact = covered_reads()
+        with evaluator_scope():
+            for actor, ref in (
+                (ACTOR, A),
+                (Subject("auth/user", "2"), SubjectRef.of("auth/user", "2")),
+            ):
+                # The uncovered arm decides: exactly its rows whose link
+                # names an existing target, as the oracle has them.
+                expected = oracle.resources(actor, "read", "spec/doc")
+                found, single, sql = covered_reads(ref)
+                assert found == single == expected, (actor, permission)
+            _, _, sql = covered_reads()
+        # The covered arm reads no grant of the target: fewer relationship
+        # reads than the exact statement. Under an exclusion nothing folds.
+        if " - " in permission:
+            assert sql.count('"rebac_relationship"') == exact.count('"rebac_relationship"')
+        else:
+            assert sql.count('"rebac_relationship"') < exact.count('"rebac_relationship"')
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("CONS.covered-read-scope")
+def test_covered_arm_revocation_applies_from_the_next_evaluator(oracle_channel):
+    policy = COVERED_SHAPES.replace("PARENT", "spec/folder").replace(
+        "READ", "(parent->read & staff)"
+    )
+    staffed = tuple(edge(f"spec/doc:{doc}#staff@auth/user:1") for doc in ("3", "6", "7"))
+    case = covered_world((STAFF, *staffed), policy)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        model = active_relationship_model()
+        stored = model.objects.get(
+            resource_type="spec/doc", resource_id="9", relation="staff", subject_id="1"
+        )
+        historical = ProjectState.from_apps(apps).apps.get_model(
+            model._meta.app_label, model._meta.model_name
+        )
+        assert oracle.resources(ACTOR, "read", "spec/doc") == {"3"}
+        with evaluator_scope():
+            pinned = Doc.objects.with_actor(A).with_action("read").scoped()
+            assert {str(pk) for pk in pinned.values_list("pk", flat=True)} == {"3"}
+            historical.objects.filter(pk=stored.pk).delete()
+            # The covered folder arm holds for this evaluator.
+            assert covered_reads()[:2] == ({"3"}, {"3"})
+        gc.collect()
+        # Its evaluator gone, the pinned read is exact again.
+        assert set(pinned.values_list("pk", flat=True)) == set()
+        with evaluator_scope():
+            assert covered_reads()[:2] == (set(), set())
+
+
+LEAK_POLICY = """
+definition auth/user {}
+definition spec/folder {
+    relation viewer: auth/user
+    relation admin: spec/doc // rebac:const=9
+    permission manage = admin->staff
+    permission read = (viewer + manage)
+}
+definition spec/doc {
+    relation staff: auth/user
+    relation banned: auth/user
+    relation home: spec/folder // rebac:field=folder
+    relation up: spec/doc // rebac:field=parent
+    permission gate = (home->read & banned)
+    permission read = (up->gate & staff)
+}
+"""
+
+
+@pytest.mark.contract("CONS.covered-read-scope", "COST.distinct-id-sets")
+@pytest.mark.parametrize("even", [False, True])
+@pytest.mark.parametrize("admin_first", [False, "read", "gate"])
+def test_covered_arm_never_reaches_another_actors_definitions(settings, admin_first, even):
+    settings.REBAC_EVEN_EXCLUSION_FACTS = even
+    # A shared id-set definition folded for the admin must not serve the
+    # next reader with the same relation profile.
+    rows = (
+        Row("spec/folder", "1"),
+        Row("spec/doc", "9"),
+        Row("spec/doc", "2", folder="1"),
+        Row("spec/doc", "1", parent="2"),
+    )
+    facts = (
+        edge("spec/doc:9#staff@auth/user:1"),
+        edge("spec/doc:1#staff@auth/user:1"),
+        edge("spec/doc:2#banned@auth/user:1"),
+        edge("spec/doc:1#staff@auth/user:2"),
+        edge("spec/doc:2#banned@auth/user:2"),
+    )
+    projected = (
+        edge("spec/folder:1#admin@spec/doc:9"),
+        edge("spec/doc:2#home@spec/folder:1"),
+        edge("spec/doc:1#up@spec/doc:2"),
+    )
+
+    def reads(user, action="read"):
+        rows = Doc.objects.with_actor(SubjectRef.of("auth/user", user)).with_action(action)
+        return {str(pk) for pk in rows.values_list("pk", flat=True)}
+
+    with materialize(world(LEAK_POLICY, facts, rows, projected=projected)):
+        assert reads("2") == set()
+        if admin_first:
+            with evaluator_scope():
+                # Another action over the same intermediate is not covered.
+                assert reads("1", admin_first) == ({"1"} if admin_first == "read" else {"2"})
+        with evaluator_scope():
+            assert reads("2") == set()
+            assert reads("2", "gate") == set()

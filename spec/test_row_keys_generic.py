@@ -568,10 +568,20 @@ def test_repeated_embedded_fallback(settings, reader, generic_lineage):
             assert {"builds": 1, "hits": 3, "evictions": 0}.items() <= counts.statements.items()
             assert len(sql.encode()) <= control[0] and binds <= control[1]
 
-            # The selected arm must still recheck the grant. Its sibling
-            # holds for USER but was left out of this prepared read.
+            # The admin's covered page arm holds for this evaluator
+            # (CONS.covered-read-scope); the next one rechecks the grant.
+            # Its sibling holds for USER but was left out of this read.
             backend().delete_relationship(generic_lineage)
-            assert all(not any(row[2:]) for row in query.all())
+            assert [row[2:] for row in query.all()] == [
+                (True, False, True),
+                (True, True, False),
+                (False, True, False),
+            ]
+            write_relationships([generic_lineage])
+        backend().delete_relationship(generic_lineage)
+        with evaluator_scope():
+            assert all(not any(row[2:]) for row in query.all()), mode
+        write_relationships([generic_lineage])
 
 
 @pytest.mark.contract("KEYS.fallback", "KEYS.pinned-choices", "KEYS.structure")

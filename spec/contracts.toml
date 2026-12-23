@@ -3606,7 +3606,7 @@ dimensions = ["vendor", "layout"]
 priority = "P2"
 
 [CONS.covered-read-scope]
-statement = "Inside an evaluator scope, a read of a model's read action outside a model write that the actor's constant grants cover (an own constant arm, or every field arm the expression names resolves through a single-valued unfiltered arrow to a witnessed or covered target, unions covering what either side covers) admits every row, including rows whose fields resolve to none of the named targets, which the policy itself leaves out. The witnesses are decided once per evaluator: a revocation, by library write or out of band, applies to reads compiled under the next evaluator. A queryset pinned under one evaluator and evaluated under another or outside any rechecks the constant arms. held and held_many of the read action are covered; other actions, write and delete guards, single point checks, caveat contexts and reads outside an evaluator scope keep the exact policy."
+statement = "Inside an evaluator scope, a read of a model's read action outside a model write that the actor's constant grants cover (an own constant arm, or every field arm the expression names resolves through a single-valued unfiltered arrow to a witnessed or covered target, unions covering what either side covers) admits every row, including rows whose fields resolve to none of the named targets, which the policy itself leaves out. The witnesses are decided once per evaluator: a revocation, by library write or out of band, applies to reads compiled under the next evaluator. A queryset pinned under one evaluator and evaluated under another or outside any rechecks the constant arms. A read that is not covered compiles each field arm to a covered target in positive position (union or intersection operand, kept side of an exclusion) as its link's existence test; every other route and every negated arm stays exact, and a shared definition holding such a fold is keyed by it. held and held_many of the read action are covered; other actions, write and delete guards, single point checks, caveat contexts and reads outside an evaluator scope keep the exact policy."
 source = "docs/ARCHITECTURE.md § Inline permission scopes"
 surfaces = ["queryset", "held"]
 oracle = "documented"
@@ -3614,7 +3614,7 @@ dimensions = ["vendor", "layout", "binding", "mechanisms"]
 priority = "P2"
 
 [COST.covered-read]
-statement = "A covered read (CONS.covered-read-scope) compiles to the policy fence alone, in set and per-row (candidate) form: it reads no relationship, constant arm or target row."
+statement = "A covered read (CONS.covered-read-scope) compiles to the policy fence alone, in set and per-row (candidate) form: it reads no relationship, constant arm or target row. A covered arm of an uncovered read builds no target set: it is its link's existence test."
 source = "docs/ARCHITECTURE.md § Inline permission scopes"
 surfaces = ["queryset"]
 oracle = "documented"
