@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.50.9] - 2026-12-23
+
 ### Changed
 
 - **A read covered by the actor's constant grants carries no scope.** Inside an
