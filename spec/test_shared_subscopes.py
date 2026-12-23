@@ -21,6 +21,7 @@ from spec.scenarios.library import materialize
 from spec.scenarios.review import FLAG, FUTURE, PAST, edge, subject, world
 from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
+from spec.test_row_keys_shapes import compiler_for
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
 
@@ -104,6 +105,126 @@ def test_scoped_membership_inside_correlated_subquery(oracle_channel):
                     r'"rebac_projected_resource_\d+"\."id" = \("[^"]+"\."id"\)',
                     annotation,
                 )
+
+
+_SLOTTED_DOC_READS = {
+    "union": "permission read = viewer + folder->read",
+    "nested-union": "permission edit = editor + folder->read\n    permission read = viewer + edit",
+    "exclusion": "permission read = (viewer + editor + folder->read) - blocked",
+    "recursion": "permission read = viewer + folder->read + parent->read",
+}
+
+
+@pytest.mark.contract(
+    "COST.correlated-membership", "SEM.union", "SEM.exclusion", "SEM.arrow-to-relation"
+)
+@pytest.mark.parametrize("read", sorted(_SLOTTED_DOC_READS))
+def test_slotted_reads_keep_their_union_to_the_slots(oracle_channel, read):
+    folder_of = {pk: str(pk % 3) for pk in range(1, 41) if pk % 3}
+    parent_of = {pk: str(pk - 7) for pk in range(8, 41, 3)}
+    scenario = world(
+        f"""
+        definition auth/user {{}}
+        definition spec/folder {{
+            relation viewer: auth/user
+            permission read = viewer
+        }}
+        definition spec/doc {{
+            relation viewer: auth/user
+            relation editor: auth/user
+            relation blocked: auth/user
+            relation folder: spec/folder // rebac:field=folder
+            relation parent: spec/doc // rebac:field=parent
+            {_SLOTTED_DOC_READS[read]}
+        }}
+        """,
+        [
+            edge("spec/folder:1#viewer@auth/user:1"),
+            *(edge(f"spec/doc:{pk}#viewer@auth/user:1") for pk in range(2, 41, 5)),
+            *(edge(f"spec/doc:{pk}#editor@auth/user:1") for pk in range(3, 41, 4)),
+            *(edge(f"spec/doc:{pk}#blocked@auth/user:1") for pk in range(1, 41, 6)),
+        ],
+        [
+            Row("spec/folder", "1"),
+            Row("spec/folder", "2"),
+            *(
+                Row(
+                    "spec/doc",
+                    str(pk),
+                    **({"folder": folder_of[pk]} if pk in folder_of else {}),
+                    **({"parent": parent_of[pk]} if pk in parent_of else {}),
+                )
+                for pk in range(1, 41)
+            ),
+        ],
+        projected=[
+            *(edge(f"spec/doc:{pk}#folder@spec/folder:{f}") for pk, f in folder_of.items()),
+            *(edge(f"spec/doc:{pk}#parent@spec/doc:{p}") for pk, p in parent_of.items()),
+        ],
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(scenario)
+    readable = oracle.resources(subject("auth/user:1"), "read", "spec/doc")
+    actor = SubjectRef.of("auth/user", "1")
+    with materialize(scenario), library.observation_scope():
+        # More literal identities than a probe takes: each read binds slots.
+        for bound in (range(5, 25), range(30, 38), range(1, 41)):
+            rows = Doc.objects.with_actor(actor).filter(pk__in=bound)
+            with CaptureQueriesContext(connection) as captured:
+                found = set(map(str, rows.values_list("pk", flat=True)))
+            assert found == readable & set(map(str, bound)), bound
+            if (
+                connection.vendor != "postgresql"
+                or app_settings.REBAC_ROW_SCOPE
+                # Same-type recursion reads a recursive set, not a union of row ids.
+                or read == "recursion"
+            ):
+                continue
+            sql = captured[-1]["sql"]
+            # The union of readable documents keeps only the slots, so the
+            # planner bounds each arm instead of enumerating every readable
+            # document, possibly once per slot.
+            assert " UNION " in sql, sql
+            first = bound.start
+            assert re.search(rf'"U0"\."pk" IN \({first}, {first + 1}, [\d, ]+\)', sql), sql
+
+
+@pytest.mark.contract("COST.correlated-membership")
+def test_restricted_nested_scope_keeps_bare_membership_on_postgresql_18():
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/doc {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        """,
+        [edge("spec/doc:1#viewer@auth/user:1")],
+        [Row("spec/doc", "1")],
+    )
+    wrapped = re.compile(r'COALESCE\(\("[^"]+"\."id" IN \(')
+    with materialize(scenario), library.observation_scope():
+        scoped = Doc.objects.with_actor(SubjectRef.of("auth/user", "1"))
+        # A foreign-key list above the parent-probe limit and a plain column list.
+        nested = [
+            Doc._base_manager.filter(pk__in=restricted.values("pk"))
+            for restricted in (scoped.filter(folder_id__in=range(1, 20)), scoped.filter(label="a"))
+        ]
+        correlated = Doc._base_manager.filter(
+            Exists(scoped.filter(label="a", pk__gte=OuterRef("pk")))
+        )
+        # Build and read each statement on the native store first; the
+        # PostgreSQL 18 compiler below only renders, it never connects.
+        for rows in (*nested, correlated):
+            list(rows)
+
+        def rendered(rows):
+            return rows.query.get_compiler(using="default").as_sql()[0]
+
+        with compiler_for("postgresql", 180000):
+            for rows in nested:
+                assert not wrapped.search(rendered(rows))
+            assert wrapped.search(rendered(correlated))
 
 
 @pytest.mark.contract("COST.correlated-membership")

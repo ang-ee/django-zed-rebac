@@ -19,8 +19,6 @@ from tests.scope_scale_limits import (
 def test_manifest_contains_only_the_measured_limitations():
     cells = manifest()["cells"]
     assert Counter((key.split("/")[0], value["kind"]) for key, value in cells.items()) == {
-        ("16", "timeout"): 8,
-        ("17", "timeout"): 8,
         ("17", "rescan"): 56,
     }
     admins = [key for key, value in cells.items() if "-admin-" in key]
@@ -65,14 +63,14 @@ def test_rescan_fix_or_different_failure_is_not_xfailed(rescans, message):
 def test_unmeasured_configuration_cannot_use_known_limitation(changed):
     report = dict(
         storage="denormalized",
-        shape="single",
+        shape="shared",
         scope_mode="outside",
         messages=50000,
         parts=500000,
         work_mem="4MB",
         postgres=170000,
     )
-    key = "off-member-broad-listing"
+    key = "off-member-narrow-listing"
     assert known_limitation(report, key) is not None
     assert known_limitation({**report, **changed}, key) is None
     assert known_limitation(report, "off-admin-broad-count") is None

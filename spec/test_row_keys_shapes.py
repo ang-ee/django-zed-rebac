@@ -349,14 +349,16 @@ def _selection_paths():
 
 
 @contextmanager
-def compiler_for(vendor):
+def compiler_for(vendor, pg_version=None):
+    """Render for ``vendor``; ``pg_version`` also overrides a native PostgreSQL's."""
     if vendor == connection.vendor:
-        yield
+        with patch.object(connection, "pg_version", pg_version) if pg_version else nullcontext():
+            yield
         return
     from django.db.backends.postgresql.base import DatabaseWrapper
 
     db = DatabaseWrapper(connection.settings_dict.copy(), alias="default")
-    db.pg_version = 170000
+    db.pg_version = pg_version or 170000
     with patch.object(connections._connections, "default", db):
         yield
 
