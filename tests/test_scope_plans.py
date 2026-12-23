@@ -1602,21 +1602,6 @@ def _scale_matrix(storage, shape, scope_mode, settings, subtests, tmp_path, *, p
                     known = known_limitation(report, key)
                     if known is not None:
                         assert_query_identity(known, sql, params)
-                    if known is not None and known["kind"] == "timeout":
-                        # The owner permits bounding these eight measured timeout cells.
-                        # EXPLAIN does not execute the query: no row/timing claim is made.
-                        with connection.cursor() as cursor:
-                            cursor.execute("EXPLAIN (FORMAT JSON) " + sql, params)
-                            explained = cursor.fetchone()[0][0]
-                        assert_plan_identity(known, explained["Plan"])
-                        entry.update(stage="bounded-known-timeout", known_limitation=known)
-                        (output / f"{storage}-{shape}-{scope_mode}-{key}-plan.json").write_text(
-                            json.dumps(explained, sort_keys=True, indent=2) + "\n"
-                        )
-                        save()
-                        with subtests.test(fixture=f"{storage}-{shape}-{scope_mode}", cell=key):
-                            pytest.xfail(known["reason"])
-                        continue
                     save()
                     try:
                         with transaction.atomic(), connection.cursor() as cursor:

@@ -110,6 +110,9 @@ class At:
     candidates: bool = False
     # A unique model row bounded by the selecting statement, on PostgreSQL.
     restricted: bool = False
+    # The statement's identity slots: the only values this row's identity can
+    # take. A union of the row's ids keeps only them.
+    slots: tuple[Any, ...] = ()
 
 
 class CaveatVerdicts(Protocol):
@@ -650,10 +653,13 @@ class Compiler:
         *,
         materialized: bool = False,
         converted: bool = False,
+        slots: tuple[Any, ...] = (),
     ) -> Q:
         """Two-valued membership in an id set: a NULL reference is not a member."""
         ids = self._ids(rows, materialized=materialized)
-        return self._membership(expr, ids, materialized=materialized, converted=converted)
+        return self._membership(
+            expr, ids, materialized=materialized, converted=converted, slots=slots
+        )
 
     def _membership(
         self,
@@ -662,10 +668,15 @@ class Compiler:
         *,
         materialized: bool,
         converted: bool,
+        slots: tuple[Any, ...] = (),
     ) -> Q:
+        """``slots`` are the only values ``expr`` can take: the set keeps only
+        them, at the membership rather than in the set's definition."""
         selected = ids.query.selected
         assert selected is not None and len(selected) == 1
         column = next(iter(selected))
+        if slots:
+            ids = ids.filter(In(F(column), list(slots)))
         if connections[self.using].vendor != "postgresql" or (
             isinstance(expr, (F, Col)) and (not converted or materialized)
         ):
@@ -2253,7 +2264,7 @@ class Compiler:
         identity = resource_id_attr(model)
         source = model._base_manager.using(self.using)
         ids = [source.filter(part).order_by().values_list(identity, flat=True) for part in kept]
-        return self._in(at.ref, ids[0].union(*ids[1:]))
+        return self._in(at.ref, ids[0].union(*ids[1:]), slots=at.slots)
 
     # ---------- Relations ----------
 

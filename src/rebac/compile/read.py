@@ -2297,6 +2297,8 @@ def _scope_statement(
         + (("once",) if once else ())
         + ((("covered", tuple(sorted(covered_targets))),) if covered_targets else ())
         + (("restricted",) if restricted else ())
+        # A PostgreSQL read keeps a union of row ids to its slots; a write does not.
+        + (("slots",) if postgres_read and slots is not None else ())
         + ((generic_types,) if generic_types else ())
         + (
             (
@@ -2358,10 +2360,20 @@ def _scope_statement(
             return plan, reason, plan.row_labels if isinstance(plan, _Kept) else ()
         lowered = plan
 
+    slot_params: tuple[_Param, ...] = ()
+    if slots is not None:
+        _field, scalar = model_identity_fields(model, identity)
+        slot_params = tuple(_Param(slot, scalar) for slot in _CANDIDATES[:slots])
+
     def build() -> bool | tuple[models.QuerySet[Any], bool | Literal["bound"]]:
         if lowered is None:
             compiler = reference()
-            predicate = compiler.holds(key, at, Bound.LOWER)
+            # On PostgreSQL a union of the row's ids keeps only its slots: the
+            # planner pushes them into each arm instead of enumerating every
+            # readable row, and possibly rescanning that union once per slot.
+            predicate = compiler.holds(
+                key, replace(at, slots=slot_params) if postgres_read else at, Bound.LOWER
+            )
         else:
             compiler = lowered.compiler
             predicate = lowered.emit()
@@ -2375,10 +2387,7 @@ def _scope_statement(
         rows = model._base_manager.using(operation.using)
         if slots is not None:
             # A plain ``In``: a related identity's lookup would coerce the slots to ints.
-            _field, scalar = model_identity_fields(model, identity)
-            rows = rows.filter(
-                In(F(identity), [_Param(slot, scalar) for slot in _CANDIDATES[:slots]])
-            )
+            rows = rows.filter(In(F(identity), list(slot_params)))
         # The row predicate goes last: it holds the nested subqueries.
         if candidate_ref is not None:
             # Block semi-join pullup inside the indexed candidate probe. Target

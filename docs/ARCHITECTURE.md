@@ -2918,7 +2918,12 @@ they choose batches, projections or the first use of a shared statement.
   is four literals, separate from the 256-identity slot limit: default-JIT
   measurements of recursive field paths cross the JIT threshold at sixteen,
   with eight already close to it. Larger identity lists keep the existing slot
-  shape, including its union of model ids. An equality to a column qualifies
+  shape, including its union of model ids. On PostgreSQL, each membership in
+  a union of the slotted row's ids keeps only the slots: the filter sits on
+  the membership, beside the union rather than in its definition, so the
+  planner can push it into the arms. Unbounded, the union enumerates every
+  readable row, and a nested loop over the slots can rebuild it once per
+  slot. Writes keep the unfiltered union. An equality to a column qualifies
   only when its alias is in Django's `external_aliases`, not merely different
   from the scoped alias. This keeps genuinely correlated child reads indexed.
   One measured exception admits `RelatedIn` over at most eight parent ids for

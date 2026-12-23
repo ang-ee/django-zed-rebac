@@ -21,6 +21,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   target in positive position as its link's existence test instead of the target's
   readable set; other arms stay exact.
 
+### Fixed
+
+- **A slotted PostgreSQL read no longer rebuilds its readable union per row.** A
+  read bound to 5–256 literal identities keeps its union of readable model ids
+  to those identities, a filter PostgreSQL pushes into each arm. Unbounded, the
+  union enumerated every readable row and a nested loop could rebuild it once
+  per identity. For a reader whose scope compiles over ~500,000 readable
+  messages, a 25-message page read fell from about 8–10 s to under 50 ms.
+  Results are unchanged.
+- **The sparse-member broad-listing scale cells are no longer known timeouts.**
+  They complete in well under a second on PostgreSQL 16 and 17, so their frozen
+  timeout entries, and the harness branch that only explained them, are removed.
+
 ## [0.50.8] - 2026-12-22
 
 ### Fixed
