@@ -30,6 +30,17 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   per identity. For a reader whose scope compiles over ~500,000 readable
   messages, a 25-message page read fell from about 8–10 s to under 50 ms.
   Results are unchanged.
+- **A restricted nested scope no longer rescans its readable set per row on
+  PostgreSQL 18.** An uncorrelated subquery with an equality or `IN` filter on
+  the scoped table (`status IN (...)`, a foreign-key list) wrapped its
+  membership in `COALESCE(id IN readable_ids, FALSE)`. When the readable set
+  did not fit hash memory, PostgreSQL rescanned it once per candidate row.
+  Such membership now keeps its semi-join, as on earlier versions. The case
+  the wrap was added for in 0.50.3 has needed no wrap since 0.50.7, when
+  generic content types became scalar subqueries; it measures the same with
+  or without it. For a reader whose scope compiles over ~500,000 readable
+  messages, two grouped inbox pages fell from about 185 s and 23 s to 4.4 s and
+  2.1 s. Correlated subqueries keep the wrap. Results are unchanged.
 - **The sparse-member broad-listing scale cells are no longer known timeouts.**
   They complete in well under a second on PostgreSQL 16 and 17, so their frozen
   timeout entries, and the harness branch that only explained them, are removed.

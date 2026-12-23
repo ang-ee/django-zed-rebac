@@ -2942,16 +2942,13 @@ they choose batches, projections or the first use of a shared statement.
   target gains `MATERIALIZED`. The template key includes the carrying aliases
   and candidate column; local aliases are renamed before adding that column.
   No permission SQL is parsed or rewritten for this specialization.
-  **Top-level scope membership is never wrapped in COALESCE.** Its semi-join
-  can still spill or reorder when the readable set exceeds hash memory. A
-  correlated subquery, or on PostgreSQL 18+ a subquery with a mandatory
-  equality/IN restriction on the scoped alias, retains hashable
-  `COALESCE(ref IN ids, FALSE)` membership
-  when no candidate probe applies. The latter is needed for a repeated nested
-  scope that PostgreSQL 18 otherwise parameterizes despite having no OuterRef.
-  PostgreSQL 16 measurements favor its base semi-join; older versions retain it.
-  Hashing inside those subqueries still depends on the estimated set fitting
-  `work_mem × hash_mem_multiplier`; this does not change the top-level plan.
+  **Only a correlated subquery wraps scope membership in COALESCE.** There,
+  when no candidate probe applies, `COALESCE(ref IN ids, FALSE)` keeps the
+  uncorrelated set hashable instead of a semi-join rescanned per outer row.
+  Top-level and uncorrelated nested membership keep their semi-join, which
+  reads the set once even when it exceeds hash memory. The wrap depends on the
+  estimated set fitting `work_mem × hash_mem_multiplier`: above it, PostgreSQL
+  plans a plain SubPlan that rescans the set per row.
   Nullable or nonunique identities, outer-joined columns, other expressions,
   write owners and other vendors retain their existing paths. An all-row
   permission still tests only its policy fence. SQLite SQL is unchanged.

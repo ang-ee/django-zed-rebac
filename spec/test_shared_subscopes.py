@@ -21,6 +21,7 @@ from spec.scenarios.library import materialize
 from spec.scenarios.review import FLAG, FUTURE, PAST, edge, subject, world
 from spec.surfaces import library
 from spec.surfaces.spicedb import SpiceDB
+from spec.test_row_keys_shapes import compiler_for
 
 pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.spicedb]
 
@@ -186,6 +187,36 @@ def test_slotted_reads_keep_their_union_to_the_slots(oracle_channel, read):
             assert " UNION " in sql, sql
             first = bound.start
             assert re.search(rf'"U0"\."pk" IN \({first}, {first + 1}, [\d, ]+\)', sql), sql
+
+
+@pytest.mark.contract("COST.correlated-membership")
+def test_restricted_nested_scope_keeps_bare_membership_on_postgresql_18():
+    scenario = world(
+        """
+        definition auth/user {}
+        definition spec/doc {
+            relation viewer: auth/user
+            permission read = viewer
+        }
+        """,
+        [edge("spec/doc:1#viewer@auth/user:1")],
+        [Row("spec/doc", "1")],
+    )
+    wrapped = re.compile(r'COALESCE\(\("[^"]+"\."id" IN \(')
+    with materialize(scenario), library.observation_scope(), compiler_for("postgresql", 180000):
+        scoped = Doc.objects.with_actor(SubjectRef.of("auth/user", "1"))
+
+        def rendered(rows):
+            return rows.query.get_compiler(using="default").as_sql()[0]
+
+        # A foreign-key list above the parent-probe limit and a plain column list.
+        for restricted in (scoped.filter(folder_id__in=range(1, 20)), scoped.filter(label="a")):
+            nested = Doc._base_manager.filter(pk__in=restricted.values("pk"))
+            assert not wrapped.search(rendered(nested))
+        correlated = Doc._base_manager.filter(
+            Exists(scoped.filter(label="a", pk__gte=OuterRef("pk")))
+        )
+        assert wrapped.search(rendered(correlated))
 
 
 @pytest.mark.contract("COST.correlated-membership")

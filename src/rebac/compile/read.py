@@ -2691,7 +2691,6 @@ class _Scope(Expression):
             else ()
         )
         candidate_ref = None
-        restricted_membership = False
         identity_field, _ = model_identity_fields(self.model, resource_id_attr(self.model))
         if (
             connection.vendor == "postgresql"
@@ -2719,7 +2718,6 @@ class _Scope(Expression):
                     and type(node.lhs) is Col
                     and node.lhs.alias == self.lhs.alias
                 ):
-                    restricted_membership = True
                     rhs = node.rhs
                     field = node.lhs.target
                     unique = field.unique and not field.null
@@ -2803,19 +2801,16 @@ class _Scope(Expression):
                 if (
                     connection.vendor == "postgresql"
                     and compiler.query.subquery
-                    and (
-                        compiler.query.get_external_cols()
-                        or (restricted_membership and connection.pg_version >= 180000)
-                    )
+                    and compiler.query.get_external_cols()
                     and isinstance(self.lhs, Col)
                     and not self.lhs.target.null
                     and self.lhs.alias in compiler.query.alias_map
                     and compiler.query.alias_map[self.lhs.alias].join_type != LOUTER
                 ):
-                    # PostgreSQL 18 can parameterize this nested set without an OuterRef.
-                    # Earlier versions retain their measured cheaper base shape.
-                    # Never wrap top-level scope membership: its
-                    # semi-join must remain available when the set exceeds hash memory.
+                    # A correlated subquery keeps its uncorrelated set hashable instead
+                    # of a semi-join rescanned per outer row. Never wrap other scope
+                    # membership: above hash memory the wrapped set becomes a plain
+                    # SubPlan that rescans it per row, where a semi-join reads it once.
                     # Only a non-NULL operand can keep its answer under COALESCE.
                     fragment = f"COALESCE({fragment}, FALSE)"
         if counts := _counting(connection.alias):

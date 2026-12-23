@@ -18,6 +18,7 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.db import OperationalError, connection, transaction
 from django.db.models import Count, Exists, F, OuterRef, Subquery
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from rebac import (
@@ -916,6 +917,39 @@ def test_top_level_scope_above_hash_memory(settings, tmp_path):
         ], nodes
         assert any(node.get("Join Type") in {"Semi", "Inner"} for node in nodes)
         assert rows.count() == 1799
+
+
+@pytest.mark.scale
+def test_restricted_nested_scope_above_hash_memory(settings, tmp_path):
+    """An uncorrelated nested scope keeps its semi-join, whatever restricts it."""
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL hash memory and semi-joins")
+    settings.REBAC_LOCAL_BACKEND_STORAGE = "denormalized"
+    _scope_read_cost_fixture()
+    parts = ScopePart.objects.with_actor(MEMBER)
+    # A foreign-key list above the parent-probe limit and a plain column list.
+    for name, restricted in (
+        ("foreign-key", parts.filter(message_id__in=range(1, 2786))),
+        ("column", parts.filter(fragment_id__in=range(1, 20_000))),
+    ):
+        rows = parts.filter(pk__in=restricted.values("pk"))
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("SET LOCAL work_mem = '64kB'")
+            cursor.execute("SET LOCAL statement_timeout = '10s'")
+            with CaptureQueriesContext(connection) as captured:
+                plan = json.loads(rows.explain(analyze=True, buffers=True, format="json"))[0]
+            sql = captured[-1]["sql"]
+            assert not re.search(r'COALESCE\(\("[^"]+"\."id" IN \(', sql), sql
+            (tmp_path / f"nested-{name}.json").write_text(json.dumps(plan, indent=2) + "\n")
+            # PostgreSQL 18 cannot hash the 112,000 readable ids in 64kB. A
+            # COALESCE-wrapped membership became a plain SubPlan that rescanned
+            # them once per candidate row and exceeded the timeout.
+            assert not [
+                node
+                for node in _nodes(plan["Plan"])
+                if node.get("Parent Relationship") == "SubPlan" and node["Actual Loops"] > 1
+            ]
+            assert rows.count() == {"foreign-key": 19_495, "column": 19_999}[name]
 
 
 @pytest.mark.scale
