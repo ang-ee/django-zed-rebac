@@ -5,6 +5,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Fixed
+
+- A compiled PostgreSQL read builds each uncorrelated readable set once per
+  statement as a `MATERIALIZED` id set. Inline, the planner could rescan the whole
+  readable union for every outer row, so a read filtered to readable related
+  rows (messages of readable threads) took minutes. Results are unchanged.
+
 ## [0.50.7] - 2026-12-22
 
 0.50.5 and 0.50.6 were never published to PyPI: their version-bump commits

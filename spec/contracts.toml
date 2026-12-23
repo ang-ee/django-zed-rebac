@@ -5666,6 +5666,14 @@ oracle = "documented"
 dimensions = ["vendor", "layout", "binding"]
 priority = "P3"
 
+[COST.scope-set-once]
+statement = "On PostgreSQL, a compiled read scope with no candidate probe, candidate slots or correlated subject operand selects its membership from one MATERIALIZED id set, so the readable set is built once per statement rather than once per outer row. The rows equal the inline scope's under every grant shape. Writes, candidate probes, slots, correlated operands, keys lowerings (not their compiled fallback) and other vendors keep their shapes."
+source = "docs/ARCHITECTURE.md § Statement shape"
+surfaces = ["queryset"]
+oracle = "documented"
+dimensions = ["vendor", "layout", "mechanisms"]
+priority = "P3"
+
 [COST.pg-wire-id-once]
 statement = "PostgreSQL ordinary registry read projections join each unknown wire endpoint once. A positive typed resource point projects its known resource endpoint without a join and reads unknown subject metadata through scalar primary-key probes after bounding tuple rows; recursive seeds, entering edges and caveat candidates use the same bounded probes. Canonical conversion reads the projected value. Semi-join membership does not repeat a converted reference or unfenced converted id set to test it for NULL. Other plain columns use IN with NULL excluded at the projected id-set column; converted candidate id sets compute their guard once inside the materialized CTE. NULL rejection belongs to membership on every vendor."
 source = "docs/ARCHITECTURE.md § Statement shape"
@@ -5747,7 +5755,7 @@ dimensions = ["vendor"]
 priority = "P3"
 
 [COST.shared-subscopes]
-statement = "On PostgreSQL, row-independent nonrecursive fixed-target checks are lifted into id sets. Equal SQL and parameters share one definition, with the model-candidate conversion's materialization choice also part of its identity, as field-arrow target sets already did. Multiply referenced sets retain a named definition with the planner's default; ordinary single-use sets remain inline. Only model-candidate conversions request MATERIALIZED. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
+statement = "On PostgreSQL, row-independent nonrecursive fixed-target checks are lifted into id sets. Equal SQL and parameters share one definition, with the model-candidate conversion's materialization choice also part of its identity, as field-arrow target sets already did. Multiply referenced sets retain a named definition with the planner's default; ordinary single-use sets remain inline. Only model-candidate conversions and a compiled read's uncorrelated scope set request MATERIALIZED. Actors, bounds, recursion context, override guards and deadlines retain their decisions."
 source = "docs/ARCHITECTURE.md § Statement shape"
 surfaces = ["queryset"]
 oracle = "documented"
