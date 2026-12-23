@@ -1016,7 +1016,9 @@ def test_pins_inside_a_delegated_target(linked, action, choice, inherited, expec
         expr = read.scope_expression(
             backend=backend(), model=Doc, action=action, actor=USER, using="default", origin="root"
         )
-        # Exercise each pinned state independently of witness discovery order.
+        # Exercise each pinned state independently of witness discovery order,
+        # beneath any covering witness (CONS.covered-read-scope).
+        expr.covering = None
         expr.inherited = inherited
         expr.answers = {} if choice is None else {QUESTION: choice}
         query = Doc._base_manager.filter(expr).order_by("pk").values_list("pk", flat=True)

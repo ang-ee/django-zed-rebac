@@ -8,6 +8,7 @@ remain predicates in the statement and are read when it executes.
 from __future__ import annotations
 
 import sys
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -65,6 +66,7 @@ from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
     model_for_resource_type,
     model_for_subject_type,
+    model_read_action,
     model_resource_type,
     stores_rows,
 )
@@ -642,6 +644,7 @@ class _Operation:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        covered: frozenset[Key] = frozenset(),
         answers: Mapping[tuple[str, str, str], bool] | None = None,
         actor_identity: ActorOperands | None = None,
         even_exclusion_facts: bool = False,
@@ -659,6 +662,7 @@ class _Operation:
             point=point,
             fold=fold,
             witnessed=witnessed,
+            covered=covered,
             answers=answers,
             profile=self.profile,
             arm_memo=self.policy.constant_arms.setdefault((self.unprofiled, parametric), {}),
@@ -747,6 +751,8 @@ class _Operation:
             tuple((*q, answer) for q, answer in sorted(compiler.answers.items()) if q[:2] in reach),
             fold,
             compiler.witnessed.intersection(reach),
+            # A covered target folds to its link only for the deciding actor.
+            compiler.covered.intersection(reach),
             compiler.profile.intersection(reach),
         )
         index = self.policy.key, full
@@ -1195,6 +1201,18 @@ def _constant_statement(operation: _Operation, key: Key) -> _Kept | bool:
     return operation.statement(("constant", key), verdicts, build)
 
 
+def _covering_statement(operation: _Operation, key: Key) -> _Kept | bool:
+    """The policy fence alone, for an actor whose witnessed grant covers ``key``.
+
+    The witnesses were decided once in this evaluator scope
+    (``scope_expression``); the statement reads no grant, so a revocation
+    applies from the next evaluator scope.
+    """
+    return operation.statement(
+        ("covered",), operation.verdicts(key), lambda: (operation.gate().values("pk"), True)
+    )
+
+
 def _constant_arm_statement(operation: _Operation, key: Key, index: int) -> _Kept | bool:
     """``key``'s constant arm ``index`` alone, as a witness statement.
 
@@ -1276,6 +1294,7 @@ def _constant_witnesses(
     recheck: bool = False,
     fresh: bool = False,
     inherited: bool = False,
+    installed: int | None = None,
     reach: Key | None = None,
     even_exclusion_facts: bool = False,
 ) -> tuple[tuple[bool | None, ...], dict[tuple[str, str, str], bool | None]]:
@@ -1289,6 +1308,8 @@ def _constant_witnesses(
     discovery then follows the constant arms selected by positive inherited
     choices. No questions means no second batch and an empty pinned map.
     Both batches retain their existing per-consumer reuse rules.
+    ``installed`` counts the inherited keys after the own one that the
+    compiler installs; later keys are decided only for covered arms.
     """
     reach_answers: dict[tuple[str, str, str], bool | None] = {}
     evaluator = current_evaluator()
@@ -1373,11 +1394,12 @@ def _constant_witnesses(
     # Use the returned decisions under the inherited keeping rule, never a
     # raw cached Boolean; other callers do not install inherited choices.
     decided: dict[Key, tuple[PermExpr, ...]] = {}
-    if inherited and True in witnesses[1:]:
+    end = len(keys) if installed is None else 1 + installed
+    if inherited and True in witnesses[1:end]:
         compiler = operation.compiler(verdicts)
         decided = {
             key: compiler.constant_arms(key)
-            for key, witness in zip(keys[1:], witnesses[1:], strict=True)
+            for key, witness in zip(keys[1:end], witnesses[1:end], strict=True)
             if witness is True
         }
     questions = operation.policy.program.constant_questions(
@@ -1825,7 +1847,13 @@ def _row_scope_yes(
             counts._no_scope[*key, "other", "witness"] += 1
         return operation.policy
     expression = scope_expression(
-        backend=backend, model=model, action=action, actor=actor, using=using, origin="candidates"
+        backend=backend,
+        model=model,
+        action=action,
+        actor=actor,
+        using=using,
+        origin="candidates",
+        exact=True,
     )
     if not isinstance(expression, _Scope):
         return None
@@ -2192,6 +2220,8 @@ def _scope_statement(
     generic_types: TypeChoices = (),
     candidate_types_read: bool = False,
     candidate_ref: Col | None = None,
+    covered: bool = False,
+    covered_targets: frozenset[Key] = frozenset(),
 ) -> tuple[_Kept | bool, str, tuple[tuple[str, str], ...] | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -2200,13 +2230,21 @@ def _scope_statement(
     statement visits to that many candidate identities, parameters bound when
     it renders (``_candidate_slots``). ``witness`` is the answer
     of ``_constant_witness``: when ``True`` the statement is the constant
-    arms alone; when ``False`` it is the policy's without them. ``inherited``
-    selects the targets' constant rechecks alone, retaining live membership.
-    Revocation may deny other inherited grants until a fresh evaluator scope.
+    arms alone; when ``False`` it is the policy's without them. ``covered``
+    renders in the evaluator scope whose witnesses cover ``key``
+    (``scope_expression``): the statement is the policy fence alone and reads
+    no grant; ``covered_targets`` hold outright in positive position there, so
+    an arrow to one is its link's existence test. ``inherited`` selects the
+    targets' constant rechecks alone,
+    retaining live membership. Revocation may deny other inherited grants
+    until a fresh evaluator scope.
     ``answers`` is the scope's pinned fixed-target map, also part of this
     statement's key. A no folds only a granting lower-bound arrow; a qualifying
-    yes selects its live union arm. Stale choices may lose grants, never add rows.
+    yes selects its live union arm. Stale choices may lose grants, never add rows;
+    only a covered read admits rows the policy leaves out (``CONS.covered-read-scope``).
     """
+    if covered:
+        return _covering_statement(operation, key), reason, None
     if witness:
         # The constant gate is all-row and no reach answer could change it.
         # Scope preparation pins none beside a positive own witness; a map
@@ -2243,6 +2281,7 @@ def _scope_statement(
             verdicts,
             fold=fold,
             witnessed=frozenset(inherited),
+            covered=covered_targets,
             answers=answers,
             actor_identity=actor_identity,
             even_exclusion_facts=even_exclusion_facts,
@@ -2256,6 +2295,7 @@ def _scope_statement(
         + (("even_exclusion_facts",) if even_exclusion_facts else ())
         + (("materialized",) if materialize else ())
         + (("once",) if once else ())
+        + ((("covered", tuple(sorted(covered_targets))),) if covered_targets else ())
         + (("restricted",) if restricted else ())
         + ((generic_types,) if generic_types else ())
         + (
@@ -2544,7 +2584,8 @@ class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
     ``witness`` is the own constant-arm answer when built. ``inherited`` names
-    positive target witnesses. Only their constant arms are rechecked.
+    positive target witnesses. Only their constant arms are rechecked, unless
+    ``covering`` names the evaluator now rendering, whose witnesses cover the read.
     ``answers`` pins only known fixed-target answers, including those not used
     by lowering. The identical map partitions the kept statement and compiler.
     """
@@ -2585,6 +2626,11 @@ class _Scope(Expression):
             }
         )
         self.operation: _Operation | None = None
+        # The evaluator scope whose witnesses cover this read, or its
+        # ``covered_targets`` (``scope_expression``).
+        self.covering: weakref.ref[Any] | None = None
+        self.covers_all = False
+        self.covered_targets: frozenset[Key] = frozenset()
         self.lhs: Any = F(resource_id_attr(model))
         self.generic_types: TypeChoices = ()
         self.candidate_types_read = False
@@ -2697,6 +2743,10 @@ class _Scope(Expression):
             else None
         )
         slots = None if identities is None else _candidate_slots(len(identities))
+        decider = None if self.covering is None else self.covering()
+        deciding = decider is not None and decider is current_evaluator()
+        covered = deciding and self.covers_all
+        covered_targets = self.covered_targets if deciding else frozenset()
         compiled, reason, lowered = _scope_statement(
             operation,
             self.model,
@@ -2716,6 +2766,8 @@ class _Scope(Expression):
             candidate_types_read=self.candidate_types_read,
             candidate_ref=candidate_ref,
             carrying_aliases=carrying_aliases,
+            covered=covered,
+            covered_targets=covered_targets,
         )
         params: tuple[Any, ...]
         if (
@@ -2759,7 +2811,9 @@ class _Scope(Expression):
                     fragment = f"COALESCE({fragment}, FALSE)"
         if counts := _counting(connection.alias):
             outcome = (
-                "witness"
+                "covered"
+                if covered
+                else "witness"
                 if self.witness
                 else "lowered:unanchored"
                 if isinstance(compiled, _Kept) and compiled.unanchored
@@ -2806,6 +2860,7 @@ def scope_expression(
     using: str,
     identity: Expression | None = None,
     origin: rowscope.Origin = "other",
+    exact: bool = False,
 ) -> Expression:
     """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
     own/inherited witnesses and fixed-target reach answers pinned now.
@@ -2813,7 +2868,10 @@ def scope_expression(
     Rendering reuses these choices without another probe. Unknown answers
     are omitted; the remaining map keys and selects the scope statement.
     ``identity`` replaces the scope's own identity column, for a caller that
-    resolved it through another query path.
+    resolved it through another query path. A read of the model's read action
+    outside a model write that the actor's witnesses cover admits every row
+    in this evaluator scope (``CONS.covered-read-scope``); ``exact`` keeps the
+    policy, for a point check.
     """
     resource_type = model_resource_type(model)
     if resource_type is None:
@@ -2828,32 +2886,68 @@ def scope_expression(
         policy.row_plan(key)
     operation = _Operation.begin(backend, actor, using, policy=policy)
     even_exclusion_facts = app_settings.REBAC_EVEN_EXCLUSION_FACTS
+    evaluator = current_evaluator()
+    program = policy.program
+    # A read the actor's witnesses may cover (CONS.covered-read-scope).
+    reads = (
+        evaluator is not None
+        and operation.context is None
+        and not exact
+        and action == model_read_action(model)
+        and not in_model_write(using)
+    )
     targets: tuple[Key, ...] = ()
-    if current_evaluator() is not None and operation.context is None:
+    positive: tuple[Key, ...] = ()
+    if evaluator is not None and operation.context is None:
         # Discovery uses the ordinary, unprofiled constant-arm proof. Only
         # share it when the schema itself rules out caveats.
         caveated = policy.caveated.get(key)
         if caveated is None:
             caveated = policy.caveated[key] = caveated_relations(policy.schema, key)
         memo = (operation.shape if caveated else operation.unprofiled, key)
-        cached = operation.policy.inherited.get(memo)
-        if cached is None:
-            compiler = operation.compiler(operation.verdicts(key))
-            cached = operation.policy.inherited[memo] = tuple(
-                target
-                for target in operation.policy.program.inherited_targets(key)
-                if compiler.constant_arms(target)
-            )
-        targets = cached
+        for wide in (False, True) if reads else (False,):
+            cached = operation.policy.inherited.get((*memo, wide))
+            if cached is None:
+                compiler = operation.compiler(operation.verdicts(key))
+                cached = operation.policy.inherited[(*memo, wide)] = tuple(
+                    target
+                    for target in program.inherited_targets(key, positive=wide)
+                    if compiler.constant_arms(target)
+                )
+            if wide:
+                positive = tuple(target for target in cached if target not in targets)
+            else:
+                targets = cached
     (witness, *decisions), answers = _constant_witnesses(
         operation,
-        (key, *targets),
+        (key, *targets, *positive),
         inherited=True,
+        installed=len(targets),
         even_exclusion_facts=even_exclusion_facts,
         reach=key if reach else None,
     )
     inherited = tuple(
-        target for target, decision in zip(targets, decisions, strict=True) if decision is True
+        target
+        for target, decision in zip(targets, decisions[: len(targets)], strict=True)
+        if decision is True
+    )
+    witnessed = frozenset(
+        target
+        for target, decision in zip((*targets, *positive), decisions, strict=True)
+        if decision is True
+    )
+    whole = reads and (witness is True or program.covered(key, witnessed))
+    covered_targets = (
+        frozenset(
+            target
+            for target in program.inherited_targets(key, positive=True)
+            if target in witnessed or program.covered(target, witnessed)
+        )
+        if reads and not whole
+        else frozenset()
+    )
+    covering = (
+        weakref.ref(evaluator) if evaluator is not None and (whole or covered_targets) else None
     )
     expression = _Scope(
         backend,
@@ -2869,6 +2963,11 @@ def scope_expression(
         even_exclusion_facts=even_exclusion_facts,
         origin=origin,
     )
+    # Inside this evaluator scope a covered read reads every row, and a
+    # covered target's arrow is its link's existence test.
+    expression.covering = covering
+    expression.covers_all = whole
+    expression.covered_targets = covered_targets
     if identity is not None:
         expression.set_source_expressions([identity])
     return expression

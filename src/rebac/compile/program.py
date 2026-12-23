@@ -16,7 +16,12 @@ from django.core import checks
 
 from ..composition import TaggedComposition
 from ..errors import SchemaError
-from ..field_backing import ResolvedLineageBacking, resolve_const_backing, resolve_field_backing
+from ..field_backing import (
+    ResolvedFieldBacking,
+    ResolvedLineageBacking,
+    resolve_const_backing,
+    resolve_field_backing,
+)
 from ..schema.ast import (
     ConstBinding,
     PermArrow,
@@ -29,6 +34,7 @@ from ..schema.ast import (
     member,
 )
 from ..schema.graph import Dependency, Key, dispatch_graph, strongly_connected_components
+from ..schema.walker import find_relation
 
 __all__ = ["CompileProgram", "Key", "program_errors"]
 
@@ -51,7 +57,7 @@ def _single_union_uses(schema: Schema) -> frozenset[Key]:
         elif isinstance(expr, PermArrow):
             definition = schema.get_definition(type_)
             assert definition is not None
-            relation = next((r for r in definition.relations if r.name == expr.via), None)
+            relation = find_relation(definition, expr.via)
             if relation is not None:
                 # A generic field arrow reaches every declared type, just like
                 # its per-type spelling. Counting only its first backing would
@@ -63,6 +69,10 @@ def _single_union_uses(schema: Schema) -> frozenset[Key]:
         for permission in definition.permissions:
             visit(definition.resource_type, permission.expression)
     return frozenset(key for key, count in uses.items() if count == 1)
+
+
+# A field arm: its backing path, target type and target identity attribute.
+type Arm = tuple[str, str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +89,8 @@ class CompileProgram:
     stored_sets: frozenset[Key] = frozenset()
     single_union_uses: frozenset[Key] = frozenset()
     _lineages: dict[Key, ResolvedLineageBacking | None] = field(default_factory=dict, compare=False)
-    _inherited: dict[Key, tuple[Key, ...]] = field(default_factory=dict, compare=False)
+    _inherited: dict[tuple[Key, bool], tuple[Key, ...]] = field(default_factory=dict, compare=False)
+    _covered: dict[tuple[Key, frozenset[Key]], bool] = field(default_factory=dict, compare=False)
     _named_ids: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
     _questions: dict[
         tuple[Key, tuple[tuple[Key, tuple[PermExpr, ...]], ...], bool],
@@ -136,15 +147,19 @@ class CompileProgram:
             single_union_uses=_single_union_uses(schema),
         )
 
-    def inherited_targets(self, root: Key) -> tuple[Key, ...]:
+    def inherited_targets(self, root: Key, *, positive: bool = False) -> tuple[Key, ...]:
         """Positive single-valued field-arrow reach, derived once per program/root.
 
         Discovery is metadata only. An invalid backing is left for the actual
         compiler traversal, whose relation owner raises the contracted E009.
         Intersections, exclusions, tagged subtrees and recursion are boundaries.
+        ``positive`` also follows intersections and the kept side of
+        exclusions: every target in positive position, for a covered arm
+        (``CONS.covered-read-scope``).
         """
-        if root in self._inherited:
-            return self._inherited[root]
+        memo = root, positive
+        if memo in self._inherited:
+            return self._inherited[memo]
         found: set[Key] = set()
         seen: set[Key] = set()
 
@@ -153,15 +168,17 @@ class CompileProgram:
                 id(expr) in self.tagged.arms or id(expr) in self.tagged.sites
             ):
                 return
-            if isinstance(expr, PermBinOp) and expr.op == "+":
+            if isinstance(expr, PermBinOp) and (expr.op == "+" or (positive and expr.op == "&")):
                 expression(key, expr.left)
                 expression(key, expr.right)
+            elif isinstance(expr, PermBinOp) and positive and expr.op == "-":
+                expression(key, expr.left)
             elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
                 visit((key[0], expr.name))
             elif isinstance(expr, PermArrow):
                 definition = self.schema.get_definition(key[0])
                 assert definition is not None
-                relation = next((r for r in definition.relations if r.name == expr.via), None)
+                relation = find_relation(definition, expr.via)
                 arms = resolve_field_backing(definition, relation) if relation else ()
                 for resolved in arms:
                     if resolved.single_valued:
@@ -179,7 +196,101 @@ class CompileProgram:
                 expression(key, permission.expression)
 
         visit(root)
-        result = self._inherited[root] = tuple(sorted(found))
+        result = self._inherited[memo] = tuple(sorted(found))
+        return result
+
+    def covered(self, root: Key, witnessed: frozenset[Key]) -> bool:
+        """Whether ``witnessed`` grants admit every row ``root`` can reach.
+
+        ``witnessed`` are the ``inherited_targets`` the actor holds through a
+        constant arm. A union covers a row when either side does, an
+        intersection when both sides do; an exclusion, a
+        stored relation, a tagged subtree or recursion covers nothing. A
+        single-valued, unfiltered field arrow covers the rows its field
+        resolves to the target type when that target is witnessed or itself
+        covered. ``root`` is covered when it covers every row, or when its
+        covered arms include every field arm the expression names, tagged
+        subtrees included: only rows whose fields resolve to none of those
+        targets are then left, which the covered read admits
+        (``CONS.covered-read-scope``).
+        """
+        memo = root, witnessed
+        if memo in self._covered:
+            return self._covered[memo]
+        visiting: set[Key] = set()
+
+        def arms(key: Key, expr: PermArrow) -> tuple[ResolvedFieldBacking, ...]:
+            definition = self.schema.get_definition(key[0])
+            assert definition is not None
+            relation = find_relation(definition, expr.via)
+            return resolve_field_backing(definition, relation) if relation else ()
+
+        def expression(
+            key: Key, expr: PermExpr, named: set[Arm], live: bool = True
+        ) -> frozenset[Arm] | None:
+            """``None`` covers every row; a set, the rows its field arms resolve.
+
+            A tagged subtree covers nothing, but still names its arms.
+            """
+            if live and (
+                self.tagged is not None
+                and (id(expr) in self.tagged.arms or id(expr) in self.tagged.sites)
+            ):
+                expression(key, expr, named, live=False)
+                return frozenset()
+            if isinstance(expr, PermBinOp):
+                left = expression(key, expr.left, named, live)
+                right = expression(key, expr.right, named, live)
+                if not live:
+                    return frozenset()
+                if expr.op == "+":
+                    return None if left is None or right is None else left | right
+                if expr.op == "&":
+                    return right if left is None else left if right is None else left & right
+                return frozenset()
+            if isinstance(expr, PermRef):
+                if is_builtin_reference(expr.name):
+                    return frozenset()
+                found_ref = visit((key[0], expr.name), named)
+                return found_ref if live else frozenset()
+            if isinstance(expr, PermArrow):
+                found = set()
+                for resolved in arms(key, expr):
+                    arm = resolved.path, resolved.target_resource_type, resolved.target_id_attr
+                    named.add(arm)
+                    target = resolved.target_resource_type, expr.target
+                    if (
+                        live
+                        and resolved.single_valued
+                        and not resolved.filters
+                        and (target in witnessed or complete(target))
+                    ):
+                        found.add(arm)
+                return frozenset(found)
+            return frozenset()
+
+        def visit(key: Key, named: set[Arm]) -> frozenset[Arm] | None:
+            if key in witnessed:
+                return None
+            if key in visiting or key in self.recursive:
+                return frozenset()
+            permission = self.schema.get_permission(*key)
+            if permission is None:
+                return frozenset()
+            visiting.add(key)
+            try:
+                return expression(key, permission.expression, named)
+            finally:
+                visiting.discard(key)
+
+        def complete(key: Key) -> bool:
+            named: set[Arm] = set()
+            found = visit(key, named)
+            if found is None:
+                return True
+            return bool(found) and named <= found
+
+        result = self._covered[memo] = complete(root)
         return result
 
     def constant_questions(
@@ -236,7 +347,7 @@ class CompileProgram:
                 elif isinstance(expr, PermRef) and not is_builtin_reference(expr.name):
                     pending.append(((key[0], expr.name), polarity))
                 elif isinstance(expr, PermArrow):
-                    relation = next((r for r in definition.relations if r.name == expr.via), None)
+                    relation = find_relation(definition, expr.via)
                     if relation is None:
                         continue
                     if isinstance(relation.backing, ConstBinding):

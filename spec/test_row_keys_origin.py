@@ -274,15 +274,19 @@ def test_candidates(method, settings):
             return backend().held_many(actions=["read", "write"], **question)
 
     answer, counts = paired(run)
+    # The folder administrator's witness covers the read inside the scope:
+    # doc 3, with no folder, too (CONS.covered-read-scope). Other actions and
+    # a single check keep the exact policy.
     assert (
         answer
         == {
-            "held": {"1", "2"},
-            "held_many": {"read": {"1", "2"}, "write": {"1"}},
+            "held": {"1", "2", "3"},
+            "held_many": {"read": {"1", "2", "3"}, "write": {"1"}},
             "check_access": True,
         }[method]
     )
-    expected = {scope("candidates"): 1}
+    covered = "covered" if method != "check_access" else None
+    expected = {scope("candidates", outcome=covered): 1}
     if method == "held_many":
         expected[scope("candidates", action="write", outcome="lowered")] = 1
     assert counts.dispatched == expected
@@ -384,17 +388,21 @@ def test_joined_row_and_field_gates(settings, evaluate, reuse):
 @pytest.mark.parametrize("gate", ["joined", "field"])
 def test_candidate_miss_cannot_decide_admission(settings, gate):
     settings.REBAC_EVALUATOR_SCOPE_REUSE = True
-    action, identity = ("read", "3") if gate == "joined" else ("read__label", "2")
+    # The administrator's covered read admits doc 3 (CONS.covered-read-scope),
+    # so the joined miss asks as the plain reader of doc 2.
+    actor, action, identity = (
+        (READER, "read", "3") if gate == "joined" else (ACTOR, "read__label", "2")
+    )
 
     def run():
         with evaluator_scope():
-            question = dict(subject=ACTOR, resource_type=DOC, ids=[identity])
+            question = dict(subject=actor, resource_type=DOC, ids=[identity])
             assert backend().held(action=action, **question) == set()
             assert backend().held_many(actions=[action], **question) == {action: set()}
             # The first gate must ask for itself. Only its own result can
             # supply the second refusal or redaction.
             for _ in range(2):
-                rows = Doc.objects.with_actor(ACTOR)
+                rows = Doc.objects.with_actor(actor)
                 if gate == "joined":
                     with pytest.raises(PermissionDenied, match="outside actor scope"):
                         rows.rebac_select_related("parent").get(pk=2)
@@ -403,7 +411,7 @@ def test_candidate_miss_cannot_decide_admission(settings, gate):
 
     _, counts = paired(run)
     assert counts.dispatched == {
-        scope("root"): 2,
+        scope("root", outcome="covered" if actor == ACTOR else None): 2,
         scope("candidates", action=action): 1,
         scope("other", action=action): 1,
     }
@@ -782,7 +790,7 @@ def test_point_and_scoped_witness(settings):
 
     answer, counts = paired(run)
     assert answer == 2
-    assert counts.dispatched == {scope("root", FOLDER, outcome="witness"): 1}
+    assert counts.dispatched == {scope("root", FOLDER, outcome="covered"): 1}
     assert counts.no_scope == {
         (FOLDER, "read", "other", "witness"): 1,
         (FOLDER, "read", "other", "evaluator-hit"): 1,

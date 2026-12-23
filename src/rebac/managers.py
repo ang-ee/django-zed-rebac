@@ -60,7 +60,7 @@ from .field_visibility import (
     validate_field_deny_mode,
     warn_raise_mode_degrades,
 )
-from .resources import model_resource_type
+from .resources import model_read_action, model_resource_type
 from .schema.cache import SchemaScope, operation_scope, schema_compilation, schema_operation
 from .types import FieldDenyMode, ObjectRef, SubjectRef
 
@@ -83,7 +83,8 @@ class _Decision(NamedTuple):
     caveat verdicts, taken from the stored caveat payloads under that policy revision,
     with no request context; the constant-arm witnesses an evaluator scope decides) is not
     part of a decision: it can only leave rows out, never add one, as the policy's revision
-    fence does. Nor is a structural delivery: it is never kept beyond the evaluation it
+    fence does, except that a covering witness admits every row inside the evaluator scope
+    that decided it (``CONS.covered-read-scope``). Nor is a structural delivery: it is never kept beyond the evaluation it
     serves (``RebacQuerySet._apply_scope_in_place``). A queryset embedded in a statement
     with nothing of its own pinned is decided by each statement that compiles it
     (``_RebacQuery.as_sql``).
@@ -1758,7 +1759,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             return False
         from .backends import backend
 
-        action = str(self._rebac_action or getattr(model._meta, "rebac_default_action", "read"))
+        action = self._rebac_action or model_read_action(model)
         if (
             deliver
             and query is root
@@ -2119,9 +2120,7 @@ class RebacQuerySet(models.QuerySet[_M]):
             and bool(model_resource_type(self.model))
             and structural.enabled()
         )
-        action = str(
-            self._rebac_action or getattr(self.model._meta, "rebac_default_action", "read")
-        )
+        action = self._rebac_action or model_read_action(self.model)
         if admits and actor is not None:
             # Read inside a running prefetch: the parents of its next level.
             structural.admit(actor, self.model, action, rows)

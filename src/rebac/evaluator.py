@@ -360,7 +360,9 @@ class PermissionEvaluator:
         recheck, so revocation may deny other target grants even for a fresh
         queryset after a library write. A negative keeps the complete policy.
         An own read can refresh the shared entry: results may depend on read
-        order, but inherited staleness only denies, never admits extra rows.
+        order, but inherited staleness only denies, never admits extra rows,
+        except in a covered read, which admits every row under the evaluator
+        that decided its witnesses (``CONS.covered-read-scope``).
 
         A positive arm of the ``primary`` own witness makes pending ones redundant.
         Otherwise all pending signatures are decided together. A cached own

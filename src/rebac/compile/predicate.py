@@ -440,6 +440,10 @@ class Compiler:
     ``witnessed`` names inherited targets whose positive constant-arm answers
     select their live recheck alone at the lower bound. Stale answers can deny
     other grants until the next evaluator scope, but never admit extra rows.
+    ``covered`` names targets the actor's witnesses cover in the evaluator
+    scope rendering this compiler (``CONS.covered-read-scope``): in positive
+    position at the lower bound a field arm to one is its link's existence
+    test. Every other route to the target stays exact.
     """
 
     def __init__(
@@ -458,6 +462,7 @@ class Compiler:
         point: PointRow | None = None,
         fold: Key | None = None,
         witnessed: frozenset[Key] = frozenset(),
+        covered: frozenset[Key] = frozenset(),
         answers: Mapping[tuple[str, str, str], bool] | None = None,
         profile: frozenset[Key] | None = None,
         arm_memo: dict[Key, tuple[PermExpr, ...]] | None = None,
@@ -488,6 +493,7 @@ class Compiler:
         self.parametric = parametric
         self.point = point
         self.witnessed = witnessed
+        self.covered = covered
         # Fixed-target answers pinned and keyed by the scope owner. No folds
         # an arrow; a qualifying yes selects its live union arm (proposal 0026).
         self.answers = answers if answers is not None else {}
@@ -963,6 +969,16 @@ class Compiler:
             else:
                 self._dependencies.update(dependencies)
         return found
+
+    def _covers(self, key: Key, bound: Bound) -> bool:
+        """Whether a field arm to ``key`` is its link's existence test here:
+        covered, positive, lower bound (``_target_ids``)."""
+        return (
+            bound is Bound.LOWER
+            and not self._converging
+            and not self._negated
+            and key in self.covered
+        )
 
     def _reflexive(self, key: Key, at: At) -> Q:
         """Reflexive relation/permission identity, also a seed in flattened paths."""
@@ -2432,6 +2448,9 @@ class Compiler:
                 else:
                     self._dependencies.update(local)
             return ids
+        if self._covers(key, bound):
+            # No target set: the field arm becomes its link's existence test.
+            return True
         inline = (
             bound is Bound.LOWER
             and bool(self.witnessed)

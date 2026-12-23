@@ -28,7 +28,7 @@ from .field_visibility import (
     held_ids,
     redacted_fields,
 )
-from .resources import model_resource_type
+from .resources import model_read_action, model_resource_type
 from .schema.cache import schema_operation
 from .types import FieldDenyMode, SubjectRef
 
@@ -484,7 +484,7 @@ def guard_selected_related_instances(
     for model, rows_by_id in protected.items():
         if showing == "always" and model in shown:
             continue
-        action = str(getattr(model._meta, "rebac_default_action", "read"))
+        action = model_read_action(model)
         resource_type = model_resource_type(model)
         assert resource_type is not None
         # Django creates a separate related instance for each joined root row.

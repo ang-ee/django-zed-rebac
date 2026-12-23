@@ -50,6 +50,11 @@ def model_resource_type(model_or_instance: Any) -> str | None:
     return type_with_prefix(str(rebac_type))
 
 
+def model_read_action(model_or_instance: Any) -> str:
+    """The action a model's rows are read with: ``Meta.rebac_default_action``, else ``read``."""
+    return str(getattr(model_or_instance._meta, "rebac_default_action", "read"))
+
+
 # Django replaces the cached model list on apps.clear_cache(). Keep the list
 # itself for the identity check and publish only a complete index.
 _resource_models: tuple[list[type[Any]], str | None, dict[str, type[Any]]] | None = None
@@ -174,9 +179,7 @@ def row_alias(obj: Any, action: str | None = None) -> str | None:
     # instance to ``isinstance`` and its own class to ``type``.
     meta = obj._meta
     if action is not None and (
-        action.startswith("read__")
-        or action == getattr(meta, "rebac_default_action", "read")
-        or action == "read"
+        action.startswith("read__") or action == model_read_action(obj) or action == "read"
     ):
         return obj._state.db
     return router.db_for_write(meta.model, instance=obj)

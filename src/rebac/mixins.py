@@ -52,7 +52,7 @@ from .field_visibility import (
 )
 from .managers import RebacManager, TrackedManager, TrackedQuerySet, _BypassEntry, _hidden_from
 from .preflight import _check_new_model
-from .resources import model_resource_type
+from .resources import model_read_action, model_resource_type
 from .schema.cache import schema_operation
 from .schema.walker import field_gated_actions
 from .types import CheckResult, Consistency, FieldDenyMode, ObjectRef, SubjectRef
@@ -1325,7 +1325,7 @@ class RebacMixin(RebacTrackedMixin):
             return True, None
         from .backends import backend
 
-        action = str(getattr(type(self)._meta, "rebac_default_action", "read"))
+        action = model_read_action(type(self))
         found = self._rebac_identity_on(target)
         if not found or not (
             backend()
