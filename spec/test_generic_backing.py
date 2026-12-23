@@ -773,12 +773,13 @@ def covered_world(facts, policy=COVERED, *, extra=(), homes=None):
 
 def covered_reads(actor=A):
     """Every doc read in set mode, and one per-row (candidate) read per doc,
-    with the final data statement of the first of each."""
+    with the final data statement of the first of each. A keys lowering that
+    decides no row dispatches none (``KEYS.false-root``)."""
     rows = Doc.objects.with_actor(actor).with_action("read")
     found, listed = capture_sql(lambda: {str(pk) for pk in rows.values_list("pk", flat=True)})
     _, probed = capture_sql(lambda: rows.filter(pk=1).exists())
     single = {pk for pk in map(str, range(1, 10)) if rows.filter(pk=int(pk)).exists()}
-    return found, single, listed[-1][0] + "\n" + probed[-1][0]
+    return found, single, "\n".join(sql for sql, _ in (*listed[-1:], *probed[-1:]))
 
 
 @pytest.mark.spicedb
@@ -984,10 +985,11 @@ def test_covered_arm_is_its_links_existence_test(oracle_channel, permission):
             _, _, sql = covered_reads()
         # The covered arm reads no grant of the target: fewer relationship
         # reads than the exact statement. Under an exclusion nothing folds.
+        table = f'"{active_relationship_model()._meta.db_table}"'
         if " - " in permission:
-            assert sql.count('"rebac_relationship"') == exact.count('"rebac_relationship"')
+            assert sql.count(table) == exact.count(table)
         else:
-            assert sql.count('"rebac_relationship"') < exact.count('"rebac_relationship"')
+            assert sql.count(table) < exact.count(table)
 
 
 @pytest.mark.spicedb

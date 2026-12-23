@@ -960,6 +960,8 @@ class _Keys:
         self._uses: Counter[F] = Counter()
         self._shared: dict[F, F] = {}
         self._wire_sets: set[F] = set()
+        # Inside an exclusion's flag every arm stays exact, a covered one too.
+        self._excluding = 0
         self.root = self._holds(key, at)
 
         if self._delegated:
@@ -1146,6 +1148,10 @@ class _Keys:
         self, source: str, field: ResolvedFieldBacking, target: str, remote: At
     ) -> tuple[Q, bool]:
         key = (remote.resource_type, target)
+        if key in self.compiler.covered and not self._excluding:
+            # A covered target in positive position holds outright: the arm
+            # is its link's existence test (``Compiler._covers``).
+            return _TRUE, False
         sizing = self._sizing
         if sizing is None or key in self.compiler.witnessed:
             return self._holds(key, remote), False
@@ -1522,9 +1528,13 @@ class _Keys:
             if is_false(left):
                 return left
             assert isinstance(expr.right, PermArrow)
-            flag = self._holds(
-                (at.resource_type, expr.right.via), at, expr.right.target, exclude=True
-            )
+            self._excluding += 1
+            try:
+                flag = self._holds(
+                    (at.resource_type, expr.right.via), at, expr.right.target, exclude=True
+                )
+            finally:
+                self._excluding -= 1
             return _and(left, flag)
         assert expr.op == "&"
         right = self._expression(definition, expr.right, at)
