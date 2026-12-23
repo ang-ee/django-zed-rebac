@@ -3197,10 +3197,42 @@ never admits extra rows. A fresh evaluator scope decides again and returns
 the exact ordinary result, including all other grants. Out-of-band revocation
 can narrow both own and inherited witnesses.
 
+**A covered read admits every row** (`CONS.covered-read-scope`). A read of
+the model's read action (`Meta.rebac_default_action`) is covered when the
+actor's own constant arm grants it, or when its positive witnesses grant
+every row whose fields resolve (`CompileProgram.covered`): a single-valued,
+unfiltered field arrow covers the rows it resolves to a witnessed (or itself
+covered) target, a union covers what either side covers, an intersection
+what both cover, and an exclusion, stored relation, tagged subtree or
+recursion nothing. A target whose permission is only constant arms is
+already its constant check and has no witness, so it covers nothing. The read is covered when its covered arms include every
+field arm its expression names. Inside the evaluator scope that decided the
+witnesses it compiles to the policy fence alone, in set and per-row form
+(`COST.covered-read`), and reads no relationship, constant arm or target row.
+This is a deliberate exception to the policy result and to "only denies,
+never admits extra rows":
+
+- rows whose fields resolve to none of the named targets (a null or dangling
+  foreign key, an empty, missing or other-type generic parent, also further
+  along a covered chain) are visible to that actor, though the policy leaves
+  them out for everyone else and outside an evaluator scope;
+- the witnesses are decided once per evaluator (`evaluator_scope()`), so a
+  revocation, by library write or out of band, applies to reads compiled under
+  the next evaluator. Reusing one evaluator across scopes reuses its answers.
+
+A queryset pinned under one evaluator and evaluated under another or outside
+any rechecks the constant arms in its statement, as below. Bounded candidate
+reads (`held`, `held_many`) of the read action are covered like list reads.
+Other actions, write and delete guards, reads inside a model write, single
+point checks (`check`, `decision`, also with `REBAC_CHECK_ROW_SCOPE`), caveat
+contexts and reads outside an evaluator scope keep the exact policy, so an
+admin can list a row with an unresolved arrow that a single check of it
+denies.
+
 Negative inherited witnesses keep the complete ordinary statement, without
 folding its arms. Inherited answers are scope-local plan choices, retained even
-where decision caching is disabled: a positive choice still rechecks the grant
-in the executing statement, and a negative choice evaluates every arm. Own
+where decision caching is disabled: outside a covered read, a positive choice
+still rechecks the grant in the executing statement, and a negative choice evaluates every arm. Own
 witnesses retain their existing freshness rules. If an own witness already
 selects an all-row gate, no pending inherited witnesses are decided.
 Compile-time TRUE/FALSE targets retain the compiler's ordinary handling,
@@ -4085,7 +4117,8 @@ observes one connection. The read-only mappings `counts.dispatched`,
 `counts.rendered_not_sent` and `counts.no_scope` count by
 `(resource_type, action, origin, outcome)`. Each occurrence of a rendered
 fragment in a dispatched statement claims one pending render. A discarded
-branch or compile-only render stays unclaimed. A positive own witness
+branch or compile-only render stays unclaimed. A covered read
+(`CONS.covered-read-scope`) reports `covered`; a positive own witness otherwise
 reports `witness`. Other scopes report `compiled:origin` for `other`,
 `compiled:mode` outside keys mode, and `lowered`, `lowered:unanchored` or
 `compiled:<reason>` in keys mode. A surviving generic pointer at any
@@ -5095,7 +5128,8 @@ that policy revision, with no request context), and inside an evaluator scope th
 constant-arm witnesses decided then. A queryset read again in
 another evaluator scope, or outside one, keeps them, as an eager `scoped()`
 queryset does; they can leave rows out, never add one, until the scope is built
-again. A pin wins over ambient state at every evaluation, as at
+again. A covering witness admits every row only in its own evaluator scope
+(`CONS.covered-read-scope`); elsewhere the scope rechecks the constant arms. A pin wins over ambient state at every evaluation, as at
 the first: a `with_actor()` queryset evaluated in a later `sudo()` block reads
 as its actor, and a `sudo()` queryset evaluated under `actor_context()` reads
 every row. A related manager Django's prefetch filled holds the rows that read

@@ -5,6 +5,19 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Changed
+
+- **A read covered by the actor's constant grants carries no scope.** Inside an
+  evaluator scope, when an actor's constant arms (an admin role, say) grant a model
+  read directly, or grant every target its field arrows name, a read of the model's
+  read action compiles to the policy fence alone, in set and per-row form. Behaviour
+  change for that actor only: rows whose fields resolve to none of the named targets
+  (a null or dangling foreign key, an empty, missing or other-type generic parent)
+  become visible, and a revocation
+  applies from the next evaluator scope (request). `held()`/`held_many()` follow the
+  reads; other actors and actions, write and delete guards, single checks and reads
+  outside an evaluator scope keep the exact policy. Scope counters report `covered`.
+
 ### Fixed
 
 - A compiled PostgreSQL read builds each uncorrelated readable set once per

@@ -1,5 +1,6 @@
 """Generic arms have the same answers and SQL as the explicit per-type union."""
 
+import gc
 import json
 import re
 from collections import Counter
@@ -14,6 +15,7 @@ from django.core import checks
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
+from django.db.migrations.state import ProjectState
 from django.db.models import F
 from django.test import override_settings
 
@@ -28,7 +30,7 @@ from rebac import (
     proposed_forward_relationships,
 )
 from rebac.backends import reset_backend
-from rebac.models import SchemaRelation
+from rebac.models import SchemaRelation, active_relationship_model
 from rebac.schema import ParseError, parse_zed, validate_schema
 from rebac.schema.introspection import permission_sources
 from rebac.testing import install_schema
@@ -731,3 +733,208 @@ def test_sync_preflight_preserves_kept_override_references(tmp_path, monkeypatch
         call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO(), **options)
     source.unlink()
     call_command("rebac", "sync", stdout=StringIO(), stderr=StringIO())
+
+
+# The doc is readable through its generic parent alone; the folder through a
+# viewer or a constant admin arm (staff on doc 9). Docs 6-9 are orphans for
+# this arrow: no parent, a missing folder, an undeclared type, the arm's object.
+COVERED = f"""
+definition auth/user {{}}
+definition spec/folder {{
+    relation viewer: auth/user
+    relation admin: spec/doc // rebac:const=9
+    permission read = (viewer + admin->staff)
+}}
+definition spec/doc {{
+    relation staff: auth/user
+    relation parent: spec/folder // rebac:field={MARKER}
+    permission read = parent->read
+}}
+"""
+STAFF = edge("spec/doc:9#staff@auth/user:1")
+
+
+def covered_world(facts, policy=COVERED, *, extra=(), homes=None):
+    rows = (
+        *(Row("spec/folder", value) for value in ("1", "2", "3")),
+        *(Row("spec/doc", value, generic_parent=Subject("spec/folder", value)) for value in "123"),
+        Row("spec/doc", "4", generic_parent=Subject("spec/folder", "1")),
+        Row("spec/doc", "5", generic_parent=Subject("spec/folder", "2")),
+        Row("spec/doc", "6", **({"folder": homes["6"]} if homes else {})),
+        Row("spec/doc", "7", generic_parent=Subject("spec/folder", "99")),
+        Row("spec/doc", "8", generic_parent=Subject("auth/user", "1")),
+        Row("spec/doc", "9"),
+    )
+    parents = {"1": "1", "2": "2", "3": "3", "4": "1", "5": "2"}
+    projected = [edge(f"spec/doc:{doc}#parent@spec/folder:{f}") for doc, f in parents.items()]
+    projected.extend(edge(f"spec/folder:{value}#admin@spec/doc:9") for value in "123")
+    return world(policy, facts, rows, projected=[*projected, *extra])
+
+
+def covered_reads(actor=A):
+    """Every doc read in set mode, and one per-row (candidate) read per doc,
+    with the final data statement of the first of each."""
+    rows = Doc.objects.with_actor(actor).with_action("read")
+    found, listed = capture_sql(lambda: {str(pk) for pk in rows.values_list("pk", flat=True)})
+    _, probed = capture_sql(lambda: rows.filter(pk=1).exists())
+    single = {pk for pk in map(str, range(1, 10)) if rows.filter(pk=int(pk)).exists()}
+    return found, single, listed[-1][0] + "\n" + probed[-1][0]
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("COST.covered-read", "CONS.covered-read-scope", "SEM.gfk-relation")
+def test_covering_admin_reads_every_row_inside_its_evaluator_scope(oracle_channel):
+    case = covered_world((STAFF, edge("spec/folder:3#viewer@auth/user:2")))
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case):
+        expected = oracle.resources(ACTOR, "read", "spec/doc")
+        # The oracle leaves every orphan out, also for the admin.
+        assert expected == {"1", "2", "3", "4", "5"}
+        found, single, _ = covered_reads()
+        assert found == single == expected
+        with evaluator_scope():
+            found, single, sql = covered_reads()
+            # The admin's grant covers the read: no scope, orphans included.
+            assert found == single == set(map(str, range(1, 10)))
+            assert "rebac_relationship" not in sql and "rebac_fence_" in sql
+            # Another reader keeps the exact policy, orphans excluded.
+            other = Subject("auth/user", "2")
+            found, single, sql = covered_reads(SubjectRef.of("auth/user", "2"))
+            assert found == single == oracle.resources(other, "read", "spec/doc") == {"3"}
+            assert "rebac_relationship" in sql
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("CONS.covered-read-scope")
+def test_covering_admin_revocation_applies_from_the_next_evaluator_scope(oracle_channel):
+    case = covered_world((STAFF,))
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    every = set(map(str, range(1, 10)))
+    with materialize(case):
+        model = active_relationship_model()
+        stored = model.objects.get(
+            resource_type="spec/doc", resource_id="9", relation="staff", subject_id="1"
+        )
+        # A historical model write has no library hooks, like another process.
+        historical = ProjectState.from_apps(apps).apps.get_model(
+            model._meta.app_label, model._meta.model_name
+        )
+
+        def pinned_ids():
+            return {str(pk) for pk in pinned.values_list("pk", flat=True)}
+
+        with evaluator_scope():
+            pinned = Doc.objects.with_actor(A).with_action("read").scoped()
+            assert pinned_ids() == every
+        # Its evaluator gone, outside any scope the pinned queryset rechecks.
+        gc.collect()
+        assert pinned_ids() == oracle.resources(ACTOR, "read", "spec/doc") == set("12345")
+        with evaluator_scope():
+            pinned = Doc.objects.with_actor(A).with_action("read").scoped()
+            assert pinned_ids() == every
+            historical.objects.filter(pk=stored.pk).delete()
+            # Decided once for this evaluator scope: still every row.
+            found, single, _ = covered_reads()
+            assert found == single == every
+        with evaluator_scope():
+            # A fresh scope decides again and matches the oracle: nothing.
+            assert covered_reads()[:2] == (set(), set())
+            # A queryset pinned in the earlier scope covers nothing here: it
+            # rechecks the constant arms in its statement and admits no row.
+            assert pinned_ids() == set()
+        gc.collect()
+        assert pinned_ids() == set()
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("CONS.covered-read-scope")
+def test_covered_read_leaves_writes_and_point_checks_exact(oracle_channel, settings):
+    policy = COVERED.replace(
+        "permission read = parent->read",
+        "permission read = parent->read\n    permission write = parent->read",
+    )
+    case = covered_world((STAFF,), policy)
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case), evaluator_scope():
+        exact = oracle.resources(ACTOR, "write", "spec/doc")
+        assert exact == set("12345")
+        ids = [str(value) for value in range(1, 10)]
+        held = backend().held
+        assert held(subject=A, action="read", resource_type="spec/doc", ids=ids) == set(ids)
+        # Another action is not the model's read: the exact policy.
+        assert held(subject=A, action="write", resource_type="spec/doc", ids=ids) == exact
+        rows = Doc.objects.with_actor(A).with_action("write")
+        assert {str(pk) for pk in rows.values_list("pk", flat=True)} == exact
+        # A bulk write keeps the exact policy for an orphan row.
+        assert Doc.objects.with_actor(A).filter(pk=6).update(label="orphan") == 0
+        assert Doc._base_manager.get(pk=6).label != "orphan"
+        # A single check denies an orphan, also through the row scope.
+        settings.REBAC_CHECK_ROW_SCOPE = True
+        assert library.decision(ACTOR, "read", "spec/doc", "6")[0] == "NO_PERMISSION"
+        assert library.decision(ACTOR, "read", "spec/doc", "1")[0] == "HAS_PERMISSION"
+
+
+COVERED_SHAPES = f"""
+definition auth/user {{
+    relation friend: auth/user
+    permission read = friend
+}}
+definition spec/folder {{
+    relation viewer: auth/user
+    relation admin: spec/doc // rebac:const=9
+    permission manage = admin->staff
+    permission read = (viewer + manage)
+    permission view = viewer
+}}
+definition spec/doc {{
+    relation staff: auth/user
+    relation banned: auth/user
+    relation home: spec/folder // rebac:field=folder
+    relation parent: PARENT // rebac:field={MARKER}
+    permission read = READ
+}}
+"""
+
+
+@pytest.mark.spicedb
+@pytest.mark.contract("CONS.covered-read-scope", "COST.covered-read", "SEM.gfk-relation")
+@pytest.mark.parametrize(
+    "parent, permission, covered",
+    [
+        # One side of a union covers the arm an exclusion names.
+        ("spec/folder", "((parent->manage - banned) + parent->read)", True),
+        # A wholly constant target has no witness: covers nothing.
+        ("spec/folder", "parent->manage", False),
+        # A stored arm beside a covering field arrow adds nothing to cover.
+        ("spec/folder", "(parent->read + staff)", True),
+        # An intersection with a stored relation is row-dependent.
+        ("spec/folder", "(parent->read & staff)", False),
+        # An exclusion alone is row-dependent.
+        ("spec/folder", "(parent->manage - banned)", False),
+        # Another named field is not covered: doc 6 has no parent, but its
+        # home names a folder the actor cannot view.
+        ("spec/folder", "(parent->read + home->view)", False),
+        # Every type the field names must be covered: recursive docs are not.
+        ("spec/folder | spec/doc", "parent->read", False),
+    ],
+)
+def test_covered_read_folds_only_what_the_witness_decides(
+    oracle_channel, parent, permission, covered
+):
+    policy = COVERED_SHAPES.replace("PARENT", parent).replace("READ", permission)
+    case = covered_world(
+        (STAFF, edge("spec/doc:2#banned@auth/user:1"), edge("spec/doc:3#staff@auth/user:1")),
+        policy,
+        extra=[edge("spec/doc:6#home@spec/folder:2")],
+        homes={"6": "2"},
+    )
+    oracle = SpiceDB(oracle_channel)
+    oracle.materialize(case)
+    with materialize(case), evaluator_scope():
+        expected = oracle.resources(ACTOR, "read", "spec/doc")
+        found, single, sql = covered_reads()
+        assert found == single == (set(map(str, range(1, 10))) if covered else expected)
+        assert ("rebac_relationship" not in sql) is covered

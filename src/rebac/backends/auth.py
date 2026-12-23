@@ -40,7 +40,7 @@ from django.apps import apps as django_apps
 from ..codenames import codename_to_action
 from ..conf import app_settings
 from ..errors import PermissionDepthExceeded
-from ..resources import model_resource_type
+from ..resources import model_read_action, model_resource_type
 from ..types import ObjectRef
 
 if TYPE_CHECKING:
@@ -160,7 +160,7 @@ class RebacBackend:
             resource_type = model_resource_type(model)
             if resource_type is None:
                 continue
-            action = getattr(model._meta, "rebac_default_action", "read")
+            action = model_read_action(model)
             try:
                 if backend().has_access(
                     subject=subject, action=action, resource=ObjectRef(resource_type, "")

@@ -114,12 +114,22 @@ def choices(settings, compiled_candidates):
 
 
 def prepare(actor, action):
-    return read.scope_expression(
+    expr = read.scope_expression(
         backend=backend(), model=Doc, action=action, actor=actor, using="default", origin="root"
     )
+    # These tests exercise the lowering beneath the pinned choices, which a
+    # covering witness (CONS.covered-read-scope) would replace by the fence.
+    expr.covering = None
+    return expr
 
 
-@pytest.mark.contract("KEYS.equal-rows", "SEM.const-unfiltered", "SEM.field-null", "SEM.union")
+@pytest.mark.contract(
+    "KEYS.equal-rows",
+    "SEM.const-unfiltered",
+    "SEM.field-null",
+    "SEM.union",
+    "CONS.covered-read-scope",
+)
 @pytest.mark.spicedb
 def test_choices_cold_and_warm(choices, oracle_channel, settings):
     settings.REBAC_ACTOR_PROFILES = True
@@ -127,16 +137,25 @@ def test_choices_cold_and_warm(choices, oracle_channel, settings):
     oracle.materialize(SCENARIO)
     for action in ("read", "filtered", "selected", "aliased", "single", "shared"):
         for actor in (USER, OTHER, USER, OTHER):
-            held = {i for i in IDS if oracle.check(subject(str(actor)), action, DOC, i)}
+            # The admin's constant arm covers folder->read: every doc, also
+            # doc 4 without a folder, which the oracle leaves out. Only the
+            # read action is covered, and a filtered arrow never covers.
+            covered = actor == USER and action == "read"
+            held = (
+                set(IDS)
+                if covered
+                else {i for i in IDS if oracle.check(subject(str(actor)), action, DOC, i)}
+            )
             ids = set(map(int, held))
             with capture(False):
                 expected = sweep(actor, action, ids=IDS)
             with capture() as (counts, _):
                 assert sweep(actor, action, ids=IDS) == expected
             assert expected == (Counter(ids), ids, len(ids), bool(ids), held, held)
+            outcome = "covered" if covered else "lowered"
             assert counts.dispatched == {
-                (DOC, action, "root", "lowered"): 4,
-                (DOC, action, "candidates", "lowered"): 2,
+                (DOC, action, "root", outcome): 4,
+                (DOC, action, "candidates", outcome): 2,
             }
 
 

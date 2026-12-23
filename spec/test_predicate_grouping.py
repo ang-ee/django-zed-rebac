@@ -879,7 +879,12 @@ FOLDER_GRANTS = {
 }
 
 
-@pytest.mark.contract("COST.scope-set-once", "SEM.arrow-to-relation", "DIV.enumeration-definite")
+@pytest.mark.contract(
+    "COST.scope-set-once",
+    "COST.covered-read",
+    "SEM.arrow-to-relation",
+    "DIV.enumeration-definite",
+)
 @pytest.mark.parametrize("grant", sorted(FOLDER_GRANTS))
 def test_nested_read_scopes_match_oracle_as_materialized_sets(oracle_channel, grant):
     expression, facts = FOLDER_GRANTS[grant]
@@ -946,11 +951,16 @@ def test_nested_read_scopes_match_oracle_as_materialized_sets(oracle_channel, gr
                 r'FROM "\2" WHERE EXISTS\(SELECT \S+ AS "a" FROM "(rebac_fence_[^"]+)"',
                 sql,
             )
-            # A constant witness turns the folder scope into its fence alone.
-            witnessed = grant == "type_wide" and scope is evaluator_scope
-            assert sorted(alias for alias, _, _ in members) == (
-                ["spec_app_doc"] if witnessed else ["U0", "spec_app_doc"]
-            ), (grant, scope)
+            if grant == "type_wide" and scope is evaluator_scope:
+                # The constant witness covers both reads: each is its fence
+                # alone, with no readable set (CONS.covered-read-scope).
+                assert not members and not fenced, (grant, scope)
+                assert "rebac_relationship" not in sql, (grant, scope)
+                continue
+            assert sorted(alias for alias, _, _ in members) == ["U0", "spec_app_doc"], (
+                grant,
+                scope,
+            )
             assert {name for _, name, _ in members} <= fenced, (grant, scope)
             # The policy fence filters each selection and stays one shared
             # definition of the statement, never a copy inside a scope set.

@@ -8,6 +8,7 @@ remain predicates in the statement and are read when it executes.
 from __future__ import annotations
 
 import sys
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -65,6 +66,7 @@ from rebac.models.generation import SchemaGeneration
 from rebac.resources import (
     model_for_resource_type,
     model_for_subject_type,
+    model_read_action,
     model_resource_type,
     stores_rows,
 )
@@ -1195,6 +1197,18 @@ def _constant_statement(operation: _Operation, key: Key) -> _Kept | bool:
     return operation.statement(("constant", key), verdicts, build)
 
 
+def _covering_statement(operation: _Operation, key: Key) -> _Kept | bool:
+    """The policy fence alone, for an actor whose witnessed grant covers ``key``.
+
+    The witnesses were decided once in this evaluator scope
+    (``scope_expression``); the statement reads no grant, so a revocation
+    applies from the next evaluator scope.
+    """
+    return operation.statement(
+        ("covered",), operation.verdicts(key), lambda: (operation.gate().values("pk"), True)
+    )
+
+
 def _constant_arm_statement(operation: _Operation, key: Key, index: int) -> _Kept | bool:
     """``key``'s constant arm ``index`` alone, as a witness statement.
 
@@ -1825,7 +1839,13 @@ def _row_scope_yes(
             counts._no_scope[*key, "other", "witness"] += 1
         return operation.policy
     expression = scope_expression(
-        backend=backend, model=model, action=action, actor=actor, using=using, origin="candidates"
+        backend=backend,
+        model=model,
+        action=action,
+        actor=actor,
+        using=using,
+        origin="candidates",
+        exact=True,
     )
     if not isinstance(expression, _Scope):
         return None
@@ -2192,6 +2212,7 @@ def _scope_statement(
     generic_types: TypeChoices = (),
     candidate_types_read: bool = False,
     candidate_ref: Col | None = None,
+    covered: bool = False,
 ) -> tuple[_Kept | bool, str, tuple[tuple[str, str], ...] | None]:
     """The ids of ``model`` the actor holds ``key`` on, as SQL.
 
@@ -2200,13 +2221,19 @@ def _scope_statement(
     statement visits to that many candidate identities, parameters bound when
     it renders (``_candidate_slots``). ``witness`` is the answer
     of ``_constant_witness``: when ``True`` the statement is the constant
-    arms alone; when ``False`` it is the policy's without them. ``inherited``
-    selects the targets' constant rechecks alone, retaining live membership.
-    Revocation may deny other inherited grants until a fresh evaluator scope.
+    arms alone; when ``False`` it is the policy's without them. ``covered``
+    renders in the evaluator scope whose witnesses cover ``key``
+    (``scope_expression``): the statement is the policy fence alone and reads
+    no grant. ``inherited`` selects the targets' constant rechecks alone,
+    retaining live membership. Revocation may deny other inherited grants
+    until a fresh evaluator scope.
     ``answers`` is the scope's pinned fixed-target map, also part of this
     statement's key. A no folds only a granting lower-bound arrow; a qualifying
-    yes selects its live union arm. Stale choices may lose grants, never add rows.
+    yes selects its live union arm. Stale choices may lose grants, never add rows;
+    only a covered read admits rows the policy leaves out (``CONS.covered-read-scope``).
     """
+    if covered:
+        return _covering_statement(operation, key), reason, None
     if witness:
         # The constant gate is all-row and no reach answer could change it.
         # Scope preparation pins none beside a positive own witness; a map
@@ -2544,7 +2571,8 @@ class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
     ``witness`` is the own constant-arm answer when built. ``inherited`` names
-    positive target witnesses. Only their constant arms are rechecked.
+    positive target witnesses. Only their constant arms are rechecked, unless
+    ``covering`` names the evaluator now rendering, whose witnesses cover the read.
     ``answers`` pins only known fixed-target answers, including those not used
     by lowering. The identical map partitions the kept statement and compiler.
     """
@@ -2585,6 +2613,8 @@ class _Scope(Expression):
             }
         )
         self.operation: _Operation | None = None
+        # The evaluator scope whose witnesses cover this read (``scope_expression``).
+        self.covering: weakref.ref[Any] | None = None
         self.lhs: Any = F(resource_id_attr(model))
         self.generic_types: TypeChoices = ()
         self.candidate_types_read = False
@@ -2697,6 +2727,8 @@ class _Scope(Expression):
             else None
         )
         slots = None if identities is None else _candidate_slots(len(identities))
+        decider = None if self.covering is None else self.covering()
+        covered = decider is not None and decider is current_evaluator()
         compiled, reason, lowered = _scope_statement(
             operation,
             self.model,
@@ -2716,6 +2748,7 @@ class _Scope(Expression):
             candidate_types_read=self.candidate_types_read,
             candidate_ref=candidate_ref,
             carrying_aliases=carrying_aliases,
+            covered=covered,
         )
         params: tuple[Any, ...]
         if (
@@ -2759,7 +2792,9 @@ class _Scope(Expression):
                     fragment = f"COALESCE({fragment}, FALSE)"
         if counts := _counting(connection.alias):
             outcome = (
-                "witness"
+                "covered"
+                if covered
+                else "witness"
                 if self.witness
                 else "lowered:unanchored"
                 if isinstance(compiled, _Kept) and compiled.unanchored
@@ -2806,6 +2841,7 @@ def scope_expression(
     using: str,
     identity: Expression | None = None,
     origin: rowscope.Origin = "other",
+    exact: bool = False,
 ) -> Expression:
     """The Boolean scope of ``model`` rows, with its policy, caveat verdicts,
     own/inherited witnesses and fixed-target reach answers pinned now.
@@ -2813,7 +2849,10 @@ def scope_expression(
     Rendering reuses these choices without another probe. Unknown answers
     are omitted; the remaining map keys and selects the scope statement.
     ``identity`` replaces the scope's own identity column, for a caller that
-    resolved it through another query path.
+    resolved it through another query path. A read of the model's read action
+    outside a model write that the actor's witnesses cover admits every row
+    in this evaluator scope (``CONS.covered-read-scope``); ``exact`` keeps the
+    policy, for a point check.
     """
     resource_type = model_resource_type(model)
     if resource_type is None:
@@ -2855,6 +2894,16 @@ def scope_expression(
     inherited = tuple(
         target for target, decision in zip(targets, decisions, strict=True) if decision is True
     )
+    evaluator = current_evaluator()
+    covering = (
+        weakref.ref(evaluator)
+        if evaluator is not None
+        and not exact
+        and action == model_read_action(model)
+        and not in_model_write(using)
+        and (witness is True or policy.program.covered(key, frozenset(inherited)))
+        else None
+    )
     expression = _Scope(
         backend,
         model,
@@ -2869,6 +2918,9 @@ def scope_expression(
         even_exclusion_facts=even_exclusion_facts,
         origin=origin,
     )
+    # The actor's constant grants decide every arm: inside this evaluator
+    # scope it reads every row, whether or not a row's arrow resolves.
+    expression.covering = covering
     if identity is not None:
         expression.set_source_expressions([identity])
     return expression
