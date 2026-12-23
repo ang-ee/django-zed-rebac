@@ -103,7 +103,7 @@ PostgreSQL configurations fail if the URL or driver is missing. `make pg-up`
 provides PostgreSQL 16 on a Docker-assigned port with disposable in-memory data;
 `make pg-down` removes it. CI uses PostgreSQL 16. Scale baselines must be assessed
 on their supported server version; local PostgreSQL 18.6 timing failures do not
-qualify the PostgreSQL 16 release gate.
+qualify the PostgreSQL 16 nightly baselines.
 
 Configuration is set once per process, never parametrized by individual tests
 unless it is the subject of the test:
@@ -258,7 +258,7 @@ GOBIN="$actionlint_dir" go install github.com/rhysd/actionlint/cmd/actionlint@v1
 uv lock --check
 ```
 
-## Nightly verification and publishing the first release
+## Nightly verification and publishing a release
 
 `release.yml` runs at 03:17 UTC on the default branch and on dispatch. It uses the
 `nightly` profile for the four PR configurations plus mechanisms off and each of
@@ -266,29 +266,27 @@ the seven read switches alone on PostgreSQL server binding. It also runs retaine
 scale, benchmark, schema-vendor and typing jobs. Nightly shards have a six-hour
 ceiling; retained jobs have 90 minutes. Hypothesis examples are cached and failure
 artifacts retain counterexamples. Failure opens or updates one **Nightly failure**
-issue; success closes it. A cancelled run leaves the issue unchanged.
+issue; success closes it. A cancelled run leaves the issue unchanged. The nightly
+run is a verification signal tracked by that issue, not a publish gate.
 
-After merging the release PR, **dispatch `release.yml` on `main` immediately**:
+To release, merge a release PR that bumps the version in `pyproject.toml`,
+`src/rebac/__init__.py` and `uv.lock` and dates the `CHANGELOG.md` section, then
+tag its merge commit:
 
 ```bash
-gh workflow run release.yml --ref main
-gh run list --workflow release.yml --limit 5
-gh run watch <run-id> --exit-status
-gh run view <run-id> --json headSha,conclusion
-gh run view <run-id> --log-failed        # if it failed
+git fetch origin
+git tag -a vX.Y.Z <merge-commit> -m "vX.Y.Z"
+git push origin vX.Y.Z
+gh run list --workflow publish-pypi.yml --limit 3
 ```
 
-Dispatch takes a branch or tag, not a commit SHA. Confirm the run's `headSha` is
-the merge commit intended for the tag. Wait for the entire run, including scale
-and both schema vendors, to pass before tagging that commit. The publish workflow
-reads the latest scheduled/dispatched Release run on the exact tagged commit and
-the successful `tier 1` of its merged PR. An older green run cannot hide a newer
-failure or pending run. Manual publishing has the same gates.
-
-If the tag already exists, dispatch `release.yml --ref <tag>`, wait for success,
-then rerun the failed publish workflow. If `main` advanced before dispatch,
-verification of the new head cannot qualify the earlier tag. No local result or
-manual override replaces the exact-commit Release gate.
+`publish-pypi.yml` is the gate (manual dispatch with a tag has the same one). It
+requires the tag to point at the merge commit of a merged pull request whose
+latest PR CI run passed **`tier 1`**, and that the tag matches the package
+version. A tag on any other commit, or on a PR whose `tier 1` did not pass, is
+refused; a local result or manual override does not replace it. To verify the
+nightly matrix before a release anyway, dispatch it on the branch and confirm the
+run's `headSha`: `gh workflow run release.yml --ref main`.
 
 `make test-release` reproduces the nightly matrix sequentially, then the retained
 checks, and reports nonzero test results at the end. It needs both servers,

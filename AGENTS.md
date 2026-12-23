@@ -513,7 +513,7 @@ access via `rebac.backend()`.
   (ARCHITECTURE.md § Statement shape and § Inline permission scopes). No
   permission statement is written by hand.
   CI runs SQLite and PostgreSQL; the opt-in MySQL 8.4 vendor suite
-  is a release gate.
+  runs in nightly release verification.
 
 ### Settings
 
