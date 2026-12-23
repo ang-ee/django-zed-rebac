@@ -1317,28 +1317,35 @@ def test_inherited_selection_rechecks_witness_without_reopening_sibling(settings
         }
     """,
     )
-    with security_world(text), evaluator_scope():
+    with security_world(text):
         with system_context(reason="inherited witness"):
             Folder.objects.create(pk=1)
             Doc.objects.create(pk=1, folder_id=1)
         grant = RelationshipTuple(ObjectRef("spec/role", "admin"), "member", USER)
         sibling = RelationshipTuple(ObjectRef("spec/folder", "1"), "viewer", USER)
         write_relationships([grant, sibling])
-        pinned = rows().scoped()
-        assert list(pinned.all()) == [1]
-        backend().delete_relationship(grant)
-        with capture(False):
-            assert list(pinned.all()) == []
-        with capture() as (counts, _):
-            assert list(pinned.all()) == list(pinned.all()) == []
-        assert counts.dispatched == {(*READ, "embedded", "lowered"): 2}
-        for entry in map(json.loads, counts.json_lines().splitlines()):
-            assert {"kind": "spec/folder#read", "label": "kept:witness"} in entry["arms"]
-            assert all(arm["kind"] != "spec/folder#viewer" for arm in entry["arms"])
-        # A new unit can select the sibling. The original evaluator keeps
-        # the positive choice and rechecks only the revoked witness.
         with evaluator_scope():
-            assert list(rows()) == [1]
+            pinned = rows().scoped()
+            assert list(pinned.all()) == [1]
+            backend().delete_relationship(grant)
+            # The witness covers the read in its own evaluator, which the
+            # revocation reaches only from the next (CONS.covered-read-scope).
+            with capture() as (counts, _):
+                assert list(pinned.all()) == [1]
+            assert counts.dispatched == {(*READ, "embedded", "covered"): 1}
+            # Outside it the pinned positive choice rechecks the revoked
+            # witness alone and never reopens the sibling grant.
+            with evaluator_scope():
+                with capture(False):
+                    assert list(pinned.all()) == []
+                with capture() as (counts, _):
+                    assert list(pinned.all()) == list(pinned.all()) == []
+                assert counts.dispatched == {(*READ, "embedded", "lowered"): 2}
+                for entry in map(json.loads, counts.json_lines().splitlines()):
+                    assert {"kind": "spec/folder#read", "label": "kept:witness"} in entry["arms"]
+                    assert all(arm["kind"] != "spec/folder#viewer" for arm in entry["arms"])
+                # A new unit can select the sibling.
+                assert list(rows()) == [1]
 
 
 @pytest.mark.contract("KEYS.pinned-choices", "KEYS.false-root")
