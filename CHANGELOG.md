@@ -5,6 +5,8 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.50.8] - 2026-12-22
+
 ### Fixed
 
 - A compiled PostgreSQL read builds each uncorrelated readable set once per
