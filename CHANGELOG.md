@@ -13,10 +13,12 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
   read action compiles to the policy fence alone, in set and per-row form. Behaviour
   change for that actor only: rows whose fields resolve to none of the named targets
   (a null or dangling foreign key, an empty, missing or other-type generic parent)
-  become visible, and a revocation
-  applies from the next evaluator scope (request). `held()`/`held_many()` follow the
-  reads; other actors and actions, write and delete guards, single checks and reads
-  outside an evaluator scope keep the exact policy. Scope counters report `covered`.
+  become visible, and a revocation applies from the next evaluator scope (request).
+  `held()`/`held_many()` follow the reads; other actors and actions, write and delete
+  guards, single checks and reads outside an evaluator scope keep the exact policy.
+  Scope counters report `covered`.
+
+## [0.50.8] - 2026-12-22
 
 ### Fixed
 
