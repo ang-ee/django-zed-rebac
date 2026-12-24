@@ -50,13 +50,16 @@ from rebac import (
     MissingActorError,
     ObjectRef,
     PermissionDenied,
+    RebacQuerySet,
     RelationshipTuple,
+    SubjectIdentity,
     SubjectRef,
     actor_context,
     app_settings,
     backend,
     display,
     evaluator_scope,
+    permission_expression,
     share_id_sets,
     system_context,
     write_relationships,
@@ -64,6 +67,7 @@ from rebac import (
 from rebac.backends import reset_backend
 from rebac.field_visibility import omitted_fields, redacted_fields
 from rebac.models import SchemaDefinition, SchemaPermission
+from rebac.schema import parse_zed
 from rebac.snapshot import read_snapshot
 from rebac.testing import count_scopes, install_schema
 from spec.app.models import (
@@ -208,6 +212,119 @@ def test_query_consumers_preserve_scope(query_world, consumer, scope):
                 consume(consumer, rows, expected)
         else:
             consume(consumer, rows, expected)
+
+
+PREDICATE_SCHEMA = """
+definition auth/user {}
+definition spec/folder {
+    relation reader: auth/user
+    permission read = reader
+}
+definition spec/doc {
+    relation reader: auth/user
+    relation editor: auth/user
+    permission read = reader
+    permission edit = editor
+}
+"""
+
+
+@pytest.mark.contract("ENF.set-combination-policy", "ENF.clone-no-stale-scope")
+@pytest.mark.parametrize("shape", ["or", "xor", "nested"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["scope", "filter"])
+def test_sliced_boolean_predicate(shape, explicit):
+    other = SubjectRef.of("auth/user", "2")
+    with security_world(PREDICATE_SCHEMA):
+        with system_context(reason="sliced Boolean operands"):
+            Doc.objects.bulk_create([Doc(pk=pk) for pk in range(1, 8)])
+        write_relationships(
+            RelationshipTuple(ObjectRef("spec/doc", str(pk)), "reader", actor)
+            for actor, keys in [(ACTOR, (1, 3, 4, 6, 7)), (other, (2, 3, 5))]
+            for pk in keys
+        )
+        rows = RebacQuerySet(model=Doc, using="default").with_actor(ACTOR).order_by("pk")
+        if shape == "nested":
+            combined = (rows[:1] | rows[1:3]) | rows.filter(pk__in=(5, 7))
+            expected = [1, 3, 4, 7]
+        else:
+            combined = rows[:1] | rows[1:4] if shape == "or" else rows[:1] ^ rows[1:4]
+            expected = [1, 3, 4, 6]
+        if explicit:
+            condition = backend().queryset_filter(
+                model=Doc, subject=ACTOR, action="read", using="default"
+            )
+            combined = combined.filter(condition)
+        assert sorted(row.pk for row in combined.all()) == expected
+        # Rebinding replaces each operand's scope but preserves a caller's filter.
+        assert sorted(row.pk for row in combined.with_actor(other)) == (
+            [3] if explicit else [2, 3, 5]
+        )
+        # The removable scope itself must also be a valid Django replacement key.
+        where = combined.scoped().query.where
+        assert {where: expected}[where.clone()] == expected
+
+
+@pytest.mark.contract(
+    "CONS.policy-fence",
+    "SURF.permission-expression-equals-scope",
+    "SURF.subject-identity",
+    "SURF.check-permission",
+)
+@pytest.mark.parametrize("shape", ["filter", "projection", "correlated", "point"])
+def test_compiled_predicate_identity(settings, monkeypatch, shape):
+    settings.REBAC_CHECK_ROW_SCOPE = False
+    settings.REBAC_ACTOR_PROFILES = False
+    # Observe the inner expressions handed to Django by the two operations
+    # whose public results are a lazy projection and a check result.
+    captured = []
+    compile_node = compiler.SQLCompiler.compile
+
+    def capture(self, node):
+        if type(node).__name__ == ("_CorrelatedScope" if shape == "correlated" else "_Sql"):
+            captured.append(node)
+        return compile_node(self, node)
+
+    monkeypatch.setattr(compiler.SQLCompiler, "compile", capture)
+
+    def predicate(model=Doc, action="read", actor=ACTOR):
+        local = backend()
+        if shape == "filter":
+            return local.queryset_filter(model=model, subject=actor, action=action, using="default")
+        if shape == "projection":
+            return local.permission_expression(
+                model=model, subject=actor, action=action, using="default", identity=F("pk")
+            )
+        captured.clear()
+        if shape == "correlated":
+            column = "pk" if actor == ACTOR else "parent_id"
+            projection = permission_expression(
+                model, action, actor=SubjectIdentity("auth/user", F(column))
+            )
+            model._base_manager.annotate(allowed=projection).query.sql_with_params()
+        else:
+            local.check_access(
+                subject=actor,
+                action=action,
+                resource=ObjectRef(model._meta.rebac_resource_type, "1"),
+            )
+        return captured[0]
+
+    with security_world(PREDICATE_SCHEMA):
+        first = predicate()
+        # Reloading the same manual revision replaces the parsed schema tree.
+        backend().set_schema(parse_zed(PREDICATE_SCHEMA))
+        same = predicate()
+        assert hash(first) == hash(same)
+        assert first == same
+        different = [
+            predicate(actor=SubjectRef.of("auth/user", "2")),
+            predicate(action="edit"),
+            predicate(model=Folder),
+        ]
+        backend().set_schema(parse_zed(PREDICATE_SCHEMA + "\ndefinition spec/changed {}"))
+        different.append(predicate())
+        assert all(item != first for item in different)
+        assert len({first, same, *different}) == 5
 
 
 @pytest.mark.contract("SURF.embedded-decided-by-statement", "SURF.embedded-same-rows")
