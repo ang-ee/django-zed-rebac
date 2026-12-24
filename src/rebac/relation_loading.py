@@ -200,7 +200,7 @@ class _RelatedFieldReads:
         )
 
     def _with_display_rows(self, result: Any, instances: list[Any]) -> Any:
-        """A caller-supplied prefetch level, delivering what its actor may not read as display rows.
+        """A caller-supplied to-one prefetch level, delivering what its actor may not read as display rows.
 
         Under ``REBAC_DISPLAY_FIELDS``, for a model that declares display fields, as a
         joined row is delivered: ``fallback`` keeps the rows the queryset reads and adds,
@@ -209,7 +209,8 @@ class _RelatedFieldReads:
 
         The filters are checked first: field read gates refuse them as they refuse the
         queryset's own, and a condition on anything but the key, the matching key and the
-        display fields is refused (``RebacQuerySet._guard_display_level_clauses``). The
+        display fields, or a subquery not scoped to the actor, is refused
+        (``RebacQuerySet._guard_display_level_clauses``). The
         rows to deliver are named by one internal capture of the same queryset, narrowed
         to the missing keys and used only as an existence filter: each is read again by
         its key through the base manager, in one statement, so it carries none of the
@@ -253,6 +254,10 @@ class _RelatedFieldReads:
             key = instance_key(row)
             if key is not None and not (isinstance(key, tuple) and None in key):
                 owners.setdefault(key, row)
+        if not owners or queryset.query.is_empty():
+            # No instance names a target, or the level reads none (a key its gate withdrew):
+            # nothing is delivered.
+            return result
         rows: list[models.Model] = []
         if showing == "fallback":
             # A one-to-one level Django already read keeps its rows and its reverse cache.
@@ -270,9 +275,9 @@ class _RelatedFieldReads:
                 )
             shown = [
                 row
-                for row in model._base_manager.db_manager(queryset.db).filter(
-                    pk__in=capture.order_by().values("pk")
-                )
+                for row in model._base_manager.db_manager(queryset.db)
+                .filter(pk__in=capture.order_by().values("pk"))
+                .order_by()
                 if related_key(row) in missing
             ]
             # Matched by the key read now: delivery may hide the column it is read from.

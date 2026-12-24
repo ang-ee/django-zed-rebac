@@ -231,6 +231,68 @@ def test_a_display_level_refuses_a_filter_on_a_column_its_display_rows_hide(sett
     assert off.folder is None
 
 
+@pytest.mark.parametrize("showing", ["fallback", True])
+@pytest.mark.usefixtures("admission_world")
+def test_a_display_level_refuses_a_subquery_not_read_as_its_actor(settings, showing):
+    settings.REBAC_DISPLAY_FIELDS = showing
+    display.declare(Folder, "id")
+    unread(12)
+    try:
+        refused = (
+            lambda parent: prefetched_folders(
+                Folder.objects.with_actor(ACTOR).filter(
+                    pk__in=Folder._base_manager.filter(parent_id=parent).values("pk")
+                ),
+                ids=(5,),
+            ),
+            # The library wraps a plain queryset into a subquery of the actor's scope.
+            lambda parent: list(
+                Doc.objects.filter(pk=5)
+                .with_actor(ACTOR)
+                .rebac_prefetch_related(
+                    Prefetch("folder", queryset=Folder._base_manager.filter(parent_id=parent))
+                )
+            ),
+        )
+        for read in refused:
+            for parent in (20, 21):
+                with (
+                    evaluator_scope(),
+                    pytest.raises(PermissionDenied, match="not read as its actor"),
+                ):
+                    read(parent)
+        settings.REBAC_STRICT_MODE = False
+        for parent in (20, 21):
+            with evaluator_scope(), pytest.raises(PermissionDenied, match="not read as its actor"):
+                prefetched_folders(
+                    Folder.objects.with_actor(ACTOR).filter(
+                        pk__in=Folder.objects.filter(parent_id=parent).values("pk")
+                    ),
+                    ids=(5,),
+                )
+        settings.REBAC_STRICT_MODE = True
+        # A subquery read as the same actor, or under its own public bypass, is allowed.
+        with evaluator_scope():
+            (scoped,) = prefetched_folders(
+                Folder.objects.with_actor(ACTOR).filter(
+                    pk__in=Folder.objects.with_actor(ACTOR).filter(parent_id=20).values("pk")
+                ),
+                ids=(5,),
+            )
+            (pinned,) = prefetched_folders(
+                Folder.objects.with_actor(ACTOR).filter(
+                    pk__in=Folder.objects.system_context(reason="spec.display.subquery")
+                    .filter(pk=12)
+                    .values("pk")
+                ),
+                ids=(5,),
+            )
+        assert scoped.folder is None
+        assert pinned.folder.pk == 12 and display.is_display_row(pinned.folder)
+    finally:
+        display.declare(Folder)
+
+
 @pytest.mark.parametrize("showing", [False, "fallback", True])
 def test_field_read_gates_refuse_a_display_level_filter_in_every_mode(settings, showing):
     settings.REBAC_BOUNDED_WALK = False
@@ -249,19 +311,41 @@ def test_field_read_gates_refuse_a_display_level_filter_in_every_mode(settings, 
             display.declare(Folder)
 
 
-def test_an_instance_whose_key_a_gate_hides_gets_no_display_row(settings):
+@pytest.mark.parametrize("form", ["list", "iterator"])
+@pytest.mark.parametrize("mode", ["redact", "omit"])
+def test_a_key_its_gate_withdraws_ends_with_no_target_and_no_display_row(settings, form, mode):
     settings.REBAC_BOUNDED_WALK = False
-    settings.REBAC_FIELD_READ_MODE = "redact"
-    settings.REBAC_DISPLAY_FIELDS = "fallback"
+    settings.REBAC_FIELD_READ_MODE = mode
     with security_world(GATED_FOLDER_SCHEMA):
         admission_rows(GATED_FOLDER_SCHEMA, grants=(10, 11))
         display.declare(Folder, "id")
         try:
-            with evaluator_scope():
-                docs = prefetched_folders(Folder.objects.with_actor(ACTOR), to_attr="shown")
+            for showing in (False, "fallback", True):
+                settings.REBAC_DISPLAY_FIELDS = showing
+                for to_attr in (None, "shown"):
+                    with evaluator_scope():
+                        rows = Doc.objects.filter(pk__in=(2, 4, 5)).order_by("pk").with_actor(ACTOR)
+                        rows = rows.prefetch_related(
+                            Prefetch(
+                                "folder",
+                                queryset=Folder.objects.with_actor(ACTOR),
+                                **({"to_attr": to_attr} if to_attr else {}),
+                            )
+                        )
+                        docs = (
+                            list(rows.iterator(chunk_size=10)) if form == "iterator" else list(rows)
+                        )
+                    # Every instance's key is withdrawn: it ends holding no target and no display row.
+                    for row in docs:
+                        assert "folder_id" not in vars(row) or row.folder_id is None
+                        held = (
+                            getattr(row, to_attr)
+                            if to_attr
+                            else row._state.fields_cache.get("folder")
+                        )
+                        assert held is None, (showing, to_attr, held)
         finally:
             display.declare(Folder)
-    assert [(row.folder_id, row.shown) for row in docs] == [(None, None)] * 3
 
 
 def test_a_forward_one_to_one_display_row_keeps_the_reverse_cache(profile_world, settings):

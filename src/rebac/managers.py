@@ -1063,6 +1063,26 @@ def _hand_written_selection(query: Query, using: str) -> bool:
 _EVERY_FIELD: tuple[frozenset[str], bool] = (frozenset(), True)
 
 
+def _reads_only_as(query: Query, actor: SubjectRef) -> bool:
+    """Whether a query nested in a statement reads only what ``actor`` reads, or under its own public bypass.
+
+    An embedded queryset's query carries the scope decision its embedding took
+    (``_RebacQuery._prepare_scope``): scoped to ``actor``, or a bypass its queryset pins
+    with ``sudo()`` or ``system_context()``. A plain Django query, a decision for no actor
+    or for another one, a non-strict fall-through and an internal capture all read rows
+    ``actor`` may not.
+    """
+    if not isinstance(query, _RebacQuery):
+        return False
+    decision = getattr(query, "_rebac_scope_for", None)
+    if decision is None:
+        return False
+    if not decision.bypass:
+        return bool(decision.actor == actor)
+    state = getattr(query, "_rebac_state", {})
+    return state.get("_rebac_sudo_reason") is not None and not state.get("_rebac_internal_bypass")
+
+
 def _on_own_tables(query: Query, alias: str) -> bool:
     """Whether ``alias`` is the query's base table, or a table joined to it by multi-table inheritance."""
     join = query.alias_map.get(alias)
@@ -2048,23 +2068,39 @@ class RebacQuerySet(models.QuerySet[_M]):
                 )
 
     def _guard_display_level_clauses(self, actor: SubjectRef, allowed: Iterable[str]) -> None:
-        """Refuse a display-row prefetch level that filters on a column its display rows hide.
+        """Refuse a to-one prefetch level that delivers display rows and filters on what they hide.
 
         Such a level delivers rows the actor may not read, so which of them exist must
         follow from nothing but the columns ``allowed`` names on the model's own tables:
-        its key, the relation's matching key and its declared display fields. A filter,
-        grouping or deduplication on any other column, or across a relation, is refused,
-        as one on a gated field is. Ordering is not inspected: each instance takes the one
-        row its key names, so a to-one level's order is not observable.
+        its key or resource id, the relation's matching key and its declared display
+        fields. A filter, grouping or deduplication on any other column, or across a
+        relation, is refused, as one on a gated field is; the model's default-manager
+        filters are the level's filters too. A subquery the level filters through must
+        read only what the actor reads (``_reads_only_as``): its columns are not the
+        level's, but which rows it selects decides which hidden rows are delivered.
+        Ordering is not inspected: each instance takes the one row its unique key names,
+        so a to-one level's order is not observable.
         """
         alias = self.db
-        names = {*allowed, cast(Any, self.model._meta.pk).name}
+        model = self.model
+        names = {*allowed, cast(Any, model._meta.pk).name, resource_id_attr(model)}
+        shown = ", ".join(sorted(names))
+        scoped = _without_query_scope(self.query)
+        nested = list(_nested_queries(scoped))
+        enclosed = {id(inner) for query in nested for inner in _nested_queries(query)}
+        if any(id(query) not in enclosed and not _reads_only_as(query, actor) for query in nested):
+            raise PermissionDenied(
+                f"Cannot filter a {model.__name__} prefetch level that delivers display rows through a "
+                "subquery that is not read as its actor: the rows it selects would decide which rows "
+                "the actor may not read are delivered. Scope the subquery to the same actor, or pin "
+                "sudo(reason=...) or system_context(reason=...) on it."
+            )
         columns, literal = _clause_expressions(
             self.query, alias, clears_ordering=True, reader=actor
         )
         if literal:
             raise PermissionDenied(
-                f"Cannot filter a {self.model.__name__} prefetch level that delivers display rows by "
+                f"Cannot filter a {model.__name__} prefetch level that delivers display rows by "
                 "hand-written SQL: it can read any column of the rows the actor may not read."
             )
         hidden = sorted(
@@ -2073,17 +2109,17 @@ class RebacQuerySet(models.QuerySet[_M]):
                 for column in columns
                 if not (
                     column.target.name in names
-                    and _column_on_model_tables(column, self.model)
+                    and _column_on_model_tables(column, model)
                     and _on_own_tables(self.query, column.alias)
                 )
             }
         )
         if hidden:
             raise PermissionDenied(
-                f"Cannot filter a {self.model.__name__} prefetch level that delivers display rows on "
-                f"{', '.join(hidden)}: which rows the actor may not read are delivered would reveal "
-                "the values. Filter on its key or declared display fields, or run it under "
-                "sudo(reason=...)."
+                f"Cannot filter, group or deduplicate a {model.__name__} prefetch level that delivers "
+                f"display rows on {', '.join(hidden)}, or across a relation: which rows the actor may "
+                f"not read are delivered would reveal those values. Filter only on {shown}, declare "
+                "the column a display field, or run it under sudo(reason=...)."
             )
 
     def _guard_projected_related_reads(self, expressions: dict[str, Any], *, query: Query) -> None:
