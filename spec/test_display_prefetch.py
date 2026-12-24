@@ -331,6 +331,66 @@ def test_a_display_level_refuses_a_subquery_not_read_as_its_actor(settings, show
 
 @pytest.mark.parametrize("showing", ["fallback", True])
 @pytest.mark.usefixtures("admission_world")
+def test_a_display_level_refuses_a_sliced_boolean_combination(settings, showing):
+    settings.REBAC_DISPLAY_FIELDS = showing
+    display.declare(Folder, "id")
+    unread(12)
+    folders = Folder.objects.with_actor(ACTOR)
+    try:
+        # Django selects a sliced operand of | or ^ by a subquery that only the level's
+        # own scope covers, and the capture drops it: the operand's filter, ordering and
+        # slice choose rows.
+        levels = [
+            *(
+                folders.filter(pk=-1) | folders.filter(parent_id=parent).order_by("pk")[:5]
+                for parent in (20, 21)
+            ),
+            *(
+                folders.filter(parent_id=parent).order_by("pk")[:5] | folders.filter(pk=-1)
+                for parent in (20, 21)
+            ),
+            *(
+                folders.filter(pk=-1) ^ folders.filter(parent_id=parent).order_by("pk")[:5]
+                for parent in (20, 21)
+            ),
+            # Here only the ordering decides which row the slice keeps.
+            *(
+                folders.filter(pk=-1) | folders.filter(pk__in=(12, 21)).order_by(order)[:1]
+                for order in ("parent_id", "-parent_id")
+            ),
+        ]
+        for level in levels:
+            with (
+                evaluator_scope(),
+                pytest.raises(PermissionDenied, match="combines a sliced queryset"),
+            ):
+                prefetched_folders(level, ids=(5,))
+        # An unsliced combination is one set of conditions, checked as the level's own,
+        # and a sliced one in a subquery read as the actor is that subquery's.
+        with evaluator_scope():
+            (either,) = prefetched_folders(folders.filter(pk=10) | folders.filter(pk=12), ids=(5,))
+            (both,) = prefetched_folders(
+                folders.filter(pk__in=(10, 12)) & folders.filter(pk__gt=0), ids=(5,)
+            )
+            (nested,) = prefetched_folders(
+                folders.filter(
+                    pk__in=(
+                        folders.filter(pk=-1) | folders.filter(parent_id=20).order_by("pk")[:5]
+                    ).values("pk")
+                ),
+                ids=(5,),
+            )
+        for doc in (either, both):
+            assert doc.folder.pk == 12 and display.is_display_row(doc.folder)
+        assert nested.folder is None
+        with evaluator_scope(), pytest.raises(PermissionDenied, match=r"on Folder\.parent"):
+            prefetched_folders(folders.filter(pk=-1) | folders.filter(parent_id=20), ids=(5,))
+    finally:
+        display.declare(Folder)
+
+
+@pytest.mark.parametrize("showing", ["fallback", True])
+@pytest.mark.usefixtures("admission_world")
 def test_a_display_level_inspects_only_the_subqueries_that_decide_its_rows(settings, showing):
     settings.REBAC_DISPLAY_FIELDS = showing
     display.declare(Folder, "id")

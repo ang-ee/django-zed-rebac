@@ -5686,11 +5686,16 @@ deliver display rows too. To-many levels are not delivered.
   rows it selects decide which hidden rows are delivered. That refuses a plain or
   base-manager queryset (also as the queryset given to `Prefetch()`: pass
   `Model.objects`), a non-strict fall-through, and a queryset built under the actor
-  but read in a `system_context()` block, which compiles as the block. The
-  library's own scope in a subquery, the statement part Django builds for it (an
-  `exclude()` across a relation) and its set or Boolean combination operands are
-  its own. A subquery the level only selects, annotates without filtering on, or
-  orders by decides no rows and is not inspected. A to-one level's ordering is not
+  but read in a `system_context()` block, which compiles as the block. Inside a
+  subquery that passes, the library's own scope, the statement part Django builds
+  for it (an `exclude()` across a relation) and its combination operands belong to
+  that subquery's decision. The level itself may not combine a sliced queryset
+  with `|` or `^`: Django selects such an operand by a subquery that only the
+  level's own scope covers, which the capture drops, so its filters, ordering and
+  slice would choose rows; it raises `PermissionDenied`. An unsliced `|`, `&` or
+  `^` compiles as one set of conditions, checked as the level's own. A subquery
+  the level only selects, annotates without filtering on, or orders by decides no
+  rows and is not inspected. A to-one level's ordering is not
   refused: the capture drops it and each instance takes the one row its unique key
   names, so its order is not observable.
 - **Matching.** Rows are matched to instances by the key read before delivery, so
