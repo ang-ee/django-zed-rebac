@@ -1110,7 +1110,8 @@ def _row_query_not_read_as(query: Query, actor: SubjectRef, using: str) -> Query
     queries nested in what decides its rows. A piece of the statement its owning
     queryset scopes (``_RebacQuery._rebac_owned_part``: the ``NOT EXISTS`` of an
     ``exclude()`` across a to-many relation, a Boolean combination's bounded operand)
-    is walked as part of that query.
+    is walked as part of that query; the scope removed from ``query`` itself is its
+    caller's to answer for.
     """
     for part in _selections(query):
         group_by = part.group_by if isinstance(part.group_by, tuple) else ()
@@ -2125,8 +2126,11 @@ class RebacQuerySet(models.QuerySet[_M]):
         filters are the level's filters too. Every query nested, at any depth, in what
         decides the level's rows must read only what the actor reads, as the statement
         will compile it (``_row_query_not_read_as``): its columns are not the level's,
-        but which rows it selects decides which hidden rows are delivered. Ordering is
-        not inspected: each instance takes the one row its unique key names, so a to-one
+        but which rows it selects decides which hidden rows are delivered. A Boolean
+        combination's bounded operand (Django's subquery for a sliced operand of ``|`` or
+        ``^``) is refused outright: only the level's own scope, which the capture drops,
+        covers it, and its filters, ordering and slice choose rows. Ordering is not
+        inspected: each instance takes the one row its unique key names, so a to-one
         level's order is not observable.
         """
         alias = self.db
@@ -2135,6 +2139,13 @@ class RebacQuerySet(models.QuerySet[_M]):
         identity, _ = model_identity_fields(model, resource_id_attr(model))
         names = {meta.get_field(name).name for name in allowed}
         names |= {cast(Any, meta.pk).name, identity.name}
+        if next(_nested_queries(self.query.where, boolean_operands_only=True), None) is not None:
+            raise PermissionDenied(
+                f"Cannot deliver display rows for a {model.__name__} prefetch level that combines a "
+                "sliced queryset with | or ^: Django selects that operand's rows by a subquery whose "
+                "filters, ordering and slice would decide which rows the actor may not read are "
+                "delivered. Combine the querysets without slicing, or run it under sudo(reason=...)."
+            )
         unread = _row_query_not_read_as(_without_query_scope(self.query), actor, alias)
         if unread is not None:
             source = f" on {unread.model.__name__}" if unread.model is not None else ""
