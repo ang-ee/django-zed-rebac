@@ -24,12 +24,15 @@ Planned for 0.51.0: a behaviour change for consumers that opted into
     relations. A target the caller's filters exclude stays absent.
   - **Refused:** such a level may filter, group or deduplicate only on the
     model's key, the relation's matching key and its declared display fields, and
-    only through subqueries scoped to the actor or carrying their own `sudo()` or
-    `system_context()`; anything else raises `PermissionDenied`, as a filter on a
-    gated field does, and field read gates refuse its filters in both modes. The
-    target's default-manager filters count as the level's: declare such a column
-    (an archive flag, say) a display field, drop the filter, or run under
-    `sudo()`. Ordering is not refused: a to-one level's order is not observable.
+    only through subqueries, at any depth, scoped to the actor or carrying their
+    own `sudo()` or `system_context()` as the statement compiles them (a plain or
+    base-manager queryset, also one given to `Prefetch()`, and one built under the
+    actor but read in a `system_context()` block are not); anything else raises
+    `PermissionDenied`, as a filter on a gated field does, and field read gates
+    refuse its filters in both modes. The target's default-manager filters count
+    as the level's: declare such a column (an archive flag, say) a display field,
+    drop the filter, or run under `sudo()`. Ordering, and a subquery the level
+    only selects or orders by, are not refused: they decide none of its rows.
   - Reverse one-to-one and `to_field` levels are matched. On a forward one-to-one
     level each display row keeps Django's reverse cache, and a one-to-one level
     Django already read is not read again; a level with no missing target makes

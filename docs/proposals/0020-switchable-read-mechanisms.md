@@ -55,9 +55,9 @@ Each module's docstring is its specification: `rebac.structural`, `rebac.rowscop
   it. Read the row itself for more. Only a `RebacMixin` model can declare display fields: its `save` leaves
   hidden columns alone.
 - **Display fields on a to-one `Prefetch` level:** such a level may filter, group or deduplicate only on the
-  model's key, the relation's matching key and its declared display fields, and only through subqueries scoped
-  to its actor; any other condition is refused, since which display rows exist would reveal it. The target's
-  default-manager filters count. `GenericPrefetch` and to-many levels are not delivered.
+  model's key, the relation's matching key and its declared display fields, and only through subqueries, at any
+  depth, scoped to its actor; any other condition is refused, since which display rows exist would reveal it.
+  The target's default-manager filters count. `GenericPrefetch` and to-many levels are not delivered.
 - **Trusted ids:** a relationship row whose id is not the canonical text of its integer key makes PostgreSQL
   raise on the statement and SQLite read it by its numeric value. With the guard such a row is passed over.
 

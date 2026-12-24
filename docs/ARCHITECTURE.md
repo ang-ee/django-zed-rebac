@@ -1894,7 +1894,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. `"keys"` records eligibility for [proposal 0030](./proposals/0030-row-scope-through-keys.md) and runs the same compiled statements as `False`. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
-| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded, or a caller-supplied to-one `Prefetch` level (including `rebac_prefetch_related()`) selects, is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising or leaving it out. `True`: always, without the check. Such a to-one `Prefetch` level may filter only on the key, the matching key and display fields, and only through subqueries scoped to its actor ([native related reads](#field-level-read-gates-read__field)). |
+| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded, or a caller-supplied to-one `Prefetch` level (including `rebac_prefetch_related()`) selects, is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising or leaving it out. `True`: always, without the check. Such a to-one `Prefetch` level may filter only on the key, the matching key and display fields, and only through subqueries, at any depth, scoped to its actor ([native related reads](#field-level-read-gates-read__field)). |
 | `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
 | `REBAC_ZOOKIE_TRANSPORT` | `"none"` | `"none"` \| `"header"` \| `"session"` | Optional cross-request transport for the current Zookie. |
 | `REBAC_ZOOKIE_HEADER_NAME` | `"X-Rebac-Zookie"` | `str` | Header name used when `REBAC_ZOOKIE_TRANSPORT = "header"`. |
@@ -5677,14 +5677,22 @@ deliver display rows too. To-many levels are not delivered.
   matching key and its declared display fields; a condition on any other column,
   or across a relation, raises `PermissionDenied`, since which display rows exist
   would reveal it. The filters of the target's default manager are the level's
-  filters too: declare such a column (an archive flag, say) a display field. A
-  subquery the level filters through must itself be scoped to the actor or carry
-  its own `sudo()` or `system_context()`; one that is not (a plain or base-manager
-  queryset, a non-strict fall-through), even over a model without a resource type,
-  raises `PermissionDenied`, since the rows it selects decide which hidden rows
-  are delivered. A to-one level's ordering is not refused: the capture drops it and
-  each instance takes the one row its unique key names, so its order is not
-  observable.
+  filters too: declare such a column (an archive flag, say) a display field. Every
+  subquery in what decides the level's rows, at any depth (its conditions, a filter
+  on an annotation included, its grouping, deduplication and filtered relations,
+  and the same in each such subquery), must be scoped to the actor or carry its own
+  `sudo()` or `system_context()`, as the statement will compile it; one that is not,
+  even over a model without a resource type, raises `PermissionDenied`, since the
+  rows it selects decide which hidden rows are delivered. That refuses a plain or
+  base-manager queryset (also as the queryset given to `Prefetch()`: pass
+  `Model.objects`), a non-strict fall-through, and a queryset built under the actor
+  but read in a `system_context()` block, which compiles as the block. The
+  library's own scope in a subquery, the statement part Django builds for it (an
+  `exclude()` across a relation) and its set or Boolean combination operands are
+  its own. A subquery the level only selects, annotates without filtering on, or
+  orders by decides no rows and is not inspected. A to-one level's ordering is not
+  refused: the capture drops it and each instance takes the one row its unique key
+  names, so its order is not observable.
 - **Matching.** Rows are matched to instances by the key read before delivery, so
   a reverse one-to-one or `to_field` level whose matching column a display row
   hides is still matched; a reverse one-to-one display row keeps that key hidden.

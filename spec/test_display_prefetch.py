@@ -4,13 +4,14 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.contenttypes.prefetch import GenericPrefetch
 from django.db import connection
-from django.db.models import F, Prefetch
+from django.db.models import Exists, F, OuterRef, Prefetch, Subquery
 from django.test.utils import CaptureQueriesContext
 
 from rebac import (
     ObjectRef,
     PermissionDenied,
     RelationshipTuple,
+    actor_context,
     backend,
     display,
     evaluator_scope,
@@ -63,6 +64,11 @@ def prefetched_folders(folders, ids=(2, 4, 5), **prefetch):
     """Docs with their folder read by an explicit prefetch level of ``folders``."""
     rows = Doc.objects.filter(pk__in=ids).order_by("pk").with_actor(ACTOR)
     return list(rows.prefetch_related(Prefetch("folder", queryset=folders, **prefetch)))
+
+
+def folders_under(parent):
+    """The keys of the folders under ``parent``, read through the base manager."""
+    return Folder._base_manager.filter(parent_id=parent).values("pk")
 
 
 def unread(pk, resource_type="spec/folder"):
@@ -237,58 +243,115 @@ def test_a_display_level_refuses_a_subquery_not_read_as_its_actor(settings, show
     settings.REBAC_DISPLAY_FIELDS = showing
     display.declare(Folder, "id")
     unread(12)
+    folders = Folder.objects.with_actor(ACTOR)
+    docs = Doc.objects.with_actor(ACTOR)
     try:
         refused = (
-            lambda parent: prefetched_folders(
-                Folder.objects.with_actor(ACTOR).filter(
-                    pk__in=Folder._base_manager.filter(parent_id=parent).values("pk")
-                ),
-                ids=(5,),
+            lambda parent: folders.filter(pk__in=folders_under(parent)),
+            # A subquery read as the actor, or under its own bypass, does not vouch for
+            # the ones in what decides its rows: they decide the keys it returns or
+            # correlates.
+            lambda parent: folders.filter(
+                pk__in=docs.filter(folder_id__in=folders_under(parent)).values("folder_id")
             ),
-            # The library wraps a plain queryset into a subquery of the actor's scope.
-            lambda parent: list(
-                Doc.objects.filter(pk=5)
-                .with_actor(ACTOR)
-                .rebac_prefetch_related(
-                    Prefetch("folder", queryset=Folder._base_manager.filter(parent_id=parent))
-                )
+            lambda parent: folders.filter(
+                Exists(docs.filter(folder=OuterRef("pk"), folder_id__in=folders_under(parent)))
+            ),
+            lambda parent: folders.filter(
+                pk__in=Folder.objects.system_context(reason="spec.display.subquery")
+                .filter(pk__in=folders_under(parent))
+                .values("pk")
             ),
         )
-        for read in refused:
+        for level in refused:
             for parent in (20, 21):
                 with (
                     evaluator_scope(),
                     pytest.raises(PermissionDenied, match="not read as its actor"),
                 ):
-                    read(parent)
+                    prefetched_folders(level(parent), ids=(5,))
+        # The library wraps a plain Prefetch queryset into a subquery of the actor's scope.
+        for parent in (20, 21):
+            with (
+                evaluator_scope(),
+                pytest.raises(PermissionDenied, match=r"RebacQuerySet \(Model\.objects\), not a"),
+            ):
+                list(
+                    Doc.objects.filter(pk=5)
+                    .with_actor(ACTOR)
+                    .rebac_prefetch_related(
+                        Prefetch("folder", queryset=Folder._base_manager.filter(parent_id=parent))
+                    )
+                )
+        # A subquery is judged by the decision the statement compiles: one built under
+        # the actor and read in a system_context() block reads as the block.
+        with actor_context(ACTOR):
+            built = [
+                folders.filter(pk__in=Folder.objects.filter(parent_id=parent).values("pk"))
+                for parent in (20, 21)
+            ]
+        for level in built:
+            with (
+                system_context(reason="spec.display.block"),
+                evaluator_scope(),
+                pytest.raises(PermissionDenied, match="not read as its actor"),
+            ):
+                prefetched_folders(level, ids=(5,))
         settings.REBAC_STRICT_MODE = False
         for parent in (20, 21):
             with evaluator_scope(), pytest.raises(PermissionDenied, match="not read as its actor"):
                 prefetched_folders(
-                    Folder.objects.with_actor(ACTOR).filter(
-                        pk__in=Folder.objects.filter(parent_id=parent).values("pk")
-                    ),
+                    folders.filter(pk__in=Folder.objects.filter(parent_id=parent).values("pk")),
                     ids=(5,),
                 )
         settings.REBAC_STRICT_MODE = True
-        # A subquery read as the same actor, or under its own public bypass, is allowed.
+        # A subquery read as the same actor, or under its own public bypass, is allowed,
+        # with the statement part Django builds for it (an exclude() across a relation).
         with evaluator_scope():
             (scoped,) = prefetched_folders(
-                Folder.objects.with_actor(ACTOR).filter(
+                folders.filter(
                     pk__in=Folder.objects.with_actor(ACTOR).filter(parent_id=20).values("pk")
                 ),
                 ids=(5,),
             )
             (pinned,) = prefetched_folders(
-                Folder.objects.with_actor(ACTOR).filter(
+                folders.filter(
                     pk__in=Folder.objects.system_context(reason="spec.display.subquery")
                     .filter(pk=12)
+                    .exclude(doc__label="spec.display.none")
                     .values("pk")
                 ),
                 ids=(5,),
             )
         assert scoped.folder is None
         assert pinned.folder.pk == 12 and display.is_display_row(pinned.folder)
+    finally:
+        display.declare(Folder)
+
+
+@pytest.mark.parametrize("showing", ["fallback", True])
+@pytest.mark.usefixtures("admission_world")
+def test_a_display_level_inspects_only_the_subqueries_that_decide_its_rows(settings, showing):
+    settings.REBAC_DISPLAY_FIELDS = showing
+    display.declare(Folder, "id")
+    unread(12)
+    folders = Folder.objects.with_actor(ACTOR)
+    parent = Subquery(Folder._base_manager.filter(pk=OuterRef("pk")).values("parent_id")[:1])
+    try:
+        # What a level selects, or orders by, decides none of its rows.
+        with evaluator_scope():
+            (annotated,) = prefetched_folders(folders.annotate(seen=parent), ids=(5,))
+            (ordered,) = prefetched_folders(folders.order_by(parent), ids=(5,))
+        for doc in (annotated, ordered):
+            assert doc.folder.pk == 12 and display.is_display_row(doc.folder)
+        assert not hasattr(annotated.folder, "seen")
+        # A filter on such a value decides them.
+        for level in (
+            folders.annotate(seen=parent).filter(seen=20),
+            folders.alias(seen=parent).filter(seen=20),
+        ):
+            with evaluator_scope(), pytest.raises(PermissionDenied, match="not read as its actor"):
+                prefetched_folders(level, ids=(5,))
     finally:
         display.declare(Folder)
 
