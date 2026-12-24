@@ -5679,9 +5679,9 @@ such levels, so they deliver display rows too.
   so a to-one level's order is not observable.
 - **Matching.** Rows are matched to instances by the key read before delivery, so
   a reverse one-to-one or `to_field` level whose matching column a display row
-  hides is still matched. A one-to-one level keeps Django's reverse cache on its
-  display rows, and a level Django has already read (one-to-one) is not read
-  again.
+  hides is still matched; a reverse one-to-one display row keeps that key hidden. A
+  forward one-to-one level keeps Django's reverse cache on its display rows, and a
+  level Django has already read (one-to-one) is not read again.
 - **Not delivered.** `GenericPrefetch` levels (generic foreign keys) are left as
   they are, as are levels without an actor, in a bypass, of a model that declares
   no display fields, or with the setting off.

@@ -1063,6 +1063,18 @@ def _hand_written_selection(query: Query, using: str) -> bool:
 _EVERY_FIELD: tuple[frozenset[str], bool] = (frozenset(), True)
 
 
+def _on_own_tables(query: Query, alias: str) -> bool:
+    """Whether ``alias`` is the query's base table, or a table joined to it by multi-table inheritance."""
+    join = query.alias_map.get(alias)
+    while join is not None and getattr(join, "parent_alias", None) is not None:
+        relation = getattr(join, "join_field", None)
+        field = getattr(relation, "field", relation)
+        if not getattr(getattr(field, "remote_field", None), "parent_link", False):
+            return False
+        join = query.alias_map.get(join.parent_alias)
+    return True
+
+
 def _column_on_model_tables(column: Col, model: type[models.Model]) -> bool:
     """A parent-table column still belongs to an MTI child's gated fields."""
     return any(column.target is field for field in model._meta.concrete_fields)
@@ -2034,6 +2046,45 @@ class RebacQuerySet(models.QuerySet[_M]):
                     "an actor: the rows matched, their number and their order would reveal the "
                     "values. Filter on another column, or run it under sudo(reason=...)."
                 )
+
+    def _guard_display_level_clauses(self, actor: SubjectRef, allowed: Iterable[str]) -> None:
+        """Refuse a display-row prefetch level that filters on a column its display rows hide.
+
+        Such a level delivers rows the actor may not read, so which of them exist must
+        follow from nothing but the columns ``allowed`` names on the model's own tables:
+        its key, the relation's matching key and its declared display fields. A filter,
+        grouping or deduplication on any other column, or across a relation, is refused,
+        as one on a gated field is. Ordering is not inspected: each instance takes the one
+        row its key names, so a to-one level's order is not observable.
+        """
+        alias = self.db
+        names = {*allowed, cast(Any, self.model._meta.pk).name}
+        columns, literal = _clause_expressions(
+            self.query, alias, clears_ordering=True, reader=actor
+        )
+        if literal:
+            raise PermissionDenied(
+                f"Cannot filter a {self.model.__name__} prefetch level that delivers display rows by "
+                "hand-written SQL: it can read any column of the rows the actor may not read."
+            )
+        hidden = sorted(
+            {
+                f"{column.target.model.__name__}.{column.target.name}"
+                for column in columns
+                if not (
+                    column.target.name in names
+                    and _column_on_model_tables(column, self.model)
+                    and _on_own_tables(self.query, column.alias)
+                )
+            }
+        )
+        if hidden:
+            raise PermissionDenied(
+                f"Cannot filter a {self.model.__name__} prefetch level that delivers display rows on "
+                f"{', '.join(hidden)}: which rows the actor may not read are delivered would reveal "
+                "the values. Filter on its key or declared display fields, or run it under "
+                "sudo(reason=...)."
+            )
 
     def _guard_projected_related_reads(self, expressions: dict[str, Any], *, query: Query) -> None:
         if not self._rebac_select_related_guards:
