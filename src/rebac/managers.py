@@ -34,7 +34,7 @@ from django.db.models.sql.subqueries import UpdateQuery
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 
 from . import rowscope, structural
-from ._id import resource_id_attr
+from ._id import model_identity_fields, resource_id_attr
 from .actors import (
     ActorLike,
     current_sudo_reason,
@@ -379,6 +379,14 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         super().__init__(*args, **kwargs)
         self._rebac_statement_part = True
 
+    @property
+    def _rebac_owned_part(self) -> bool:
+        """Whether this query is a piece of a statement that the queryset owning it scopes:
+        a Boolean combination's bounded operand, or a query Django constructs itself."""
+        return self._rebac_boolean_operand or (
+            self._rebac_statement_part and not hasattr(self, "_rebac_state")
+        )
+
     def _decided_elsewhere(self, *, using: str) -> bool:
         """Whether this embedded scope was decided for another decision than the one the
         statement compiling it makes now. Raises ``MissingActorError`` where that statement
@@ -389,11 +397,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
         router's default is only provisional while the expression is built.
         An explicitly named database remains part of the queryset's decision.
         """
-        if (
-            self._rebac_boolean_operand
-            or self._rebac_checked is True
-            or (self._rebac_statement_part and not hasattr(self, "_rebac_state"))
-        ):
+        if self._rebac_owned_part or self._rebac_checked is True:
             return False
         state = getattr(self, "_rebac_state", {})
         queryset: RebacQuerySet[Any] = RebacQuerySet(
@@ -512,9 +516,7 @@ class _RebacQuery(RootQuery, _BypassAuditQuery):
     def resolve_expression(self, *args: Any, **kwargs: Any) -> Self:
         using = kwargs.pop("_rebac_using", None)
         ctes.rebase_query(args[0] if args else kwargs.get("query"), _BypassAuditQuery)
-        if self._rebac_boolean_operand or (
-            self._rebac_statement_part and not hasattr(self, "_rebac_state")
-        ):
+        if self._rebac_owned_part:
             return cast(Self, super().resolve_expression(*args, **kwargs))
         clone = self._prepare_scope(using=using)
         # Resolving writes on conditions. Own them before Django remaps aliases.
@@ -606,6 +608,16 @@ def _nested_queries(expression: Any, *, boolean_operands_only: bool = False) -> 
             yield part
         if part is not None:
             yield from _nested_queries(part, boolean_operands_only=boolean_operands_only)
+
+
+def _outermost_queries(expression: Any) -> Iterator[Query]:
+    """The queries nested in an expression that no other query nested in it encloses."""
+    if isinstance(expression, Query):
+        yield expression
+        return
+    sources = getattr(expression, "get_source_expressions", None)
+    for part in cast(Iterable[Any], sources()) if callable(sources) else ():
+        yield from _outermost_queries(part)
 
 
 class _Readable(models.Case):
@@ -1063,16 +1075,19 @@ def _hand_written_selection(query: Query, using: str) -> bool:
 _EVERY_FIELD: tuple[frozenset[str], bool] = (frozenset(), True)
 
 
-def _reads_only_as(query: Query, actor: SubjectRef) -> bool:
-    """Whether a query nested in a statement reads only what ``actor`` reads, or under its own public bypass.
+def _reads_only_as(query: Query, actor: SubjectRef, using: str) -> bool:
+    """Whether a query nested in a statement on ``using`` reads only what ``actor`` reads, or under its own public bypass.
 
     An embedded queryset's query carries the scope decision its embedding took
-    (``_RebacQuery._prepare_scope``): scoped to ``actor``, or a bypass its queryset pins
-    with ``sudo()`` or ``system_context()``. A plain Django query, a decision for no actor
-    or for another one, a non-strict fall-through and an internal capture all read rows
+    (``_RebacQuery._prepare_scope``), judged as the statement will compile it: one taken
+    for another actor or bypass than the one in force now is taken again then
+    (``_RebacQuery._decided_elsewhere``), so it vouches for nothing. What remains reads
+    only as ``actor`` when scoped to ``actor``, or under a bypass its queryset pins with
+    ``sudo()`` or ``system_context()``. A plain Django query, a decision for no actor or
+    for another one, a non-strict fall-through and an internal capture all read rows
     ``actor`` may not.
     """
-    if not isinstance(query, _RebacQuery):
+    if not isinstance(query, _RebacQuery) or query._decided_elsewhere(using=using):
         return False
     decision = getattr(query, "_rebac_scope_for", None)
     if decision is None:
@@ -1081,6 +1096,38 @@ def _reads_only_as(query: Query, actor: SubjectRef) -> bool:
         return bool(decision.actor == actor)
     state = getattr(query, "_rebac_state", {})
     return state.get("_rebac_sudo_reason") is not None and not state.get("_rebac_internal_bypass")
+
+
+def _row_query_not_read_as(query: Query, actor: SubjectRef, using: str) -> Query | None:
+    """A query nested at any depth in what decides ``query``'s rows that does not read only as ``actor``.
+
+    ``query`` is without the library's own scope. What decides its rows is its
+    ``where`` clause (a filter on an annotation included), its explicit ``GROUP BY``,
+    its ``distinct(*fields)`` columns and the conditions of its filtered relations,
+    and the same of each operand of its set combinations; not what it selects or
+    annotates without filtering on, nor its ordering. A query nested there must read
+    only as ``actor`` (``_reads_only_as``), and so must, without its own scope, the
+    queries nested in what decides its rows. A piece of the statement its owning
+    queryset scopes (``_RebacQuery._rebac_owned_part``: the ``NOT EXISTS`` of an
+    ``exclude()`` across a to-many relation, a Boolean combination's bounded operand)
+    is walked as part of that query.
+    """
+    for part in _selections(query):
+        group_by = part.group_by if isinstance(part.group_by, tuple) else ()
+        conditions = [
+            getattr(getattr(join, "filtered_relation", None), "resolved_condition", None)
+            for join in part.alias_map.values()
+        ]
+        distinct = [part.resolve_ref(name) for name in part.distinct_fields]
+        for clause in (part.where, *group_by, *conditions, *distinct):
+            for nested in _outermost_queries(clause):
+                owned = isinstance(nested, _RebacQuery) and nested._rebac_owned_part
+                if not owned and not _reads_only_as(nested, actor, using):
+                    return nested
+                unread = _row_query_not_read_as(_without_query_scope(nested), actor, using)
+                if unread is not None:
+                    return unread
+    return None
 
 
 def _on_own_tables(query: Query, alias: str) -> bool:
@@ -2071,29 +2118,33 @@ class RebacQuerySet(models.QuerySet[_M]):
         """Refuse a to-one prefetch level that delivers display rows and filters on what they hide.
 
         Such a level delivers rows the actor may not read, so which of them exist must
-        follow from nothing but the columns ``allowed`` names on the model's own tables:
-        its key or resource id, the relation's matching key and its declared display
+        follow from nothing but the fields ``allowed`` names on the model's own tables,
+        and its key and resource id: the relation's matching key and its declared display
         fields. A filter, grouping or deduplication on any other column, or across a
         relation, is refused, as one on a gated field is; the model's default-manager
-        filters are the level's filters too. A subquery the level filters through must
-        read only what the actor reads (``_reads_only_as``): its columns are not the
-        level's, but which rows it selects decides which hidden rows are delivered.
-        Ordering is not inspected: each instance takes the one row its unique key names,
-        so a to-one level's order is not observable.
+        filters are the level's filters too. Every query nested, at any depth, in what
+        decides the level's rows must read only what the actor reads, as the statement
+        will compile it (``_row_query_not_read_as``): its columns are not the level's,
+        but which rows it selects decides which hidden rows are delivered. Ordering is
+        not inspected: each instance takes the one row its unique key names, so a to-one
+        level's order is not observable.
         """
         alias = self.db
         model = self.model
-        names = {*allowed, cast(Any, model._meta.pk).name, resource_id_attr(model)}
-        shown = ", ".join(sorted(names))
-        scoped = _without_query_scope(self.query)
-        nested = list(_nested_queries(scoped))
-        enclosed = {id(inner) for query in nested for inner in _nested_queries(query)}
-        if any(id(query) not in enclosed and not _reads_only_as(query, actor) for query in nested):
+        meta = model._meta
+        identity, _ = model_identity_fields(model, resource_id_attr(model))
+        names = {meta.get_field(name).name for name in allowed}
+        names |= {cast(Any, meta.pk).name, identity.name}
+        unread = _row_query_not_read_as(_without_query_scope(self.query), actor, alias)
+        if unread is not None:
+            source = f" on {unread.model.__name__}" if unread.model is not None else ""
             raise PermissionDenied(
                 f"Cannot filter a {model.__name__} prefetch level that delivers display rows through a "
-                "subquery that is not read as its actor: the rows it selects would decide which rows "
-                "the actor may not read are delivered. Scope the subquery to the same actor, or pin "
-                "sudo(reason=...) or system_context(reason=...) on it."
+                f"subquery{source} not read as its actor: the rows it selects would decide which rows "
+                "the actor may not read are delivered. Build the subquery, and any queryset given to "
+                "Prefetch(), from a RebacQuerySet (Model.objects), not a plain or base-manager "
+                "queryset, and pin the same actor on it, or sudo(reason=...) or "
+                "system_context(reason=...)."
             )
         columns, literal = _clause_expressions(
             self.query, alias, clears_ordering=True, reader=actor
@@ -2118,8 +2169,9 @@ class RebacQuerySet(models.QuerySet[_M]):
             raise PermissionDenied(
                 f"Cannot filter, group or deduplicate a {model.__name__} prefetch level that delivers "
                 f"display rows on {', '.join(hidden)}, or across a relation: which rows the actor may "
-                f"not read are delivered would reveal those values. Filter only on {shown}, declare "
-                "the column a display field, or run it under sudo(reason=...)."
+                "not read are delivered would reveal those values. The level may filter only on "
+                f"these fields: {', '.join(sorted(names))}. Declare the column a display field, or "
+                "run it under sudo(reason=...)."
             )
 
     def _guard_projected_related_reads(self, expressions: dict[str, Any], *, query: Query) -> None:

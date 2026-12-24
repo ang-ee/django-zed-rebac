@@ -209,7 +209,7 @@ class _RelatedFieldReads:
 
         The filters are checked first: field read gates refuse them as they refuse the
         queryset's own, and a condition on anything but the key, the matching key and the
-        display fields, or a subquery not scoped to the actor, is refused
+        display fields, or through a subquery, at any depth, not read as the actor, is refused
         (``RebacQuerySet._guard_display_level_clauses``). The
         rows to deliver are named by one internal capture of the same queryset, narrowed
         to the missing keys and used only as an existence filter: each is read again by
@@ -246,8 +246,7 @@ class _RelatedFieldReads:
                 backref = native.field.remote_field
         queryset._guard_projected_field_reads(actor, False)
         queryset._guard_display_level_clauses(
-            actor,
-            {*shown_fields, *(field.name for field in match), *(field.attname for field in match)},
+            actor, {*shown_fields, *(field.name for field in match)}
         )
         owners: dict[Any, Any] = {}
         for row in instances:
