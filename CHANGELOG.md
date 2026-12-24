@@ -5,10 +5,11 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-24
+
 ### Changed
 
-Planned for 0.51.0: a behaviour change for consumers that opted into
-`REBAC_DISPLAY_FIELDS`.
+A behaviour change for consumers that opted into `REBAC_DISPLAY_FIELDS`.
 
 - **A caller-supplied to-one `Prefetch` level delivers display rows.** Under
   `REBAC_DISPLAY_FIELDS`, a `Prefetch` level of a forward foreign key or
