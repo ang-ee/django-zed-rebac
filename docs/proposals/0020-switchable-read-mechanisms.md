@@ -31,7 +31,7 @@ Where the time goes:
 | `REBAC_STRUCTURAL_PREFETCH` | Children of parents a prefetch just admitted are read by foreign key, where the policy proves the parent's action grants theirs | An intersection or exclusion above the arm, a filtered or generic backing, an override |
 | `REBAC_ROW_SCOPE` (`True`, `"named"`) | The scope of a statement a queryset runs itself is written as conditions on each row (`EXISTS` a grant that reaches it) | A recursion, a caveated or expiring relation, a backing the walk does not read, more than 24 subqueries, an embedded, combined, counted or aggregated queryset |
 | `REBAC_BOUNDED_WALK` (`"prove"`, `"decide"`) | `held` and `held_many` are answered by lookups on the rows the ids name; `"decide"` reads the whole permission and answers no as well | The compiled statement is asked for a recursive or caveated part alone; ids that name no row keep their compiled answer |
-| `REBAC_DISPLAY_FIELDS` (`"fallback"`, `True`) | A related row `rebac_select_related` loaded, or a caller-supplied `Prefetch` level selects, is delivered with its declared display fields where the actor may not read it (`True`: always, without the check) | A model that declares no display fields |
+| `REBAC_DISPLAY_FIELDS` (`"fallback"`, `True`) | A related row `rebac_select_related` loaded, or a caller-supplied to-one `Prefetch` level selects, is delivered with its declared display fields where the actor may not read it (`True`: always, without the check) | A model that declares no display fields |
 | `REBAC_TRUSTED_IDS` | A stored id of an integer identity is converted by the cast alone | Text and UUID identities |
 | `rebac.snapshot.read_snapshot()` | One transaction for a unit of reading in which the library keeps decisions | A transaction that already holds relationship writes |
 
@@ -51,11 +51,13 @@ Each module's docstring is its specification: `rebac.structural`, `rebac.rowscop
   rows of which the actor holds none, a page cost 152 ms against 17 ms compiled (the benchmark below). `"named"`
   confines it to queries whose own conditions bind their primary key or a foreign key to literal values.
 - **Display fields `True`:** a related row of a model that declares display fields is never delivered whole
-  through `rebac_select_related` or a caller-supplied `Prefetch` level, even to an actor who may read it.
-- **Display fields on a `Prefetch` level:** such a level may filter, group or deduplicate only on the model's
-  key, the relation's matching key and its declared display fields; any other condition is refused, since which
-  display rows exist would reveal it. `GenericPrefetch` levels are not delivered. Read the row itself for more. Only a
-  `RebacMixin` model can declare display fields: its `save` leaves hidden columns alone.
+  through `rebac_select_related` or a caller-supplied to-one `Prefetch` level, even to an actor who may read
+  it. Read the row itself for more. Only a `RebacMixin` model can declare display fields: its `save` leaves
+  hidden columns alone.
+- **Display fields on a to-one `Prefetch` level:** such a level may filter, group or deduplicate only on the
+  model's key, the relation's matching key and its declared display fields, and only through subqueries scoped
+  to its actor; any other condition is refused, since which display rows exist would reveal it. The target's
+  default-manager filters count. `GenericPrefetch` and to-many levels are not delivered.
 - **Trusted ids:** a relationship row whose id is not the canonical text of its integer key makes PostgreSQL
   raise on the statement and SQLite read it by its numeric value. With the guard such a row is passed over.
 

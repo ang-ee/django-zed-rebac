@@ -10,25 +10,30 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 Planned for 0.51.0: a behaviour change for consumers that opted into
 `REBAC_DISPLAY_FIELDS`.
 
-- **A caller-supplied `Prefetch` level delivers display rows.** Under
-  `REBAC_DISPLAY_FIELDS`, a `Prefetch` level of a model that declares display
-  fields is delivered as a joined row is: `fallback` adds, as display rows for
-  the queryset's actor, the rows its own filters select that the actor may not
-  read; `True` delivers every row its filters select as a display row. A related
-  object that read as missing on such a level is now its display row, and
-  `rebac_prefetch_related()` yields display rows the same way.
+- **A caller-supplied to-one `Prefetch` level delivers display rows.** Under
+  `REBAC_DISPLAY_FIELDS`, a `Prefetch` level of a forward foreign key or
+  one-to-one, or of a reverse one-to-one, whose model declares display fields is
+  delivered as a joined row is: `fallback` adds, as display rows for the
+  queryset's actor, the rows its own filters select that the actor may not read;
+  `True` delivers every row its filters select as a display row. A related object
+  that read as missing on such a level is now its display row, and
+  `rebac_prefetch_related()` yields display rows the same way. To-many levels are
+  not delivered.
   - A display row carries only its key and declared display fields: none of the
     caller's annotations, joined rows or projection, and no read bypass on to its
     relations. A target the caller's filters exclude stays absent.
   - **Refused:** such a level may filter, group or deduplicate only on the
-    model's key, the relation's matching key and its declared display fields;
-    any other condition raises `PermissionDenied`, as a filter on a gated field
-    does, and field read gates refuse its filters in both modes. A queryset that
-    filtered such a level on another column must drop that filter, or run under
-    `sudo()`.
-  - Reverse one-to-one and `to_field` levels are matched; a one-to-one level
-    keeps Django's reverse cache and reads nothing more, and a level with no
-    missing target reads nothing more.
+    model's key, the relation's matching key and its declared display fields, and
+    only through subqueries scoped to the actor or carrying their own `sudo()` or
+    `system_context()`; anything else raises `PermissionDenied`, as a filter on a
+    gated field does, and field read gates refuse its filters in both modes. The
+    target's default-manager filters count as the level's: declare such a column
+    (an archive flag, say) a display field, drop the filter, or run under
+    `sudo()`. Ordering is not refused: a to-one level's order is not observable.
+  - Reverse one-to-one and `to_field` levels are matched. On a forward one-to-one
+    level each display row keeps Django's reverse cache, and a one-to-one level
+    Django already read is not read again; a level with no missing target makes
+    no extra query.
   - Unchanged: `GenericPrefetch` levels, levels without an actor or in a bypass,
     models that declare no display fields, and the setting off
     (`ENF.display-fields-prefetch`).
