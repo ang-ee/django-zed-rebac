@@ -1894,7 +1894,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. `"keys"` records eligibility for [proposal 0030](./proposals/0030-row-scope-through-keys.md) and runs the same compiled statements as `False`. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
-| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded, or a caller-supplied `Prefetch` queryset reads, is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising or leaving it out. `True`: always, without the check. |
+| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded, or a caller-supplied `Prefetch` level (including `rebac_prefetch_related()`) selects, is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising or leaving it out. `True`: always, without the check. Such a `Prefetch` level may filter only on the key, the matching key and display fields ([native related reads](#field-level-read-gates-read__field)). |
 | `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
 | `REBAC_ZOOKIE_TRANSPORT` | `"none"` | `"none"` \| `"header"` \| `"session"` | Optional cross-request transport for the current Zookie. |
 | `REBAC_ZOOKIE_HEADER_NAME` | `"X-Rebac-Zookie"` | `str` | Header name used when `REBAC_ZOOKIE_TRANSPORT = "header"`. |
@@ -5654,13 +5654,37 @@ consumer field classes, the base manager, or related-row permission scope.
 Joined intermediates are stamped before Django prefetches a deeper path;
 redaction follows loading so it cannot corrupt Django's matching keys.
 Caller-supplied `Prefetch` querysets retain their own scope and materialisation.
-Use the explicit REBAC loaders when related-row admission is required. Under
-`REBAC_DISPLAY_FIELDS`, such a level of a model that declares display fields is
-delivered as a joined row is: `fallback` adds, as display rows for the queryset's
-actor, the rows its own filters select that the actor may not read, read by one
-internal capture of the same queryset only when a listed instance's target is
-missing; `True` delivers every row its filters select as a display row. A display
-row carries no read bypass on to its relations.
+Use the explicit REBAC loaders when related-row admission is required.
+
+Under `REBAC_DISPLAY_FIELDS`, a caller-supplied `Prefetch` level of a model that
+declares display fields is delivered as a joined row is, for the queryset's actor.
+`fallback` keeps the rows the queryset reads and adds, as display rows, the rows its
+own filters select that the actor may not read; `True` delivers every row its
+filters select as a display row, unchecked. `rebac_prefetch_related()` levels are
+such levels, so they deliver display rows too.
+
+- **Which rows.** The rows the filters select are found by one internal capture of
+  the same queryset, made only when a listed instance's target is missing
+  (`fallback`) and narrowed to the missing keys. The capture is used only to say
+  which rows exist: each display row is read again by its key through the base
+  manager, in the same statement, with none of the caller's annotations, joined
+  rows or projection, so it carries only its key and declared display fields and
+  no read bypass. A target the caller's filters exclude stays absent.
+- **What a level may filter on.** Field read gates refuse the level's filters as
+  they refuse the queryset's own, in both modes. Such a level may also filter,
+  group or deduplicate only on the model's key, the relation's matching key and
+  its declared display fields; a condition on any other column, or across a
+  relation, raises `PermissionDenied`, since which display rows exist would reveal
+  it. Its ordering is not refused: each instance takes the one row its key names,
+  so a to-one level's order is not observable.
+- **Matching.** Rows are matched to instances by the key read before delivery, so
+  a reverse one-to-one or `to_field` level whose matching column a display row
+  hides is still matched. A one-to-one level keeps Django's reverse cache on its
+  display rows, and a level Django has already read (one-to-one) is not read
+  again.
+- **Not delivered.** `GenericPrefetch` levels (generic foreign keys) are left as
+  they are, as are levels without an actor, in a bypass, of a model that declares
+  no display fields, or with the setting off.
 `rebac.E033` reports eligible descriptors replaced after preparation, including
 generic and reverse one-to-one descriptors, without querying the database.
 

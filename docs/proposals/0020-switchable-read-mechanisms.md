@@ -51,7 +51,10 @@ Each module's docstring is its specification: `rebac.structural`, `rebac.rowscop
   rows of which the actor holds none, a page cost 152 ms against 17 ms compiled (the benchmark below). `"named"`
   confines it to queries whose own conditions bind their primary key or a foreign key to literal values.
 - **Display fields `True`:** a related row of a model that declares display fields is never delivered whole
-  through `rebac_select_related` or a caller-supplied `Prefetch` level, even to an actor who may read it. Read the row itself for more. Only a
+  through `rebac_select_related` or a caller-supplied `Prefetch` level, even to an actor who may read it.
+- **Display fields on a `Prefetch` level:** such a level may filter, group or deduplicate only on the model's
+  key, the relation's matching key and its declared display fields; any other condition is refused, since which
+  display rows exist would reveal it. `GenericPrefetch` levels are not delivered. Read the row itself for more. Only a
   `RebacMixin` model can declare display fields: its `save` leaves hidden columns alone.
 - **Trusted ids:** a relationship row whose id is not the canonical text of its integer key makes PostgreSQL
   raise on the statement and SQLite read it by its numeric value. With the guard such a row is passed over.
