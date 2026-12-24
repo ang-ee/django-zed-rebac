@@ -2364,6 +2364,15 @@ dimensions = ["vendor", "binding", "layout", "scope", "database"]
 priority = "P1"
 notes = "Security-relevant: an opt-in disclosure policy, outside the mechanisms dimension."
 
+[ENF.display-fields-prefetch]
+statement = "With REBAC_DISPLAY_FIELDS on, a caller-supplied Prefetch queryset of a model that declares display fields delivers its level as a joined row is delivered: `fallback` keeps the rows the queryset reads and adds, as display rows for its actor, the rows its own filters select that the actor may not read; True delivers every row its filters select as a display row, without the check. A target the caller's filters exclude stays absent, a display row carries no read bypass on to its relations, and a level with no missing target reads nothing more. Off, without an actor, in a bypass or for a model that declares no display fields, the level is unchanged."
+source = "docs/ARCHITECTURE.md § Settings catalog (REBAC_DISPLAY_FIELDS), § Switchable read mechanisms, § Field-level permissions (native related reads)"
+surfaces = ["queryset", "field_visibility"]
+oracle = "documented"
+dimensions = ["vendor", "binding", "layout", "scope", "database"]
+priority = "P1"
+notes = "Security-relevant: an opt-in disclosure policy, outside the mechanisms dimension."
+
 [ENF.display-fields-off]
 statement = "A REBAC_DISPLAY_FIELDS value the setting does not accept reads as off (rebac.E028 reports it), and a model that declares no display fields is unchanged: rebac_select_related raises for a denied joined row as without the setting."
 source = "docs/ARCHITECTURE.md § Settings catalog (REBAC_DISPLAY_FIELDS, Values the settings accept)"

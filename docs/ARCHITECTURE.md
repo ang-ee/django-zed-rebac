@@ -1894,7 +1894,7 @@ All settings prefixed `REBAC_`. No nested dict. Read via the public `app_setting
 | `REBAC_STRUCTURAL_PREFETCH` | `False` | `bool` | Experimental. Children of parents a prefetch just admitted are read by foreign key, without their permission statement, where the policy proves the parent's action grants theirs. See [Switchable read mechanisms](#switchable-read-mechanisms). |
 | `REBAC_ROW_SCOPE` | `False` | `bool \| "named" \| "always" \| "keys"` | Experimental. `False` uses the compiled scope. `True` and `"always"` use correlated row conditions. `"named"` limits them to queries binding a primary or foreign key to literal values. The correlated forms need PostgreSQL's JIT off. `"keys"` records eligibility for [proposal 0030](./proposals/0030-row-scope-through-keys.md) and runs the same compiled statements as `False`. |
 | `REBAC_BOUNDED_WALK` | `False` | `bool \| "prove" \| "decide"` | Experimental. `held` and `held_many` are answered by lookups on the rows the ids name. `"prove"` (or `True`) settles the ids a grant, a column or a parent shows held; `"decide"` reads the whole permission and answers no as well. |
-| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising. `True`: always, without the check. |
+| `REBAC_DISPLAY_FIELDS` | `False` | `bool \| "fallback"` | Experimental. A related row `rebac_select_related` loaded, or a caller-supplied `Prefetch` queryset reads, is delivered with the display fields its model declares (`Meta.rebac_display_fields`). `"fallback"`: where the actor may not read the row, instead of raising or leaving it out. `True`: always, without the check. |
 | `REBAC_TRUSTED_IDS` | `False` | `bool` | Experimental. A stored integer identity is converted by cast alone. Library writes always refuse non-canonical model-backed resource and subject IDs (wildcard subjects are exempt). Out-of-band non-canonical IDs have mechanism-dependent outcomes: paths that cast stored IDs may coerce numeric spellings such as `01` to row 1, while paths that compare wire IDs exactly still deny them. Non-numeric casts can coerce on SQLite or raise on PostgreSQL. No consistent answer is promised with trusted IDs for malformed storage; with the default setting these IDs match no row. Scan existing tuples with `rebac unset-ids --noncanonical --check` before enabling it. |
 | `REBAC_ZOOKIE_TRANSPORT` | `"none"` | `"none"` \| `"header"` \| `"session"` | Optional cross-request transport for the current Zookie. |
 | `REBAC_ZOOKIE_HEADER_NAME` | `"X-Rebac-Zookie"` | `str` | Header name used when `REBAC_ZOOKIE_TRANSPORT = "header"`. |
@@ -3839,7 +3839,7 @@ selects one live union arm under the equality guards above.
 | `REBAC_ROW_SCOPE` (`True`, `"always"`, `"named"`) | Correlated `EXISTS` conditions test grants on the row's id, a parent satisfying its own conditions or a constant's fixed object (`rebac.rowscope`). | Recursion, a caveated or expiring relation, a backing the walk does not read, more than 24 subqueries, or an embedded, combined, counted or aggregated queryset. |
 | `REBAC_ROW_SCOPE = "keys"` | Classify scopes by [purpose](./proposals/0030-row-scope-through-keys.md#which-scopes-are-lowered) before consulting the statement cache. | Lower positive stored relations, up to two consecutive subject sets, enforced forward keys, actor columns and constants on integer identities. Roots, bounded candidates and embedded reads use the compiler's reference profile. Projections, enumeration, joined-row and field gates, all write admissions and unclassified internal calls are never eligible. |
 | `REBAC_BOUNDED_WALK` | `held` and `held_many` read the permission from the candidate rows by one lookup per relation (`rebac.walk`) | A recursive or caveated part is asked of the compiled statement alone; candidates that name no row keep their compiled answer |
-| `REBAC_DISPLAY_FIELDS` | A joined row is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
+| `REBAC_DISPLAY_FIELDS` | A joined row, or a caller-supplied `Prefetch` level's row the actor may not read, is delivered with its key and declared display fields, the rest hidden as a denied field is (`rebac.display`) | A model that declares no display fields |
 | `REBAC_TRUSTED_IDS` | The id conversion is the cast alone (`rebac.codec`) | Text and UUID identities |
 
 - **Live keys (proposed).** [Proposal 0030](./proposals/0030-row-scope-through-keys.md#which-scopes-are-lowered)
@@ -5654,7 +5654,13 @@ consumer field classes, the base manager, or related-row permission scope.
 Joined intermediates are stamped before Django prefetches a deeper path;
 redaction follows loading so it cannot corrupt Django's matching keys.
 Caller-supplied `Prefetch` querysets retain their own scope and materialisation.
-Use the explicit REBAC loaders when related-row admission is required.
+Use the explicit REBAC loaders when related-row admission is required. Under
+`REBAC_DISPLAY_FIELDS`, such a level of a model that declares display fields is
+delivered as a joined row is: `fallback` adds, as display rows for the queryset's
+actor, the rows its own filters select that the actor may not read, read by one
+internal capture of the same queryset only when a listed instance's target is
+missing; `True` delivers every row its filters select as a display row. A display
+row carries no read bypass on to its relations.
 `rebac.E033` reports eligible descriptors replaced after preparation, including
 generic and reverse one-to-one descriptors, without querying the database.
 

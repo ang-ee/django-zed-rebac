@@ -97,10 +97,11 @@ class _RelatedFieldReads:
     def get_prefetch_querysets(self, instances: list[Any], querysets: Any = None) -> Any:
         scopes = {id(row): _native_relation_scope(row) for row in instances}
         result = cast(Any, super()).get_prefetch_querysets(instances, querysets)
-        # Explicit Prefetch querysets own their scope and materialisation.
-        if querysets or not any(
-            actor is not None or bypass for actor, _, bypass in scopes.values()
-        ):
+        # Explicit Prefetch querysets own their scope and materialisation; under
+        # REBAC_DISPLAY_FIELDS a target their actor may not read is a display row.
+        if querysets:
+            return _with_display_rows(result, instances)
+        if not any(actor is not None or bypass for actor, _, bypass in scopes.values()):
             return result
         queryset, related_key, instance_key, single, cache_name, is_descriptor = result
         related = {related_key(row): row for row in queryset}
@@ -197,6 +198,56 @@ class _RelatedFieldReads:
             cache_name,
             is_descriptor,
         )
+
+
+def _with_display_rows(result: Any, instances: list[Any]) -> Any:
+    """A caller-supplied prefetch level, delivering what its actor may not read as display rows.
+
+    Under ``REBAC_DISPLAY_FIELDS``, and for a model that declares display fields, a
+    prefetch level delivers its targets as a joined row is delivered
+    (``guard_selected_related_instances``): ``fallback`` keeps the rows the queryset
+    reads and adds, as display rows, the rows its filters select that its actor does not
+    hold; ``always`` delivers every row its filters select as a display row, unchecked.
+    The added rows come from one internal capture of the same queryset, made only when a
+    listed instance's target is missing (``fallback``), so the caller's filters keep
+    deciding which targets exist. Without an actor, in a bypass, for a model without
+    display fields or with the setting off, the level is unchanged.
+    """
+    from . import display
+    from .managers import RebacQuerySet
+
+    queryset, related_key, instance_key, single, cache_name, is_descriptor = result
+    showing = display.mode()
+    if not showing or not isinstance(queryset, RebacQuerySet) or not display.fields(queryset.model):
+        return result
+    actor, bypass = queryset.effective_actor(strict=False)
+    if actor is None or bypass:
+        return result
+    plain = queryset.prefetch_related(None)
+    rows: list[models.Model] = []
+    keys = (instance_key(row) for row in instances)
+    missing = {
+        key for key in keys if key is not None and not (isinstance(key, tuple) and None in key)
+    }
+    if showing == "fallback":
+        rows = list(plain)
+        missing -= {related_key(row) for row in rows}
+    if missing:
+        shown = [
+            row
+            for row in plain._system_capture(reason="rebac.display.prefetch")
+            if related_key(row) in missing
+        ]
+        for row in shown:
+            # Read by the capture, delivered to the actor: no read bypass travels from it.
+            row._rebac_loaded_bypassed = False
+        display.deliver(
+            shown, model=queryset.model, actor=actor, field_mode=queryset._effective_field_mode()
+        )
+        rows.extend(shown)
+    # Django's coordinator still runs the level's own nested lookups on every row.
+    cast(Any, queryset)._result_cache = rows
+    return queryset, related_key, instance_key, single, cache_name, is_descriptor
 
 
 def relation_descriptors(

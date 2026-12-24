@@ -5,6 +5,22 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Changed
+
+- **A caller-supplied `Prefetch` level delivers display rows.** Under
+  `REBAC_DISPLAY_FIELDS`, a `Prefetch` queryset of a model that declares display
+  fields delivers its level as a joined row is delivered
+  (`_RelatedFieldReads.get_prefetch_querysets` through `display.deliver`):
+  `fallback` adds, as display rows for the queryset's actor, the rows its own
+  filters select that the actor may not read, read by one internal capture of the
+  same queryset only when a listed instance's target is missing; `True` delivers
+  every row its filters select as a display row. A target the caller's filters
+  exclude stays absent and a display row carries no read bypass on to its
+  relations. Behaviour change for consumers that opted into the setting: a related
+  object that read as missing on such a level is now its display row. Off, without
+  an actor, in a bypass or for a model that declares no display fields, nothing
+  changes (`ENF.display-fields-prefetch`).
+
 ## [0.50.9] - 2026-12-23
 
 ### Changed
