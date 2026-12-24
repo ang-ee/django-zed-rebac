@@ -39,6 +39,7 @@ from django.db.models.sql.compiler import SQLDeleteCompiler, SQLUpdateCompiler
 from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.where import WhereNode
 from django.utils import timezone
+from django.utils.functional import cached_property
 from django_cte import CTE, with_cte
 
 from rebac import rowscope
@@ -474,6 +475,20 @@ class _Sql(Expression):
         self.kept = kept
         self.operation = operation
         self.resource_id = resource_id
+
+    @cached_property
+    def identity(self) -> tuple[Any, ...]:
+        # Keep the template and its bindings, without sampling the statement
+        # clock or the backend's live manual revision just to hash a probe.
+        template = self.kept._bind(tuple(map(ctes._parameter, self.kept.params)))
+        return (
+            type(self),
+            template,
+            self.operation.backend,
+            self.operation.shape,
+            self.operation.actor,
+            self.resource_id,
+        )
 
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
         sql, params = self.kept.render(self.operation.bound(self.kept.params, self.resource_id))
@@ -2589,6 +2604,10 @@ def _known_types(
     return tuple((name, tuple(sorted(targets))) for name, targets in sorted(choices.items()))
 
 
+def _verdict_key(verdicts: CaveatVerdicts) -> tuple[Any, ...]:
+    return verdicts.true_keys, verdicts.false_keys, frozenset(verdicts.unknown.items())
+
+
 class _Scope(Expression):
     """A queryset scope with policy, caveat verdicts and constant-arm witness pinned when built.
 
@@ -2645,11 +2664,43 @@ class _Scope(Expression):
         self.candidate_types_read = False
         self.candidates: tuple[Any, ...] | None = None
 
+    @cached_property
+    def identity(self) -> tuple[Any, ...]:
+        # Django hashes predicates during expression replacement. Use the
+        # statement's revision and deadline interval, never the loaded schema
+        # or its mutable caches. A manual revision is bound by its own backend.
+        # Read the operands on this clone: resolution and relabeling replace them.
+        return (
+            type(self),
+            self.backend,
+            self.policy.key[1],
+            self.policy.fence,
+            self.model,
+            self.action,
+            self.actor,
+            self.using,
+            self.lhs,
+            self.origin,
+            _verdict_key(self.verdicts),
+            self.witness,
+            self.inherited,
+            tuple(self.answers.items()),
+            self.even_exclusion_facts,
+            self.covering,
+            self.covers_all,
+            self.covered_targets,
+            self.operation.shape if self.operation is not None else None,
+            self.generic_types,
+            self.candidate_types_read,
+            self.candidates,
+        )
+
     def get_source_expressions(self) -> list[Any]:
         return [self.lhs]
 
     def set_source_expressions(self, exprs: Any) -> None:
         [self.lhs] = exprs
+        self.__dict__.pop("identity", None)
 
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
         resource_type = model_resource_type(self.model)
@@ -2953,6 +3004,9 @@ def scope_expression(
     covering = (
         weakref.ref(evaluator) if evaluator is not None and (whole or covered_targets) else None
     )
+    if covering is not None:
+        # A weak reference can only be hashed for the first time while live.
+        hash(covering)
     expression = _Scope(
         backend,
         model,
@@ -2992,14 +3046,29 @@ class _CorrelatedScope(Expression):
         self.operation = operation
         self.model = model
         self.key = key
+        self.verdicts = operation.verdicts(key)
         self.resource = resource
         self.subject_operand = identity
+
+    @cached_property
+    def identity(self) -> tuple[Any, ...]:
+        return (
+            type(self),
+            self.operation.backend,
+            self.operation.shape,
+            _verdict_key(self.verdicts),
+            self.model,
+            self.key,
+            self.resource,
+            self.subject_operand,
+        )
 
     def get_source_expressions(self) -> list[Expression]:
         return [self.resource, self.subject_operand]
 
     def set_source_expressions(self, exprs: Any) -> None:
         self.resource, self.subject_operand = exprs
+        self.__dict__.pop("identity", None)
 
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, tuple[Any, ...]]:
         subject = model_for_subject_type(self.operation.actor.subject_type)

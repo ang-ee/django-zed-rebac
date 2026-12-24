@@ -5,6 +5,13 @@ pre-1.0; breaking changes within a minor version are explicitly called out.
 
 ## [Unreleased]
 
+### Fixed
+
+- Filtering a sliced queryset combination such as `(rows[:1] | rows[1:4])`
+  with `backend().queryset_filter()` no longer raises `TypeError` when Django
+  hashes the compiled predicate. The fix also covers `^` and nested
+  combinations (#158).
+
 ## [0.50.9] - 2026-12-23
 
 ### Changed
